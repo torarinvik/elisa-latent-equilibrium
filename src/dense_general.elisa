@@ -128,13 +128,13 @@ extend DenseLayer:
             if learns_backward(work):
                 note_pull(work.layer.weights, work.model.backward, work.scratch.corrected_m, work.scratch.corrected_r, work.scratch.pull, sample, work.width, work.outputs)
 
-        # Learns the backward weights of inputs `first` up to `stop`.
+        # Learns the backward weights of inputs `first` up to `stop`. They keep no transposed copy.
         def learn_backward(work: LayerStep&, first: usize, stop: usize) -> void:
             if learns_backward(work):
                 if work.outputs >= 64:
-                    learn_weights[128](work.model.backward, work.model.backward[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, work.eta_backward)
+                    learn_weights[128](work.model.backward, work.transposed[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, work.eta_backward)
                 else:
-                    learn_weights[32](work.model.backward, work.model.backward[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, work.eta_backward)
+                    learn_weights[32](work.model.backward, work.transposed[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, work.eta_backward)
 
         def learn_backward_band(band: Band) -> i64 can[Unsafe.PointerCast]:
             region band_scope:

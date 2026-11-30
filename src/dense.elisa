@@ -337,7 +337,6 @@ module DenseLayer:
             layers[record_layer].rates.len if record_layer < layers.count else 0
 
         def chunk_shape_valid(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], signals: view[f32], trajectory: view[f32], record_layer: usize, batch: Dimension, steps: Dimension) -> bool:
-            requires batch > 0 and steps > 0
             return false if:
                 inputs.len % steps != 0 or signals.len % steps != 0
                 trajectory.len % steps != 0 or trajectory.len / steps != recorded_width(layers, record_layer)
@@ -404,7 +403,6 @@ module DenseLayer:
             pool.cast[uintptr]
 
         def run_frames_on_pool(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], signals: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: Dimension, steps: Dimension, rule: Rule, thread_count: Dimension) -> f64 can[Unsafe.PointerCast]:
-            requires batch > 0 and steps > 0 and thread_count > 0
             can Parallel:
                 pool: mutable ThreadPool = pool_new(thread_count)
                 squared_error: f64 = run_frames(layers, models, inputs, signals, trajectory, record_layer, batch, steps, rule, Workers{pool: address_of_pool(&pool), count: thread_count})
