@@ -138,8 +138,8 @@ scalar. Recording a layer also reads back that trajectory. The GPU
 `device` identifies the selected backend, and `device_metrics` reports GPU
 execution seconds and allocated GPU buffer bytes for the last chunk.
 
-Run `make` to build the CPU extension and add `src` to `PYTHONPATH` as
-described above. To run on a GPU, build its backend and pass the matching
+Build the CPU extension with `make` for CPU runs. Add `src` to
+`PYTHONPATH` as described above. To run on a GPU, build its backend and pass the matching
 flag to `python -m examples.regression --device metal` or
 `python -m examples.regression --device cuda`. Run the GPU correctness suite
 with `ELISA_TEST_DEVICE=metal make test` or `ELISA_TEST_DEVICE=cuda make test`.
@@ -161,8 +161,13 @@ batch sizes for widths 256 → 384 → 64.
 On Apple M5, Metal first overtook the CPU at batch 8 in that sweep.
 With widths 512 → 768 → 128 and batch 128, CPU took 128.21 ms per chunk
 and Metal took 27.41 ms, about 12,000 and 56,000 samples/s, respectively.
-In a separate run on an NVIDIA A100 PCIe 40 GB, CUDA took 22.28 ms for
-that workload, about 69,000 samples/s. The probe uses 12 steps per chunk.
+The probe uses 12 steps per chunk.
+
+On the Vast Intel Xeon Cascade Lake host with an NVIDIA A100 PCIe 40 GB,
+the cross-compiled Elisa CPU extension took 71.47 ms for batch 32 at
+widths 256 → 384 → 64. CUDA took 9.51 ms and held 2,074 KiB of device
+buffers. CUDA won from batch 1 at these widths in the measured sweep.
+The small batch-2 model still favored CPU at 0.07 ms versus 4.30 ms.
 A checkpoint moved from Metal to CUDA and back to Metal differed from
 the CPU reference by at most `2.98e-8` across the final state buffers.
 
