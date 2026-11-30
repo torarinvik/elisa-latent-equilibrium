@@ -65,6 +65,7 @@ class _Checkpoint(TypedDict):
 class _DeviceMetrics(TypedDict):
     seconds: float
     allocated_bytes: int
+    phase_seconds: tuple[float, float, float] | None
 
 _Device = Literal["cpu", "metal", "cuda"]
 

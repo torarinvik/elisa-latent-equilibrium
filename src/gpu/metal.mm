@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include "layout.h"
 
@@ -84,7 +85,7 @@ extern "C" int elisa_gpu_run(void *handle, const LayerLayout *layers, unsigned l
                              unsigned steps, unsigned record_layer, unsigned supervised,
                              float dt, float tau_m, float tau_r, float eta,
                              float *loss, float *trajectory, double *gpu_seconds,
-                             unsigned long long *memory_bytes, char *message) {
+                             unsigned long long *memory_bytes, double *phase_seconds, char *message) {
     auto trainer = static_cast<MetalTraining *>(handle);
     @autoreleasepool {
         const unsigned input_stride = batch * layers[0].inputs;
@@ -110,6 +111,23 @@ extern "C" int elisa_gpu_run(void *handle, const LayerLayout *layers, unsigned l
         [encoder setBuffer:trainer->state offset:0 atIndex:0];
         [encoder setBuffer:trainer->chunk offset:0 atIndex:1];
 
+        std::vector<id<MTLCommandBuffer>> profiled[3];
+        auto submit = [&](id<MTLComputePipelineState> pipeline, const Dispatch &call,
+                          unsigned count, unsigned phase, bool profile) {
+            if (!profile) {
+                dispatch(encoder, pipeline, &call, sizeof(call), count);
+                return;
+            }
+            id<MTLCommandBuffer> measured = [trainer->queue commandBuffer];
+            id<MTLComputeCommandEncoder> isolated = [measured computeCommandEncoder];
+            [isolated setBuffer:trainer->state offset:0 atIndex:0];
+            [isolated setBuffer:trainer->chunk offset:0 atIndex:1];
+            dispatch(isolated, pipeline, &call, sizeof(call), count);
+            [isolated endEncoding];
+            [measured commit];
+            profiled[phase].push_back(measured);
+        };
+
         for (unsigned step = 0; step < steps; ++step) {
             for (unsigned index = 0; index < layer_count; ++index) {
                 const LayerLayout layer = layers[index];
@@ -123,11 +141,11 @@ extern "C" int elisa_gpu_run(void *handle, const LayerLayout *layers, unsigned l
                     first, last, last && supervised, index == record_layer,
                     dt, tau_m, tau_r, eta,
                 };
-                dispatch(encoder, trainer->forward, &call, sizeof(call), batch * layer.outputs);
-                dispatch(encoder, trainer->feedback, &call, sizeof(call), batch * layer.inputs);
+                const bool profile = phase_seconds && step == 0;
+                submit(trainer->forward, call, batch * layer.outputs, 0, profile);
+                submit(trainer->feedback, call, batch * layer.inputs, 1, profile);
                 if (eta != 0)
-                    dispatch(encoder, trainer->learn, &call, sizeof(call),
-                             layer.outputs * (layer.inputs + 1));
+                    submit(trainer->learn, call, layer.outputs * (layer.inputs + 1), 2, profile);
             }
             if (supervised) {
                 LossReduction reduction{square_offset, loss_offset + step, signal_stride, 1};
@@ -144,6 +162,15 @@ extern "C" int elisa_gpu_run(void *handle, const LayerLayout *layers, unsigned l
         if (buffer.status != MTLCommandBufferStatusCompleted) {
             auto description = buffer.error.localizedDescription ?: @"Metal training failed";
             return fail(message, description.UTF8String);
+        }
+        if (phase_seconds) {
+            for (unsigned phase = 0; phase < 3; ++phase) {
+                for (id<MTLCommandBuffer> measured : profiled[phase]) {
+                    if (measured.status != MTLCommandBufferStatusCompleted)
+                        return fail(message, "Metal phase profiling failed");
+                    phase_seconds[phase] += measured.GPUEndTime - measured.GPUStartTime;
+                }
+            }
         }
         if (supervised) *loss = staging[loss_offset + steps];
         if (capture_stride)

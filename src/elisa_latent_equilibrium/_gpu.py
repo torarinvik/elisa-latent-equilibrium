@@ -2,6 +2,7 @@
 from array import array
 from ctypes import (CDLL, byref, c_char_p, c_double, c_float, c_uint, c_ulonglong,
                     c_void_p, create_string_buffer)
+import os
 from pathlib import Path
 import sys
 from threading import Lock
@@ -40,7 +41,7 @@ class GPUTraining:
         native.elisa_gpu_run.argtypes = [
             c_void_p, c_void_p, c_uint, c_void_p, c_void_p, c_uint, c_uint,
             c_uint, c_uint, c_float, c_float, c_float, c_float, c_void_p,
-            c_void_p, c_void_p, c_void_p, c_void_p,
+            c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
         ]
 
         initial = array("f")
@@ -67,6 +68,7 @@ class GPUTraining:
             raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
         self.seconds = 0.
         self.memory_bytes = 0
+        self.phase_seconds = None
 
     def __del__(self):
         if self._handle:
@@ -76,6 +78,7 @@ class GPUTraining:
         loss = c_float()
         seconds = c_double()
         memory = c_ulonglong()
+        phases = (c_double * 3)() if os.environ.get("ELISA_GPU_PROFILE") == "1" else None
         error = create_string_buffer(1024)
         workspace = len(frames) + len(signals) + len(trajectory)
         if supervised:
@@ -87,12 +90,13 @@ class GPUTraining:
             status = self._library.elisa_gpu_run(
                 self._handle, self._layout, self._layer_count, _pointer(frames),
                 _pointer(signals), batch, steps, record_layer, supervised, *parameters,
-                byref(loss), _pointer(trajectory), byref(seconds), byref(memory), error,
+                byref(loss), _pointer(trajectory), byref(seconds), byref(memory), phases, error,
             )
             if not status:
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))
             self.seconds, self.memory_bytes = seconds.value, memory.value
+            self.phase_seconds = tuple(phases) if phases is not None else None
         return loss.value if supervised else None
 
     def _check_state(self):

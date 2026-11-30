@@ -252,7 +252,8 @@ class MultilayerGLE:
         """GPU execution time and allocated device memory for the last chunk."""
         if self._gpu is None:
             return None
-        return {"seconds": self._gpu.seconds, "allocated_bytes": self._gpu.memory_bytes}
+        return {"seconds": self._gpu.seconds, "allocated_bytes": self._gpu.memory_bytes,
+                "phase_seconds": self._gpu.phase_seconds}
 
     @property
     def layers(self):

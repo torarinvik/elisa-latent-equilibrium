@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include <cstdio>
+#include <vector>
 
 #include "layout.h"
 #include "training.h"
@@ -56,12 +57,30 @@ extern "C" int elisa_gpu_read(void *handle, float *destination, unsigned count, 
     return status == cudaSuccess ? 1 : report(status, message);
 }
 
+struct CudaPhases {
+    std::vector<cudaEvent_t> events;
+
+    ~CudaPhases() {
+        for (auto event : events)
+            if (event) cudaEventDestroy(event);
+    }
+
+    cudaError_t create(unsigned count) {
+        events.resize(count);
+        for (auto &event : events) {
+            const auto status = cudaEventCreate(&event);
+            if (status != cudaSuccess) return status;
+        }
+        return cudaSuccess;
+    }
+};
+
 extern "C" int elisa_gpu_run(void *handle, const LayerLayout *layers, unsigned layer_count,
                              const float *inputs, const float *signals, unsigned batch,
                              unsigned steps, unsigned record_layer, unsigned supervised,
                              float dt, float tau_m, float tau_r, float eta,
                              float *loss, float *trajectory, double *gpu_seconds,
-                             unsigned long long *memory_bytes, char *message) {
+                             unsigned long long *memory_bytes, double *phase_seconds, char *message) {
     auto trainer = static_cast<CudaTraining *>(handle);
     auto fail_run = [&](cudaError_t status) {
         cudaStreamSynchronize(trainer->stream);
@@ -90,6 +109,12 @@ extern "C" int elisa_gpu_run(void *handle, const LayerLayout *layers, unsigned l
                              sizeof(float) * steps * signal_stride,
                              cudaMemcpyHostToDevice, trainer->stream);
     if (status != cudaSuccess) return fail_run(status);
+    CudaPhases phases;
+    const unsigned phase_count = eta != 0 ? 3 : 2;
+    if (phase_seconds) {
+        status = phases.create(layer_count * phase_count * 2);
+        if (status != cudaSuccess) return fail_run(status);
+    }
     status = cudaEventRecord(trainer->start, trainer->stream);
     if (status != cudaSuccess) return fail_run(status);
 
@@ -108,13 +133,26 @@ extern "C" int elisa_gpu_run(void *handle, const LayerLayout *layers, unsigned l
                 first, last, last && supervised, index == record_layer,
                 dt, tau_m, tau_r, eta,
             };
+            const bool profile = phase_seconds && step == 0;
+            const unsigned first_event = index * phase_count * 2;
+            auto sample = [&](unsigned offset) {
+                return profile ? cudaEventRecord(phases.events[first_event + offset], trainer->stream)
+                               : cudaSuccess;
+            };
+            if ((status = sample(0)) != cudaSuccess) return fail_run(status);
             forward<<<groups(batch * layer.outputs), group, 0, trainer->stream>>>(
                 trainer->state, trainer->chunk, call);
+            if ((status = sample(1)) != cudaSuccess || (status = sample(2)) != cudaSuccess)
+                return fail_run(status);
             feedback<<<groups(batch * layer.inputs), group, 0, trainer->stream>>>(
                 trainer->state, call);
-            if (eta != 0)
+            if ((status = sample(3)) != cudaSuccess) return fail_run(status);
+            if (eta != 0) {
+                if ((status = sample(4)) != cudaSuccess) return fail_run(status);
                 learn<<<groups(layer.outputs * (layer.inputs + 1)), group, 0, trainer->stream>>>(
                     trainer->state, trainer->chunk, call);
+                if ((status = sample(5)) != cudaSuccess) return fail_run(status);
+            }
         }
         if (supervised) {
             LossReduction reduction{square_offset, loss_offset + step, signal_stride, 1};
@@ -132,6 +170,17 @@ extern "C" int elisa_gpu_run(void *handle, const LayerLayout *layers, unsigned l
     float milliseconds = 0;
     status = cudaEventElapsedTime(&milliseconds, trainer->start, trainer->end);
     if (status != cudaSuccess) return fail_run(status);
+    if (phase_seconds) {
+        for (unsigned index = 0; index < layer_count; ++index) {
+            for (unsigned phase = 0; phase < phase_count; ++phase) {
+                const unsigned event = (index * phase_count + phase) * 2;
+                float duration = 0;
+                status = cudaEventElapsedTime(&duration, phases.events[event], phases.events[event + 1]);
+                if (status != cudaSuccess) return fail_run(status);
+                phase_seconds[phase] += duration / 1000.;
+            }
+        }
+    }
     if (supervised) {
         status = cudaMemcpy(loss, trainer->chunk + loss_offset + steps, sizeof(float),
                             cudaMemcpyDeviceToHost);

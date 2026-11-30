@@ -152,7 +152,19 @@ Run `python -m benchmarks.devices cpu metal` or
 `python -m benchmarks.devices cpu cuda` for synchronized same-host
 comparisons. First-call time includes model construction. Sustained
 timings include host transfers, and GPU-only timings use Metal command
-buffer timestamps or CUDA events.
+buffer timestamps or CUDA events. Pass `--phases` to time the first
+step's forward, feedback, and parameter update kernels after the throughput
+measurements. Metal uses isolated command buffers for this probe and CUDA
+uses per-kernel events. Pass `--sweep` to measure the crossover at different
+batch sizes for widths 256 → 384 → 64.
+
+On Apple M5, Metal first overtook the CPU at batch 8 in that sweep.
+With widths 512 → 768 → 128 and batch 128, CPU took 128.21 ms per chunk
+and Metal took 27.41 ms, about 12,000 and 56,000 samples/s, respectively.
+In a separate run on an NVIDIA A100 PCIe 40 GB, CUDA took 22.28 ms for
+that workload, about 69,000 samples/s. The probe uses 12 steps per chunk.
+A checkpoint moved from Metal to CUDA and back to Metal differed from
+the CPU reference by at most `2.98e-8` across the final state buffers.
 
 ### Supervised regression
 
