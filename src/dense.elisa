@@ -57,7 +57,8 @@ module DenseLayer:
                 for sample in 0..<batch:
                     update_neurons(weights, bias, inputs, signals, soma, error_state, rates, errors, sample, width, outputs, dt, tau_m, tau_r)
                     propagate_feedback(weights, errors, feedback, sample, width, outputs)
-                learn_parameters(weights, bias, errors, inputs, batch, width, outputs, eta)
+                if eta != 0.0:
+                    learn_parameters(weights, bias, errors, inputs, batch, width, outputs, eta)
             true
 
 export pymodule _cpu:

@@ -17,6 +17,15 @@ class DenseTrajectory(unittest.TestCase):
             for name, values in expected.items():
                 self.assertEqual(list(getattr(layer, name)), values, name)
 
+    def test_fixed_parameters_survive_overflowing_gradient(self):
+        for eta in (0., -0.):
+            with self.subTest(eta=eta):
+                layer = DenseGLE(1, 1, 1, [0.], bias=[-0.])
+                parameters = (layer.weights.tobytes(), layer.bias.tobytes())
+                layer.advance([1e30], [1e30], dt=1, tau_m=1, tau_r=1, eta=eta)
+                self.assertEqual((layer.weights.tobytes(), layer.bias.tobytes()), parameters)
+                self.assertGreater(layer.errors[0], 1e29)
+
     def test_two_outputs(self):
         layer = DenseGLE(1, 1, 2, [3, -2], bias=[1, 2])
         layer.advance([2], [1, 3], dt=1, tau_m=1, tau_r=1, eta=.5)
