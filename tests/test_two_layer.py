@@ -82,6 +82,18 @@ class CoupledDynamics(unittest.TestCase):
         for layer in ("hidden", "output"):
             self.assertEqual(vars(getattr(chunk, layer)), vars(getattr(singles, layer)))
 
+    def test_flat_arrays_aliasing_both_layers_are_snapshotted(self):
+        aliased = TwoLayerGLE(1, 1, 1, 1, [1.], [2.])
+        detached = TwoLayerGLE(1, 1, 1, 1, [1.], [2.])
+        for network in (aliased, detached):
+            network.output.feedback[0] = .75
+            network.hidden.rates[0] = -.25
+        options = dict(steps=4, dt=.25, tau_m=2, tau_r=1, eta=.125)
+        aliased.advance(aliased.output.feedback, aliased.hidden.rates, **options)
+        detached.advance([.75], [-.25], **options)
+        self.assertEqual(vars(aliased.hidden), vars(detached.hidden))
+        self.assertEqual(vars(aliased.output), vars(detached.output))
+
     def test_invalid_output_state_rejected_before_hidden_update(self):
         network = TwoLayerGLE(1, 1, 1, 1, [1.], [2.])
         network.output.weights.pop()

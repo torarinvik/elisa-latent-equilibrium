@@ -25,6 +25,9 @@ def _buffer(values, size, name):
 
 def _matrix(values, rows, columns, name, *, state=(), borrow=False):
     """Normalize flat iterables and row-major FP32 matrices for the native view."""
+    # Copy an already flat FP32 array directly, preserving snapshot semantics.
+    if type(values) is array and not borrow and values.typecode == "f" and len(values) == rows * columns:
+        return values[:]
     try:
         view = memoryview(values)
     except TypeError:
