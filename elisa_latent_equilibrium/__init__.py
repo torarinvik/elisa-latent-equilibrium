@@ -1,6 +1,7 @@
 """Dense FP32 latent-equilibrium reference operations."""
 
 from array import array
+from collections.abc import Sequence
 from math import isfinite
 from operator import index
 
@@ -19,6 +20,15 @@ def _matrix(values, rows, columns, name, *, state=(), borrow=False):
     try:
         view = memoryview(values)
     except TypeError:
+        if isinstance(values, (list, tuple)) and values and isinstance(values[0], Sequence):
+            if len(values) != rows:
+                raise ValueError(f"{name} expects {rows} rows, received {len(values)}")
+            result = array("f")
+            for position, row in enumerate(values):
+                if not isinstance(row, Sequence) or len(row) != columns:
+                    raise ValueError(f"{name} row {position} expects {columns} values")
+                result.extend(row)
+            return result
         return _buffer(values, rows * columns, name)
 
     if view.ndim == 1 and view.format != "f":
@@ -103,3 +113,27 @@ class DenseGLE:
         if not _cpu.advance(*state, input_values, signal_values,
                             b, i, o, steps, dt, tau_m, tau_r, eta):
             raise ValueError("state buffers must match the layer dimensions")
+
+class TwoLayerGLE:
+    """A hidden and output layer with one-step-delayed feedback."""
+
+    def __init__(self, batch, inputs, hidden, outputs, hidden_weights, output_weights):
+        self.hidden = DenseGLE(batch, inputs, hidden, hidden_weights)
+        self.output = DenseGLE(batch, hidden, outputs, output_weights)
+
+    def reset_state(self):
+        """Reset both trajectories and preserve both sets of parameters."""
+        self.hidden.reset_state()
+        self.output.reset_state()
+
+    def advance(self, inputs, signals, *, steps=1, dt, tau_m, tau_r, eta):
+        """Hold the external batch and output error signals fixed for all steps."""
+        steps = index(steps)
+        if steps < 0:
+            raise ValueError("steps must be nonnegative")
+        # Snapshot external data before either layer can mutate shared storage.
+        batch = _matrix(inputs, self.hidden.batch, self.hidden.inputs, "inputs")
+        incoming = _matrix(signals, self.output.batch, self.output.outputs, "signals")
+        for _ in range(steps):
+            self.hidden.advance(batch, self.output.feedback, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta)
+            self.output.advance(self.hidden.rates, incoming, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta)

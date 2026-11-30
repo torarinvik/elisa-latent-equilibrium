@@ -32,6 +32,29 @@ Weights use shape `(outputs, inputs)`. Inputs and incoming error signals use `(b
 
 The read-only `rates_view` and `feedback_view` expose the current matrices through Python’s buffer protocol. They reflect later calls to `advance` and `reset_state`. Use `.tolist()` for an independent snapshot.
 
+## Two-layer experiment
+
+Run `python -m examples.two_layer` after building the extension. The example passes
+nested Python rows directly to `TwoLayerGLE`. It holds the external inputs and
+output error signals fixed for four steps. Each step proceeds in this order.
+
+1. The hidden layer reads the output layer’s feedback from the preceding step
+   (zero at initialization). It computes its rates, errors, and feedback with
+   its current weights, then updates its parameters.
+2. The output layer reads the hidden rates just computed and the external
+   error signals. It computes feedback using its own pre-update weights, then
+   updates its parameters. This feedback becomes available on the next step.
+
+The pair snapshots both external matrices once per advance. Its live matrices
+are available as `network.output.rates_view` and `network.hidden.feedback_view`.
+Resetting the pair clears both layers’ dynamics and preserves learned parameters.
+
+The independent double-precision reference checks six steps for batch sizes one
+and two, with learning enabled and disabled, at absolute and relative tolerance
+`2e-6`. Run `python -m benchmarks.two_layer` to time a small interactive batch and
+a larger CPU batch. The estimate for kernel time subtracts two zero-step binding
+calls from two one-step calls.
+
 ## License
 
 The [Zero-Clause BSD license](LICENSE) permits reuse and redistribution without attribution.
