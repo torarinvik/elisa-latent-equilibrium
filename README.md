@@ -58,6 +58,8 @@ to also get a read-only snapshot of the selected layer's rates.
 `record_layer=-1` selects the output layer. Set `eta=0` to evaluate with
 frozen weights. Evaluation advances the network's traces, so evaluate a
 restored copy when you need to preserve the training state.
+`network.reset_state()` starts a new trajectory: it clears the traces and
+keeps the weights and biases.
 
 Use `run(inputs, signals, **settings)` when your experiment supplies
 output error signals directly. `examples.multilayer` shows that workflow.
@@ -85,7 +87,10 @@ squared distance between rates and targets for every activation.
 
 Every device runs these layers. The GPUs' activation functions can differ
 from the CPU's in the last bits. `python3 -m examples.sequence_classification` trains such a network to
-classify sequences that arrive one value per step.
+classify sequences that arrive one value per step. Pass `--data` with the
+MNIST-1D pickle its authors publish to train on that instead of the
+built-in shapes, and `--device` to pick where it runs. Training is plain
+gradient descent at every step; the example has no adaptive optimiser.
 
 ## Train many networks together
 
@@ -184,7 +189,9 @@ property.
 
 Run `make test` for the CPU suite. Build the GPU backend first, then set
 `ELISA_TEST_DEVICE=metal` or `ELISA_TEST_DEVICE=cuda` on the test command to
-check GPU training and checkpoint moves.
+check GPU training and checkpoint moves. Set `ELISA_MNIST1D_DATA` to the
+MNIST-1D pickle to also train the sequence example on it and compare the
+selected device with the CPU.
 
 Use `python3 -m benchmarks.devices cpu metal` or
 `python3 -m benchmarks.devices cpu cuda` to compare backends on your machine.

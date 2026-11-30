@@ -1,11 +1,13 @@
 """Classify one-dimensional sequences that arrive one value per step.
 
 The network sees a single input stream, so it must hold what it has seen
-in neurons with slow membranes. Hidden layers are hyperbolic-tangent
-neurons whose membrane time constants come in three groups, the output
-layer is a softmax trained on the class at every step, and the errors
-travel through backward weights that are learned alongside the forward
-ones unless --transposed-feedback is given.
+in neurons that lag behind their input. Hidden layers are
+hyperbolic-tangent neurons in three groups, each with its own membrane
+and prospective time constant: a neuron whose two constants are equal
+follows its input at once, and one whose membrane is slower lags. The
+output layer is a softmax trained on the class at every step. Errors
+travel through the transposed forward weights, or with --learned-feedback
+through backward weights that are learned alongside the forward ones.
 
 By default the sequences are synthetic: ten fixed smooth shapes, each
 sample a shifted, scaled and noisy copy. --data reads MNIST-1D instead,
@@ -61,22 +63,22 @@ def normal_matrix(random, rows, columns, scale=1.):
     return [random.gauss(0., deviation) for _ in range(rows * columns)]
 
 
-def build(random, batch, hidden, depth, dt, slow, learn_backward, device):
+def build(random, batch, hidden, depth, dt, membrane_times, prospective_times, gain, learn_backward, device):
     """One input, `depth` hidden layers of `hidden` neurons, ten softmax outputs."""
     layers = []
     widths = (1, *(hidden,) * depth, CLASSES)
     for position, (inputs, outputs) in enumerate(zip(widths, widths[1:])):
         is_output = position == depth
-        # A third of each hidden layer follows its drive at once; the rest hold it for longer.
-        tau_m = [dt] * outputs if is_output else [(dt, slow / 2., slow)[3 * neuron // outputs]
+        groups = len(membrane_times)
+        # The output layer follows its drive at once. Each hidden layer splits evenly into the groups.
+        tau_m = [dt] * outputs if is_output else [membrane_times[groups * neuron // outputs]
                                                    for neuron in range(outputs)]
-        backward = None
-        if learn_backward:
-            backward = [weight * (dt / tau_m[place % outputs]) ** 2
-                        for place, weight in enumerate(normal_matrix(random, inputs, outputs))]
-        layers.append(DenseGLE(batch, inputs, outputs, normal_matrix(random, outputs, inputs),
+        tau_r = [dt] * outputs if is_output else [prospective_times[groups * neuron // outputs]
+                                                   for neuron in range(outputs)]
+        backward = normal_matrix(random, inputs, outputs) if learn_backward else None
+        layers.append(DenseGLE(batch, inputs, outputs, normal_matrix(random, outputs, inputs, gain),
                                activation="softmax" if is_output else "tanh",
-                               tau_m=tau_m, tau_r=[dt] * outputs, backward_weights=backward))
+                               tau_m=tau_m, tau_r=tau_r, backward_weights=backward))
     return MultilayerGLE(layers, device=device)
 
 
@@ -93,13 +95,13 @@ def batches(samples, labels, batch, points):
 
 
 def accuracy(model, samples, labels, batch, points, settings):
-    """The share of samples whose strongest output, averaged over the last quarter, is their class."""
+    """The share of samples whose strongest output, averaged over the whole sequence, is their class."""
     correct = total = 0
     for inputs, targets, chosen in batches(samples, labels, batch, points):
         model.reset_state()
         _, rates = model.train(inputs, targets, eta=0., record_layer=-1, **settings)
         for row, label in enumerate(chosen):
-            votes = [sum(rates[step, row, column] for step in range(3 * points // 4, points))
+            votes = [sum(rates[step, row, column] for step in range(points))
                      for column in range(CLASSES)]
             correct += votes.index(max(votes)) == label
             total += 1
@@ -134,8 +136,10 @@ def main(arguments):
                                                       arguments.samples // 4)
     if min(len(samples), len(held_out)) < arguments.batch:
         raise ValueError("the training and held-out sets must each fill at least one batch")
-    model = build(random, arguments.batch, arguments.hidden, arguments.depth, arguments.dt, arguments.slow,
-                  not arguments.transposed_feedback, arguments.device)
+    if len(arguments.tau_m) != len(arguments.tau_r):
+        raise ValueError("--tau-m and --tau-r must name the same number of groups")
+    model = build(random, arguments.batch, arguments.hidden, arguments.depth, arguments.dt, arguments.tau_m,
+                  arguments.tau_r, arguments.gain, arguments.learned_feedback, arguments.device)
     settings = dict(dt=arguments.dt, tau_m=arguments.dt, tau_r=arguments.dt, threads=arguments.threads)
     result = 0.
     for epoch in range(arguments.epochs):
@@ -148,8 +152,8 @@ def main(arguments):
                                           arguments.batch, arguments.points):
             model.reset_state()
             losses.append(model.train(inputs, targets, eta=arguments.eta * share,
-                                      eta_backward=0. if arguments.transposed_feedback
-                                      else arguments.eta_backward * share, **settings))
+                                      eta_backward=arguments.eta_backward * share
+                                      if arguments.learned_feedback else 0., **settings))
         result = accuracy(model, held_out, held_out_labels, arguments.batch, arguments.points, settings)
         print(f"epoch {epoch + 1:3d}: loss {sum(losses) / len(losses):.5f}, held-out accuracy {result:.3f}",
               flush=True)
@@ -160,17 +164,22 @@ def parser():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument("--data", help="an MNIST-1D pickle with x, y, x_test and y_test; synthetic shapes without it")
     options.add_argument("--samples", type=int, default=2000, help="synthetic training samples")
-    options.add_argument("--epochs", type=int, default=10)
+    options.add_argument("--epochs", type=int, default=12)
     options.add_argument("--batch", type=int, default=100)
     options.add_argument("--points", type=int, default=360, help="steps each sample is stretched over")
     options.add_argument("--hidden", type=int, default=53)
     options.add_argument("--depth", type=int, default=6)
     options.add_argument("--dt", type=float, default=.05)
-    options.add_argument("--slow", type=float, default=1.2, help="the longest membrane time constant")
-    options.add_argument("--eta", type=float, default=.01)
+    options.add_argument("--tau-m", type=float, nargs="+", default=[1.2, 1.2, .6],
+                         help="the membrane time constant of each group of hidden neurons")
+    options.add_argument("--tau-r", type=float, nargs="+", default=[1.2, .2, .2],
+                         help="the prospective time constant of each group of hidden neurons")
+    options.add_argument("--gain", type=float, default=1.,
+                         help="how far the starting weights are scaled beyond Xavier's")
+    options.add_argument("--eta", type=float, default=.0005)
     options.add_argument("--eta-backward", type=float, default=1e-5)
-    options.add_argument("--transposed-feedback", action="store_true",
-                         help="send errors through the transposed forward weights instead of learned ones")
+    options.add_argument("--learned-feedback", action="store_true",
+                         help="send errors through learned backward weights instead of the transposed forward ones")
     options.add_argument("--device", default="cpu", choices=("cpu", "metal", "cuda"))
     options.add_argument("--threads", type=int)
     options.add_argument("--seed", type=int, default=7)
