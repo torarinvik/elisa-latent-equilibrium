@@ -86,12 +86,18 @@ struct Dispatch:
     eta: f32
     eta_backward: f32
 
-# One sum over `count` values starting at `squares`, written to `loss`.
+"""
+One sum per network over `count` values, written to that network's `loss`.
+Network `n` keeps its values `n * square_stride` after the first network's
+and its loss `n * loss_stride` after the first network's.
+"""
 struct LossReduction:
     squares: u32
     loss: u32
     count: u32
     steps: u32
+    square_stride: u32
+    loss_stride: u32
 
 module Layout:
     public:

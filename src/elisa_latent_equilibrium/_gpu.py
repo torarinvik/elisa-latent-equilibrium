@@ -129,7 +129,7 @@ class GPUTraining:
         error = create_string_buffer(1024)
         workspace = len(frames) + len(signals) + len(trajectory)
         if supervised:
-            workspace += self._networks * self._signal_stride + steps + 1
+            workspace += self._networks * (self._signal_stride + steps + 1)
         if workspace > _UINT_MAX:
             raise ValueError("chunk exceeds the GPU backend's 32-bit indexing limit")
         with self._lock:

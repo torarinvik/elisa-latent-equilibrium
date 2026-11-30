@@ -29,6 +29,21 @@ struct Dispatch {
     float dt, tau_m, tau_r, eta, eta_backward;
 };
 
+// How far apart the networks of a population lie. Network `n` keeps each part
+// `n` strides after the first network's. `input` and `signal` are strides in
+// whichever buffer the layer reads them from.
+struct NetworkStrides {
+    unsigned int count, state, input, signal, squares, capture;
+};
+
+// One layer's work for one step of every network. `call` describes the first network.
+struct PopulationDispatch {
+    Dispatch call;
+    NetworkStrides strides;
+};
+
+// One sum per network over `count` values, written to that network's `loss`.
 struct LossReduction {
     unsigned int squares, loss, count, steps;
+    unsigned int square_stride, loss_stride;
 };

@@ -14,9 +14,9 @@ def _kind(layer):
 class GLEPopulation:
     """Independent networks of one shape, each trained on its own data.
 
-    On CUDA every network trains in the same kernel launch, so many small
-    networks cost little more than one. On the CPU the networks are shared
-    out among threads. Metal trains them in turn.
+    On a GPU every network trains in the same kernel launches, so many
+    small networks cost little more than one. On the CPU the networks are
+    shared out among threads.
     """
 
     def __init__(self, networks, *, device="cpu"):
@@ -36,7 +36,7 @@ class GLEPopulation:
         self._shape = shapes[0]
         self._members = None
         self._gpu = None
-        if device == "cuda":
+        if device != "cpu":
             from ._gpu import GPUTraining, device_state
             kinds = [[_kind(layer) for layer in member.layers] for member in members]
             if any(kind != kinds[0] for kind in kinds):
@@ -49,9 +49,6 @@ class GLEPopulation:
                                     networks=self._count)
             # Every network's layers, for what a checkpoint needs beyond the device state.
             self._layers = [layer for member in members for layer in member.layers]
-        elif device == "metal":
-            self._members = tuple(MultilayerGLE.from_state_dict(member.state_dict(), device=device)
-                                  for member in members)
         else:
             self._members = members
 
@@ -64,7 +61,7 @@ class GLEPopulation:
 
     @property
     def device_metrics(self):
-        """GPU execution time and allocated device memory for the last chunk, on CUDA."""
+        """GPU execution time and allocated device memory for the last chunk."""
         if self._gpu is None:
             return None
         return {"seconds": self._gpu.seconds, "allocated_bytes": self._gpu.memory_bytes}
@@ -86,11 +83,6 @@ class GLEPopulation:
             return self._train_on_cpu(inputs, targets,
                                       (*_step_parameters(1, dt, tau_m, tau_r, eta)[1:], backward_rate),
                                       _thread_count(threads))
-        if self._gpu is None:
-            return tuple(member.train(self._sequence(chunk, width), self._sequence(target, outputs),
-                                      dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta, eta_backward=backward_rate)
-                         for member, chunk, target in zip(self._members, self._chunks(inputs, width, "inputs"),
-                                                          self._chunks(targets, outputs, "targets")))
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
         for layer in self._layers:
             _check_time_constants(layer, integration[0])
@@ -154,11 +146,6 @@ class GLEPopulation:
             raise ValueError(f"{name} expects shape (networks, steps, {self._shape[0][0]}, {width}), "
                              f"received {view.shape}")
         return view.cast("B").cast("f") if view.c_contiguous else memoryview(view.tobytes()).cast("f")
-
-    def _sequence(self, packed, width):
-        """A packed chunk as the (steps, batch, width) matrix sequence a single network takes."""
-        batch = self._shape[0][0]
-        return memoryview(packed).cast("B").cast("f", (len(packed) // (batch * width), batch, width))
 
     def _chunks(self, values, width, name):
         """One packed FP32 sequence per network."""

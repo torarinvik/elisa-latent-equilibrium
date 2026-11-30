@@ -107,10 +107,10 @@ shape `(networks, steps, batch, width)`, or a sequence of the chunks
 `state_dicts()` and `GLEPopulation.from_state_dicts()` save and restore the
 whole population.
 
-On CUDA every network trains in the same kernel launch, so a network too
-small to fill the GPU alone costs little more as part of a population. An
-FP32 buffer backed by `bytes` is uploaded without copying. On the CPU the
-networks are shared out among threads. Metal trains them one after another.
+On a GPU every network trains in the same kernel launches, so a network
+too small to fill the GPU alone costs little more as part of a population.
+An FP32 buffer backed by `bytes` is uploaded without copying. On the CPU
+the networks are shared out among threads.
 
 ## How a training step works
 

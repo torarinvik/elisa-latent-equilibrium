@@ -2,6 +2,36 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// `every`'s call, which describes the first network, moved to network `network`.
+static inline unsigned int moved(unsigned int part, unsigned int offset) {
+    return part != ABSENT ? part + offset : ABSENT;
+}
+
+static inline Dispatch for_network(PopulationDispatch every, unsigned int network) {
+    Dispatch call = every.call;
+    if (network == 0) return call;
+    const unsigned int offset = network * every.strides.state;
+    call.layer.weights += offset;
+    call.layer.bias += offset;
+    call.layer.soma += offset;
+    call.layer.error_state += offset;
+    call.layer.rates += offset;
+    call.layer.errors += offset;
+    call.layer.feedback += offset;
+    call.layer.tau_m = moved(call.layer.tau_m, offset);
+    call.layer.tau_r = moved(call.layer.tau_r, offset);
+    call.layer.backward = moved(call.layer.backward, offset);
+    call.layer.error_slope = moved(call.layer.error_slope, offset);
+    call.layer.corrected_m = moved(call.layer.corrected_m, offset);
+    call.layer.corrected_r = moved(call.layer.corrected_r, offset);
+    call.layer.pull = moved(call.layer.pull, offset);
+    call.input += network * every.strides.input;
+    call.signal += network * every.strides.signal;
+    call.squares += network * every.strides.squares;
+    call.capture += network * every.strides.capture;
+    return call;
+}
+
 static inline float rate_of(unsigned int activation, float potential) {
     if (activation == HYPERBOLIC_TANGENT) return tanh(potential);
     if (activation == LOGISTIC) return 1.0f / (1.0f + exp(-potential));
@@ -192,46 +222,57 @@ static inline void learn_backward_element(device float *state, Dispatch call, un
     state[layer.backward + index] += call.eta_backward * gradient / float(call.batch);
 }
 
+// Each kernel below covers every network of the population: a thread's index counts
+// through the first network's elements, then the second's, and so on.
+
 kernel void forward(device float *state [[buffer(0)]], device float *chunk [[buffer(1)]],
-                    constant Dispatch &call [[buffer(2)]],
+                    constant PopulationDispatch &every [[buffer(2)]],
                     unsigned int index [[thread_position_in_grid]]) {
-    if (index >= call.batch * call.layer.outputs) return;
-    const float square = forward_element(state, chunk, call, index);
-    if (call.supervised && call.layer.activation != SOFTMAX) chunk[call.squares + index] = square;
+    const unsigned int count = every.call.batch * every.call.layer.outputs;
+    if (index >= every.strides.count * count) return;
+    const Dispatch call = for_network(every, index / count);
+    const float square = forward_element(state, chunk, call, index % count);
+    if (call.supervised && call.layer.activation != SOFTMAX) chunk[call.squares + index % count] = square;
 }
 
 kernel void settle(device float *state [[buffer(0)]], device float *chunk [[buffer(1)]],
-                   constant Dispatch &call [[buffer(2)]],
-                   unsigned int sample [[thread_position_in_grid]]) {
-    if (sample >= call.batch) return;
-    settle_sample(state, chunk, call, sample);
+                   constant PopulationDispatch &every [[buffer(2)]],
+                   unsigned int index [[thread_position_in_grid]]) {
+    const unsigned int count = every.call.batch;
+    if (index >= every.strides.count * count) return;
+    settle_sample(state, chunk, for_network(every, index / count), index % count);
 }
 
 kernel void feedback(device float *state [[buffer(0)]],
-                     constant Dispatch &call [[buffer(2)]],
+                     constant PopulationDispatch &every [[buffer(2)]],
                      unsigned int index [[thread_position_in_grid]]) {
-    if (index >= call.batch * call.layer.inputs) return;
-    feedback_element(state, call, index);
+    const unsigned int count = every.call.batch * every.call.layer.inputs;
+    if (index >= every.strides.count * count) return;
+    feedback_element(state, for_network(every, index / count), index % count);
 }
 
 kernel void learn(device float *state [[buffer(0)]], device float *chunk [[buffer(1)]],
-                  constant Dispatch &call [[buffer(2)]],
+                  constant PopulationDispatch &every [[buffer(2)]],
                   unsigned int index [[thread_position_in_grid]]) {
-    if (index >= call.layer.outputs * (call.layer.inputs + 1)) return;
-    learn_element(state, chunk, call, index);
+    const unsigned int count = every.call.layer.outputs * (every.call.layer.inputs + 1);
+    if (index >= every.strides.count * count) return;
+    learn_element(state, chunk, for_network(every, index / count), index % count);
 }
 
 kernel void learn_backward(device float *state [[buffer(0)]],
-                           constant Dispatch &call [[buffer(2)]],
+                           constant PopulationDispatch &every [[buffer(2)]],
                            unsigned int index [[thread_position_in_grid]]) {
-    if (index >= call.layer.inputs * call.layer.outputs) return;
-    learn_backward_element(state, call, index);
+    const unsigned int count = every.call.layer.inputs * every.call.layer.outputs;
+    if (index >= every.strides.count * count) return;
+    learn_backward_element(state, for_network(every, index / count), index % count);
 }
 
+// Thread `network` sums that network's values.
 kernel void reduce_loss(device float *chunk [[buffer(1)]],
-                        constant LossReduction &call [[buffer(2)]]) {
+                        constant LossReduction &call [[buffer(2)]],
+                        unsigned int network [[thread_position_in_grid]]) {
     float total = 0;
     for (unsigned int index = 0; index < call.count; ++index)
-        total += chunk[call.squares + index];
-    chunk[call.loss] = total / (float(call.count) * float(call.steps));
+        total += chunk[call.squares + network * call.square_stride + index];
+    chunk[call.loss + network * call.loss_stride] = total / (float(call.count) * float(call.steps));
 }

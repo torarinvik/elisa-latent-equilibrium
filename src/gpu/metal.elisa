@@ -56,13 +56,19 @@ module Session:
             1
 
         """
-        Trains on one chunk. Returns one on success, else zero with `message`
-        describing the failure. `trajectory` and `phase_seconds` are host
-        addresses that may be zero.
+        Trains `network_count` networks of one shape on one chunk each.
+        Returns one on success, else zero with `message` describing the
+        failure. `losses` receives one mean squared error per network.
+        `trajectory` and `phase_seconds` are host addresses that may be zero.
         """
-        def run(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def run(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             pool: uintptr = objc_autoreleasePoolPush()
-            Objc::drained[i32](pool, Chunk::run((handle.cast[mutable Trainer&] can Unsafe.PointerCast), layers, Shape::build(layers, layer_count, batch, steps, record_layer, supervised, dt, tau_m, tau_r, eta, eta_backward), inputs, signals, loss, trajectory, gpu_seconds, memory_bytes, phase_seconds, message))
+            trainer: mutable Trainer& = handle.cast[mutable Trainer&] can Unsafe.PointerCast
+            Objc::drained[i32](pool, Chunk::run(trainer, layers, Shape::build(layers, layer_count, network_count, trainer.state_count, batch, steps, record_layer, supervised, Integration{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward}), inputs, signals, losses, trajectory, gpu_seconds, memory_bytes, phase_seconds, message))
+
+        # `run` for one network.
+        def run_one(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            run(handle, layers, layer_count, 1, inputs, signals, batch, steps, record_layer, supervised, dt, tau_m, tau_r, eta, eta_backward, loss, trajectory, gpu_seconds, memory_bytes, phase_seconds, message)
 
     private:
         def adopt(handle: uintptr, source: cstr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -80,6 +86,7 @@ module Session:
             trainer.pipelines <- Kernels::load(trainer.device, source, &failure)
             trainer.queue <- Objc::call(trainer.device, "newCommandQueue")
             trainer.state <- Objc::send_three(trainer.device, Objc::selector("newBufferWithBytes:length:options:"), initial_state, count.usize() * size_of(f32), STORAGE_SHARED)
+            trainer.state_count <- count
             trainer.selectors <- Encoder::selectors()
             1 if is_complete(trainer) else Message::fail_with(message, failure, "unable to allocate Metal training resources")
 
@@ -105,7 +112,7 @@ module Session:
 
 module Chunk:
     public:
-        def run(trainer: mutable Trainer&, layers: LayerLayout&, shape: ChunkShape, inputs: uintptr, signals: uintptr, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def run(trainer: mutable Trainer&, layers: LayerLayout&, shape: ChunkShape, inputs: uintptr, signals: uintptr, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             return Message::fail(message, "unable to allocate Metal training workspace") if not reserve(trainer, Shape::byte_count(shape))
             stage(Objc::call(trainer.chunk, "contents"), shape, inputs, signals)
             timed: uintptr = Profile::create(shape, phase_seconds)
@@ -116,7 +123,7 @@ module Chunk:
                     encode_steps(trainer, encoder, layers, shape, timed)
                     Encoder::finish(encoder, command_buffer)
                 _ = Objc::call(command_buffer, "waitUntilCompleted")
-                finish(trainer, shape, command_buffer, encoded, timed, loss, trajectory, gpu_seconds, memory_bytes, phase_seconds, message)
+                finish(trainer, shape, command_buffer, encoded, timed, losses, trajectory, gpu_seconds, memory_bytes, phase_seconds, message)
             Profile::close(timed, status)
 
     private:
@@ -129,10 +136,10 @@ module Chunk:
                 trainer.chunk <- larger
             larger != 0
 
-        # Copies the chunk's input frames and signals to the start of the chunk buffer.
+        # Copies every network's input frames and signals to the start of the chunk buffer.
         def stage(staging: uintptr, shape: ChunkShape, inputs: uintptr, signals: uintptr) -> void:
             _ = memcpy(staging, inputs, shape.signal_offset.usize() * size_of(f32))
-            _ = memcpy(float_at(staging, shape.signal_offset), signals, (shape.steps * shape.signal_stride).usize() * size_of(f32))
+            _ = memcpy(float_at(staging, shape.signal_offset), signals, Shape::signal_count(shape).usize() * size_of(f32))
 
         def float_at(base: uintptr, index: u32) -> uintptr:
             base + index.usize() * size_of(f32)
@@ -143,61 +150,70 @@ module Chunk:
                     # Only the first step is timed, one dispatch at a time.
                     encode_layer(trainer, encoder, Shape::dispatch_for(layers, shape, index, step), index.usize() * SLOTS_PER_LAYER, timed if step == 0 else 0)
                 if shape.supervised != 0:
-                    reduce(trainer, encoder, Shape::step_reduction(shape, step))
+                    reduce(trainer, encoder, Shape::step_reduction(shape, step), shape.network_count)
             if shape.supervised != 0:
-                reduce(trainer, encoder, Shape::chunk_reduction(shape))
+                reduce(trainer, encoder, Shape::chunk_reduction(shape), shape.network_count)
 
-        def encode_layer(trainer: Trainer&, encoder: uintptr, call: Dispatch, first_slot: usize, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            submit(trainer, encoder, trainer.pipelines.forward, call, call.batch * call.layer.outputs, first_slot + FORWARD_PHASE, timed)
+        # Each dispatch covers the layer's elements in every network.
+        def encode_layer(trainer: Trainer&, encoder: uintptr, every: PopulationDispatch, first_slot: usize, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            layer: LayerLayout = every.call.layer
+            submit(trainer, encoder, trainer.pipelines.forward, every, every.call.batch * layer.outputs, first_slot + FORWARD_PHASE, timed)
             # A softmax layer's rates depend on all of a sample's potentials, so one thread per sample finishes them.
-            if call.layer.activation == SOFTMAX:
-                submit(trainer, encoder, trainer.pipelines.settle, call, call.batch, first_slot + SETTLE_SLOT, timed)
-            submit(trainer, encoder, trainer.pipelines.feedback, call, call.batch * call.layer.inputs, first_slot + FEEDBACK_PHASE, timed)
-            if call.eta != 0.0:
-                submit(trainer, encoder, trainer.pipelines.learn, call, call.layer.outputs * (call.layer.inputs + 1), first_slot + LEARN_PHASE, timed)
-            if call.eta_backward != 0.0 and call.layer.backward != ABSENT:
-                submit(trainer, encoder, trainer.pipelines.learn_backward, call, call.layer.inputs * call.layer.outputs, first_slot + LEARN_BACKWARD_SLOT, timed)
+            if layer.activation == SOFTMAX:
+                submit(trainer, encoder, trainer.pipelines.settle, every, every.call.batch, first_slot + SETTLE_SLOT, timed)
+            submit(trainer, encoder, trainer.pipelines.feedback, every, every.call.batch * layer.inputs, first_slot + FEEDBACK_PHASE, timed)
+            if every.call.eta != 0.0:
+                submit(trainer, encoder, trainer.pipelines.learn, every, layer.outputs * (layer.inputs + 1), first_slot + LEARN_PHASE, timed)
+            if every.call.eta_backward != 0.0 and layer.backward != ABSENT:
+                submit(trainer, encoder, trainer.pipelines.learn_backward, every, layer.inputs * layer.outputs, first_slot + LEARN_BACKWARD_SLOT, timed)
 
-        # Encodes one dispatch, in a command buffer of its own where it is being timed.
-        def submit(trainer: Trainer&, encoder: uintptr, pipeline: Pipeline, call: Dispatch, count: u32, slot: usize, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        """
+        Encodes one dispatch of `count` elements per network, in a command
+        buffer of its own where it is being timed.
+        """
+        def submit(trainer: Trainer&, encoder: uintptr, pipeline: Pipeline, every: PopulationDispatch, count: u32, slot: usize, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             if timed == 0:
-                Encoder::dispatch(trainer.selectors, encoder, pipeline, address_of_dispatch(&call), size_of(Dispatch), count)
+                Encoder::dispatch(trainer.selectors, encoder, pipeline, address_of_dispatch(&every), size_of(PopulationDispatch), every.strides.count * count)
             else:
                 command_buffer: uintptr = Objc::call(trainer.queue, "commandBuffer")
                 _ =
                     isolated: uintptr = Encoder::begin(trainer, command_buffer)
-                    Encoder::dispatch(trainer.selectors, isolated, pipeline, address_of_dispatch(&call), size_of(Dispatch), count)
+                    Encoder::dispatch(trainer.selectors, isolated, pipeline, address_of_dispatch(&every), size_of(PopulationDispatch), every.strides.count * count)
                     Encoder::finish(isolated, command_buffer)
                 Profile::keep(timed, slot, command_buffer)
 
-        def reduce(trainer: Trainer&, encoder: uintptr, reduction: LossReduction) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            Encoder::dispatch(trainer.selectors, encoder, trainer.pipelines.reduce, address_of_reduction(&reduction), size_of(LossReduction), 1)
+        # One thread per network adds up that network's values.
+        def reduce(trainer: Trainer&, encoder: uintptr, reduction: LossReduction, network_count: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            Encoder::dispatch(trainer.selectors, encoder, trainer.pipelines.reduce, address_of_reduction(&reduction), size_of(LossReduction), network_count)
 
-        def address_of_dispatch(call: Dispatch&) -> uintptr can[Unsafe.PointerCast]:
-            call.cast[uintptr]
+        def address_of_dispatch(every: PopulationDispatch&) -> uintptr can[Unsafe.PointerCast]:
+            every.cast[uintptr]
 
         def address_of_reduction(reduction: LossReduction&) -> uintptr can[Unsafe.PointerCast]:
             reduction.cast[uintptr]
 
         # Checks that the chunk ran and copies its results out. Returns one on success.
-        def finish(trainer: Trainer&, shape: ChunkShape, command_buffer: uintptr, encoded: bool, timed: uintptr, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def finish(trainer: Trainer&, shape: ChunkShape, command_buffer: uintptr, encoded: bool, timed: uintptr, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             return Message::fail(message, "unable to create a Metal compute command encoder") if not encoded
             return Message::fail_with(message, Objc::call(command_buffer, "error"), "Metal training failed") if Objc::call(command_buffer, "status") != BUFFER_COMPLETED
             if timed != 0:
                 return Message::fail(message, "Metal phase profiling failed") if not Profile::collect((timed.cast[uintptr&] can Unsafe.PointerCast), shape, phase_seconds.cast[mutable f64&] can Unsafe.PointerCast)
-            copy_results(Objc::call(trainer.chunk, "contents"), shape, loss, trajectory)
+            copy_results(Objc::call(trainer.chunk, "contents"), shape, losses, trajectory)
             gpu_seconds[0] <- Profile::seconds_on_device(command_buffer)
             memory_bytes[0] <- (Objc::call(trainer.state, "length") + Objc::call(trainer.chunk, "length")).u64()
             1
 
-        # Copies the chunk's loss and recorded rates out of the chunk buffer.
-        def copy_results(staging: uintptr, shape: ChunkShape, loss: mutable f32&, trajectory: uintptr) -> void can[Unsafe.PointerCast]:
+        # Copies each network's loss and recorded rates out of the chunk buffer.
+        def copy_results(staging: uintptr, shape: ChunkShape, losses: mutable f32&, trajectory: uintptr) -> void can[Unsafe.PointerCast]:
             if shape.supervised != 0:
-                loss[0] <- (float_at(staging, shape.loss_offset + shape.steps).cast[f32&] can Unsafe.PointerCast)[0]
+                values: f32& = staging.cast[f32&] can Unsafe.PointerCast
+                for network in 0..<shape.network_count |losses|:
+                    losses[network] <- values[Shape::chunk_loss_of(shape, network)]
             if shape.capture_stride != 0:
-                _ = memcpy(trajectory, float_at(staging, shape.capture_offset), (shape.steps * shape.capture_stride).usize() * size_of(f32))
+                _ = memcpy(trajectory, float_at(staging, shape.capture_offset), Shape::capture_count(shape).usize() * size_of(f32))
 
 export fn elisa_gpu_create(source: cstr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr = Session::create
 export fn elisa_gpu_destroy(handle: uintptr) -> void = Session::destroy
 export fn elisa_gpu_read(handle: uintptr, destination: uintptr, count: u32, message: mutable u8&) -> i32 = Session::read
-export fn elisa_gpu_run(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run
+export fn elisa_gpu_run(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run_one
+export fn elisa_gpu_run_networks(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run

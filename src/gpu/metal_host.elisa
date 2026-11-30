@@ -67,17 +67,31 @@ struct Trainer:
     device: mutable uintptr
     queue: mutable uintptr
     state: mutable uintptr
+    # How many values the packed state of every network holds.
+    state_count: mutable u32
     chunk: mutable uintptr
     pipelines: mutable Pipelines
     selectors: mutable EncoderSelectors
 
+# How a chunk integrates and learns.
+struct Integration:
+    dt: f32
+    tau_m: f32
+    tau_r: f32
+    eta: f32
+    eta_backward: f32
+
 """
-One chunk's size and settings, and where its parts start in the chunk
-buffer, counted in 32-bit floats: the input frames, the signals, one squared
-failure per output element, one loss per step with the chunk's loss after
-them, and the recorded rates.
+One chunk's size, and where its parts start in the chunk buffer, counted
+in 32-bit floats. Each part holds every network's share, network by
+network: the input frames, the signals, one squared failure per output
+element, one loss per step with the chunk's loss after them, and the
+recorded rates. Network `n` keeps its state `n * state_stride` values
+after the first network's.
 """
 struct ChunkShape:
+    network_count: u32
+    state_stride: u32
     layer_count: u32
     batch: u32
     steps: u32
@@ -90,11 +104,25 @@ struct ChunkShape:
     loss_offset: u32
     capture_offset: u32
     capture_stride: u32
-    dt: f32
-    tau_m: f32
-    tau_r: f32
-    eta: f32
-    eta_backward: f32
+    rule: Integration
+
+"""
+How far apart the networks of a population lie. Network `n` keeps each part
+`n` strides after the first network's. `input` and `signal` are strides in
+whichever buffer the layer reads them from. The order matches `layout.h`.
+"""
+struct NetworkStrides:
+    count: u32
+    state: u32
+    input: u32
+    signal: u32
+    squares: u32
+    capture: u32
+
+# One layer's work for one step of every network. `call` describes the first network.
+struct PopulationDispatch:
+    call: Dispatch
+    strides: NetworkStrides
 
 module Message:
     public:
@@ -127,14 +155,16 @@ module Message:
 
 module Shape:
     public:
-        def build(layers: LayerLayout&, layer_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32) -> ChunkShape:
-            requires layer_count > 0
+        def build(layers: LayerLayout&, layer_count: u32, network_count: u32, state_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, rule: Integration) -> ChunkShape:
+            requires layer_count > 0 and network_count > 0
             input_stride: u32 = batch * layers[0].inputs
             signal_stride: u32 = batch * layers[layer_count - 1].outputs
-            signal_offset: u32 = steps * input_stride
-            square_offset: u32 = signal_offset + steps * signal_stride
-            loss_offset: u32 = square_offset + (signal_stride if supervised != 0 else 0)
+            signal_offset: u32 = network_count * steps * input_stride
+            square_offset: u32 = signal_offset + network_count * steps * signal_stride
+            loss_offset: u32 = square_offset + (network_count * signal_stride if supervised != 0 else 0)
             ChunkShape{
+                network_count: network_count,
+                state_stride: state_count / network_count,
                 layer_count: layer_count,
                 batch: batch,
                 steps: steps,
@@ -145,49 +175,66 @@ module Shape:
                 signal_offset: signal_offset,
                 square_offset: square_offset,
                 loss_offset: loss_offset,
-                capture_offset: loss_offset + (steps + 1 if supervised != 0 else 0),
+                capture_offset: loss_offset + (network_count * (steps + 1) if supervised != 0 else 0),
                 capture_stride: batch * layers[record_layer].outputs if record_layer < layer_count else 0,
-                dt: dt,
-                tau_m: tau_m,
-                tau_r: tau_r,
-                eta: eta,
-                eta_backward: eta_backward
+                rule: rule
             }
 
         # The length of the chunk buffer, in bytes.
         def byte_count(shape: ChunkShape) -> usize:
-            (shape.capture_offset + shape.steps * shape.capture_stride).usize() * size_of(f32)
+            (shape.capture_offset + capture_count(shape)).usize() * size_of(f32)
 
-        # One layer's work for one step of a chunk.
-        def dispatch_for(layers: LayerLayout&, shape: ChunkShape, index: u32, step: u32) -> Dispatch:
+        # How many values every network's signals and recorded rates take.
+        def signal_count(shape: ChunkShape) -> u32:
+            shape.network_count * shape.steps * shape.signal_stride
+
+        def capture_count(shape: ChunkShape) -> u32:
+            shape.network_count * shape.steps * shape.capture_stride
+
+        # One layer's work for one step of every network.
+        def dispatch_for(layers: LayerLayout&, shape: ChunkShape, index: u32, step: u32) -> PopulationDispatch:
             requires index < shape.layer_count
             first: bool = index == 0
             last: bool = index + 1 == shape.layer_count
-            Dispatch{
-                layer: layers[index],
-                batch: shape.batch,
-                input: step * shape.input_stride if first else layers[index - 1].rates,
-                signal: shape.signal_offset + step * shape.signal_stride if last else layers[index + 1].feedback,
-                squares: shape.square_offset,
-                capture: shape.capture_offset + step * shape.capture_stride,
-                external_input: flag(first),
-                external_signal: flag(last),
-                supervised: flag(last and shape.supervised != 0),
-                recording: flag(index == shape.record_layer),
-                dt: shape.dt,
-                tau_m: shape.tau_m,
-                tau_r: shape.tau_r,
-                eta: shape.eta,
-                eta_backward: shape.eta_backward
+            PopulationDispatch{
+                call: Dispatch{
+                    layer: layers[index],
+                    batch: shape.batch,
+                    input: step * shape.input_stride if first else layers[index - 1].rates,
+                    signal: shape.signal_offset + step * shape.signal_stride if last else layers[index + 1].feedback,
+                    squares: shape.square_offset,
+                    capture: shape.capture_offset + step * shape.capture_stride,
+                    external_input: flag(first),
+                    external_signal: flag(last),
+                    supervised: flag(last and shape.supervised != 0),
+                    recording: flag(index == shape.record_layer),
+                    dt: shape.rule.dt,
+                    tau_m: shape.rule.tau_m,
+                    tau_r: shape.rule.tau_r,
+                    eta: shape.rule.eta,
+                    eta_backward: shape.rule.eta_backward
+                },
+                strides: NetworkStrides{
+                    count: shape.network_count,
+                    state: shape.state_stride,
+                    input: shape.steps * shape.input_stride if first else shape.state_stride,
+                    signal: shape.steps * shape.signal_stride if last else shape.state_stride,
+                    squares: shape.signal_stride,
+                    capture: shape.steps * shape.capture_stride
+                }
             }
 
-        # Sums one step's squared errors into that step's loss.
+        # Sums one step's squared errors into that step's loss, for each network.
         def step_reduction(shape: ChunkShape, step: u32) -> LossReduction:
-            LossReduction{squares: shape.square_offset, loss: shape.loss_offset + step, count: shape.signal_stride, steps: 1}
+            LossReduction{squares: shape.square_offset, loss: shape.loss_offset + step, count: shape.signal_stride, steps: 1, square_stride: shape.signal_stride, loss_stride: shape.steps + 1}
 
-        # Sums the steps' losses into the chunk's loss, which follows them.
+        # Sums each network's step losses into its chunk loss, which follows them.
         def chunk_reduction(shape: ChunkShape) -> LossReduction:
-            LossReduction{squares: shape.loss_offset, loss: shape.loss_offset + shape.steps, count: shape.steps, steps: 1}
+            LossReduction{squares: shape.loss_offset, loss: shape.loss_offset + shape.steps, count: shape.steps, steps: 1, square_stride: shape.steps + 1, loss_stride: shape.steps + 1}
+
+        # Where network `network` keeps its chunk loss.
+        def chunk_loss_of(shape: ChunkShape, network: u32) -> u32:
+            shape.loss_offset + network * (shape.steps + 1) + shape.steps
 
     private:
         def flag(condition: bool) -> u32:
