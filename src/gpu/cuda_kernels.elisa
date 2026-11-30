@@ -5,7 +5,7 @@ NVIDIA GPU kernels for training, compiled to PTX with `-emit ptx`.
 the matrix-multiply path used for wide layers.
 """
 include "std:elisacore_runtime_atomics.elisa"
-include "./cuda_layout.elisa"
+include "./layout.elisa"
 
 @intrinsic("llvm.nvvm.read.ptx.sreg.tid.x")
 extern thread_in_block() -> i32

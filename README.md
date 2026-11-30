@@ -17,7 +17,7 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 | Device | Requirements | Build | Run the regression example |
 | --- | --- | --- | --- |
 | CPU | Elisa Stage1 with Python module support and CPython development headers | `make` | `python3 -m examples.regression --device cpu` |
-| Metal | Apple Silicon Mac with Xcode Command Line Tools | `make metal` | `python3 -m examples.regression --device metal` |
+| Metal | Apple Silicon Mac with Xcode Command Line Tools and Elisa Stage1 | `make metal` | `python3 -m examples.regression --device metal` |
 | CUDA | Linux with an NVIDIA GPU, the CUDA toolkit's cuBLAS, a C compiler to link, and an Elisa Stage1 that supports `-emit ptx` | `make cuda` | `python3 -m examples.regression --device cuda` |
 
 Set `ELISAC=/path/to/elisac-stage1` on the build command if the compiler
@@ -134,6 +134,13 @@ Metal and CUDA run the full update
 on the GPU and reuse model state and workspace across calls. A GPU
 loss-only call returns one scalar. Requesting a trajectory also reads
 back the recorded rates.
+
+The Metal host is written in Elisa
+([`src/gpu/metal.elisa`](src/gpu/metal.elisa)). It calls Metal through the
+Objective-C runtime
+([`src/gpu/objc_runtime.elisa`](src/gpu/objc_runtime.elisa)). The kernels
+([`src/gpu/training.h`](src/gpu/training.h)) are Metal Shading Language,
+which the device compiles when a model is created.
 
 The CUDA backend is written in Elisa. The host
 ([`src/gpu/cuda.elisa`](src/gpu/cuda.elisa)) calls the CUDA driver API and

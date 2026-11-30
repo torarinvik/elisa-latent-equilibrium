@@ -1,0 +1,82 @@
+"""
+Bindings to the Objective-C runtime, enough to use a framework's classes
+from Elisa.
+
+Objects, classes and selectors are pointer-sized values in C, so they are
+`uintptr` here. A message is a call of `objc_msgSend` with the receiver and
+selector first and the method's own arguments after them, so each `send`
+below calls that one entry point with the argument count its method takes.
+A message to a zero receiver does nothing and answers zero.
+
+Structures wider than two machine words travel by address, which is how the
+64-bit ARM calling convention passes them.
+"""
+
+extern objc_msgSend(receiver: uintptr, selector: uintptr) -> uintptr
+extern sel_registerName(name: cstr) -> uintptr
+extern objc_getClass(name: cstr) -> uintptr
+extern objc_autoreleasePoolPush() -> uintptr
+extern objc_autoreleasePoolPop(pool: uintptr) -> void
+
+module Objc:
+    public:
+        def selector(name: cstr) -> uintptr:
+            sel_registerName(name)
+
+        def class_named(name: cstr) -> uintptr:
+            objc_getClass(name)
+
+        def send(receiver: uintptr, selector: uintptr) -> uintptr:
+            objc_msgSend(receiver, selector)
+
+        def send_one(receiver: uintptr, selector: uintptr, first: uintptr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            entry().call_as[fn(uintptr, uintptr, uintptr) -> uintptr](receiver, selector, first)
+
+        def send_two(receiver: uintptr, selector: uintptr, first: uintptr, second: uintptr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            entry().call_as[fn(uintptr, uintptr, uintptr, uintptr) -> uintptr](receiver, selector, first, second)
+
+        def send_three(receiver: uintptr, selector: uintptr, first: uintptr, second: uintptr, third: uintptr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            entry().call_as[fn(uintptr, uintptr, uintptr, uintptr, uintptr) -> uintptr](receiver, selector, first, second, third)
+
+        # Sends a message whose one argument is C text.
+        def send_text(receiver: uintptr, selector: uintptr, text: cstr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            entry().call_as[fn(uintptr, uintptr, cstr) -> uintptr](receiver, selector, text)
+
+        # Sends a message that answers a 64-bit float, such as a time in seconds.
+        def send_for_seconds(receiver: uintptr, selector: uintptr) -> f64 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            entry().call_as[fn(uintptr, uintptr) -> f64](receiver, selector)
+
+        # Sends the message named `name`, which takes no arguments.
+        def call(receiver: uintptr, name: cstr) -> uintptr:
+            send(receiver, selector(name))
+
+        # Whether `receiver` implements the method `name`.
+        def responds_to(receiver: uintptr, name: cstr) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            (send_one(receiver, selector("respondsToSelector:"), selector(name)) & 255) != 0
+
+        # An autoreleased `NSString` holding a copy of `text`.
+        def string_of(text: cstr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            send_text(class_named("NSString"), selector("stringWithUTF8String:"), text)
+
+        # Gives up one ownership of `object`.
+        def release(object: uintptr) -> void:
+            _ = call(object, "release")
+
+        # Gives up one ownership of `object` once `result`, which was made with it, is in hand.
+        def release_after[Result](object: uintptr, result: Result) -> Result:
+            release(object)
+            result
+
+        """
+        Ends the autorelease pool `pool` and passes `result` on. Written as
+        `drained(objc_autoreleasePoolPush(), work())`, the pool is open for
+        exactly as long as the work runs.
+        """
+        def drained[Result](pool: uintptr, result: Result) -> Result:
+            objc_autoreleasePoolPop(pool)
+            result
+
+    private:
+        def entry() -> void& can[Unsafe.PointerCast]:
+            plain: fn(uintptr, uintptr) -> uintptr = objc_msgSend
+            plain.cast[void&]

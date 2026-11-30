@@ -7,7 +7,7 @@ cuBLAS matrix multiplies with small kernels in between. The exported
 functions at the end of the file are the C interface the Python loader calls.
 This file needs no Elisa runtime: it allocates with the C allocator only.
 """
-include "./cuda_layout.elisa"
+include "./layout.elisa"
 include "./cuda_driver.elisa"
 
 # Threads per block of `train_chunk` and of `add_squares`.

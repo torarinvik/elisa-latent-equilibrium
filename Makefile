@@ -13,8 +13,15 @@ test: src/elisa_latent_equilibrium/_cpu.so
 .PHONY: metal
 metal: src/elisa_latent_equilibrium/_metal.dylib
 
-src/elisa_latent_equilibrium/_metal.dylib: src/gpu/metal.mm src/gpu/layout.h src/gpu/training.h
-	xcrun clang++ -fobjc-arc -std=c++17 -O2 -dynamiclib -framework Foundation -framework Metal $< -o $@
+METAL_HOST_SOURCES := src/gpu/metal.elisa src/gpu/metal_host.elisa src/gpu/objc_runtime.elisa src/gpu/layout.elisa
+
+build/metal_host.o: $(METAL_HOST_SOURCES)
+	mkdir -p build
+	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
+
+# The kernels stay in Metal Shading Language and are compiled on the device from these two files.
+src/elisa_latent_equilibrium/_metal.dylib: build/metal_host.o src/gpu/layout.h src/gpu/training.h
+	$(CC) -dynamiclib -o "$@" "$<" -framework Foundation -framework Metal
 	mkdir -p src/elisa_latent_equilibrium/_metal_sources
 	cp src/gpu/layout.h src/gpu/training.h src/elisa_latent_equilibrium/_metal_sources/
 
@@ -22,7 +29,7 @@ src/elisa_latent_equilibrium/_metal.dylib: src/gpu/metal.mm src/gpu/layout.h src
 CUDA_LIBRARIES ?= /usr/local/cuda/lib64
 # The oldest GPU generation the kernels must run on.
 CUDA_KERNEL_TARGET ?= sm_70
-CUDA_HOST_SOURCES := src/gpu/cuda.elisa src/gpu/cuda_host.elisa src/gpu/cuda_driver.elisa src/gpu/cuda_layout.elisa
+CUDA_HOST_SOURCES := src/gpu/cuda.elisa src/gpu/cuda_host.elisa src/gpu/cuda_driver.elisa src/gpu/layout.elisa
 
 .PHONY: cuda
 cuda: src/elisa_latent_equilibrium/_cuda.so src/elisa_latent_equilibrium/_cuda_kernels.ptx
@@ -36,5 +43,5 @@ src/elisa_latent_equilibrium/_cuda.so: build/cuda_host.o
 
 # Kernel indices are unsigned and bounded by the 32-bit state size the host checks,
 # so wrapping arithmetic drops overflow traps the GPU has no use for.
-src/elisa_latent_equilibrium/_cuda_kernels.ptx: src/gpu/cuda_kernels.elisa src/gpu/cuda_layout.elisa
+src/elisa_latent_equilibrium/_cuda_kernels.ptx: src/gpu/cuda_kernels.elisa src/gpu/layout.elisa
 	"$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(CUDA_KERNEL_TARGET) -emit ptx -o "$@" "$<"

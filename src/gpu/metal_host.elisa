@@ -1,0 +1,259 @@
+"""
+Metal host: owns the device state of one model and encodes chunks for it.
+
+The kernels arrive as Metal Shading Language text, which the device compiles.
+Model state and each chunk live in buffers the CPU and GPU share, so staging
+a chunk and reading results back are plain copies. This file needs no Elisa
+runtime: it allocates with the C allocator only.
+"""
+include "./layout.elisa"
+include "./objc_runtime.elisa"
+
+extern MTLCreateSystemDefaultDevice() -> uintptr
+extern calloc(count: usize, size: usize) -> uintptr
+extern free(address: uintptr) -> void
+extern memcpy(destination: uintptr, source: uintptr, bytes: usize) -> uintptr
+
+# The size of the caller's failure message buffer.
+const MESSAGE_CAPACITY: usize = 1024
+# Metal's names for these are MTLResourceStorageModeShared, MTLBarrierScopeBuffers,
+# MTLCommandBufferStatusCompleted and MTLMathModeSafe.
+const STORAGE_SHARED: usize = 0
+const BARRIER_BUFFERS: usize = 1
+const BUFFER_COMPLETED: usize = 4
+const MATH_SAFE: usize = 0
+# The kernels' argument table: the model state, the chunk, and one call's settings.
+const STATE_SLOT: usize = 0
+const CHUNK_SLOT: usize = 1
+const SETTINGS_SLOT: usize = 2
+# Forward, feedback and learning are timed apart when a caller asks for phases.
+const PHASE_COUNT: usize = 3
+
+# Metal's MTLSize.
+struct Extent:
+    width: usize
+    height: usize
+    depth: usize
+
+# A compiled kernel and how many threads the device runs of it at once.
+struct Pipeline:
+    state: mutable uintptr
+    width: mutable u32
+
+struct Pipelines:
+    forward: mutable Pipeline
+    feedback: mutable Pipeline
+    learn: mutable Pipeline
+    reduce: mutable Pipeline
+
+# The selectors every dispatch sends, looked up once.
+struct EncoderSelectors:
+    set_pipeline: mutable uintptr
+    set_bytes: mutable uintptr
+    set_buffer: mutable uintptr
+    dispatch: mutable uintptr
+    barrier: mutable uintptr
+
+struct Trainer:
+    device: mutable uintptr
+    queue: mutable uintptr
+    state: mutable uintptr
+    chunk: mutable uintptr
+    pipelines: mutable Pipelines
+    selectors: mutable EncoderSelectors
+
+"""
+One chunk's size and settings, and where its parts start in the chunk
+buffer, counted in 32-bit floats: the input frames, the signals, one squared
+failure per output element, one loss per step with the chunk's loss after
+them, and the recorded rates.
+"""
+struct ChunkShape:
+    layer_count: u32
+    batch: u32
+    steps: u32
+    record_layer: u32
+    supervised: u32
+    input_stride: u32
+    signal_stride: u32
+    signal_offset: u32
+    square_offset: u32
+    loss_offset: u32
+    capture_offset: u32
+    capture_stride: u32
+    dt: f32
+    tau_m: f32
+    tau_r: f32
+    eta: f32
+
+module Message:
+    public:
+        # Writes `text` for the caller and returns zero, the interface's failure value.
+        def fail(message: mutable u8&, text: sview) -> i32:
+            for index in 0..<text.len |message, text|:
+                if index + 1 < MESSAGE_CAPACITY:
+                    message[index] <- text[index]
+            message[text.len if text.len + 1 < MESSAGE_CAPACITY else MESSAGE_CAPACITY - 1] <- 0
+            0
+
+        # Writes the description of the NSError `failure`, or `fallback` where there is none.
+        def fail_with(message: mutable u8&, failure: uintptr, fallback: sview) -> i32 can[Unsafe.PointerCast]:
+            description: uintptr = Objc::call(Objc::call(failure, "localizedDescription"), "UTF8String")
+            return fail(message, fallback) if description == 0
+            fail_with_c_text(message, description.cast[u8&] can Unsafe.PointerCast)
+
+    private:
+        # Writes the C string `text` for the caller and returns zero, like `fail`.
+        def fail_with_c_text(message: mutable u8&, text: u8&) -> i32:
+            length: usize = while position + 1 < MESSAGE_CAPACITY and text[position] != 0 |position: usize = 0, message| -> position:
+                message[position] <- text[position]
+                position <- position + 1
+            end_at(message, length)
+
+        # Ends the message after `length` bytes and returns zero.
+        def end_at(message: mutable u8&, length: usize) -> i32:
+            message[length] <- 0
+            0
+
+module Shape:
+    public:
+        def build(layers: LayerLayout&, layer_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> ChunkShape:
+            requires layer_count > 0
+            input_stride: u32 = batch * layers[0].inputs
+            signal_stride: u32 = batch * layers[layer_count - 1].outputs
+            signal_offset: u32 = steps * input_stride
+            square_offset: u32 = signal_offset + steps * signal_stride
+            loss_offset: u32 = square_offset + (signal_stride if supervised != 0 else 0)
+            ChunkShape{
+                layer_count: layer_count,
+                batch: batch,
+                steps: steps,
+                record_layer: record_layer,
+                supervised: supervised,
+                input_stride: input_stride,
+                signal_stride: signal_stride,
+                signal_offset: signal_offset,
+                square_offset: square_offset,
+                loss_offset: loss_offset,
+                capture_offset: loss_offset + (steps + 1 if supervised != 0 else 0),
+                capture_stride: batch * layers[record_layer].outputs if record_layer < layer_count else 0,
+                dt: dt,
+                tau_m: tau_m,
+                tau_r: tau_r,
+                eta: eta
+            }
+
+        # The length of the chunk buffer, in bytes.
+        def byte_count(shape: ChunkShape) -> usize:
+            (shape.capture_offset + shape.steps * shape.capture_stride).usize() * size_of(f32)
+
+        # One layer's work for one step of a chunk.
+        def dispatch_for(layers: LayerLayout&, shape: ChunkShape, index: u32, step: u32) -> Dispatch:
+            requires index < shape.layer_count
+            first: bool = index == 0
+            last: bool = index + 1 == shape.layer_count
+            Dispatch{
+                layer: layers[index],
+                batch: shape.batch,
+                input: step * shape.input_stride if first else layers[index - 1].rates,
+                signal: shape.signal_offset + step * shape.signal_stride if last else layers[index + 1].feedback,
+                squares: shape.square_offset,
+                capture: shape.capture_offset + step * shape.capture_stride,
+                external_input: flag(first),
+                external_signal: flag(last),
+                supervised: flag(last and shape.supervised != 0),
+                recording: flag(index == shape.record_layer),
+                dt: shape.dt,
+                tau_m: shape.tau_m,
+                tau_r: shape.tau_r,
+                eta: shape.eta
+            }
+
+        # Sums one step's squared errors into that step's loss.
+        def step_reduction(shape: ChunkShape, step: u32) -> LossReduction:
+            LossReduction{squares: shape.square_offset, loss: shape.loss_offset + step, count: shape.signal_stride, steps: 1}
+
+        # Sums the steps' losses into the chunk's loss, which follows them.
+        def chunk_reduction(shape: ChunkShape) -> LossReduction:
+            LossReduction{squares: shape.loss_offset, loss: shape.loss_offset + shape.steps, count: shape.steps, steps: 1}
+
+    private:
+        def flag(condition: bool) -> u32:
+            1 if condition else 0
+
+module Encoder:
+    public:
+        def selectors() -> EncoderSelectors:
+            EncoderSelectors{
+                set_pipeline: Objc::selector("setComputePipelineState:"),
+                set_bytes: Objc::selector("setBytes:length:atIndex:"),
+                set_buffer: Objc::selector("setBuffer:offset:atIndex:"),
+                dispatch: Objc::selector("dispatchThreads:threadsPerThreadgroup:"),
+                barrier: Objc::selector("memoryBarrierWithScope:")
+            }
+
+        # A compute encoder on a new command buffer, with the trainer's buffers bound.
+        def begin(trainer: Trainer&, command_buffer: uintptr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            encoder: uintptr = Objc::call(command_buffer, "computeCommandEncoder")
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.state, 0, STATE_SLOT)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.chunk, 0, CHUNK_SLOT)
+            encoder
+
+        """
+        Runs `pipeline` over `count` threads with the `bytes` of settings at
+        `settings`, then makes its writes visible to the next dispatch.
+        """
+        def dispatch(selectors: EncoderSelectors, encoder: uintptr, pipeline: Pipeline, settings: uintptr, bytes: usize, count: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            _ = Objc::send_one(encoder, selectors.set_pipeline, pipeline.state)
+            _ = Objc::send_three(encoder, selectors.set_bytes, settings, bytes, SETTINGS_SLOT)
+            _ =
+                threads: Extent = Extent{width: count.usize(), height: 1, depth: 1}
+                group: Extent = Extent{width: (count if count < pipeline.width else pipeline.width).usize(), height: 1, depth: 1}
+                Objc::send_two(encoder, selectors.dispatch, address_of_extent(&threads), address_of_extent(&group))
+            _ = Objc::send_one(encoder, selectors.barrier, BARRIER_BUFFERS)
+
+        # Ends the encoder and submits its command buffer. False if there was no encoder to end.
+        def finish(encoder: uintptr, command_buffer: uintptr) -> bool:
+            _ = Objc::call(encoder, "endEncoding")
+            _ = Objc::call(command_buffer, "commit")
+            encoder != 0
+
+    private:
+        def address_of_extent(extent: Extent&) -> uintptr can[Unsafe.PointerCast]:
+            extent.cast[uintptr]
+
+"""
+Phase timing. Each dispatch of the first step runs in a command buffer of
+its own, kept in one slot per layer and phase, so the device reports how
+long that one dispatch took.
+"""
+module Profile:
+    public:
+        # Slots for every layer's phases, all empty, or zero where none are wanted or none could be had.
+        def create(shape: ChunkShape, phase_seconds: uintptr) -> uintptr:
+            calloc(slot_count(shape), size_of(uintptr)) if phase_seconds != 0 else 0
+
+        # Frees the slots and passes the chunk's `status` on.
+        def close(slots: uintptr, status: i32) -> i32:
+            free(slots)
+            status
+
+        def keep(slots: uintptr, slot: usize, command_buffer: uintptr) -> void can[Unsafe.PointerCast]:
+            store((slots.cast[mutable uintptr&] can Unsafe.PointerCast), slot, command_buffer)
+
+        # Adds each timed dispatch to its phase. False if one of them did not complete.
+        def collect(slots: uintptr&, shape: ChunkShape, phase_seconds: mutable f64&) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            for slot in 0..<slot_count(shape) |complete: bool = true, phase_seconds| -> complete:
+                if slots[slot] != 0:
+                    complete <- complete and Objc::call(slots[slot], "status") == BUFFER_COMPLETED
+                    phase_seconds[slot % PHASE_COUNT] <- phase_seconds[slot % PHASE_COUNT] + seconds_on_device(slots[slot])
+
+        def seconds_on_device(command_buffer: uintptr) -> f64 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            Objc::send_for_seconds(command_buffer, Objc::selector("GPUEndTime")) - Objc::send_for_seconds(command_buffer, Objc::selector("GPUStartTime"))
+
+    private:
+        def slot_count(shape: ChunkShape) -> usize:
+            shape.layer_count.usize() * PHASE_COUNT
+
+        def store(slots: mutable uintptr&, slot: usize, command_buffer: uintptr) -> void:
+            slots[slot] <- command_buffer
