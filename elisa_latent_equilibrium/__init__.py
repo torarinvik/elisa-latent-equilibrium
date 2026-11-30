@@ -60,6 +60,23 @@ class DenseGLE:
         self.errors = zeros * (batch * outputs)
         self.feedback = zeros * (batch * inputs)
 
+    @property
+    def rates_view(self):
+        """Live, read-only FP32 matrix of shape (batch, outputs)."""
+        return memoryview(self.rates).cast("B").cast("f", (self.batch, self.outputs)).toreadonly()
+
+    @property
+    def feedback_view(self):
+        """Live, read-only FP32 matrix of shape (batch, inputs)."""
+        return memoryview(self.feedback).cast("B").cast("f", (self.batch, self.inputs)).toreadonly()
+
+    def reset_state(self):
+        """Start a new trajectory with the current weights and bias."""
+        zeros = array("f", [0]) * (self.batch * self.outputs)
+        for field in (self.soma, self.error_state, self.rates, self.errors):
+            field[:] = zeros
+        self.feedback[:] = zeros if self.inputs == self.outputs else array("f", [0]) * len(self.feedback)
+
     def advance(self, inputs, signals, *, steps=1, dt, tau_m, tau_r, eta):
         """Advance with fixed inputs and incoming errors. Eta is the SGD gain per step.
 

@@ -1,0 +1,37 @@
+# Elisa Latent Equilibrium
+
+A dense, linear latent-equilibrium layer with a native Elisa CPU kernel and a Python API. Each step updates the membrane and error traces, propagates feedback through the current weights, then applies a batch-averaged parameter update. The kernel uses FP32 throughout.
+
+## Build and test
+
+From the repository root, use a Stage1 Elisa compiler with Python module support and a CPython installation with development headers. Build and run the tests with the interpreter that will import the extension.
+
+```sh
+make test PYTHON=python3.14
+```
+
+Set `ELISAC=/path/to/elisac-stage1` on the same command to select a compiler. Run `make -B test` with your chosen variables when switching Python installations.
+
+## Run a layer
+
+```python
+from elisa_latent_equilibrium import DenseGLE
+
+layer = DenseGLE(batch=1, inputs=2, outputs=1, weights=[2, -1])
+rates = layer.rates_view
+layer.advance([3, 1], [1], steps=1, dt=1, tau_m=1, tau_r=1, eta=0.25)
+assert rates.tolist() == [[5.0]]
+assert layer.feedback_view.tolist() == [[2.0, -1.0]]
+
+layer.reset_state()
+assert rates.tolist() == [[0.0]]
+assert list(layer.weights) == [2.75, -0.75]
+```
+
+Weights use shape `(outputs, inputs)`. Inputs and incoming error signals use `(batch, inputs)` and `(batch, outputs)` respectively. Pass flat numeric iterables or two-dimensional native FP32 buffers. The constructor copies parameters. Each advance holds inputs and signals fixed for all requested steps. Set `eta=0` to run the dynamics with fixed parameters.
+
+The read-only `rates_view` and `feedback_view` expose the current matrices through Python’s buffer protocol. They reflect later calls to `advance` and `reset_state`. Use `.tolist()` for an independent snapshot.
+
+## License
+
+The [Zero-Clause BSD license](LICENSE) permits reuse and redistribution without attribution.

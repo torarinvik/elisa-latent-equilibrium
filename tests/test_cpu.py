@@ -66,3 +66,17 @@ class DenseTrajectory(unittest.TestCase):
         values = memoryview(array("f", [1, 99, 4, 99]))[::2]
         layer.advance(values, [0], dt=1, tau_m=1, tau_r=1, eta=0)
         self.assertEqual(list(layer.rates), [14])
+
+    def test_reset_preserves_learned_parameters_and_live_output_views(self):
+        layer = DenseGLE(2, 1, 2, [2, 3])
+        rates, feedback = layer.rates_view, layer.feedback_view
+        layer.advance([1, 2], [1, 0, 0, 1], dt=1, tau_m=1, tau_r=1, eta=1)
+        self.assertEqual(rates.tolist(), [[2, 3], [4, 6]])
+        self.assertEqual(feedback.tolist(), [[2], [3]])
+        with self.assertRaises(TypeError):
+            rates[0, 0] = 5
+        fresh = DenseGLE(2, 1, 2, layer.weights, bias=layer.bias)
+        layer.reset_state()
+        self.assertEqual(vars(layer), vars(fresh))
+        self.assertEqual(rates.tolist(), [[0, 0], [0, 0]])
+        self.assertEqual(feedback.tolist(), [[0], [0]])
