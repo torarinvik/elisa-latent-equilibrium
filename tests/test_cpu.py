@@ -1,6 +1,6 @@
 from array import array
 import unittest
-from elisa_latent_equilibrium import DenseGLE
+from elisa_latent_equilibrium import DenseGLE, TwoLayerGLE
 
 
 class DenseTrajectory(unittest.TestCase):
@@ -51,6 +51,28 @@ class DenseTrajectory(unittest.TestCase):
         with self.assertRaises(ValueError):
             layer.advance([0], [1, 1], dt=1, tau_m=1, tau_r=1, eta=1)
         self.assertEqual(list(layer.weights), [1])
+
+    def test_invalid_step_parameters_identify_the_argument_before_mutation(self):
+        for model in (DenseGLE(1, 1, 1, [1.]), TwoLayerGLE(1, 1, 1, 1, [1.], [1.])):
+            layers = (model,) if isinstance(model, DenseGLE) else (model.hidden, model.output)
+
+            def snapshot():
+                return tuple(buffer.tobytes() for layer in layers for buffer in layer._state_buffers())
+
+            valid = dict(steps=1, dt=1., tau_m=2., tau_r=1., eta=.1)
+            model.advance([2.], [1.], **valid)
+            before = snapshot()
+            for name, value, error in (
+                ("steps", 1.5, TypeError), ("steps", -1, ValueError),
+                ("dt", 1e-100, ValueError), ("tau_m", None, TypeError),
+                ("tau_m", .5, ValueError), ("tau_r", float("nan"), ValueError),
+                ("tau_r", .5, ValueError), ("eta", 1e100, ValueError),
+                ("eta", 10**500, OverflowError),
+            ):
+                with self.subTest(model=type(model).__name__, name=name, value=value):
+                    with self.assertRaisesRegex(error, "^" + name + " "):
+                        model.advance([2.], [1.], **{**valid, name: value})
+                    self.assertEqual(snapshot(), before)
 
     def test_conversion_errors_name_the_argument_before_updating_state(self):
         with self.assertRaisesRegex(TypeError, "bias expects numeric FP32 input of length 1"):

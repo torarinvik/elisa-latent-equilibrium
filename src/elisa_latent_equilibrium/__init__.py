@@ -63,12 +63,32 @@ def _matrix(values, rows, columns, name, *, state=(), borrow=False):
 
 
 def _step_parameters(steps, dt, tau_m, tau_r, eta):
-    steps = index(steps)
-    dt, tau_m, tau_r, eta = array("f", (dt, tau_m, tau_r, eta))
-    if steps < 0 or not all(map(isfinite, (dt, tau_m, tau_r, eta))):
-        raise ValueError("expected nonnegative steps and finite FP32 parameters")
-    if not 0 < dt <= min(tau_m, tau_r):
-        raise ValueError("dt must be positive and at most both time constants")
+    try:
+        steps = index(steps)
+    except TypeError as error:
+        raise TypeError("steps expects a nonnegative integer") from error
+    if steps < 0:
+        raise ValueError("steps expects a nonnegative integer")
+
+    parameters = array("f")
+    for name, value in zip(("dt", "tau_m", "tau_r", "eta"), (dt, tau_m, tau_r, eta)):
+        try:
+            parameters.append(value)
+        except TypeError as error:
+            raise TypeError(f"{name} expects a finite FP32 number") from error
+        except OverflowError as error:
+            raise OverflowError(f"{name} expects a finite FP32 number") from error
+        except ValueError as error:
+            raise ValueError(f"{name} expects a finite FP32 number") from error
+        if not isfinite(parameters[-1]):
+            raise ValueError(f"{name} expects a finite FP32 number")
+    dt, tau_m, tau_r, eta = parameters
+    if dt <= 0:
+        raise ValueError("dt must be positive after FP32 conversion")
+    if tau_m < dt:
+        raise ValueError("tau_m must be at least dt")
+    if tau_r < dt:
+        raise ValueError("tau_r must be at least dt")
     return steps, dt, tau_m, tau_r, eta
 
 
