@@ -13,15 +13,9 @@ def measure(batch, width, hidden, outputs, calls):
         return _matrix(inputs, batch, width, "inputs"), _matrix(signals, batch, outputs, "signals")
 
     x, e = convert()
-    def arguments(layer, values, errors):
-        return (layer.weights, layer.bias, layer.soma, layer.error_state, layer.rates,
-                layer.errors, layer.feedback, values, errors, batch, layer.inputs, layer.outputs)
-    first = arguments(network.hidden, x, network.output.feedback)
-    second = arguments(network.output, network.hidden.rates, e)
-
     def native(steps):
-        _cpu.advance(*first, steps, .25, 2., 1., 0.)
-        _cpu.advance(*second, steps, .25, 2., 1., 0.)
+        _cpu.advance_pair(network.hidden, network.output, x, e, batch, width, hidden,
+                          outputs, steps, .25, 2., 1., 0.)
 
     def public(steps=1):
         network.advance(inputs, signals, steps=steps, dt=.25, tau_m=2., tau_r=1., eta=0.)
@@ -33,7 +27,7 @@ def measure(batch, width, hidden, outputs, calls):
     elapsed = timing(lambda: native(1))
     print(f"{batch=} {width=} {hidden=} {outputs=}  public {timing(public):.2f} us, "
           f"32-step call per step {timing(lambda: public(32)) / 32:.2f} us, "
-          f"batch conversion {timing(convert):.2f} us, two binding calls {overhead:.2f} us, "
+          f"batch conversion {timing(convert):.2f} us, paired binding call {overhead:.2f} us, "
           f"estimated kernel work {elapsed - overhead:.2f} us")
 
 

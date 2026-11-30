@@ -53,15 +53,19 @@ output error signals fixed for four steps. Each step proceeds in this order.
    error signals. It computes feedback using its own pre-update weights, then
    updates its parameters. This feedback becomes available on the next step.
 
-The pair snapshots both external matrices once per advance, including strided or read-only FP32 NumPy matrices. Both layers validate their state before stepping. Multi-step calls reuse the same buffers and binding arguments. Its live matrices
+The pair snapshots both external matrices once per advance, including strided or read-only FP32 NumPy matrices. Each advance crosses the Python boundary once. The Elisa kernel validates both layers, then alternates the two updates for the requested number of steps. Its live matrices
 are available as `network.output.rates_view` and `network.hidden.feedback_view`.
 Resetting the pair clears both layers’ dynamics and preserves learned parameters.
 
 The independent double-precision reference checks six steps for batch sizes one
 and two, with learning enabled and disabled, at absolute and relative tolerance
 `2e-6`. Run `python -m benchmarks.two_layer` to time a small interactive batch and
-a larger CPU batch. The estimate for kernel time subtracts two zero-step binding
-calls from two one-step calls.
+a larger CPU batch. The estimate for kernel time subtracts the time for a zero-step paired binding call from a one-step call.
+
+On Apple M5, batching 32 fixed-weight steps in Elisa reduced time per step
+from 1.01 to 0.25 µs for a batch of two with layer widths 2 → 3 → 1.
+For a batch of 32 with widths 64 → 96 → 16, the same change measured
+153.19 and 151.65 µs per step, respectively.
 
 ## License
 

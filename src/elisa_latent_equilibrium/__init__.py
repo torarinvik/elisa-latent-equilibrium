@@ -8,6 +8,9 @@ from operator import index
 from . import _cpu
 
 
+_STATE_FIELDS = ("weights", "bias", "soma", "error_state", "rates", "errors", "feedback")
+
+
 def _buffer(values, size, name):
     result = array("f", values)
     if len(result) != size:
@@ -98,8 +101,7 @@ class DenseGLE:
         self.feedback[:] = zeros if self.inputs == self.outputs else array("f", [0]) * len(self.feedback)
 
     def _state_buffers(self):
-        state = (self.weights, self.bias, self.soma, self.error_state,
-                 self.rates, self.errors, self.feedback)
+        state = tuple(getattr(self, name) for name in _STATE_FIELDS)
         if len({id(x) for x in state}) != len(state) or any(
             type(x) is not array or x.typecode != "f" for x in state
         ):
@@ -147,17 +149,7 @@ class TwoLayerGLE:
             raise ValueError("hidden and output state buffers must be independent")
         if hidden.batch != output.batch or hidden.outputs != output.inputs:
             raise ValueError("hidden and output dimensions must agree at the connection")
-        # The arrays stay live across calls. The hidden layer reads the feedback
-        # written on the preceding iteration and the output reads the new rates.
-        parameters = (1, dt, tau_m, tau_r, eta)
-        first_args = (*first, batch, output.feedback, hidden.batch, hidden.inputs, hidden.outputs)
-        second_args = (*second, hidden.rates, incoming, output.batch, output.inputs, output.outputs)
-        # Validate both layer shapes before any update, including a zero-step call.
-        for args in (first_args, second_args):
-            if not _cpu.advance(*args, 0, dt, tau_m, tau_r, eta):
-                raise ValueError("state buffers must match the layer dimensions")
-        first_step = first_args + parameters
-        second_step = second_args + parameters
-        for _ in range(steps):
-            if not (_cpu.advance(*first_step) and _cpu.advance(*second_step)):
-                raise ValueError("state buffers must match the layer dimensions")
+        if not _cpu.advance_pair(dict(zip(_STATE_FIELDS, first)), dict(zip(_STATE_FIELDS, second)),
+                                 batch, incoming, hidden.batch, hidden.inputs,
+                                 hidden.outputs, output.outputs, steps, dt, tau_m, tau_r, eta):
+            raise ValueError("state buffers must match the layer dimensions")
