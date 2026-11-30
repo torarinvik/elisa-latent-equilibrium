@@ -265,21 +265,21 @@ module Chunk:
     public:
         """
         Every thread in the grid shares each layer's elements evenly, and a
-        barrier separates the stages of a step. Stage `s` runs three tasks that
-        touch disjoint memory: the forward pass of layer `s`, the feedback of
-        layer `s - 1`, and the parameter update of layer `s - 2`. Each layer
-        therefore still sees the same values as when its three tasks run one
-        after another: feedback reads weights before their update, and the
-        next layer reads rates already advanced.
+        barrier separates the slots of a chunk. A step takes one stage per
+        slot. Stage `s` runs three tasks that touch disjoint memory: the
+        forward pass of layer `s`, the feedback of layer `s - 1`, and the
+        parameter update of layer `s - 2`. Each layer therefore still sees
+        the same values as when its three tasks run one after another:
+        feedback reads weights before their update, and the next layer reads
+        rates already advanced. The next step starts a few slots later, while
+        this step's later stages still run, see `step_period`.
         """
         def train(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, sums: SquaredErrors, arrivals: mutable AtomicCell[i64]&) -> void can[Atomics.Rmw, Atomics.Load]:
             thread: u32 = Grid::thread_in_grid()
             threads: u32 = Grid::threads_in_grid()
-            # Learning adds a stage, because updates trail the forward pass by two stages.
-            for step in 0..<plan.steps |stages: u32 = plan.layer_count + (2 if plan.eta != 0.0 or plan.eta_backward != 0.0 else 1)|:
-                for stage in 0..<stages:
-                    run_stage(state, chunk, layers, plan, sums.elements, stage, step, thread, threads)
-                    Grid::barrier(arrivals, step * stages + stage)
+            for slot in 0..<(plan.steps - 1) * step_period(plan) + stages_per_step(plan):
+                run_slot(state, chunk, layers, plan, sums.elements, slot, thread, threads)
+                Grid::barrier(arrivals, slot)
             if plan.supervised != 0:
                 total_networks(sums, plan, thread, threads)
 
@@ -289,6 +289,31 @@ module Chunk:
                 total <- total + values[index]
 
     private:
+        def learns(plan: ChunkPlan) -> bool:
+            plan.eta != 0.0 or plan.eta_backward != 0.0
+
+        # Learning adds a stage, because updates trail the forward pass by two stages.
+        def stages_per_step(plan: ChunkPlan) -> u32:
+            plan.layer_count + (2 if learns(plan) else 1)
+
+        """
+        How many slots after a step the next one starts. A layer's forward
+        pass rewrites its rates and errors, and reads the feedback and
+        weights of the step before. That step is done with all of them two
+        stages after the layer's own forward pass, and three stages after
+        where the layer above still learns from the rates.
+        """
+        def step_period(plan: ChunkPlan) -> u32:
+            apart: u32 = 4 if learns(plan) else 3
+            apart if apart < stages_per_step(plan) else stages_per_step(plan)
+
+        # Runs this thread's share of every stage that falls in `slot`: one stage each of the steps under way.
+        def run_slot(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, element_sums: mutable f64&, slot: u32, thread: u32, threads: u32) -> void:
+            first_step: u32 = (slot - stages_per_step(plan)) / step_period(plan) + 1 if slot >= stages_per_step(plan) else 0
+            for step in first_step..<slot / step_period(plan) + 1 |state, chunk, element_sums|:
+                if step < plan.steps:
+                    run_stage(state, chunk, layers, plan, element_sums, slot - step * step_period(plan), step, thread, threads)
+
         # Runs this thread's share of one stage.
         def run_stage(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, element_sums: mutable f64&, stage: u32, step: u32, thread: u32, threads: u32) -> void:
             if stage < plan.layer_count:
