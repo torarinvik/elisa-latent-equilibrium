@@ -13,7 +13,9 @@ _STATE_FIELDS = ("weights", "bias", "soma", "error_state", "rates", "errors", "f
 
 def _buffer(values, size, name):
     try:
-        result = array("f", values)
+        # bytes and bytearray are numeric sequences here. Passing either
+        # directly to array() would reinterpret groups of four bytes as FP32.
+        result = array("f", iter(values) if isinstance(values, (bytes, bytearray)) else values)
     except TypeError as error:
         raise TypeError(f"{name} expects numeric FP32 input of length {size}") from error
     if len(result) != size:
@@ -26,15 +28,15 @@ def _matrix(values, rows, columns, name, *, state=(), borrow=False):
     try:
         view = memoryview(values)
     except TypeError:
-        if isinstance(values, Sequence) and not isinstance(values, str) and len(values) and isinstance(values[0], Sequence):
+        if isinstance(values, Sequence) and not isinstance(values, str) and len(values) and isinstance(values[0], (Sequence, array)):
             if len(values) != rows:
                 raise ValueError(f"{name} expects {rows} rows, received {len(values)}")
             result = array("f")
             for position, row in enumerate(values):
-                if not isinstance(row, Sequence) or len(row) != columns:
+                if not isinstance(row, (Sequence, array)) or len(row) != columns:
                     raise ValueError(f"{name} row {position} expects {columns} values")
                 try:
-                    result.extend(row)
+                    result.extend(iter(row))
                 except TypeError as error:
                     raise TypeError(
                         f"{name} row {position} expects numeric FP32 input of length {columns}"

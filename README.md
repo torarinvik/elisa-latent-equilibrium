@@ -36,7 +36,7 @@ assert rates.tolist() == [[0.0]]
 assert list(layer.weights) == [2.75, -0.75]
 ```
 
-Weights use shape `(outputs, inputs)`. Inputs and incoming error signals use `(batch, inputs)` and `(batch, outputs)` respectively. Pass flat numeric iterables or two-dimensional native FP32 buffers. For a nonnumeric element in a nested sequence, the conversion error names the argument and its zero-based row. The constructor copies parameters. Each advance holds inputs and signals fixed for all requested steps. Set `eta=0` to update the traces and feedback with fixed parameters. The kernel skips gradient accumulation and leaves the weight and bias buffers byte-for-byte intact.
+Weights use shape `(outputs, inputs)`. Inputs and incoming error signals use `(batch, inputs)` and `(batch, outputs)` respectively. Pass flat numeric iterables or two-dimensional native FP32 buffers. Flat byte sequences supply one numeric value per byte. For packed native FP32 bytes, pass an explicitly typed view such as `memoryview(data).cast("f")`. For a nonnumeric element in a nested sequence, the conversion error names the argument and its zero-based row. The constructor copies parameters. Each advance holds inputs and signals fixed for all requested steps. Set `eta=0` to update the traces and feedback with fixed parameters. The kernel skips gradient accumulation and leaves the weight and bias buffers byte-for-byte intact.
 
 The read-only `rates_view` and `feedback_view` expose the current matrices through Python’s buffer protocol. They reflect later calls to `advance` and `reset_state`. Use `.tolist()` for an independent snapshot.
 

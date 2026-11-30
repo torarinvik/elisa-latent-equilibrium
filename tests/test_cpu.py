@@ -64,6 +64,25 @@ class DenseTrajectory(unittest.TestCase):
         self.assertEqual(layer.weights.tolist(), [1.])
         self.assertEqual(layer.rates.tolist(), [0., 0.])
 
+    def test_byte_inputs_convert_each_element_to_fp32(self):
+        for exporter in (bytes, bytearray, memoryview):
+            with self.subTest(exporter=exporter):
+                weights = exporter(bytes([1, 2, 3, 4]))
+                layer = DenseGLE(1, 4, 1, weights, bias=bytes([2]))
+                layer.advance(weights, bytes([1]), dt=1, tau_m=1, tau_r=1, eta=0)
+                self.assertEqual(layer.rates.tolist(), [32.])
+                with self.assertRaisesRegex(ValueError, "weights expects 1 values, received 4"):
+                    DenseGLE(1, 1, 1, weights)
+
+        packed = memoryview(array("f", [1.25, -2.5]).tobytes()).cast("f")
+        self.assertEqual(DenseGLE(1, 2, 1, packed).weights.tolist(), [1.25, -2.5])
+
+    def test_typed_numeric_rows_match_flat_inputs(self):
+        layer = DenseGLE(1, 2, 1, [array("d", [2, 3])])
+        layer.advance([array("i", [1, 4])], [array("f", [1])],
+                      dt=1, tau_m=1, tau_r=1, eta=0)
+        self.assertEqual(layer.rates.tolist(), [14.])
+
     def test_matrix_buffers_match_flat_trajectory(self):
         def matrix(values, rows, columns):
             return memoryview(array("f", values)).cast("B").cast("f", (rows, columns))
