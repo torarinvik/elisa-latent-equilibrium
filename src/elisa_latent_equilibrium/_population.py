@@ -1,8 +1,14 @@
 """Networks of one shape trained side by side."""
 from array import array
 
-from . import (MultilayerGLE, _STATE_FIELDS, _cpu_backend, _learning_rate, _sequence_buffer,
-               _step_parameters, _thread_count)
+from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _STATE_FIELDS, _check_time_constants,
+               _cpu_backend, _layer_checkpoint, _learning_rate, _sequence_buffer, _step_parameters,
+               _thread_count)
+
+
+def _kind(layer):
+    """What a layer's device layout depends on beyond its shape."""
+    return (layer.activation, *(getattr(layer, name) is None for name in _MODEL_PARTS))
 
 
 class GLEPopulation:
@@ -31,9 +37,18 @@ class GLEPopulation:
         self._members = None
         self._gpu = None
         if device == "cuda":
-            from ._gpu import GPUTraining
-            states = [state for member in members for state in member._validated_state()]
-            self._gpu = GPUTraining(device, members[0].layers, states, networks=self._count)
+            from ._gpu import GPUTraining, device_state
+            kinds = [[_kind(layer) for layer in member.layers] for member in members]
+            if any(kind != kinds[0] for kind in kinds):
+                raise ValueError("networks on a GPU must use the same kind of layers: activation, "
+                                 "own time constants and backward weights")
+            states = [device_state(layer, state) for member in members
+                      for layer, state in zip(member.layers, member._validated_state())]
+            self._gpu = GPUTraining(device, members[0].layers, states,
+                                    [_ACTIVATIONS.index(layer.activation) for layer in members[0].layers],
+                                    networks=self._count)
+            # Every network's layers, for what a checkpoint needs beyond the device state.
+            self._layers = [layer for member in members for layer in member.layers]
         elif device == "metal":
             self._members = tuple(MultilayerGLE.from_state_dict(member.state_dict(), device=device)
                                   for member in members)
@@ -63,7 +78,7 @@ class GLEPopulation:
         width. Every network takes the same number of steps. On the CPU,
         threads caps how many threads share the networks; the result does
         not depend on it. eta_backward is the learning rate of the layers'
-        backward weights, which learn on the CPU.
+        backward weights.
         """
         width, outputs = self._shape[0][1], self._shape[-1][2]
         backward_rate = _learning_rate(eta_backward, "eta_backward")
@@ -71,14 +86,14 @@ class GLEPopulation:
             return self._train_on_cpu(inputs, targets,
                                       (*_step_parameters(1, dt, tau_m, tau_r, eta)[1:], backward_rate),
                                       _thread_count(threads))
-        if backward_rate:
-            raise ValueError("backward weights learn on the CPU; eta_backward must be 0 on a GPU")
         if self._gpu is None:
             return tuple(member.train(self._sequence(chunk, width), self._sequence(target, outputs),
-                                      dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta)
+                                      dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta, eta_backward=backward_rate)
                          for member, chunk, target in zip(self._members, self._chunks(inputs, width, "inputs"),
                                                           self._chunks(targets, outputs, "targets")))
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
+        for layer in self._layers:
+            _check_time_constants(layer, integration[0])
         batch = self._shape[0][0]
         frames, wanted = self._packed(inputs, width, "inputs"), self._packed(targets, outputs, "targets")
         steps = len(frames) // (self._count * batch * width)
@@ -87,7 +102,7 @@ class GLEPopulation:
         if steps == 0:
             raise ValueError("targets must contain at least one frame")
         losses = self._gpu.run(frames, wanted, array("f"), len(self._shape), batch, steps, True,
-                               integration)
+                               (*integration, backward_rate))
         return losses if self._count > 1 else (losses,)
 
     def _train_on_cpu(self, inputs, targets, integration, threads):
@@ -162,14 +177,9 @@ class GLEPopulation:
         """Return one detached checkpoint per network, as MultilayerGLE.state_dict does."""
         if self._gpu is None:
             return [member.state_dict() for member in self._members]
-        layers = list(self._gpu.snapshot())
+        entries = [_layer_checkpoint(layer, parts) for layer, parts in zip(self._layers, self._gpu.snapshot())]
         depth = len(self._shape)
-        fields = ("weights", "bias", "soma", "error_state", "rates", "errors", "feedback")
-        return [{"version": 1,
-                 "layers": [{"batch": batch, "inputs": inputs, "outputs": outputs,
-                             **{field: list(buffer) for field, buffer in zip(fields, state)}}
-                            for (batch, inputs, outputs), state
-                            in zip(self._shape, layers[position * depth:(position + 1) * depth])]}
+        return [{"version": 1, "layers": entries[position * depth:(position + 1) * depth]}
                 for position in range(self._count)]
 
     @classmethod

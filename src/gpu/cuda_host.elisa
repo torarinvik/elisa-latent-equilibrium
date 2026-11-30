@@ -130,7 +130,7 @@ module Message:
 module Plan:
     public:
         # The chunk buffer holds every network's frames, then their signals, then their recorded rates.
-        def build(layers: LayerLayout&, layer_count: u32, network_count: u32, state_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> ChunkPlan:
+        def build(layers: LayerLayout&, layer_count: u32, network_count: u32, state_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32) -> ChunkPlan:
             requires layer_count > 0 and network_count > 0
             ChunkPlan{
                 network_count: network_count,
@@ -148,8 +148,15 @@ module Plan:
                 dt: dt,
                 tau_m: tau_m,
                 tau_r: tau_r,
-                eta: eta
+                eta: eta,
+                eta_backward: eta_backward
             }
+
+        # Whether every layer is linear, shares the call's time constants, and has no backward weights.
+        def all_plain(layers: LayerLayout&, plan: ChunkPlan) -> bool:
+            for index in 0..<plan.layer_count:
+                return false if layers[index].activation != 0 or layers[index].tau_m != ABSENT or layers[index].tau_r != ABSENT or layers[index].backward != ABSENT
+            true
 
         # The most elements any single task of a step has to cover, over all networks.
         def widest_task(layers: LayerLayout&, plan: ChunkPlan) -> usize:

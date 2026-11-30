@@ -1,6 +1,6 @@
 # Elisa Latent Equilibrium
 
-Train dense, linear latent-equilibrium networks from Python on a CPU, an
+Train dense latent-equilibrium networks from Python on a CPU, an
 Apple Silicon GPU with Metal, or an NVIDIA GPU with CUDA. Train against
 targets or supply your own error signals. You can record layer rates and
 resume training from a checkpoint on any supported device.
@@ -83,9 +83,8 @@ place of the transposed weights. With `eta_backward=` on `run()` or
 error potential and its second difference in time. The loss stays the mean
 squared distance between rates and targets for every activation.
 
-Layers that use any of these options run on the CPU. Metal and CUDA
-accept plain layers and refuse the rest when the network is created.
-`python3 -m examples.sequence_classification` trains such a network to
+Every device runs these layers. The GPUs' activation functions can differ
+from the CPU's in the last bits. `python3 -m examples.sequence_classification` trains such a network to
 classify sequences that arrive one value per step.
 
 ## Train many networks together
@@ -101,7 +100,8 @@ losses = population.train(inputs, targets, **settings)
 ```
 
 `networks` are CPU `MultilayerGLE` models with the same batch size and layer
-widths. Inputs and targets hold one chunk per network: an FP32 buffer of
+widths. On a GPU they also share each layer's activation and which of its
+options are set. Inputs and targets hold one chunk per network: an FP32 buffer of
 shape `(networks, steps, batch, width)`, or a sequence of the chunks
 `MultilayerGLE.train()` accepts. `train()` returns one loss per network.
 `state_dicts()` and `GLEPopulation.from_state_dicts()` save and restore the
@@ -150,11 +150,13 @@ to PTX, which the NVIDIA driver compiles for the installed GPU when a
 model is created. `CUDA_KERNEL_TARGET` on the build command sets the
 oldest GPU generation the kernels support, `sm_70` by default.
 
-CUDA picks one of two paths per chunk. Small layers, and every population
-of more than one network, run the whole chunk in a single kernel launch. Once a layer's forward pass reaches about a
-million multiply-accumulates, each phase becomes a cuBLAS matrix multiply,
-whose summation order can differ from the CPU's in the last bits. Phase
-timing always uses the matrix path.
+CUDA picks one of two paths per chunk. Small layers, every population of
+more than one network, and every network with a layer that is not plain
+run the whole chunk in a single kernel launch. Once a plain network's
+largest forward pass reaches about a million multiply-accumulates, each
+phase becomes a cuBLAS matrix multiply, whose summation order can differ
+from the CPU's in the last bits. Phase timing uses the matrix path, so it
+covers plain networks.
 
 ## Checkpoint and resume
 

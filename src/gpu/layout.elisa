@@ -5,7 +5,24 @@ interface, so every field is 32 bits wide and the order matches `layout.h`,
 which the Metal kernels read.
 """
 
-# Where one layer's buffers start inside the packed model state.
+# The offset of a part a layer does not have.
+const ABSENT: u32 = 0xFFFFFFFF
+
+# The activations, numbered as the CPU backend numbers them.
+const HYPERBOLIC_TANGENT: u32 = 1
+const LOGISTIC: u32 = 2
+const RECTIFIER: u32 = 3
+const SOFTMAX: u32 = 4
+
+"""
+Where one layer's buffers start inside the packed model state. `tau_m` and
+`tau_r` hold one time constant per neuron, or are ABSENT to use the call's.
+`backward` holds weights that carry errors to the inputs, with inputs as
+rows, or is ABSENT to use the transposed weights. The last four parts are
+what learning the backward weights keeps: each error's last slope, the
+errors with their second difference scaled out by each time constant, and
+the pull on each input.
+"""
 struct LayerLayout:
     inputs: u32
     outputs: u32
@@ -16,6 +33,14 @@ struct LayerLayout:
     rates: u32
     errors: u32
     feedback: u32
+    activation: u32
+    tau_m: u32
+    tau_r: u32
+    backward: u32
+    error_slope: u32
+    corrected_m: u32
+    corrected_r: u32
+    pull: u32
 
 """
 Everything a kernel needs to find one chunk's data and settings. A chunk
@@ -41,6 +66,7 @@ struct ChunkPlan:
     tau_m: f32
     tau_r: f32
     eta: f32
+    eta_backward: f32
 
 # One layer's work for one step. The flags are 32-bit so the layout matches C.
 struct Dispatch:
@@ -58,6 +84,7 @@ struct Dispatch:
     tau_m: f32
     tau_r: f32
     eta: f32
+    eta_backward: f32
 
 # One sum over `count` values starting at `squares`, written to `loss`.
 struct LossReduction:
@@ -87,7 +114,8 @@ module Layout:
                 dt: plan.dt,
                 tau_m: plan.tau_m,
                 tau_r: plan.tau_r,
-                eta: plan.eta
+                eta: plan.eta,
+                eta_backward: plan.eta_backward
             }
 
         # `call`, which describes the first network, moved to network `network`.
@@ -107,7 +135,8 @@ module Layout:
                 dt: call.dt,
                 tau_m: call.tau_m,
                 tau_r: call.tau_r,
-                eta: call.eta
+                eta: call.eta,
+                eta_backward: call.eta_backward
             }
 
     private:
@@ -121,8 +150,20 @@ module Layout:
                 error_state: layer.error_state + offset,
                 rates: layer.rates + offset,
                 errors: layer.errors + offset,
-                feedback: layer.feedback + offset
+                feedback: layer.feedback + offset,
+                activation: layer.activation,
+                tau_m: moved(layer.tau_m, offset),
+                tau_r: moved(layer.tau_r, offset),
+                backward: moved(layer.backward, offset),
+                error_slope: moved(layer.error_slope, offset),
+                corrected_m: moved(layer.corrected_m, offset),
+                corrected_r: moved(layer.corrected_r, offset),
+                pull: moved(layer.pull, offset)
             }
+
+        # A part's offset `offset` values on, or ABSENT where the layer has no such part.
+        def moved(part: u32, offset: u32) -> u32:
+            part + offset if part != ABSENT else ABSENT
 
         def flag(condition: bool) -> u32:
             1 if condition else 0

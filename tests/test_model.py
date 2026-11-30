@@ -1,5 +1,6 @@
-"""Activations, per-neuron time constants and learned backward weights on the CPU."""
+"""Activations, per-neuron time constants and learned backward weights."""
 from math import isclose, sqrt
+import os
 from random import Random
 import unittest
 
@@ -8,6 +9,7 @@ from elisa_latent_equilibrium import DenseGLE, GLEPopulation, MultilayerGLE
 import reference_model
 
 
+DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
 DT = .1
 BATCH, WIDTHS, STEPS = 3, (4, 6, 5, 3), 12
 ACTIVATIONS = ("tanh", "logistic", "softmax")
@@ -30,7 +32,7 @@ def build(seed, activations=ACTIVATIONS, learned_backward=True, own_times=True):
                                tau_m=tau_m, tau_r=tau_r, backward_weights=backward))
         reference.append(reference_model.new_layer(BATCH, weights, activation, tau_m or [.5] * outputs,
                                                    tau_r or [.3] * outputs, backward))
-    return MultilayerGLE(layers), reference
+    return MultilayerGLE(layers, device=DEVICE), reference
 
 
 def frames(seed, width, scale=1.):
@@ -89,7 +91,7 @@ class ModelTests(unittest.TestCase):
         whole.train(inputs, targets, **self.OPTIONS)
         half = STEPS // 2
         stepped.train(inputs[:half], targets[:half], **self.OPTIONS)
-        resumed = MultilayerGLE.from_state_dict(stepped.state_dict())
+        resumed = MultilayerGLE.from_state_dict(stepped.state_dict(), device=DEVICE)
         resumed.train(inputs[half:], targets[half:], **self.OPTIONS)
         self.assertEqual(resumed.state_dict(), whole.state_dict())
         self.assertEqual(resumed.layers[0].activation, "tanh")
@@ -98,10 +100,11 @@ class ModelTests(unittest.TestCase):
         random = Random(21)
         inputs, outputs, batch, steps = 5, 7, 8, 400
         weights, backward = matrix(random, outputs, inputs, 1.), matrix(random, inputs, outputs, 1.)
-        layer = DenseGLE(batch, inputs, outputs, weights, backward_weights=backward)
-        network = MultilayerGLE([layer])
+        network = MultilayerGLE([DenseGLE(batch, inputs, outputs, weights, backward_weights=backward)],
+                                device=DEVICE)
 
         def alignment():
+            layer = network.layers[0]
             carried = flat([[layer.weights[neuron * inputs + feature] for neuron in range(outputs)]
                             for feature in range(inputs)])
             dot = sum(x * y for x, y in zip(carried, layer.backward_weights))
@@ -117,7 +120,8 @@ class ModelTests(unittest.TestCase):
     def test_populations_and_threads_train_the_same_networks(self):
         inputs, targets = frames(6, WIDTHS[0]), frames(7, WIDTHS[-1], .5)
         alone = [build(seed)[0] for seed in (31, 32, 33)]
-        together = GLEPopulation([build(seed)[0] for seed in (31, 32, 33)])
+        together = GLEPopulation([MultilayerGLE.from_state_dict(member.state_dict()) for member in alone],
+                                 device=DEVICE)
         losses = together.train([inputs] * 3, [targets] * 3, threads=3, **self.OPTIONS)
         self.assertEqual(losses, tuple(member.train(inputs, targets, **self.OPTIONS) for member in alone))
         self.assertEqual(together.state_dicts(), [member.state_dict() for member in alone])
@@ -133,9 +137,6 @@ class ModelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             MultilayerGLE([DenseGLE(1, 2, 2, weights, tau_r=[.01, 1.])]).run(
                 [[[0., 0.]]], [[[0., 0.]]], dt=DT, tau_m=1., tau_r=1., eta=0.)
-        for device in ("metal", "cuda"):
-            with self.assertRaises(ValueError):
-                MultilayerGLE([DenseGLE(1, 2, 2, weights, activation="tanh")], device=device)
 
 
 if __name__ == "__main__":

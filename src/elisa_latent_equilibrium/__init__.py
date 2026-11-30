@@ -107,6 +107,13 @@ def _learning_rate(value, name):
     return rate
 
 
+def _check_time_constants(layer, dt):
+    """Refuse a layer whose own time constants are shorter than the step."""
+    for name in ("tau_m", "tau_r"):
+        if getattr(layer, name) is not None and min(getattr(layer, name)) < dt:
+            raise ValueError(f"every {name} must be at least dt")
+
+
 def _step_parameters(steps, dt, tau_m, tau_r, eta):
     try:
         steps = index(steps)
@@ -149,8 +156,7 @@ class DenseGLE:
     for a last layer trained on targets. tau_m and tau_r give each neuron
     its own membrane and prospective time constant. backward_weights, of
     shape (inputs, outputs), carry the errors instead of the transposed
-    weights, and learn to follow them when a call sets eta_backward. Layers
-    that use any of these run on the CPU.
+    weights, and learn to follow them when a call sets eta_backward.
     """
 
     def __init__(self, batch, inputs, outputs, weights, *, bias=None, activation="linear",
@@ -185,9 +191,7 @@ class DenseGLE:
     def _model(self, dt):
         """What sets the layer apart from a plain one, as the CPU backend takes it."""
         empty = array("f")
-        for name in ("tau_m", "tau_r"):
-            if getattr(self, name) is not None and min(getattr(self, name)) < dt:
-                raise ValueError(f"every {name} must be at least dt")
+        _check_time_constants(self, dt)
         return {"activation": _ACTIVATIONS.index(self.activation),
                 "tau_m": empty if self.tau_m is None else self.tau_m,
                 "tau_r": empty if self.tau_r is None else self.tau_r,
@@ -298,17 +302,25 @@ def _sequence_buffer(values, rows, columns, name):
 
 
 _MODEL_FIELDS = ("activation", "tau_m", "tau_r", "backward_weights")
+# The parts of a layer's state that only some layers have, in the order the backends keep them.
+_MODEL_PARTS = ("tau_m", "tau_r", "backward_weights", "error_slope")
 
 
-def _model_state(layer):
-    """The checkpoint entries of a layer that is not plain; a plain layer adds none."""
-    if getattr(layer, "is_plain", True):
-        return {}
-    state = {"activation": layer.activation}
-    for name in ("tau_m", "tau_r", "backward_weights", "error_slope"):
-        if getattr(layer, name) is not None:
-            state[name] = list(getattr(layer, name))
-    return state
+def _layer_checkpoint(layer, parts):
+    """One layer's checkpoint entry from its buffers followed by its model parts, None where absent."""
+    entry = {"batch": layer.batch, "inputs": layer.inputs, "outputs": layer.outputs,
+             **{name: list(buffer) for name, buffer in zip(_STATE_FIELDS, parts)}}
+    model = dict(zip(_MODEL_PARTS, parts[len(_STATE_FIELDS):]))
+    # A plain layer adds nothing, so its checkpoint reads the same as before layers had models.
+    if layer.activation != "linear" or any(part is not None for part in model.values()):
+        entry["activation"] = layer.activation
+        entry.update((name, list(part)) for name, part in model.items() if part is not None)
+    return entry
+
+
+def _host_parts(layer, state):
+    """A CPU layer's buffers followed by its model parts."""
+    return (*state, *(getattr(layer, name) for name in _MODEL_PARTS))
 
 
 class MultilayerGLE:
@@ -323,18 +335,18 @@ class MultilayerGLE:
         self._device = device
         self._gpu = None
         states = self._validated_state()
-        if device != "cpu" and not all(layer.is_plain for layer in self._layers):
-            raise ValueError("activations, per-neuron time constants and backward weights run on the CPU; "
-                             'use device="cpu"')
         if any(layer.activation == "softmax" for layer in self._layers[:-1]):
             raise ValueError("softmax is an activation for the last layer")
         if device != "cpu":
-            from ._gpu import GPUTraining
-            self._gpu = GPUTraining(device, self._layers, states)
-            # Only these private shape templates remain on the host.
+            from ._gpu import GPUTraining, device_state
+            self._gpu = GPUTraining(device, self._layers,
+                                    [device_state(layer, state) for layer, state in zip(self._layers, states)],
+                                    [_ACTIVATIONS.index(layer.activation) for layer in self._layers])
+            # Only these private templates remain on the host: shapes and what never changes.
             from types import SimpleNamespace
             self._layers = tuple(SimpleNamespace(batch=layer.batch, inputs=layer.inputs,
-                                                 outputs=layer.outputs)
+                                                 outputs=layer.outputs, activation=layer.activation,
+                                                 tau_m=layer.tau_m, tau_r=layer.tau_r)
                                  for layer in self._layers)
 
     @property
@@ -415,8 +427,9 @@ class MultilayerGLE:
         supervised = values_name == "targets"
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
         integration.append(_learning_rate(eta_backward, "eta_backward"))
-        if self._gpu is not None and integration.pop():
-            raise ValueError("backward weights learn on the CPU; eta_backward must be 0 on a GPU")
+        if self._gpu is not None:
+            for layer in self._layers:
+                _check_time_constants(layer, integration[0])
         states = self._validated_state() if self._gpu is None else None
         layer_count = len(self._layers)
         recorded_index = layer_count
@@ -465,16 +478,12 @@ class MultilayerGLE:
 
     def state_dict(self):
         """Return detached Python data containing parameters and all dynamic state."""
-        states = self._gpu.snapshot() if self._gpu is not None else self._validated_state()
-        return {
-            "version": 1,
-            "layers": [
-                {"batch": layer.batch, "inputs": layer.inputs, "outputs": layer.outputs,
-                 **{name: list(buffer) for name, buffer in zip(_STATE_FIELDS, state)},
-                 **_model_state(layer)}
-                for layer, state in zip(self._layers, states)
-            ],
-        }
+        if self._gpu is not None:
+            parts = self._gpu.snapshot()
+        else:
+            parts = (_host_parts(layer, state) for layer, state in zip(self._layers, self._validated_state()))
+        return {"version": 1,
+                "layers": [_layer_checkpoint(layer, state) for layer, state in zip(self._layers, parts)]}
 
     @classmethod
     def from_state_dict(cls, checkpoint, *, device="cpu"):

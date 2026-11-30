@@ -9,6 +9,23 @@ from threading import Lock
 
 
 _UINT_MAX = 2**32 - 1
+# The offset the kernels read as "this layer has no such part".
+_ABSENT = _UINT_MAX
+# How many buffers every layer has, ahead of the parts only some layers have.
+_PLAIN_PARTS = 7
+
+
+def device_state(layer, state):
+    """A layer's device state: its seven buffers, then each further part, or None where it has none.
+
+    The further parts are the per-neuron time constants, the backward
+    weights, and what learning those keeps between and within steps.
+    """
+    learns = layer.backward_weights is not None
+    zeros = lambda count: array("f", [0]) * count if learns else None
+    neurons = layer.batch * layer.outputs
+    return (*state, layer.tau_m, layer.tau_r, layer.backward_weights, layer.error_slope,
+            zeros(neurons), zeros(neurons), zeros(layer.batch * layer.inputs))
 
 
 def _pointer(values):
@@ -25,9 +42,14 @@ def _pointer(values):
 
 
 class GPUTraining:
-    """Model state on a GPU. `states` holds every layer of every network, network by network."""
+    """Model state on a GPU.
 
-    def __init__(self, device, layers, states, networks=1):
+    `states` holds what `device_state` gives for every layer of every
+    network, network by network. `activations` numbers each layer's
+    activation, which the networks share.
+    """
+
+    def __init__(self, device, layers, states, activations, networks=1):
         self._handle = None
         self._failed = False
         self._lock = Lock()
@@ -49,7 +71,7 @@ class GPUTraining:
         native.elisa_gpu_read.argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
         native.elisa_gpu_run.argtypes = [
             c_void_p, c_void_p, c_uint, c_void_p, c_void_p, c_uint, c_uint,
-            c_uint, c_uint, c_float, c_float, c_float, c_float, c_void_p,
+            c_uint, c_uint, c_float, c_float, c_float, c_float, c_float, c_void_p,
             c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
         ]
         if networks > 1:
@@ -59,16 +81,21 @@ class GPUTraining:
 
         initial = array("f")
         offsets = []
-        self._counts = tuple(tuple(map(len, state)) for state in states)
+        self._counts = tuple(tuple(None if part is None else len(part) for part in state)
+                             for state in states)
         self._networks = networks
         # Kernels find later networks from the first one's offsets.
         for position, state in enumerate(states):
-            if position < len(layers):
+            described = position < len(layers)
+            if described:
                 offsets.extend((layers[position].inputs, layers[position].outputs))
-            for part in state:
-                if position < len(layers):
-                    offsets.append(len(initial))
-                initial.extend(part)
+            for slot, part in enumerate(state):
+                if described and slot == _PLAIN_PARTS:
+                    offsets.append(activations[position])
+                if described:
+                    offsets.append(_ABSENT if part is None else len(initial))
+                if part is not None:
+                    initial.extend(part)
         self._count = len(initial)
         if self._count > _UINT_MAX:
             raise ValueError("model state exceeds the GPU backend's 32-bit indexing limit")
@@ -140,6 +167,6 @@ class GPUTraining:
         for counts in self._counts:
             layer = []
             for count in counts:
-                layer.append(state[offset:offset + count])
-                offset += count
+                layer.append(None if count is None else state[offset:offset + count])
+                offset += count or 0
             yield layer

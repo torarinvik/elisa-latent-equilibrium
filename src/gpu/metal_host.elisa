@@ -27,7 +27,14 @@ const STATE_SLOT: usize = 0
 const CHUNK_SLOT: usize = 1
 const SETTINGS_SLOT: usize = 2
 # Forward, feedback and learning are timed apart when a caller asks for phases.
-const PHASE_COUNT: usize = 3
+const FORWARD_PHASE: usize = 0
+const FEEDBACK_PHASE: usize = 1
+const LEARN_PHASE: usize = 2
+# A layer's dispatches in one step, each timed in a slot of its own: the three
+# phases, then settling a softmax layer and learning the backward weights.
+const SLOTS_PER_LAYER: usize = 5
+const SETTLE_SLOT: usize = 3
+const LEARN_BACKWARD_SLOT: usize = 4
 
 # Metal's MTLSize.
 struct Extent:
@@ -45,6 +52,8 @@ struct Pipelines:
     feedback: mutable Pipeline
     learn: mutable Pipeline
     reduce: mutable Pipeline
+    settle: mutable Pipeline
+    learn_backward: mutable Pipeline
 
 # The selectors every dispatch sends, looked up once.
 struct EncoderSelectors:
@@ -85,6 +94,7 @@ struct ChunkShape:
     tau_m: f32
     tau_r: f32
     eta: f32
+    eta_backward: f32
 
 module Message:
     public:
@@ -117,7 +127,7 @@ module Message:
 
 module Shape:
     public:
-        def build(layers: LayerLayout&, layer_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> ChunkShape:
+        def build(layers: LayerLayout&, layer_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32) -> ChunkShape:
             requires layer_count > 0
             input_stride: u32 = batch * layers[0].inputs
             signal_stride: u32 = batch * layers[layer_count - 1].outputs
@@ -140,7 +150,8 @@ module Shape:
                 dt: dt,
                 tau_m: tau_m,
                 tau_r: tau_r,
-                eta: eta
+                eta: eta,
+                eta_backward: eta_backward
             }
 
         # The length of the chunk buffer, in bytes.
@@ -166,7 +177,8 @@ module Shape:
                 dt: shape.dt,
                 tau_m: shape.tau_m,
                 tau_r: shape.tau_r,
-                eta: shape.eta
+                eta: shape.eta,
+                eta_backward: shape.eta_backward
             }
 
         # Sums one step's squared errors into that step's loss.
@@ -224,12 +236,12 @@ module Encoder:
 
 """
 Phase timing. Each dispatch of the first step runs in a command buffer of
-its own, kept in one slot per layer and phase, so the device reports how
+its own, kept in one slot per layer and dispatch, so the device reports how
 long that one dispatch took.
 """
 module Profile:
     public:
-        # Slots for every layer's phases, all empty, or zero where none are wanted or none could be had.
+        # Slots for every layer's dispatches, all empty, or zero where none are wanted or none could be had.
         def create(shape: ChunkShape, phase_seconds: uintptr) -> uintptr:
             calloc(slot_count(shape), size_of(uintptr)) if phase_seconds != 0 else 0
 
@@ -246,14 +258,24 @@ module Profile:
             for slot in 0..<slot_count(shape) |complete: bool = true, phase_seconds| -> complete:
                 if slots[slot] != 0:
                     complete <- complete and Objc::call(slots[slot], "status") == BUFFER_COMPLETED
-                    phase_seconds[slot % PHASE_COUNT] <- phase_seconds[slot % PHASE_COUNT] + seconds_on_device(slots[slot])
+                    phase_seconds[phase_of(slot)] <- phase_seconds[phase_of(slot)] + seconds_on_device(slots[slot])
 
         def seconds_on_device(command_buffer: uintptr) -> f64 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             Objc::send_for_seconds(command_buffer, Objc::selector("GPUEndTime")) - Objc::send_for_seconds(command_buffer, Objc::selector("GPUStartTime"))
 
     private:
         def slot_count(shape: ChunkShape) -> usize:
-            shape.layer_count.usize() * PHASE_COUNT
+            shape.layer_count.usize() * SLOTS_PER_LAYER
+
+        # The phase a slot's time counts toward. Settling is part of the forward pass.
+        def phase_of(slot: usize) -> usize:
+            kind: usize = slot % SLOTS_PER_LAYER
+            if kind == SETTLE_SLOT:
+                FORWARD_PHASE
+            elif kind == LEARN_BACKWARD_SLOT:
+                LEARN_PHASE
+            else:
+                kind
 
         def store(slots: mutable uintptr&, slot: usize, command_buffer: uintptr) -> void:
             slots[slot] <- command_buffer

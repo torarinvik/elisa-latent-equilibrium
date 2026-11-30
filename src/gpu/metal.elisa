@@ -14,7 +14,9 @@ module Kernels:
                 forward: pipeline(device, library, "forward", failure),
                 feedback: pipeline(device, library, "feedback", failure),
                 learn: pipeline(device, library, "learn", failure),
-                reduce: pipeline(device, library, "reduce_loss", failure)
+                reduce: pipeline(device, library, "reduce_loss", failure),
+                settle: pipeline(device, library, "settle", failure),
+                learn_backward: pipeline(device, library, "learn_backward", failure)
             })
 
     private:
@@ -58,9 +60,9 @@ module Session:
         describing the failure. `trajectory` and `phase_seconds` are host
         addresses that may be zero.
         """
-        def run(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def run(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             pool: uintptr = objc_autoreleasePoolPush()
-            Objc::drained[i32](pool, Chunk::run((handle.cast[mutable Trainer&] can Unsafe.PointerCast), layers, Shape::build(layers, layer_count, batch, steps, record_layer, supervised, dt, tau_m, tau_r, eta), inputs, signals, loss, trajectory, gpu_seconds, memory_bytes, phase_seconds, message))
+            Objc::drained[i32](pool, Chunk::run((handle.cast[mutable Trainer&] can Unsafe.PointerCast), layers, Shape::build(layers, layer_count, batch, steps, record_layer, supervised, dt, tau_m, tau_r, eta, eta_backward), inputs, signals, loss, trajectory, gpu_seconds, memory_bytes, phase_seconds, message))
 
     private:
         def adopt(handle: uintptr, source: cstr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -86,11 +88,14 @@ module Session:
                 trainer.queue == 0 or trainer.state == 0
                 trainer.pipelines.forward.state == 0 or trainer.pipelines.feedback.state == 0
                 trainer.pipelines.learn.state == 0 or trainer.pipelines.reduce.state == 0
+                trainer.pipelines.settle.state == 0 or trainer.pipelines.learn_backward.state == 0
             true
 
         def close(trainer: Trainer&) -> void:
             Objc::release(trainer.chunk)
             Objc::release(trainer.state)
+            Objc::release(trainer.pipelines.learn_backward.state)
+            Objc::release(trainer.pipelines.settle.state)
             Objc::release(trainer.pipelines.reduce.state)
             Objc::release(trainer.pipelines.learn.state)
             Objc::release(trainer.pipelines.feedback.state)
@@ -136,17 +141,22 @@ module Chunk:
             for step in 0..<shape.steps:
                 for index in 0..<shape.layer_count:
                     # Only the first step is timed, one dispatch at a time.
-                    encode_layer(trainer, encoder, Shape::dispatch_for(layers, shape, index, step), index.usize() * PHASE_COUNT, timed if step == 0 else 0)
+                    encode_layer(trainer, encoder, Shape::dispatch_for(layers, shape, index, step), index.usize() * SLOTS_PER_LAYER, timed if step == 0 else 0)
                 if shape.supervised != 0:
                     reduce(trainer, encoder, Shape::step_reduction(shape, step))
             if shape.supervised != 0:
                 reduce(trainer, encoder, Shape::chunk_reduction(shape))
 
         def encode_layer(trainer: Trainer&, encoder: uintptr, call: Dispatch, first_slot: usize, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            submit(trainer, encoder, trainer.pipelines.forward, call, call.batch * call.layer.outputs, first_slot, timed)
-            submit(trainer, encoder, trainer.pipelines.feedback, call, call.batch * call.layer.inputs, first_slot + 1, timed)
+            submit(trainer, encoder, trainer.pipelines.forward, call, call.batch * call.layer.outputs, first_slot + FORWARD_PHASE, timed)
+            # A softmax layer's rates depend on all of a sample's potentials, so one thread per sample finishes them.
+            if call.layer.activation == SOFTMAX:
+                submit(trainer, encoder, trainer.pipelines.settle, call, call.batch, first_slot + SETTLE_SLOT, timed)
+            submit(trainer, encoder, trainer.pipelines.feedback, call, call.batch * call.layer.inputs, first_slot + FEEDBACK_PHASE, timed)
             if call.eta != 0.0:
-                submit(trainer, encoder, trainer.pipelines.learn, call, call.layer.outputs * (call.layer.inputs + 1), first_slot + 2, timed)
+                submit(trainer, encoder, trainer.pipelines.learn, call, call.layer.outputs * (call.layer.inputs + 1), first_slot + LEARN_PHASE, timed)
+            if call.eta_backward != 0.0 and call.layer.backward != ABSENT:
+                submit(trainer, encoder, trainer.pipelines.learn_backward, call, call.layer.inputs * call.layer.outputs, first_slot + LEARN_BACKWARD_SLOT, timed)
 
         # Encodes one dispatch, in a command buffer of its own where it is being timed.
         def submit(trainer: Trainer&, encoder: uintptr, pipeline: Pipeline, call: Dispatch, count: u32, slot: usize, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -190,4 +200,4 @@ module Chunk:
 export fn elisa_gpu_create(source: cstr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr = Session::create
 export fn elisa_gpu_destroy(handle: uintptr) -> void = Session::destroy
 export fn elisa_gpu_read(handle: uintptr, destination: uintptr, count: u32, message: mutable u8&) -> i32 = Session::read
-export fn elisa_gpu_run(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run
+export fn elisa_gpu_run(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run

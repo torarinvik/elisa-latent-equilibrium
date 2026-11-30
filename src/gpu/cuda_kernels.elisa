@@ -4,7 +4,7 @@ NVIDIA GPU kernels for training, compiled to PTX with `-emit ptx`.
 `train_chunk` runs a whole chunk in one launch. The remaining kernels serve
 the matrix-multiply path used for wide layers.
 """
-include "std:elisacore_runtime_atomics.elisa"
+include "std:gpu_nvidia.elisa"
 include "./layout.elisa"
 
 @intrinsic("llvm.nvvm.read.ptx.sreg.tid.x")
@@ -55,6 +55,35 @@ module Products:
                 left_position <- left_position + left_walk.step
                 right_position <- right_position + right_walk.step
 
+# How a neuron's prospective potential becomes its rate, numbered as the CPU backend's activations.
+module Rates:
+    public:
+        # The rate of one neuron. A softmax layer is finished by `Training::normalise`.
+        def rate(kind: u32, potential: f32) -> f32:
+            if kind == HYPERBOLIC_TANGENT:
+                Gpu::hyperbolic_tangent(potential)
+            elif kind == LOGISTIC:
+                Gpu::logistic(potential)
+            elif kind == RECTIFIER:
+                potential if potential > 0.0 else 0.0
+            else:
+                potential
+
+        """
+        The slope of the activation at a neuron, found from its rate. A
+        softmax layer is trained on the difference between target and rate,
+        which already is the gradient of its cross-entropy, so its slope is one.
+        """
+        def slope(kind: u32, rate: f32) -> f32:
+            if kind == HYPERBOLIC_TANGENT:
+                1.0 - rate * rate
+            elif kind == LOGISTIC:
+                rate * (1.0 - rate)
+            elif kind == RECTIFIER:
+                1.0 if rate > 0.0 else 0.0
+            else:
+                1.0
+
 """
 Where the single-launch kernel adds up squared errors. `elements` has one
 running sum per output element of every network, which the host zeroes
@@ -69,19 +98,56 @@ module Training:
         """
         Advances one neuron's soma and error traces from its summed input.
         Returns the squared output error, or zero for an unsupervised layer.
+        A layer driven by error signals takes the slope of its activation
+        from the rate of the step before; one trained on targets, from its
+        new rate. A softmax layer only stores its potential, for `normalise`
+        and `settle_element` to finish.
         """
         def advance_neuron(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32, drive: f32) -> f32:
-            signal: f32 = error_signal(state, chunk, call, index, advance_soma(state, chunk, call, index, drive))
-            advance_error(state, call, index, signal)
-            signal * signal if call.supervised != 0 else 0.0
+            earlier_rate: f32 = state[call.layer.rates + index]
+            rate: f32 = Rates::rate(call.layer.activation, advance_soma(state, call, index, drive))
+            state[call.layer.rates + index] <- rate
+            return 0.0 if call.layer.activation == SOFTMAX
+            advance_signal(state, chunk, call, index, rate, rate if call.supervised != 0 else earlier_rate)
+
+        # Turns one sample's stored potentials into rates that sum to one.
+        def normalise(state: mutable f32&, call: Dispatch, sample: u32) -> void:
+            first: u32 = call.layer.rates + sample * call.layer.outputs
+            total: f32 =
+                highest: f32 = for output in 0..<call.layer.outputs |largest: f32 = state[first]| -> largest:
+                    largest <- state[first + output] if state[first + output] > largest else largest
+                # Each power is of a distance below the highest potential, which cannot overflow.
+                for output in 0..<call.layer.outputs |sum: f32 = 0.0, state| -> sum:
+                    state[first + output] <- Gpu::exponential(state[first + output] - highest)
+                    sum <- sum + state[first + output]
+            for output in 0..<call.layer.outputs |state|:
+                state[first + output] <- state[first + output] * (1.0 / total)
+
+        # Moves the error of one neuron of a softmax layer once its sample is normalised. Returns its squared error.
+        def settle_element(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> f32:
+            advance_signal(state, chunk, call, index, state[call.layer.rates + index], state[call.layer.rates + index])
 
         # Element `index` is one (sample, output) pair of the layer.
         def forward_element(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> f32:
             advance_neuron(state, chunk, call, index, weighted_input(state, chunk, call, index))
 
-        # Element `index` is one (sample, input) pair of the layer.
+        """
+        Element `index` is one (sample, input) pair of the layer. Where the
+        backward weights learn, it also notes the pull on them: the error
+        the forward weights imply less the error the backward weights carry.
+        """
         def feedback_element(state: mutable f32&, call: Dispatch, index: u32) -> void:
-            state[call.layer.feedback + index] <- weighted_errors(state, call, index)
+            state[call.layer.feedback + index] <- carried_errors(state, call, index, call.layer.errors) if call.layer.backward != ABSENT else weighted_errors(state, call, index, call.layer.errors)
+            if learns_backward(call):
+                state[call.layer.pull + index] <- weighted_errors(state, call, index, call.layer.corrected_r) - carried_errors(state, call, index, call.layer.corrected_m)
+
+        # Element `index` is one backward weight, from one output to one input.
+        def learn_backward_element(state: mutable f32&, call: Dispatch, index: u32) -> void:
+            gradient: f32 = Products::sum(state, Walk{first: call.layer.pull + index / call.layer.outputs, step: call.layer.inputs}, state, Walk{first: call.layer.corrected_m + index % call.layer.outputs, step: call.layer.outputs}, call.batch, 0.0)
+            state[call.layer.backward + index] <- state[call.layer.backward + index] + call.eta_backward * gradient / call.batch.f32()
+
+        def learns_backward(call: Dispatch) -> bool:
+            call.layer.backward != ABSENT and call.eta_backward != 0.0
 
         # Elements below `inputs * outputs` are weights. The rest are biases.
         def learn_element(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> void:
@@ -92,15 +158,29 @@ module Training:
                 state[call.layer.bias + index - weight_count] <- state[call.layer.bias + index - weight_count] + call.eta * bias_gradient(state, call, index - weight_count) / call.batch.f32()
 
     private:
-        # Moves the soma toward `drive` and returns the neuron's prospective rate.
-        def advance_soma(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32, drive: f32) -> f32:
+        # A neuron's own time constant, or the call's where the layer names none.
+        def time_of(state: f32&, per_neuron: u32, output: u32, shared: f32) -> f32:
+            state[per_neuron + output] if per_neuron != ABSENT else shared
+
+        # Moves the soma toward `drive` and returns the neuron's prospective potential.
+        def advance_soma(state: mutable f32&, call: Dispatch, index: u32, drive: f32) -> f32:
             soma: f32 = state[call.layer.soma + index]
-            membrane_slope: f32 = (drive - soma) / call.tau_m
+            membrane_slope: f32 = (drive - soma) / time_of(state, call.layer.tau_m, index % call.layer.outputs, call.tau_m)
             state[call.layer.soma + index] <- soma + call.dt * membrane_slope
-            state[call.layer.rates + index] <- soma + call.tau_r * membrane_slope
+            soma + time_of(state, call.layer.tau_r, index % call.layer.outputs, call.tau_r) * membrane_slope
+
+        """
+        Moves one neuron's error from its rate and incoming signal, and
+        records the rate. `slope_rate` is the rate the activation's slope is
+        taken at. Returns the squared distance from the target, or zero for
+        a layer driven by error signals.
+        """
+        def advance_signal(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32, rate: f32, slope_rate: f32) -> f32:
+            signal: f32 = error_signal(state, chunk, call, index, rate)
+            advance_error(state, call, index, Rates::slope(call.layer.activation, slope_rate) * signal)
             if call.recording != 0:
-                chunk[call.capture + index] <- soma + call.tau_r * membrane_slope
-            soma + call.tau_r * membrane_slope
+                chunk[call.capture + index] <- rate
+            signal * signal if call.supervised != 0 else 0.0
 
         # What the error trace follows: the target minus the rate for a supervised
         # layer, else the feedback from the layer above.
@@ -108,21 +188,42 @@ module Training:
             incoming: f32 = chunk[call.signal + index] if call.external_signal != 0 else state[call.signal + index]
             incoming - rate if call.supervised != 0 else incoming
 
-        # Moves the error trace toward `signal` and stores the prospective error.
-        def advance_error(state: mutable f32&, call: Dispatch, index: u32, signal: f32) -> void:
+        # Moves the error trace toward `instantaneous` and stores the prospective error.
+        def advance_error(state: mutable f32&, call: Dispatch, index: u32, instantaneous: f32) -> void:
+            membrane_time: f32 = time_of(state, call.layer.tau_m, index % call.layer.outputs, call.tau_m)
             error_trace: f32 = state[call.layer.error_state + index]
-            error_slope: f32 = (signal - error_trace) / call.tau_r
+            error_slope: f32 =
+                rate_time: f32 = time_of(state, call.layer.tau_r, index % call.layer.outputs, call.tau_r)
+                with_curvature_noted(state, call, index, error_trace, (instantaneous - error_trace) / rate_time, membrane_time, rate_time)
             state[call.layer.error_state + index] <- error_trace + call.dt * error_slope
-            state[call.layer.errors + index] <- error_trace + call.tau_m * error_slope
+            state[call.layer.errors + index] <- error_trace + membrane_time * error_slope
+
+        """
+        Returns `error_slope`. Where the backward weights learn, first
+        records the error potential with its second difference scaled out by
+        each time constant, and keeps the slope for the next step.
+        """
+        def with_curvature_noted(state: mutable f32&, call: Dispatch, index: u32, error_trace: f32, error_slope: f32, membrane_time: f32, rate_time: f32) -> f32:
+            if learns_backward(call):
+                state[call.layer.corrected_r + index] <- |state|
+                    curvature: f32 = (error_slope - state[call.layer.error_slope + index]) / call.dt
+                    state[call.layer.corrected_m + index] <- error_trace - membrane_time * membrane_time * curvature
+                    error_trace - rate_time * rate_time * curvature
+                state[call.layer.error_slope + index] <- error_slope
+            error_slope
 
         # The bias plus the weighted inputs of one (sample, output) pair.
         def weighted_input(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> f32:
             output: u32 = index % call.layer.outputs
             Products::sum(state, Walk{first: call.layer.weights + output * call.layer.inputs, step: 1}, chunk if call.external_input != 0 else state, Walk{first: call.input + (index / call.layer.outputs) * call.layer.inputs, step: 1}, call.layer.inputs, state[call.layer.bias + output])
 
-        # One sample's errors weighted by the column of weights that leaves one input.
-        def weighted_errors(state: mutable f32&, call: Dispatch, index: u32) -> f32:
-            Products::sum(state, Walk{first: call.layer.weights + index % call.layer.inputs, step: call.layer.inputs}, state, Walk{first: call.layer.errors + (index / call.layer.inputs) * call.layer.outputs, step: 1}, call.layer.outputs, 0.0)
+        # One sample's `errors` weighted by the column of weights that leaves one input.
+        def weighted_errors(state: mutable f32&, call: Dispatch, index: u32, errors: u32) -> f32:
+            Products::sum(state, Walk{first: call.layer.weights + index % call.layer.inputs, step: call.layer.inputs}, state, Walk{first: errors + (index / call.layer.inputs) * call.layer.outputs, step: 1}, call.layer.outputs, 0.0)
+
+        # One sample's `errors` weighted by the row of backward weights that reaches one input.
+        def carried_errors(state: mutable f32&, call: Dispatch, index: u32, errors: u32) -> f32:
+            Products::sum(state, Walk{first: call.layer.backward + (index % call.layer.inputs) * call.layer.outputs, step: 1}, state, Walk{first: errors + (index / call.layer.inputs) * call.layer.outputs, step: 1}, call.layer.outputs, 0.0)
 
         # The batch sum of error times input for the weight at `index`.
         def weight_gradient(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> f32:
@@ -175,7 +276,7 @@ module Chunk:
             thread: u32 = Grid::thread_in_grid()
             threads: u32 = Grid::threads_in_grid()
             # Learning adds a stage, because updates trail the forward pass by two stages.
-            for step in 0..<plan.steps |stages: u32 = plan.layer_count + (2 if plan.eta != 0.0 else 1)|:
+            for step in 0..<plan.steps |stages: u32 = plan.layer_count + (2 if plan.eta != 0.0 or plan.eta_backward != 0.0 else 1)|:
                 for stage in 0..<stages:
                     run_stage(state, chunk, layers, plan, sums.elements, stage, step, thread, threads)
                     Grid::barrier(arrivals, step * stages + stage)
@@ -194,8 +295,11 @@ module Chunk:
                 forward_share(state, chunk, element_sums, Layout::dispatch_for(layers, plan, stage, step), plan, thread, threads)
             if stage >= 1 and stage <= plan.layer_count:
                 feedback_share(state, Layout::dispatch_for(layers, plan, stage - 1, step), plan, thread, threads)
-            if plan.eta != 0.0 and stage >= 2:
-                learn_share(state, chunk, Layout::dispatch_for(layers, plan, stage - 2, step), plan, thread, threads)
+            if stage >= 2:
+                if plan.eta != 0.0:
+                    learn_share(state, chunk, Layout::dispatch_for(layers, plan, stage - 2, step), plan, thread, threads)
+                if plan.eta_backward != 0.0 and layers[stage - 2].backward != ABSENT:
+                    learn_backward_share(state, Layout::dispatch_for(layers, plan, stage - 2, step), plan, thread, threads)
 
         """
         Each share below covers every `threads`-th element of every network,
@@ -204,6 +308,9 @@ module Chunk:
 
         # An element is one (sample, output) pair. A supervised layer adds its squared error to the element's running sum.
         def forward_share(state: mutable f32&, chunk: mutable f32&, element_sums: mutable f64&, call: Dispatch, plan: ChunkPlan, thread: u32, threads: u32) -> void:
+            if call.layer.activation == SOFTMAX:
+                settle_share(state, chunk, element_sums, call, plan, thread, threads)
+                return
             count: u32 = call.batch * call.layer.outputs
             while index < plan.network_count * count |index: u32 = thread|:
                 forward_one(state, chunk, element_sums, Layout::for_network(call, plan, index / count), index, index % count)
@@ -215,6 +322,22 @@ module Chunk:
             if call.supervised != 0:
                 element_sums[index] <- element_sums[index] + square.f64()
 
+        # A softmax layer's rates depend on all of a sample's potentials, so each thread takes whole samples.
+        def settle_share(state: mutable f32&, chunk: mutable f32&, element_sums: mutable f64&, call: Dispatch, plan: ChunkPlan, thread: u32, threads: u32) -> void:
+            while index < plan.network_count * call.batch |index: u32 = thread|:
+                settle_sample(state, chunk, element_sums, Layout::for_network(call, plan, index / call.batch), (index / call.batch) * call.batch * call.layer.outputs, index % call.batch)
+                index <- index + threads
+
+        # Advances one sample of the network `call` describes, whose running sums start at `element_sums[first_sum]`.
+        def settle_sample(state: mutable f32&, chunk: mutable f32&, element_sums: mutable f64&, call: Dispatch, first_sum: u32, sample: u32) -> void:
+            for output in 0..<call.layer.outputs |state, chunk|:
+                _ = Training::forward_element(state, chunk, call, sample * call.layer.outputs + output)
+            Training::normalise(state, call, sample)
+            for output in 0..<call.layer.outputs |state, chunk, element_sums|:
+                square: f32 = Training::settle_element(state, chunk, call, sample * call.layer.outputs + output)
+                if call.supervised != 0:
+                    element_sums[first_sum + sample * call.layer.outputs + output] <- element_sums[first_sum + sample * call.layer.outputs + output] + square.f64()
+
         def feedback_share(state: mutable f32&, call: Dispatch, plan: ChunkPlan, thread: u32, threads: u32) -> void:
             count: u32 = call.batch * call.layer.inputs
             while index < plan.network_count * count |index: u32 = thread|:
@@ -225,6 +348,12 @@ module Chunk:
             count: u32 = call.layer.outputs * (call.layer.inputs + 1)
             while index < plan.network_count * count |index: u32 = thread|:
                 Training::learn_element(state, chunk, Layout::for_network(call, plan, index / count), index % count)
+                index <- index + threads
+
+        def learn_backward_share(state: mutable f32&, call: Dispatch, plan: ChunkPlan, thread: u32, threads: u32) -> void:
+            count: u32 = call.layer.inputs * call.layer.outputs
+            while index < plan.network_count * count |index: u32 = thread|:
+                Training::learn_backward_element(state, Layout::for_network(call, plan, index / count), index % count)
                 index <- index + threads
 
         # Leaves each network's summed squared error in `sums.networks`.

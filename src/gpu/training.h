@@ -2,17 +2,57 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Advances one neuron's soma and error traces from its summed input.
-// Returns the squared output error, or zero for an unsupervised layer.
-static inline float advance_neuron(device float *state, device float *chunk,
-                             Dispatch call, unsigned int index, float drive) {
-    const LayerLayout layer = call.layer;
-    const float soma = state[layer.soma + index];
-    const float membrane_slope = (drive - soma) / call.tau_m;
-    const float rate = soma + call.tau_r * membrane_slope;
-    state[layer.soma + index] = soma + call.dt * membrane_slope;
-    state[layer.rates + index] = rate;
+static inline float rate_of(unsigned int activation, float potential) {
+    if (activation == HYPERBOLIC_TANGENT) return tanh(potential);
+    if (activation == LOGISTIC) return 1.0f / (1.0f + exp(-potential));
+    if (activation == RECTIFIER) return potential > 0.0f ? potential : 0.0f;
+    return potential;
+}
 
+// The slope of the activation at a neuron, found from its rate. A softmax layer is trained
+// on the difference between target and rate, which already is its gradient, so its slope is one.
+static inline float slope_of(unsigned int activation, float rate) {
+    if (activation == HYPERBOLIC_TANGENT) return 1.0f - rate * rate;
+    if (activation == LOGISTIC) return rate * (1.0f - rate);
+    if (activation == RECTIFIER) return rate > 0.0f ? 1.0f : 0.0f;
+    return 1.0f;
+}
+
+// A neuron's own time constant, or the call's where the layer names none.
+static inline float time_of(const device float *state, unsigned int per_neuron,
+                            unsigned int output, float shared) {
+    return per_neuron != ABSENT ? state[per_neuron + output] : shared;
+}
+
+static inline bool learns_backward(Dispatch call) {
+    return call.layer.backward != ABSENT && call.eta_backward != 0.0f;
+}
+
+// Moves one error potential toward `instantaneous`. Where the backward weights learn, first
+// records the potential with its second difference scaled out by each time constant.
+static inline void advance_error(device float *state, Dispatch call, unsigned int index,
+                                 float instantaneous) {
+    const LayerLayout layer = call.layer;
+    const unsigned int output = index % layer.outputs;
+    const float tau_m = time_of(state, layer.tau_m, output, call.tau_m);
+    const float tau_r = time_of(state, layer.tau_r, output, call.tau_r);
+    const float error = state[layer.error_state + index];
+    const float slope = (instantaneous - error) / tau_r;
+    if (learns_backward(call)) {
+        const float curvature = (slope - state[layer.error_slope + index]) / call.dt;
+        state[layer.corrected_m + index] = error - tau_m * tau_m * curvature;
+        state[layer.corrected_r + index] = error - tau_r * tau_r * curvature;
+        state[layer.error_slope + index] = slope;
+    }
+    state[layer.error_state + index] = error + call.dt * slope;
+    state[layer.errors + index] = error + tau_m * slope;
+}
+
+// Moves one neuron's error from its rate and incoming signal, and records the rate.
+// `slope_rate` is the rate the activation's slope is taken at. Returns the squared
+// distance from the target, or zero for a layer driven by error signals.
+static inline float advance_signal(device float *state, device float *chunk, Dispatch call,
+                                   unsigned int index, float rate, float slope_rate) {
     const device float *signals = call.external_signal ? chunk : state;
     float signal = signals[call.signal + index];
     float square = 0;
@@ -20,12 +60,32 @@ static inline float advance_neuron(device float *state, device float *chunk,
         signal -= rate;
         square = signal * signal;
     }
-    const float error = state[layer.error_state + index];
-    const float error_slope = (signal - error) / call.tau_r;
-    state[layer.error_state + index] = error + call.dt * error_slope;
-    state[layer.errors + index] = error + call.tau_m * error_slope;
+    advance_error(state, call, index, slope_of(call.layer.activation, slope_rate) * signal);
     if (call.recording) chunk[call.capture + index] = rate;
     return square;
+}
+
+// Advances one neuron's soma and error traces from its summed input. A layer driven by
+// error signals takes its slope from the rate of the step before; one trained on targets,
+// from its new rate. A softmax layer only stores its potential, for `settle` to finish.
+static inline float advance_neuron(device float *state, device float *chunk,
+                             Dispatch call, unsigned int index, float drive) {
+    const LayerLayout layer = call.layer;
+    const unsigned int output = index % layer.outputs;
+    const float tau_m = time_of(state, layer.tau_m, output, call.tau_m);
+    const float tau_r = time_of(state, layer.tau_r, output, call.tau_r);
+    const float soma = state[layer.soma + index];
+    const float membrane_slope = (drive - soma) / tau_m;
+    const float potential = soma + tau_r * membrane_slope;
+    const float earlier_rate = state[layer.rates + index];
+    state[layer.soma + index] = soma + call.dt * membrane_slope;
+    if (layer.activation == SOFTMAX) {
+        state[layer.rates + index] = potential;
+        return 0;
+    }
+    const float rate = rate_of(layer.activation, potential);
+    state[layer.rates + index] = rate;
+    return advance_signal(state, chunk, call, index, rate, call.supervised ? rate : earlier_rate);
 }
 
 // Element `index` is one (sample, output) pair of the layer.
@@ -43,16 +103,59 @@ static inline float forward_element(device float *state, device float *chunk,
     return advance_neuron(state, chunk, call, index, drive);
 }
 
+// Turns one sample's potentials into rates that sum to one, then moves its errors.
+static inline void settle_sample(device float *state, device float *chunk, Dispatch call,
+                                 unsigned int sample) {
+    const LayerLayout layer = call.layer;
+    const unsigned int first = layer.rates + sample * layer.outputs;
+    float highest = state[first];
+    for (unsigned int output = 0; output < layer.outputs; ++output)
+        highest = max(highest, state[first + output]);
+    float total = 0;
+    for (unsigned int output = 0; output < layer.outputs; ++output) {
+        // Each power is of a distance below the highest potential, which cannot overflow.
+        const float power = exp(state[first + output] - highest);
+        state[first + output] = power;
+        total += power;
+    }
+    const float factor = 1.0f / total;
+    for (unsigned int output = 0; output < layer.outputs; ++output) {
+        const unsigned int index = sample * layer.outputs + output;
+        const float rate = state[first + output] * factor;
+        state[first + output] = rate;
+        const float square = advance_signal(state, chunk, call, index, rate, rate);
+        if (call.supervised) chunk[call.squares + index] = square;
+    }
+}
+
 // Element `index` is one (sample, input) pair of the layer.
 static inline void feedback_element(device float *state, Dispatch call, unsigned int index) {
     const LayerLayout layer = call.layer;
     const unsigned int sample = index / layer.inputs;
     const unsigned int feature = index % layer.inputs;
+    const unsigned int row = sample * layer.outputs;
     float total = 0;
-    for (unsigned int output = 0; output < layer.outputs; ++output)
-        total += state[layer.weights + output * layer.inputs + feature]
-                 * state[layer.errors + sample * layer.outputs + output];
+    if (layer.backward != ABSENT) {
+        for (unsigned int output = 0; output < layer.outputs; ++output)
+            total += state[layer.backward + feature * layer.outputs + output]
+                     * state[layer.errors + row + output];
+    } else {
+        for (unsigned int output = 0; output < layer.outputs; ++output)
+            total += state[layer.weights + output * layer.inputs + feature]
+                     * state[layer.errors + row + output];
+    }
     state[layer.feedback + index] = total;
+    if (!learns_backward(call)) return;
+    // The error the forward weights imply less the error the backward weights carry.
+    float implied = 0;
+    for (unsigned int output = 0; output < layer.outputs; ++output)
+        implied += state[layer.weights + output * layer.inputs + feature]
+                   * state[layer.corrected_r + row + output];
+    float carried = 0;
+    for (unsigned int output = 0; output < layer.outputs; ++output)
+        carried += state[layer.backward + feature * layer.outputs + output]
+                   * state[layer.corrected_m + row + output];
+    state[layer.pull + index] = implied - carried;
 }
 
 // Elements below `inputs * outputs` are weights. The rest are biases.
@@ -77,12 +180,31 @@ static inline void learn_element(device float *state, device float *chunk,
     }
 }
 
+// Element `index` is one backward weight, from one output to one input.
+static inline void learn_backward_element(device float *state, Dispatch call, unsigned int index) {
+    const LayerLayout layer = call.layer;
+    const unsigned int feature = index / layer.outputs;
+    const unsigned int output = index % layer.outputs;
+    float gradient = 0;
+    for (unsigned int sample = 0; sample < call.batch; ++sample)
+        gradient += state[layer.pull + sample * layer.inputs + feature]
+                    * state[layer.corrected_m + sample * layer.outputs + output];
+    state[layer.backward + index] += call.eta_backward * gradient / float(call.batch);
+}
+
 kernel void forward(device float *state [[buffer(0)]], device float *chunk [[buffer(1)]],
                     constant Dispatch &call [[buffer(2)]],
                     unsigned int index [[thread_position_in_grid]]) {
     if (index >= call.batch * call.layer.outputs) return;
     const float square = forward_element(state, chunk, call, index);
-    if (call.supervised) chunk[call.squares + index] = square;
+    if (call.supervised && call.layer.activation != SOFTMAX) chunk[call.squares + index] = square;
+}
+
+kernel void settle(device float *state [[buffer(0)]], device float *chunk [[buffer(1)]],
+                   constant Dispatch &call [[buffer(2)]],
+                   unsigned int sample [[thread_position_in_grid]]) {
+    if (sample >= call.batch) return;
+    settle_sample(state, chunk, call, sample);
 }
 
 kernel void feedback(device float *state [[buffer(0)]],
@@ -97,6 +219,13 @@ kernel void learn(device float *state [[buffer(0)]], device float *chunk [[buffe
                   unsigned int index [[thread_position_in_grid]]) {
     if (index >= call.layer.outputs * (call.layer.inputs + 1)) return;
     learn_element(state, chunk, call, index);
+}
+
+kernel void learn_backward(device float *state [[buffer(0)]],
+                           constant Dispatch &call [[buffer(2)]],
+                           unsigned int index [[thread_position_in_grid]]) {
+    if (index >= call.layer.inputs * call.layer.outputs) return;
+    learn_backward_element(state, call, index);
 }
 
 kernel void reduce_loss(device float *chunk [[buffer(1)]],
