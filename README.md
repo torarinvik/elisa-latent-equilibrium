@@ -83,8 +83,8 @@ whole population.
 
 On CUDA every network trains in the same kernel launch, so a network too
 small to fill the GPU alone costs little more as part of a population. An
-FP32 buffer backed by `bytes` is uploaded without copying. Other devices
-train the networks one after another.
+FP32 buffer backed by `bytes` is uploaded without copying. On the CPU the
+networks are shared out among threads. Metal trains them one after another.
 
 ## How a training step works
 
@@ -98,7 +98,13 @@ train the networks one after another.
    applies a batch-averaged update to its weights and bias. Its feedback
    is available to the preceding layer on the next step.
 
-The CPU backend runs a chunk in Elisa. Metal and CUDA run the full update
+The CPU backend runs a chunk in Elisa. A layer with enough work spreads
+over threads: samples are independent while the neurons advance, and
+outputs are independent while they learn. `threads=` on `run()` and
+`train()` caps how many are used, and defaults to the available cores up
+to sixteen. The result is the same bits on any number of threads.
+
+Metal and CUDA run the full update
 on the GPU and reuse model state and workspace across calls. A GPU
 loss-only call returns one scalar. Requesting a trajectory also reads
 back the recorded rates.

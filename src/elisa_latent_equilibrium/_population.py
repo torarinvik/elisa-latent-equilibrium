@@ -1,14 +1,16 @@
 """Networks of one shape trained side by side."""
 from array import array
 
-from . import MultilayerGLE, _sequence_buffer, _step_parameters
+from . import (MultilayerGLE, _STATE_FIELDS, _cpu_backend, _sequence_buffer, _step_parameters,
+               _thread_count)
 
 
 class GLEPopulation:
     """Independent networks of one shape, each trained on its own data.
 
     On CUDA every network trains in the same kernel launch, so many small
-    networks cost little more than one. Other devices train them in turn.
+    networks cost little more than one. On the CPU the networks are shared
+    out among threads. Metal trains them in turn.
     """
 
     def __init__(self, networks, *, device="cpu"):
@@ -52,15 +54,20 @@ class GLEPopulation:
             return None
         return {"seconds": self._gpu.seconds, "allocated_bytes": self._gpu.memory_bytes}
 
-    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta):
+    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, threads=None):
         """Train every network on its own chunk and return each pre-update mean squared error.
 
         Inputs hold one sequence per network: FP32 with shape
         (networks, steps, batch, width), or a sequence of the per-network
         sequences MultilayerGLE.train accepts. Targets match, with the output
-        width. Every network takes the same number of steps.
+        width. Every network takes the same number of steps. On the CPU,
+        threads caps how many threads share the networks; the result does
+        not depend on it.
         """
         width, outputs = self._shape[0][1], self._shape[-1][2]
+        if self._device == "cpu":
+            return self._train_on_cpu(inputs, targets, _step_parameters(1, dt, tau_m, tau_r, eta)[1:],
+                                      _thread_count(threads))
         if self._gpu is None:
             return tuple(member.train(self._sequence(chunk, width), self._sequence(target, outputs),
                                       dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta)
@@ -77,6 +84,23 @@ class GLEPopulation:
         losses = self._gpu.run(frames, wanted, array("f"), len(self._shape), batch, steps, True,
                                integration)
         return losses if self._count > 1 else (losses,)
+
+    def _train_on_cpu(self, inputs, targets, integration, threads):
+        batch, width, outputs = *self._shape[0][:2], self._shape[-1][2]
+        frames, wanted = self._packed(inputs, width, "inputs"), self._packed(targets, outputs, "targets")
+        steps = len(frames) // (self._count * batch * width)
+        if len(wanted) != self._count * steps * batch * outputs:
+            raise ValueError("inputs and targets must contain the same number of frames")
+        if steps == 0:
+            raise ValueError("targets must contain at least one frame")
+        records = [dict(zip(_STATE_FIELDS, state))
+                   for member in self._members for state in member._validated_state()]
+        losses = array("d", [0.0]) * self._count
+        valid = _cpu_backend().train_population(records, frames, wanted, losses, self._count, batch, steps,
+                                                *integration, False, threads)
+        if not valid or any(loss == -1.0 for loss in losses):
+            raise ValueError("state and sequence buffers must match layer dimensions")
+        return tuple(losses)
 
     def _packed(self, values, width, name):
         """Every network's chunk in one FP32 buffer, without copying an already packed one."""

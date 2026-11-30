@@ -4,8 +4,11 @@ from array import array
 from collections.abc import Sequence
 from math import isfinite
 from operator import index
+import os
 
 _STATE_FIELDS = ("weights", "bias", "soma", "error_state", "rates", "errors", "feedback")
+# Past this many threads the wide layers gain little, so more must be asked for.
+_DEFAULT_THREAD_LIMIT = 16
 
 
 def _cpu_backend():
@@ -68,6 +71,19 @@ def _matrix(values, rows, columns, name, *, state=(), borrow=False):
     result = array("f")
     result.frombytes(view.cast("B") if view.c_contiguous else view.tobytes())
     return result
+
+
+def _thread_count(threads):
+    """The number of CPU threads to offer the backend: the caller's, or one per available core."""
+    if threads is None:
+        try:
+            return min(len(os.sched_getaffinity(0)), _DEFAULT_THREAD_LIMIT)
+        except AttributeError:
+            return min(os.cpu_count() or 1, _DEFAULT_THREAD_LIMIT)
+    count = index(threads)
+    if count < 1:
+        raise ValueError("threads must be at least 1")
+    return count
 
 
 def _step_parameters(steps, dt, tau_m, tau_r, eta):
@@ -282,28 +298,34 @@ class MultilayerGLE:
             width = layer.outputs
         return states
 
-    def run(self, inputs, signals, *, dt, tau_m, tau_r, eta, record_layer=None):
+    def run(self, inputs, signals, *, dt, tau_m, tau_r, eta, record_layer=None, threads=None):
         """Train on paired sequences of batch matrices, taking one step per pair.
 
         With record_layer set, return a read-only FP32 snapshot with shape
         (steps, batch, selected width). An empty chunk returns an empty view.
-        Negative indices select layers from the end of the chain.
+        Negative indices select layers from the end of the chain. On the CPU,
+        threads caps how many threads wide layers spread over; the result
+        does not depend on it.
         """
-        return self._run(inputs, signals, "signals", dt, tau_m, tau_r, eta, record_layer)
+        return self._run(inputs, signals, "signals", dt, tau_m, tau_r, eta, record_layer,
+                         threads=threads)
 
     def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, record_layer=None,
-              vectorized=False):
+              vectorized=False, threads=None):
         """Train on targets and return pre-update mean squared error.
 
         With record_layer set, return (mean_loss, trajectory). An empty
         chunk raises ValueError. Set eta=0 to evaluate with frozen weights.
         With vectorized=True, wide projections may reassociate FP32
         arithmetic. Use it when all projection arithmetic stays finite.
+        On the CPU, threads caps how many threads wide layers spread over;
+        the result does not depend on it.
         """
         return self._run(inputs, targets, "targets", dt, tau_m, tau_r, eta, record_layer,
-                         vectorized=vectorized)
+                         vectorized=vectorized, threads=threads)
 
-    def _run(self, inputs, values, values_name, dt, tau_m, tau_r, eta, record_layer, *, vectorized=False):
+    def _run(self, inputs, values, values_name, dt, tau_m, tau_r, eta, record_layer, *, vectorized=False,
+             threads=None):
         supervised = values_name == "targets"
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
         states = self._validated_state() if self._gpu is None else None
@@ -338,11 +360,11 @@ class MultilayerGLE:
             records = [dict(zip(_STATE_FIELDS, state)) for state in states]
             arguments = (records, frames, incoming, trajectory, recorded_index, batch, steps, *integration)
             if supervised:
-                loss = _cpu.train_sequence(*arguments, vectorized)
+                loss = _cpu.train_sequence(*arguments, vectorized, _thread_count(threads))
                 valid = loss != -1.0
             else:
                 loss = None
-                valid = _cpu.advance_sequence(*arguments)
+                valid = _cpu.advance_sequence(*arguments, _thread_count(threads))
             if not valid:
                 raise ValueError("state and sequence buffers must match layer dimensions")
         if record_layer is None:

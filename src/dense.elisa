@@ -1,3 +1,11 @@
+include "std:elisacore_runtime_concurrency.elisa"
+include "std:elisacore_runtime_prelude.elisa"
+include "std:collections.elisa"
+include "std:elisacore_runtime_strings.elisa"
+
+law Positive(self: usize) = self > 0
+type Dimension = usize is Positive
+
 struct LayerBuffers:
     weights: mutable view[f32]
     bias: mutable view[f32]
@@ -7,10 +15,66 @@ struct LayerBuffers:
     errors: mutable view[f32]
     feedback: mutable view[f32]
 
+# The threads a chunk may use. `pool` is the address of their ThreadPool, or zero for one worker.
+struct Workers:
+    pool: uintptr
+    count: usize
+
+# Everything one step of one layer reads and writes.
+struct LayerStep:
+    layer: LayerBuffers
+    transposed: mutable view[f32]
+    inputs: view[f32]
+    signals: view[f32]
+    # One entry per sample, filled when the layer is trained on targets.
+    squared_errors: mutable view[f64]
+    batch: Dimension
+    width: usize
+    outputs: usize
+    dt: f32
+    tau_m: f32
+    tau_r: f32
+    eta: f32
+    vectorized: bool
+    supervised: bool
+
+# A run of samples or outputs of the LayerStep at address `step`.
+struct Band:
+    step: uintptr
+    first: usize
+    stop: usize
+
+# Networks of one shape, each with its own chunk. `layers` is the address of their LayerBuffers array.
+struct PopulationRun:
+    layers: uintptr
+    layer_count: usize
+    network_count: Dimension
+    inputs: view[f32]
+    targets: view[f32]
+    losses: mutable view[f64]
+    batch: usize
+    steps: usize
+    dt: f32
+    tau_m: f32
+    tau_r: f32
+    eta: f32
+    vectorized: bool
+
+# A run of networks of the PopulationRun at address `run`.
+struct NetworkBand:
+    run: uintptr
+    first: usize
+    stop: usize
+
 module DenseLayer:
     private:
-        law Positive(self: usize) = self > 0
-        type Dimension = usize is Positive
+        # How many weight uses per phase of a step make one more thread worth waking.
+        const WORK_PER_THREAD: usize = 262144
+
+        # How many of `threads` are worth using for `work` weight uses.
+        def threads_for(work: usize, threads: usize) -> usize:
+            wanted: usize = work / WORK_PER_THREAD
+            threads if threads < wanted else wanted
 
         def matches_matrix(length: usize, rows: Dimension, columns: Dimension) -> bool:
             # Division avoids overflow when validating dimensions from Python.
@@ -37,11 +101,47 @@ module DenseLayer:
             else:
                 project(weights, inputs, bias, weight_offset, input_offset, width)
 
-        def update_neurons(weights: view[f32], bias: view[f32], inputs: view[f32], signals: view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], sample: usize, input_count: usize, output_count: usize, time_step: f32, membrane_time: f32, rate_time: f32, vectorized: bool) -> void:
+        """
+        Copies the weights with inputs as rows, so that the drive of every
+        output of a layer can be summed one input at a time.
+        """
+        def transpose_weights(weights: view[f32], transposed: mutable view[f32], input_count: usize, output_count: usize) -> void:
+            requires weights.len == input_count * output_count and transposed.len == weights.len
+            for output in 0..<output_count:
+                for feature in 0..<input_count:
+                    transposed[feature * output_count + output] <- weights[output * input_count + feature]
+
+        """
+        Writes one sample's drives into `drives`, adding the inputs in the same
+        order as `project`, so both give the same bits.
+        """
+        def project_all(transposed: view[f32], bias: view[f32], inputs: view[f32], drives: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
+            row: usize = sample * output_count
+            for output in 0..<output_count:
+                drives[row + output] <- bias[output]
+            for feature in 0..<input_count:
+                activity: f32 = inputs[sample * input_count + feature]
+                column: usize = feature * output_count
+                for output in 0..<output_count:
+                    drives[row + output] <- drives[row + output] + transposed[column + output] * activity
+
+        """
+        Whether a layer keeps a transposed copy of its weights. Summing by
+        input pays once a layer has enough outputs to fill vector lanes, and
+        reassociated sums over many inputs do not need it.
+        """
+        def keeps_transposed(input_count: usize, output_count: usize, vectorized: bool) -> bool:
+            output_count >= 16 and not (vectorized and input_count >= 64)
+
+        def update_neurons(weights: view[f32], transposed: view[f32], bias: view[f32], inputs: view[f32], signals: view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], sample: usize, input_count: usize, output_count: usize, time_step: f32, membrane_time: f32, rate_time: f32, vectorized: bool) -> void:
+            by_input: bool = transposed.len != 0
+            # The rates are rewritten below, so they hold the drives until then.
+            if by_input:
+                project_all(transposed, bias, inputs, rates, sample, input_count, output_count)
             for output in 0..<output_count:
                 position: usize = sample * output_count + output
                 advance_trace(error_state, errors, position, signals[position], time_step, rate_time, membrane_time)
-                drive: f32 = project_rate(weights, inputs, bias[output], output * input_count, sample * input_count, input_count, vectorized)
+                drive: f32 = rates[position] if by_input else project_rate(weights, inputs, bias[output], output * input_count, sample * input_count, input_count, vectorized)
                 advance_trace(soma, rates, position, drive, time_step, membrane_time, rate_time)
 
         def propagate_feedback(weights: view[f32], errors: view[f32], feedback: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
@@ -55,23 +155,34 @@ module DenseLayer:
                     position: usize = feedback_offset + feature
                     feedback[position] <- feedback[position] + weights[weight_offset + feature] * output_error
 
-        def learn_parameters[BlockWidth: usize](weights: mutable view[f32], bias: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, learning_rate: f32) -> void:
-            requires batch_size > 0
-            for output in 0..<output_count:
+        # Brings one output's freshly learned weights into the transposed copy, when the layer keeps one.
+        def copy_to_transposed(weights: view[f32], transposed: mutable view[f32], output: usize, first_feature: usize, count: usize, input_count: usize, output_count: usize) -> void:
+            if transposed.len != 0:
+                for feature in first_feature..<first_feature + count:
+                    transposed[feature * output_count + output] <- weights[output * input_count + feature]
+
+        # Learns `count` neighbouring weights of one output from the batch's errors and inputs.
+        def learn_block[BlockWidth: usize](weights: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, output: usize, first_feature: usize, count: usize, learning_rate: f32) -> void:
+            requires batch_size > 0 and count <= BlockWidth
+            gradients: f32[BlockWidth] = for sample in 0..<batch_size |sums: f32[BlockWidth] = zeroed| -> sums:
+                output_error: f32 = errors[sample * output_count + output]
+                input_offset: usize = sample * input_count + first_feature
+                for lane in 0..<count:
+                    sums[lane] <- sums[lane] + output_error * inputs[input_offset + lane]
+            for lane in 0..<count:
+                position: usize = output * input_count + first_feature + lane
+                weights[position] <- weights[position] + learning_rate * gradients[lane] / batch_size.f32()
+
+        def learn_parameters[BlockWidth: usize](weights: mutable view[f32], transposed: mutable view[f32], bias: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, first_output: usize, stop_output: usize, learning_rate: f32) -> void:
+            requires batch_size > 0 and stop_output <= output_count
+            for output in first_output..<stop_output:
                 # Reduce independent features together, in the original batch order.
                 while first_feature < input_count |first_feature: usize = 0|:
                     count: usize =
                         remaining: usize = input_count - first_feature
                         remaining if remaining < BlockWidth else BlockWidth
-                    region weight_block:
-                        gradients: f32[BlockWidth] = for sample in 0..<batch_size |sums: f32[BlockWidth] = zeroed| -> sums:
-                            output_error: f32 = errors[sample * output_count + output]
-                            input_offset: usize = sample * input_count + first_feature
-                            for lane in 0..<count:
-                                sums[lane] <- sums[lane] + output_error * inputs[input_offset + lane]
-                        for lane in 0..<count:
-                            position: usize = output * input_count + first_feature + lane
-                            weights[position] <- weights[position] + learning_rate * gradients[lane] / batch_size.f32()
+                    learn_block[BlockWidth](weights, errors, inputs, batch_size, input_count, output_count, output, first_feature, count, learning_rate)
+                    copy_to_transposed(weights, transposed, output, first_feature, count, input_count, output_count)
                     first_feature <- first_feature + count
                 bias_gradient: f32 = for sample in 0..<batch_size |total: f32 = 0.0| -> total:
                     total <- total + errors[sample * output_count + output]
@@ -88,62 +199,147 @@ module DenseLayer:
                 layer.rates.len != signals.len or layer.errors.len != signals.len
             true
 
-        def step(layer: LayerBuffers, inputs: view[f32], signals: view[f32], batch: Dimension, width: usize, outputs: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, vectorized: bool) -> void:
-            requires batch > 0
-            for sample in 0..<batch:
-                update_neurons(layer.weights, layer.bias, inputs, signals, layer.soma, layer.error_state, layer.rates, layer.errors, sample, width, outputs, dt, tau_m, tau_r, vectorized)
-                propagate_feedback(layer.weights, layer.errors, layer.feedback, sample, width, outputs)
-            update_parameters(layer, inputs, batch, width, outputs, eta)
-
-        def update_parameters(layer: LayerBuffers, inputs: view[f32], batch: Dimension, width: usize, outputs: usize, eta: f32) -> void:
-            if eta != 0.0:
-                # Wider blocks reuse each batch error across more contiguous features.
-                if width >= 64:
-                    learn_parameters[128](layer.weights, layer.bias, layer.errors, inputs, batch, width, outputs, eta)
-                else:
-                    learn_parameters[32](layer.weights, layer.bias, layer.errors, inputs, batch, width, outputs, eta)
-
         def integrate_error(layer: LayerBuffers, position: usize, difference: f32, dt: f32, tau_m: f32, tau_r: f32) -> f64:
             advance_trace(layer.error_state, layer.errors, position, difference, dt, tau_r, tau_m)
             difference.f64()
 
-        def target_neurons(layer: LayerBuffers, inputs: view[f32], targets: view[f32], sample: usize, width: usize, outputs: usize, dt: f32, tau_m: f32, tau_r: f32, vectorized: bool) -> f64:
+        # One neuron's drive: already in its rate when the layer sums by input, else summed here.
+        def drive_of(layer: LayerBuffers, by_input: bool, inputs: view[f32], sample: usize, output: usize, width: usize, outputs: usize, vectorized: bool) -> f32:
+            layer.rates[sample * outputs + output] if by_input else project_rate(layer.weights, inputs, layer.bias[output], output * width, sample * width, width, vectorized)
+
+        # Advances one output neuron toward its target and returns how far its rate was from it.
+        def target_neuron(layer: LayerBuffers, by_input: bool, inputs: view[f32], targets: view[f32], sample: usize, output: usize, width: usize, outputs: usize, dt: f32, tau_m: f32, tau_r: f32, vectorized: bool) -> f64:
+            position: usize = sample * outputs + output
+            advance_trace(layer.soma, layer.rates, position, drive_of(layer, by_input, inputs, sample, output, width, outputs, vectorized), dt, tau_m, tau_r)
+            integrate_error(layer, position, targets[position] - layer.rates[position], dt, tau_m, tau_r)
+
+        def target_neurons(layer: LayerBuffers, transposed: view[f32], inputs: view[f32], targets: view[f32], sample: usize, width: usize, outputs: usize, dt: f32, tau_m: f32, tau_r: f32, vectorized: bool) -> f64:
+            by_input: bool = transposed.len != 0
+            if by_input:
+                project_all(transposed, layer.bias, inputs, layer.rates, sample, width, outputs)
             for output in 0..<outputs |squared_error: f64 = 0.0| -> squared_error:
-                residual: f64 =
-                    position: usize = sample * outputs + output
-                    region output_drive:
-                        drive: f32 = project_rate(layer.weights, inputs, layer.bias[output], output * width, sample * width, width, vectorized)
-                        advance_trace(layer.soma, layer.rates, position, drive, dt, tau_m, tau_r)
-                    difference: f32 = targets[position] - layer.rates[position]
-                    integrate_error(layer, position, difference, dt, tau_m, tau_r)
+                residual: f64 = target_neuron(layer, by_input, inputs, targets, sample, output, width, outputs, dt, tau_m, tau_r, vectorized)
                 squared_error <- squared_error + residual * residual
 
-        def target_step(layer: LayerBuffers, inputs: view[f32], targets: view[f32], batch: Dimension, width: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, vectorized: bool) -> f64:
-            requires batch > 0
-            squared_error: f64 = for sample in 0..<batch |total: f64 = 0.0| -> total:
-                total <- total + target_neurons(layer, inputs, targets, sample, width, layer.bias.len, dt, tau_m, tau_r, vectorized)
-                propagate_feedback(layer.weights, layer.errors, layer.feedback, sample, width, layer.bias.len)
-            update_parameters(layer, inputs, batch, width, layer.bias.len, eta)
-            squared_error
+        def store(values: mutable view[f64], position: usize, value: f64) -> void:
+            requires position < values.len
+            values[position] <- value
 
-        def sequence_step(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], batch: Dimension, dt: f32, tau_m: f32, tau_r: f32, eta: f32, vectorized: bool) -> void:
-            requires batch > 0
-            for position in 0..<layers.count:
+        # Advances the neurons of samples `first` up to `stop` and sends their errors upstream.
+        def forward_samples(work: LayerStep&, first: usize, stop: usize) -> void:
+            for sample in first..<stop:
+                if work.supervised:
+                    store(work.squared_errors, sample, target_neurons(work.layer, work.transposed, work.inputs, work.signals, sample, work.width, work.outputs, work.dt, work.tau_m, work.tau_r, work.vectorized))
+                else:
+                    update_neurons(work.layer.weights, work.transposed, work.layer.bias, work.inputs, work.signals, work.layer.soma, work.layer.error_state, work.layer.rates, work.layer.errors, sample, work.width, work.outputs, work.dt, work.tau_m, work.tau_r, work.vectorized)
+                propagate_feedback(work.layer.weights, work.layer.errors, work.layer.feedback, sample, work.width, work.outputs)
+
+        # Learns the weights and biases of outputs `first` up to `stop`.
+        def learn_outputs(work: LayerStep&, first: usize, stop: usize) -> void:
+            if work.eta != 0.0:
+                # Wider blocks reuse each batch error across more contiguous features.
+                if work.width >= 64:
+                    learn_parameters[128](work.layer.weights, work.transposed, work.layer.bias, work.layer.errors, work.inputs, work.batch, work.width, work.outputs, first, stop, work.eta)
+                else:
+                    learn_parameters[32](work.layer.weights, work.transposed, work.layer.bias, work.layer.errors, work.inputs, work.batch, work.width, work.outputs, first, stop, work.eta)
+
+        def forward_band(band: Band) -> i64 can[Unsafe.PointerCast]:
+            region band_scope:
+                work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
+                forward_samples(work, band.first, band.stop)
+            0
+
+        def learn_band(band: Band) -> i64 can[Unsafe.PointerCast]:
+            region band_scope:
+                work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
+                learn_outputs(work, band.first, band.stop)
+            0
+
+        def address_of_step(work: LayerStep&) -> uintptr can[Unsafe.PointerCast]:
+            work.cast[uintptr]
+
+        # Where the `worker`-th of `count` equal runs that together cover `total` items starts.
+        def band_start(total: usize, worker: usize, count: Dimension) -> usize:
+            total * worker / count
+
+        """
+        Runs one layer's step on the pool. Samples are independent while the
+        neurons advance, and outputs are independent while they learn, so
+        each phase splits into bands that no two workers share.
+        """
+        def step_in_bands(work: LayerStep&, pool: mutable ThreadPool&, count: Dimension) -> void can[Unsafe.PointerCast]:
+            address: uintptr = address_of_step(work)
+            samples: usize = sample_count(work)
+            outputs: usize = output_count(work)
+            can Parallel:
+                nursery on(pool):
+                    for worker in 0..<count:
+                        submit forward_band(Band{step: address, first: band_start(samples, worker, count), stop: band_start(samples, worker + 1, count)})
+                nursery on(pool):
+                    for worker in 0..<count:
+                        submit learn_band(Band{step: address, first: band_start(outputs, worker, count), stop: band_start(outputs, worker + 1, count)})
+
+        def sample_count(work: LayerStep&) -> usize:
+            work.batch
+
+        def output_count(work: LayerStep&) -> usize:
+            work.outputs
+
+        def threads_for_step(work: LayerStep&, workers: Workers) -> usize:
+            threads_for(work.batch * work.width * work.outputs, workers.count)
+
+        # Adds the step's squared errors to `total`, sample by sample.
+        def with_squared_errors(work: LayerStep&, total: f64) -> f64:
+            return total if not work.supervised
+            for sample in 0..<work.batch |sum: f64 = total| -> sum:
+                sum <- sum + work.squared_errors[sample]
+
+        # Steps one layer and returns `total` plus the squared error of a layer trained on targets.
+        def step_layer(work: LayerStep, workers: Workers, total: f64) -> f64 can[Unsafe.PointerCast]:
+            step_on_threads(&work, workers, threads_for_step(&work, workers))
+            with_squared_errors(&work, total)
+
+        def step_on_threads(work: LayerStep&, workers: Workers, thread_count: usize) -> void can[Unsafe.PointerCast]:
+            if thread_count > 1:
+                pool: mutable ThreadPool& = workers.pool.cast[mutable ThreadPool&] can Unsafe.PointerCast
+                step_in_bands(work, pool, thread_count)
+            else:
+                forward_samples(work, 0, work.batch)
+                learn_outputs(work, 0, work.outputs)
+
+        # Steps every layer in turn and returns `total` plus the last layer's squared error.
+        def step_network(layers: darray[LayerBuffers], scratch: mutable view[f32], squared_errors: mutable view[f64], inputs: view[f32], signals: view[f32], batch: Dimension, dt: f32, tau_m: f32, tau_r: f32, eta: f32, supervised: bool, vectorized: bool, workers: Workers, total: f64) -> f64 can[Unsafe.PointerCast]:
+            for position in 0..<layers.count |sum: f64 = total| -> sum:
                 layer: LayerBuffers = layers[position]
                 upstream: view[f32] = inputs if position == 0 else layers[position - 1].rates
                 downstream: view[f32] = signals if position + 1 == layers.count else layers[position + 1].feedback
-                step(layer, upstream, downstream, batch, upstream.len / batch, layer.bias.len, dt, tau_m, tau_r, eta, vectorized)
+                work: LayerStep = LayerStep{layer: layer, transposed: transposed_of(scratch, layers, position, vectorized), inputs: upstream, signals: downstream, squared_errors: squared_errors, batch: batch, width: upstream.len / batch, outputs: layer.bias.len, dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, vectorized: vectorized, supervised: supervised and position + 1 == layers.count}
+                sum <- step_layer(work, workers, sum)
 
-        def supervised_step(layers: darray[LayerBuffers], inputs: view[f32], targets: view[f32], batch: Dimension, dt: f32, tau_m: f32, tau_r: f32, eta: f32, vectorized: bool) -> f64:
-            requires batch > 0 and layers.count > 0
-            last: usize = layers.count - 1
-            for position in 0..<last:
+        # The part of the scratch memory that holds one layer's transposed weights.
+        def transposed_of(scratch: mutable view[f32], layers: darray[LayerBuffers], position: usize, vectorized: bool) -> mutable view[f32]:
+            offset: usize = total_weights(layers, position)
+            layer: LayerBuffers = layers[position]
+            kept: bool = keeps_transposed(layer.weights.len / layer.bias.len, layer.bias.len, vectorized)
+            scratch[offset:offset + layer.weights.len] if kept else scratch[0:0]
+
+        def transpose_all(scratch: mutable view[f32], layers: darray[LayerBuffers], vectorized: bool) -> void:
+            for position in 0..<layers.count:
                 layer: LayerBuffers = layers[position]
-                upstream: view[f32] = inputs if position == 0 else layers[position - 1].rates
-                downstream: view[f32] = layers[position + 1].feedback
-                step(layer, upstream, downstream, batch, upstream.len / batch, layer.bias.len, dt, tau_m, tau_r, eta, vectorized)
-            upstream: view[f32] = inputs if last == 0 else layers[last - 1].rates
-            target_step(layers[last], upstream, targets, batch, upstream.len / batch, dt, tau_m, tau_r, eta, vectorized)
+                transposed: mutable view[f32] = transposed_of(scratch, layers, position, vectorized)
+                if transposed.len != 0:
+                    transpose_weights(layer.weights, transposed, layer.weights.len / layer.bias.len, layer.bias.len)
+
+        # Zeroed memory for every layer's transposed weights.
+        def scratch_for(layers: darray[LayerBuffers]) -> mutable darray[f32]:
+            scratch: mutable darray[f32] = []
+            scratch <- scratch.resize(total_weights(layers, layers.count))
+            scratch
+
+        # How many weights the first `count` layers hold.
+        def total_weights(layers: darray[LayerBuffers], count: usize) -> usize:
+            for position in 0..<count |total: usize = 0| -> total:
+                total <- total + layers[position].weights.len
 
         def sequence_shape_valid(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], batch: Dimension) -> bool:
             for position in 0..<layers.count:
@@ -153,65 +349,160 @@ module DenseLayer:
                 return false if not shape_valid(layer, upstream, downstream, batch, upstream.len / batch, layer.bias.len)
             true
 
+        # One step of a single layer on the calling thread.
+        def single_step(layer: LayerBuffers, inputs: view[f32], signals: view[f32], batch: Dimension, width: usize, outputs: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> void can[Unsafe.PointerCast]:
+            unused: mutable darray[f64] = []
+            work: LayerStep = LayerStep{layer: layer, transposed: layer.weights[0:0], inputs: inputs, signals: signals, squared_errors: unused[0:0], batch: batch, width: width, outputs: outputs, dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, vectorized: false, supervised: false}
+            _ = step_layer(work, Workers{pool: 0, count: 1}, 0.0)
+
+        # How many rates one step records, which is none when `record_layer` names no layer.
+        def recorded_width(layers: darray[LayerBuffers], record_layer: usize) -> usize:
+            layers[record_layer].rates.len if record_layer < layers.count else 0
+
+        def chunk_shape_valid(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], trajectory: view[f32], record_layer: usize, batch: Dimension, steps: Dimension) -> bool:
+            requires batch > 0 and steps > 0
+            return false if:
+                inputs.len % steps != 0 or signals.len % steps != 0
+                trajectory.len % steps != 0 or trajectory.len / steps != recorded_width(layers, record_layer)
+            sequence_shape_valid(layers, inputs[0:inputs.len / steps], signals[0:signals.len / steps], batch)
+
+        # The most weight uses any layer of the network makes in one phase of a step.
+        def widest_work(layers: darray[LayerBuffers], batch: usize) -> usize:
+            for position in 0..<layers.count |widest: usize = 0| -> widest:
+                work: usize = batch * layers[position].weights.len
+                widest <- work if work > widest else widest
+
+        def zeroed_errors(batch: usize) -> mutable darray[f64]:
+            errors: mutable darray[f64] = []
+            errors <- errors.resize(batch)
+            errors
+
+        # The `iteration`-th run of `stride` values.
+        def frame_of(values: view[f32], iteration: usize, stride: usize) -> view[f32]:
+            values[iteration * stride:(iteration + 1) * stride]
+
+        # Steps the network once per frame and returns the summed squared error of a supervised chunk.
+        def run_frames(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: Dimension, steps: Dimension, dt: f32, tau_m: f32, tau_r: f32, eta: f32, supervised: bool, vectorized: bool, workers: Workers) -> f64 can[Unsafe.PointerCast]:
+            input_stride: usize = inputs.len / steps
+            signal_stride: usize = signals.len / steps
+            record_stride: usize = recorded_width(layers, record_layer)
+            scratch: mutable darray[f32] = scratch_for(layers)
+            transposed: mutable view[f32] = scratch[0:scratch.count]
+            transpose_all(transposed, layers, vectorized)
+            sample_errors: mutable darray[f64] = zeroed_errors(batch)
+            squared_errors: mutable view[f64] = sample_errors[0:sample_errors.count]
+            while iteration < steps |iteration: usize = 0, total: f64 = 0.0| -> total:
+                total <- step_network(layers, transposed, squared_errors, frame_of(inputs, iteration, input_stride), frame_of(signals, iteration, signal_stride), batch, dt, tau_m, tau_r, eta, supervised, vectorized, workers, total)
+                if record_stride != 0:
+                    rates: view[f32] = layers[record_layer].rates
+                    capture_rates(trajectory, rates, iteration * record_stride)
+                iteration <- iteration + 1
+
+        def address_of_pool(pool: mutable ThreadPool&) -> uintptr can[Unsafe.PointerCast]:
+            pool.cast[uintptr]
+
+        def run_frames_on_pool(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: Dimension, steps: Dimension, dt: f32, tau_m: f32, tau_r: f32, eta: f32, supervised: bool, vectorized: bool, thread_count: Dimension) -> f64 can[Unsafe.PointerCast]:
+            requires batch > 0 and steps > 0 and thread_count > 0
+            can Parallel:
+                pool: mutable ThreadPool = pool_new(thread_count)
+                squared_error: f64 = run_frames(layers, inputs, signals, trajectory, record_layer, batch, steps, dt, tau_m, tau_r, eta, supervised, vectorized, Workers{pool: address_of_pool(&pool), count: thread_count})
+                pool_shutdown(&pool)
+                squared_error
+
+        def sequence(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, supervised: bool, vectorized: bool, threads: usize) -> f64 can[Unsafe.PointerCast]:
+            return -1.0 if batch == 0 or steps == 0 or layers.count == 0
+            return -1.0 if not chunk_shape_valid(layers, inputs, signals, trajectory, record_layer, batch, steps)
+            squared_error: f64 =
+                if threads_for(widest_work(layers, batch), threads) > 1:
+                    run_frames_on_pool(layers, inputs, signals, trajectory, record_layer, batch, steps, dt, tau_m, tau_r, eta, supervised, vectorized, threads_for(widest_work(layers, batch), threads))
+                else:
+                    run_frames(layers, inputs, signals, trajectory, record_layer, batch, steps, dt, tau_m, tau_r, eta, supervised, vectorized, Workers{pool: 0, count: 1})
+            squared_error / (signals.len.f64()) if supervised else 0.0
+
+        # Trains networks `first` up to `stop` of a population, each on its own chunk.
+        def train_networks(run: PopulationRun&, first: usize, stop: usize) -> void can[Unsafe.PointerCast]:
+            every_layer: darray[LayerBuffers]& = run.layers.cast[darray[LayerBuffers]&] can Unsafe.PointerCast
+            input_stride: usize = run.inputs.len / run.network_count
+            target_stride: usize = run.targets.len / run.network_count
+            for network in first..<stop:
+                loss: f64 =
+                    layers: darray[LayerBuffers] = [every_layer[network * run.layer_count + position] for position in 0..<run.layer_count]
+                    sequence(layers, run.inputs[network * input_stride:(network + 1) * input_stride], run.targets[network * target_stride:(network + 1) * target_stride], layers[0].feedback[0:0], layers.count, run.batch, run.steps, run.dt, run.tau_m, run.tau_r, run.eta, true, run.vectorized, 1)
+                store(run.losses, network, loss)
+
+        def train_network_band(band: NetworkBand) -> i64 can[Unsafe.PointerCast]:
+            region band_scope:
+                run: PopulationRun& = band.run.cast[PopulationRun&] can Unsafe.PointerCast
+                train_networks(run, band.first, band.stop)
+            0
+
+        def address_of_run(run: PopulationRun&) -> uintptr can[Unsafe.PointerCast]:
+            run.cast[uintptr]
+
+        def address_of_layers(layers: darray[LayerBuffers]&) -> uintptr can[Unsafe.PointerCast]:
+            layers.cast[uintptr]
+
+        def network_total(run: PopulationRun&) -> usize:
+            run.network_count
+
+        # Networks share nothing, so each worker trains its own run of them.
+        def train_networks_in_bands(run: PopulationRun&, thread_count: Dimension) -> void can[Unsafe.PointerCast]:
+            address: uintptr = address_of_run(run)
+            total: usize = network_total(run)
+            can Parallel:
+                nursery workers(thread_count):
+                    for worker in 0..<thread_count:
+                        submit train_network_band(NetworkBand{run: address, first: band_start(total, worker, thread_count), stop: band_start(total, worker + 1, thread_count)})
+
     public:
-        def advance(weights: mutable view[f32], bias: mutable view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], feedback: mutable view[f32], inputs: view[f32], signals: view[f32], batch: usize, width: usize, outputs: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> bool:
+        def advance(weights: mutable view[f32], bias: mutable view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], feedback: mutable view[f32], inputs: view[f32], signals: view[f32], batch: usize, width: usize, outputs: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> bool can[Unsafe.PointerCast]:
             region layer_scope:
                 layer: LayerBuffers = LayerBuffers{weights: weights, bias: bias, soma: soma, error_state: error_state, rates: rates, errors: errors, feedback: feedback}
                 return false if batch == 0 or not shape_valid(layer, inputs, signals, batch, width, outputs)
                 for iteration in 0..<steps:
-                    step(layer, inputs, signals, batch, width, outputs, dt, tau_m, tau_r, eta, false)
+                    single_step(layer, inputs, signals, batch, width, outputs, dt, tau_m, tau_r, eta)
             true
 
-        def advance_pair(hidden: LayerBuffers, output: LayerBuffers, inputs: view[f32], signals: view[f32], batch: usize, width: usize, hidden_count: usize, outputs: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> bool:
+        def advance_pair(hidden: LayerBuffers, output: LayerBuffers, inputs: view[f32], signals: view[f32], batch: usize, width: usize, hidden_count: usize, outputs: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> bool can[Unsafe.PointerCast]:
             return false if:
                 batch == 0
                 not shape_valid(hidden, inputs, output.feedback, batch, width, hidden_count)
                 not shape_valid(output, hidden.rates, signals, batch, hidden_count, outputs)
             for iteration in 0..<steps:
-                step(hidden, inputs, output.feedback, batch, width, hidden_count, dt, tau_m, tau_r, eta, false)
-                step(output, hidden.rates, signals, batch, hidden_count, outputs, dt, tau_m, tau_r, eta, false)
+                single_step(hidden, inputs, output.feedback, batch, width, hidden_count, dt, tau_m, tau_r, eta)
+                single_step(output, hidden.rates, signals, batch, hidden_count, outputs, dt, tau_m, tau_r, eta)
             true
 
         def capture_rates(trajectory: mutable view[f32], rates: view[f32], offset: usize) -> void:
             for element in 0..<rates.len:
                 trajectory[offset + element] <- rates[element]
 
-        def advance_sequence(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> bool:
-            sequence(layers, inputs, signals, trajectory, record_layer, batch, steps, dt, tau_m, tau_r, eta, false, false) >= 0.0
+        def advance_sequence(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, threads: usize) -> bool can[Unsafe.PointerCast]:
+            sequence(layers, inputs, signals, trajectory, record_layer, batch, steps, dt, tau_m, tau_r, eta, false, false, threads) >= 0.0
 
-        def train_sequence(layers: darray[LayerBuffers], inputs: view[f32], targets: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, vectorized: bool) -> f64:
-            sequence(layers, inputs, targets, trajectory, record_layer, batch, steps, dt, tau_m, tau_r, eta, true, vectorized)
+        def train_sequence(layers: darray[LayerBuffers], inputs: view[f32], targets: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, vectorized: bool, threads: usize) -> f64 can[Unsafe.PointerCast]:
+            sequence(layers, inputs, targets, trajectory, record_layer, batch, steps, dt, tau_m, tau_r, eta, true, vectorized, threads)
 
-        def sequence(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, supervised: bool, vectorized: bool) -> f64:
-            return -1.0 if batch == 0 or steps == 0 or layers.count == 0
-            squared_error: f64 =
-                input_stride: usize = inputs.len / steps
-                signal_stride: usize = signals.len / steps
-                record_stride: usize = layers[record_layer].rates.len if record_layer < layers.count else 0
-                return -1.0 if:
-                    inputs.len % steps != 0 or signals.len % steps != 0
-                    trajectory.len % steps != 0 or trajectory.len / steps != record_stride
-                    not sequence_shape_valid(layers, inputs[0:input_stride], signals[0:signal_stride], batch)
-                while iteration < steps |iteration: usize = 0, total: f64 = 0.0| -> total:
-                    region sequence_frame:
-                        frame: view[f32] =
-                            offset: usize = iteration * input_stride
-                            inputs[offset:offset + input_stride]
-                        signal: view[f32] =
-                            offset: usize = iteration * signal_stride
-                            signals[offset:offset + signal_stride]
-                        if supervised:
-                            total <- total + supervised_step(layers, frame, signal, batch, dt, tau_m, tau_r, eta, vectorized)
-                        else:
-                            sequence_step(layers, frame, signal, batch, dt, tau_m, tau_r, eta, vectorized)
-                    if record_stride != 0:
-                        rates: view[f32] = layers[record_layer].rates
-                        capture_rates(trajectory, rates, iteration * record_stride)
-                    iteration <- iteration + 1
-            squared_error / (signals.len.f64()) if supervised else 0.0
+        """
+        Trains `network_count` networks of one shape, each on its own equal
+        share of `inputs` and `targets`, and writes each one's mean squared
+        error to `losses`, or -1 where the buffers do not fit the layers.
+        `layers` lists the first network's layers, then the second's.
+        """
+        def train_population(layers: darray[LayerBuffers], inputs: view[f32], targets: view[f32], losses: mutable view[f64], network_count: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, vectorized: bool, threads: usize) -> bool can[Unsafe.PointerCast]:
+            return false if network_count == 0 or losses.len != network_count
+            return false if layers.count % network_count != 0 or inputs.len % network_count != 0 or targets.len % network_count != 0
+            region population_scope:
+                run: PopulationRun = PopulationRun{layers: address_of_layers(&layers), layer_count: layers.count / network_count, network_count: network_count, inputs: inputs, targets: targets, losses: losses, batch: batch, steps: steps, dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, vectorized: vectorized}
+                if threads > 1 and network_count > 1:
+                    train_networks_in_bands(&run, threads if threads < network_count else network_count)
+                else:
+                    train_networks(&run, 0, network_count)
+            true
 
 export pymodule _cpu:
     fn advance = DenseLayer::advance
     fn advance_pair = DenseLayer::advance_pair
     fn advance_sequence = DenseLayer::advance_sequence
     fn train_sequence = DenseLayer::train_sequence
+    fn train_population = DenseLayer::train_population
