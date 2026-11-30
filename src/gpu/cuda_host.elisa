@@ -12,6 +12,8 @@ include "./cuda_driver.elisa"
 
 # Threads per block of `train_chunk` and of `add_squares`.
 const CHUNK_THREADS: u32 = 256
+# The widest stage, in elements, that `train_chunk` runs in a single block.
+const SINGLE_BLOCK_ELEMENTS: usize = 1024
 # Threads per block of the other kernels.
 const GROUP_THREADS: u32 = 128
 # Matrix multiplies take over once a layer's forward pass reaches this many multiply-accumulates.
@@ -207,8 +209,13 @@ module Resident:
             run_blocks(trainer, plan, block_count(trainer, layers, plan))
 
     private:
-        # About half an element per thread keeps each stage short without idle blocks.
+        """
+        About half an element per thread keeps each stage short without idle
+        blocks. A stage of only a few elements per thread stays in one block,
+        whose barrier costs less than the work a second block would take over.
+        """
         def block_count(trainer: Trainer&, layers: LayerLayout&, plan: ChunkPlan) -> u32:
+            return 1 if Plan::widest_task(layers, plan) <= SINGLE_BLOCK_ELEMENTS
             Plan::larger(1, smaller((Plan::widest_task(layers, plan) - 1) / (CHUNK_THREADS / 2).usize() + 1, trainer.resident_blocks.usize())).u32()
 
         def smaller(left: usize, right: usize) -> usize:
