@@ -45,7 +45,7 @@ output error signals fixed for four steps. Each step proceeds in this order.
    error signals. It computes feedback using its own pre-update weights, then
    updates its parameters. This feedback becomes available on the next step.
 
-The pair snapshots both external matrices once per advance. Its live matrices
+The pair snapshots both external matrices once per advance, including strided or read-only FP32 NumPy matrices. Both layers validate their state before stepping. Multi-step calls reuse the same buffers and binding arguments. Its live matrices
 are available as `network.output.rates_view` and `network.hidden.feedback_view`.
 Resetting the pair clears both layers’ dynamics and preserves learned parameters.
 

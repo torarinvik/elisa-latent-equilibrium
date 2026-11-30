@@ -70,3 +70,41 @@ class CoupledDynamics(unittest.TestCase):
                     for field in ("weights", "bias"):
                         for x, y in zip(getattr(native, field), sum(reference[field], [])):
                             self.assertAlmostEqual(x, y, places=5)
+
+    def test_multi_step_matches_individual_calls(self):
+        def network():
+            return TwoLayerGLE(1, 2, 3, 1, [[1., 0.], [0., 1.], [.5, -.5]], [[.5, -1., .25]])
+        chunk, singles = network(), network()
+        options = dict(dt=.25, tau_m=2, tau_r=1, eta=.125)
+        chunk.advance([[1., 2.]], [[.5]], steps=8, **options)
+        for _ in range(8):
+            singles.advance([[1., 2.]], [[.5]], **options)
+        for layer in ("hidden", "output"):
+            self.assertEqual(vars(getattr(chunk, layer)), vars(getattr(singles, layer)))
+
+    def test_invalid_output_state_rejected_before_hidden_update(self):
+        network = TwoLayerGLE(1, 1, 1, 1, [1.], [2.])
+        network.output.weights.pop()
+        with self.assertRaisesRegex(ValueError, "dimensions"):
+            network.advance([[1.]], [[.5]], steps=2, dt=.25, tau_m=2, tau_r=1, eta=.125)
+        self.assertEqual(network.hidden.soma.tolist(), [0.])
+
+    def test_numpy_matrix_interop(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy is optional")
+        weights = np.eye(2, dtype=np.float32)
+        network = TwoLayerGLE(2, 2, 2, 2, weights, weights)
+        batch = np.arange(8, dtype=np.float32).reshape(2, 4)[:, ::2]
+        batch.setflags(write=False)
+        options = dict(dt=1., tau_m=1., tau_r=1., eta=0.)
+        network.advance(batch, weights, **options)
+        live = np.asarray(network.output.rates_view)
+        np.testing.assert_array_equal(live, batch)
+        self.assertFalse(live.flags.writeable)
+        with self.assertRaisesRegex(TypeError, "signals expects a native FP32 matrix"):
+            network.advance(batch, weights.astype(np.float64), **options)
+        np.testing.assert_array_equal(live, batch)
+        network.reset_state()
+        np.testing.assert_array_equal(live, np.zeros_like(batch))

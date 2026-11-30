@@ -49,6 +49,16 @@ def _matrix(values, rows, columns, name, *, state=(), borrow=False):
     return result
 
 
+def _step_parameters(steps, dt, tau_m, tau_r, eta):
+    steps = index(steps)
+    dt, tau_m, tau_r, eta = array("f", (dt, tau_m, tau_r, eta))
+    if steps < 0 or not all(map(isfinite, (dt, tau_m, tau_r, eta))):
+        raise ValueError("expected nonnegative steps and finite FP32 parameters")
+    if not 0 < dt <= min(tau_m, tau_r):
+        raise ValueError("dt must be positive and at most both time constants")
+    return steps, dt, tau_m, tau_r, eta
+
+
 class DenseGLE:
     """One linear GLE layer with persistent FP32 state.
 
@@ -87,6 +97,15 @@ class DenseGLE:
             field[:] = zeros
         self.feedback[:] = zeros if self.inputs == self.outputs else array("f", [0]) * len(self.feedback)
 
+    def _state_buffers(self):
+        state = (self.weights, self.bias, self.soma, self.error_state,
+                 self.rates, self.errors, self.feedback)
+        if len({id(x) for x in state}) != len(state) or any(
+            type(x) is not array or x.typecode != "f" for x in state
+        ):
+            raise ValueError("state buffers must be independent FP32 arrays")
+        return state
+
     def advance(self, inputs, signals, *, steps=1, dt, tau_m, tau_r, eta):
         """Advance with fixed inputs and incoming errors. Eta is the SGD gain per step.
 
@@ -95,23 +114,13 @@ class DenseGLE:
         Contiguous FP32 views backed by independent Python arrays can be borrowed
         for this call. Inputs sharing layer state are snapshotted before stepping.
         """
-        steps = index(steps)
-        dt, tau_m, tau_r, eta = array("f", (dt, tau_m, tau_r, eta))
-        if steps < 0 or not all(map(isfinite, (dt, tau_m, tau_r, eta))):
-            raise ValueError("expected nonnegative steps and finite FP32 parameters")
-        if not 0 < dt <= min(tau_m, tau_r):
-            raise ValueError("dt must be positive and at most both time constants")
+        parameters = _step_parameters(steps, dt, tau_m, tau_r, eta)
         b, i, o = self.batch, self.inputs, self.outputs
-        state = (self.weights, self.bias, self.soma, self.error_state,
-                 self.rates, self.errors, self.feedback)
-        if len({id(x) for x in state}) != len(state) or any(
-            type(x) is not array or x.typecode != "f" for x in state
-        ):
-            raise ValueError("state buffers must be independent FP32 arrays")
+        state = self._state_buffers()
         input_values = _matrix(inputs, b, i, "inputs", state=state, borrow=True)
         signal_values = _matrix(signals, b, o, "signals", state=state, borrow=True)
         if not _cpu.advance(*state, input_values, signal_values,
-                            b, i, o, steps, dt, tau_m, tau_r, eta):
+                            b, i, o, *parameters):
             raise ValueError("state buffers must match the layer dimensions")
 
 class TwoLayerGLE:
@@ -128,12 +137,27 @@ class TwoLayerGLE:
 
     def advance(self, inputs, signals, *, steps=1, dt, tau_m, tau_r, eta):
         """Hold the external batch and output error signals fixed for all steps."""
-        steps = index(steps)
-        if steps < 0:
-            raise ValueError("steps must be nonnegative")
-        # Snapshot external data before either layer can mutate shared storage.
-        batch = _matrix(inputs, self.hidden.batch, self.hidden.inputs, "inputs")
-        incoming = _matrix(signals, self.output.batch, self.output.outputs, "signals")
+        steps, dt, tau_m, tau_r, eta = _step_parameters(steps, dt, tau_m, tau_r, eta)
+        hidden, output = self.hidden, self.output
+        batch = _matrix(inputs, hidden.batch, hidden.inputs, "inputs")
+        incoming = _matrix(signals, output.batch, output.outputs, "signals")
+        first = hidden._state_buffers()
+        second = output._state_buffers()
+        if not set(map(id, first)).isdisjoint(map(id, second)):
+            raise ValueError("hidden and output state buffers must be independent")
+        if hidden.batch != output.batch or hidden.outputs != output.inputs:
+            raise ValueError("hidden and output dimensions must agree at the connection")
+        # The arrays stay live across calls. The hidden layer reads the feedback
+        # written on the preceding iteration and the output reads the new rates.
+        parameters = (1, dt, tau_m, tau_r, eta)
+        first_args = (*first, batch, output.feedback, hidden.batch, hidden.inputs, hidden.outputs)
+        second_args = (*second, hidden.rates, incoming, output.batch, output.inputs, output.outputs)
+        # Validate both layer shapes before any update, including a zero-step call.
+        for args in (first_args, second_args):
+            if not _cpu.advance(*args, 0, dt, tau_m, tau_r, eta):
+                raise ValueError("state buffers must match the layer dimensions")
+        first_step = first_args + parameters
+        second_step = second_args + parameters
         for _ in range(steps):
-            self.hidden.advance(batch, self.output.feedback, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta)
-            self.output.advance(self.hidden.rates, incoming, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta)
+            if not (_cpu.advance(*first_step) and _cpu.advance(*second_step)):
+                raise ValueError("state buffers must match the layer dimensions")
