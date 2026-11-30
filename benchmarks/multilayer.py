@@ -10,7 +10,7 @@ import tracemalloc
 from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
 
 
-def measure(batch, widths, steps=128):
+def measure(batch, widths, steps=128, *, supervised=False, vectorized=False, packed=False):
     random = Random(177)
     weights = [[random.uniform(-.05, .05) for _ in range(inputs * outputs)]
                for inputs, outputs in zip(widths, widths[1:])]
@@ -19,15 +19,28 @@ def measure(batch, widths, steps=128):
     signals = [array("f", (random.uniform(-.1, .1) for _ in range(batch * widths[-1])))
                for _ in range(steps)]
 
+    if packed:
+        def pack(frames, width):
+            data = array("f")
+            for frame in frames:
+                data.extend(frame)
+            return memoryview(data.tobytes()).cast("f", (steps, batch, width))
+        inputs, signals = pack(inputs, widths[0]), pack(signals, widths[-1])
+
     def network():
         return MultilayerGLE(DenseGLE(batch, i, o, w)
                              for i, o, w in zip(widths, widths[1:], weights))
 
-    def run(model, record=None):
-        return model.run(inputs, signals, dt=.25, tau_m=2., tau_r=1., eta=1e-4,
-                         record_layer=record)
+    dynamics = dict(dt=.25, tau_m=2., tau_r=1., eta=1e-4)
+    method = "train" if supervised else "run"
+    native_method = "train_sequence" if supervised else "advance_sequence"
+    options = dict(dynamics, vectorized=vectorized) if supervised else dynamics
 
-    print(f"{batch=} {widths=} {steps=} eta=0.0001 seed=177")
+    def run(model, record=None):
+        return getattr(model, method)(inputs, signals, record_layer=record, **options)
+
+    print(f"{batch=} {widths=} {steps=} eta=0.0001 seed=177 "
+          f"{supervised=} {vectorized=} {packed=}")
     for record in (None, -1):
         run(network(), record)
         samples = []
@@ -49,12 +62,12 @@ def measure(batch, widths, steps=128):
 
     model = network()
     profile = cProfile.Profile()
-    profile.runcall(model.run, inputs, signals, dt=.25, tau_m=2., tau_r=1., eta=1e-4)
+    profile.runcall(getattr(model, method), inputs, signals, **options)
     elapsed_by_name = {entry.code.co_name if hasattr(entry.code, "co_name") else entry.code:
                        entry for entry in profile.getstats()}
-    native = elapsed_by_name["<built-in method elisa_latent_equilibrium._cpu.advance_sequence>"]
+    native = elapsed_by_name[f"<built-in method elisa_latent_equilibrium._cpu.{native_method}>"]
     normalization = elapsed_by_name["_sequence_buffer"]
-    total = elapsed_by_name["run"].totaltime
+    total = elapsed_by_name[method].totaltime
     print(f"  profile: {native.callcount} native call in {native.totaltime * 1000:.3f} ms, "
           f"input conversion {normalization.totaltime * 1000:.3f} ms, other Python "
           f"{(total - native.totaltime - normalization.totaltime) * 1000:.3f} ms")
@@ -65,3 +78,7 @@ if __name__ == "__main__":
     measure(2, (2, 3, 1))
     measure(32, (64, 96, 16))
     measure(32, (128, 192, 32), steps=64)
+    for widths, steps in (((64, 96, 16), 128), ((128, 192, 32), 64), ((256, 384, 64), 32)):
+        measure(32, widths, steps, supervised=True)
+        measure(32, widths, steps, supervised=True, vectorized=True)
+    measure(32, (256, 384, 64), 32, supervised=True, vectorized=True, packed=True)

@@ -1,5 +1,7 @@
+from array import array
 import json
 from math import isclose
+from random import Random
 import unittest
 
 from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
@@ -52,6 +54,30 @@ class RegressionTests(unittest.TestCase):
         tail = resumed.train(INPUTS[3:], SIGNALS[3:], **OPTIONS)
         self.assert_close([loss], [(3 * first + 5 * tail) / 8])
         self.assertEqual(resumed.state_dict(), network.state_dict())
+
+    def test_vectorized_projection_with_immutable_chunks_and_tail_features(self):
+        random = Random(177)
+        batch = 4
+        widths = (67, 71, 5)
+        steps = 9
+        ordered = MultilayerGLE(DenseGLE(batch, width, outputs,
+                                         [random.uniform(-.05, .05) for _ in range(width * outputs)])
+                                for width, outputs in zip(widths, widths[1:]))
+        fast = MultilayerGLE.from_state_dict(ordered.state_dict())
+
+        def chunk(width):
+            values = array("f", (random.uniform(-1, 1) for _ in range(steps * batch * width)))
+            return memoryview(values.tobytes()).cast("f", (steps, batch, width))
+
+        inputs, targets = chunk(widths[0]), chunk(widths[-1])
+        expected_loss, expected_rates = ordered.train(inputs, targets, record_layer=-1, **OPTIONS)
+        actual_loss, actual_rates = fast.train(inputs, targets, record_layer=-1,
+                                               vectorized=True, **OPTIONS)
+        self.assert_close([actual_loss], [expected_loss])
+        self.assert_close(actual_rates.cast("B").cast("f"), expected_rates.cast("B").cast("f"))
+        for actual, expected in zip(fast.layers, ordered.layers):
+            for field in ("weights", "bias", "soma", "rates", "errors", "error_state", "feedback"):
+                self.assert_close(getattr(actual, field), getattr(expected, field))
 
     def assert_close(self, actual, expected):
         self.assertEqual(len(actual), len(expected))

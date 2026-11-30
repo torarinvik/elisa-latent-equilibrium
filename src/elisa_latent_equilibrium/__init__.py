@@ -199,6 +199,10 @@ def _sequence_buffer(values, rows, columns, name):
             raise ValueError(f"{name} expects shape (steps, {rows}, {columns}), received {view.shape}")
         if view.format != "f":
             raise TypeError(f"{name} expects native FP32, received format {view.format!r}; convert to float32")
+        if not view.nbytes:
+            return array("f")
+        if view.c_contiguous and type(view.obj) is bytes:
+            return view.cast("B").cast("f")
         packed = array("f")
         packed.frombytes(view.cast("B") if view.c_contiguous else view.tobytes())
         return packed
@@ -208,8 +212,8 @@ def _sequence_buffer(values, rows, columns, name):
         if type(frame) is array and frame.typecode == "f" and len(frame) == rows * columns:
             packed.extend(frame)
         else:
-            packed.frombytes(_matrix(frame, rows, columns, f"{name}[{position}]",
-                                     borrow=True).tobytes())
+            matrix = _matrix(frame, rows, columns, f"{name}[{position}]", borrow=True)
+            packed.frombytes(memoryview(matrix).cast("B"))
     return packed
 
 
@@ -256,15 +260,19 @@ class MultilayerGLE:
         """
         return self._run(inputs, signals, "signals", dt, tau_m, tau_r, eta, record_layer)
 
-    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, record_layer=None):
+    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, record_layer=None,
+              vectorized=False):
         """Train on targets and return pre-update mean squared error.
 
         With record_layer set, return (mean_loss, trajectory). An empty
-        chunk has no mean loss. Set eta=0 to evaluate with frozen weights.
+        chunk raises ValueError. Set eta=0 to evaluate with frozen weights.
+        With vectorized=True, wide projections may reassociate FP32
+        arithmetic. Use it when all projection arithmetic stays finite.
         """
-        return self._run(inputs, targets, "targets", dt, tau_m, tau_r, eta, record_layer)
+        return self._run(inputs, targets, "targets", dt, tau_m, tau_r, eta, record_layer,
+                         vectorized=vectorized)
 
-    def _run(self, inputs, values, values_name, dt, tau_m, tau_r, eta, record_layer):
+    def _run(self, inputs, values, values_name, dt, tau_m, tau_r, eta, record_layer, *, vectorized=False):
         supervised = values_name == "targets"
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
         states = self._validated_state()
@@ -294,7 +302,7 @@ class MultilayerGLE:
         records = [dict(zip(_STATE_FIELDS, state)) for state in states]
         arguments = (records, frames, incoming, trajectory, recorded_index, batch, steps, *integration)
         if supervised:
-            loss = _cpu.train_sequence(*arguments)
+            loss = _cpu.train_sequence(*arguments, vectorized)
             valid = loss != -1.0
         else:
             loss = None

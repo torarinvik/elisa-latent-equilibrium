@@ -146,6 +146,57 @@ To combine losses across chunks, weight each loss by its element count.
 The reference tests use absolute and relative tolerances of `2e-6` and
 check exact checkpoint-resume agreement for the tested FP32 state.
 
+For large finite workloads, pass `vectorized=True` to let Elisa reassociate
+the FP32 forward dot products on layers with at least 64 inputs. Use this
+mode when the dot product operands, products, and sums remain finite.
+Keep the same setting when resuming a run. The regression tests check the
+vectorized predictions, loss, and state against ordered arithmetic at
+absolute and relative tolerances of `2e-6`.
+
+Repeated epochs can reuse immutable contiguous FP32 chunks without
+repacking them. To prepare one from a contiguous FP32 NumPy array or
+buffer, use `memoryview(bytes(chunk)).cast("f", shape=chunk.shape)`. This
+takes one snapshot, which later training calls borrow. Mutable input
+and target buffers are snapshotted per call so they can alias model state
+without affecting later frames.
+
+### Regression throughput
+
+Run `python -m benchmarks.multilayer` to compare ordered and vectorized
+supervised training with seeded changing inputs and targets. The figures
+below are medians of 11 batch-32 runs on Apple M5 with CPython 3.9.6 and
+Stage1 `-O2`. The starting revision `978fc7e` used supplied error signals.
+The two supervised columns compare identical training data and objectives.
+
+| Widths and steps | Starting revision | Ordered regression | Vectorized regression | Vectorized samples/sec |
+| --- | ---: | ---: | ---: | ---: |
+| 64 → 96 → 16, 128 steps | 9.84 ms | 9.95 ms | 6.62 ms | 619,000 |
+| 128 → 192 → 32, 64 steps | 19.90 ms | 20.06 ms | 9.87 ms | 208,000 |
+| 256 → 384 → 64, 32 steps | 48.62 ms | 48.98 ms | 19.62 ms | 52,200 |
+
+The largest vectorized chunk ranged from 19.49 to 19.78 ms and ran 2.50×
+as fast as the ordered supervised path. Reusing immutable packed chunks
+lowered peak traced Python allocation for that workload from 1,366 to
+6.9 KiB and frame conversion from 43 to 3 µs in a profiled call. Those
+figures exclude model and source data allocated before the call. Recording
+the output trajectory adds 256 KiB. The small batch-2 supplied-signal
+workload measured 52 µs at the starting revision and 53 µs with this change.
+
+Isolated Elisa phase measurements on the largest model, summed across
+its two layers, gave the following median times per batch step. The
+forward phase includes trace integration. Each probe repeats one phase
+128 times on preallocated buffers and excludes input packing.
+
+| Projection mode | Forward and traces | Feedback projection | Parameter update |
+| --- | ---: | ---: | ---: |
+| Ordered | 1,101 µs | 208 µs | 215 µs |
+| Vectorized | 174 µs | 210 µs | 216 µs |
+
+Feedback and the parameter update now dominate the largest workload.
+Two explicitly unrolled, four-accumulator dot products took about
+1,014 µs per step for forward projection on that workload, including a
+version with unchecked loads under range contracts.
+
 ### Training benchmark results
 
 Measured on Apple M5 with CPython 3.9.6 and the Stage1 compiler using the
