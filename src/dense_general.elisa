@@ -121,12 +121,16 @@ extend DenseLayer:
                 pull[sample * input_count + feature] <- pull[sample * input_count + feature] - carried
 
         def propagate_feedback_general(work: LayerStep&, sample: usize) -> void:
+            if work.feeds_back:
+                send_errors_back(work, sample)
+            if learns_backward(work):
+                note_pull(work.layer.weights, work.model.backward, work.scratch.corrected_m, work.scratch.corrected_r, work.scratch.pull, sample, work.width, work.outputs)
+
+        def send_errors_back(work: LayerStep&, sample: usize) -> void:
             if work.model.backward.len != 0:
                 carry_back(work.model.backward, work.layer.errors, work.layer.feedback, sample, work.width, work.outputs)
             else:
                 propagate_feedback(work.layer.weights, work.layer.errors, work.layer.feedback, sample, work.width, work.outputs)
-            if learns_backward(work):
-                note_pull(work.layer.weights, work.model.backward, work.scratch.corrected_m, work.scratch.corrected_r, work.scratch.pull, sample, work.width, work.outputs)
 
         # Learns the backward weights of inputs `first` up to `stop`. They keep no transposed copy.
         def learn_backward(work: LayerStep&, first: usize, stop: usize) -> void:

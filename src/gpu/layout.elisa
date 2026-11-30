@@ -124,6 +124,14 @@ module Layout:
                 eta_backward: plan.eta_backward
             }
 
+        """
+        Whether a step must work out the layer's feedback. No layer reads the
+        first layer's, so it is needed only on a chunk's final step, for the
+        caller to see, or where its pull trains the backward weights.
+        """
+        def feeds_back(call: Dispatch, final_step: bool) -> bool:
+            call.external_input == 0 or final_step or (call.layer.backward != ABSENT and call.eta_backward != 0.0)
+
         # `call`, which describes the first network, moved to network `network`.
         def for_network(call: Dispatch, plan: ChunkPlan, network: u32) -> Dispatch:
             requires network < plan.network_count

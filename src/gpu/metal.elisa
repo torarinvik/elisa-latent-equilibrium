@@ -157,20 +157,22 @@ module Chunk:
             for step in 0..<shape.steps:
                 for index in 0..<shape.layer_count:
                     # Only the first step is timed, one dispatch at a time.
-                    encode_layer(trainer, encoder, Shape::dispatch_for(layers, shape, index, step), index.usize() * SLOTS_PER_LAYER, timed if step == 0 else 0)
+                    encode_layer(trainer, encoder, Shape::dispatch_for(layers, shape, index, step), step + 1 == shape.steps, index.usize() * SLOTS_PER_LAYER, timed if step == 0 else 0)
                 if shape.supervised != 0:
                     reduce(trainer, encoder, Shape::step_reduction(shape, step), shape.network_count)
             if shape.supervised != 0:
                 reduce(trainer, encoder, Shape::chunk_reduction(shape), shape.network_count)
 
         # Each dispatch covers the layer's elements in every network.
-        def encode_layer(trainer: Trainer&, encoder: uintptr, every: PopulationDispatch, first_slot: usize, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def encode_layer(trainer: Trainer&, encoder: uintptr, every: PopulationDispatch, final_step: bool, first_slot: usize, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             layer: LayerLayout = every.call.layer
             submit(trainer, encoder, trainer.pipelines.forward, every, every.call.batch * layer.outputs, first_slot + FORWARD_PHASE, timed)
             # A softmax layer's rates depend on all of a sample's potentials, so one thread per sample finishes them.
             if layer.activation == SOFTMAX:
                 submit(trainer, encoder, trainer.pipelines.settle, every, every.call.batch, first_slot + SETTLE_SLOT, timed)
-            submit(trainer, encoder, trainer.pipelines.feedback, every, every.call.batch * layer.inputs, first_slot + FEEDBACK_PHASE, timed)
+            # A timed step runs every phase, so that each has a time.
+            if timed != 0 or Layout::feeds_back(every.call, final_step):
+                submit(trainer, encoder, trainer.pipelines.feedback, every, every.call.batch * layer.inputs, first_slot + FEEDBACK_PHASE, timed)
             if every.call.eta != 0.0:
                 submit(trainer, encoder, trainer.pipelines.learn, every, layer.outputs * (layer.inputs + 1), first_slot + LEARN_PHASE, timed)
             if every.call.eta_backward != 0.0 and layer.backward != ABSENT:

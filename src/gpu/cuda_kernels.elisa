@@ -294,7 +294,7 @@ module Chunk:
             if stage < plan.layer_count:
                 forward_share(state, chunk, element_sums, Layout::dispatch_for(layers, plan, stage, step), plan, thread, threads)
             if stage >= 1 and stage <= plan.layer_count:
-                feedback_share(state, Layout::dispatch_for(layers, plan, stage - 1, step), plan, thread, threads)
+                feedback_stage(state, Layout::dispatch_for(layers, plan, stage - 1, step), plan, step, thread, threads)
             if stage >= 2:
                 if plan.eta != 0.0:
                     learn_share(state, chunk, Layout::dispatch_for(layers, plan, stage - 2, step), plan, thread, threads)
@@ -337,6 +337,10 @@ module Chunk:
                 square: f32 = Training::settle_element(state, chunk, call, sample * call.layer.outputs + output)
                 if call.supervised != 0:
                     element_sums[first_sum + sample * call.layer.outputs + output] <- element_sums[first_sum + sample * call.layer.outputs + output] + square.f64()
+
+        def feedback_stage(state: mutable f32&, call: Dispatch, plan: ChunkPlan, step: u32, thread: u32, threads: u32) -> void:
+            if Layout::feeds_back(call, step + 1 == plan.steps):
+                feedback_share(state, call, plan, thread, threads)
 
         def feedback_share(state: mutable f32&, call: Dispatch, plan: ChunkPlan, thread: u32, threads: u32) -> void:
             count: u32 = call.batch * call.layer.inputs

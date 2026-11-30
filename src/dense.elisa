@@ -186,7 +186,8 @@ module DenseLayer:
                     store(work.squared_errors, sample, target_neurons(work.layer, work.transposed, work.inputs, work.signals, sample, work.width, work.outputs, work.dt, work.tau_m, work.tau_r, work.vectorized))
                 else:
                     update_neurons(work.layer.weights, work.transposed, work.layer.bias, work.inputs, work.signals, work.layer.soma, work.layer.error_state, work.layer.rates, work.layer.errors, sample, work.width, work.outputs, work.dt, work.tau_m, work.tau_r, work.vectorized)
-                propagate_feedback(work.layer.weights, work.layer.errors, work.layer.feedback, sample, work.width, work.outputs)
+                if work.feeds_back:
+                    propagate_feedback(work.layer.weights, work.layer.errors, work.layer.feedback, sample, work.width, work.outputs)
 
         @inline(never)
         def forward_general_samples(work: LayerStep&, first: usize, stop: usize) -> void:
@@ -281,13 +282,17 @@ module DenseLayer:
                 learn_outputs(work, 0, work.outputs)
                 learn_backward(work, 0, work.width)
 
-        # Steps every layer in turn and returns `total` plus the last layer's squared error.
-        def step_network(layers: darray[LayerBuffers], models: darray[LayerModel], scratch: mutable view[f32], backward_scratch: BackwardScratch, squared_errors: mutable view[f64], inputs: view[f32], signals: view[f32], batch: Dimension, rule: Rule, workers: Workers, total: f64) -> f64 can[Unsafe.PointerCast]:
+        """
+        Steps every layer in turn and returns `total` plus the last layer's
+        squared error. No layer reads the first layer's feedback, so it is
+        worked out only on a chunk's final step, for the caller to see.
+        """
+        def step_network(layers: darray[LayerBuffers], models: darray[LayerModel], scratch: mutable view[f32], backward_scratch: BackwardScratch, squared_errors: mutable view[f64], inputs: view[f32], signals: view[f32], batch: Dimension, rule: Rule, workers: Workers, final_step: bool, total: f64) -> f64 can[Unsafe.PointerCast]:
             for position in 0..<layers.count |sum: f64 = total| -> sum:
                 layer: LayerBuffers = layers[position]
                 upstream: view[f32] = inputs if position == 0 else layers[position - 1].rates
                 downstream: view[f32] = signals if position + 1 == layers.count else layers[position + 1].feedback
-                work: LayerStep = LayerStep{layer: layer, model: model_of(models, layers, position), scratch: backward_scratch, transposed: transposed_of(scratch, layers, position, rule.vectorized), inputs: upstream, signals: downstream, squared_errors: squared_errors, batch: batch, width: upstream.len / batch, outputs: layer.bias.len, dt: rule.dt, tau_m: rule.tau_m, tau_r: rule.tau_r, eta: rule.eta, eta_backward: rule.eta_backward, vectorized: rule.vectorized, supervised: rule.supervised and position + 1 == layers.count}
+                work: LayerStep = LayerStep{layer: layer, model: model_of(models, layers, position), scratch: backward_scratch, transposed: transposed_of(scratch, layers, position, rule.vectorized), inputs: upstream, signals: downstream, squared_errors: squared_errors, batch: batch, width: upstream.len / batch, outputs: layer.bias.len, dt: rule.dt, tau_m: rule.tau_m, tau_r: rule.tau_r, eta: rule.eta, eta_backward: rule.eta_backward, vectorized: rule.vectorized, supervised: rule.supervised and position + 1 == layers.count, feeds_back: position != 0 or final_step}
                 sum <- step_layer(work, workers, sum)
 
         # The part of the scratch memory that holds one layer's transposed weights.
@@ -326,7 +331,7 @@ module DenseLayer:
         # One step of a single plain layer on the calling thread.
         def single_step(layer: LayerBuffers, inputs: view[f32], signals: view[f32], batch: Dimension, width: usize, outputs: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> void can[Unsafe.PointerCast]:
             unused: mutable darray[f64] = []
-            work: LayerStep = LayerStep{layer: layer, model: plain_model(layer), scratch: no_backward_scratch(layer), transposed: layer.weights[0:0], inputs: inputs, signals: signals, squared_errors: unused[0:0], batch: batch, width: width, outputs: outputs, dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: 0.0, vectorized: false, supervised: false}
+            work: LayerStep = LayerStep{layer: layer, model: plain_model(layer), scratch: no_backward_scratch(layer), transposed: layer.weights[0:0], inputs: inputs, signals: signals, squared_errors: unused[0:0], batch: batch, width: width, outputs: outputs, dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: 0.0, vectorized: false, supervised: false, feeds_back: true}
             _ = step_layer(work, Workers{pool: 0, count: 1}, 0.0)
 
         def no_backward_scratch(layer: LayerBuffers) -> BackwardScratch:
@@ -393,7 +398,7 @@ module DenseLayer:
             sample_errors: mutable darray[f64] = zeroed_errors(batch)
             squared_errors: mutable view[f64] = sample_errors[0:sample_errors.count]
             while iteration < steps |iteration: usize = 0, total: f64 = 0.0| -> total:
-                total <- step_network(layers, models, transposed, backward_scratch, squared_errors, frame_of(inputs, iteration, input_stride), frame_of(signals, iteration, signal_stride), batch, rule, workers, total)
+                total <- step_network(layers, models, transposed, backward_scratch, squared_errors, frame_of(inputs, iteration, input_stride), frame_of(signals, iteration, signal_stride), batch, rule, workers, iteration + 1 == steps, total)
                 if record_stride != 0:
                     rates: view[f32] = layers[record_layer].rates
                     capture_rates(trajectory, rates, iteration * record_stride)

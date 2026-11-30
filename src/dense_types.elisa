@@ -79,6 +79,8 @@ struct LayerStep:
     eta_backward: f32
     vectorized: bool
     supervised: bool
+    # False where nothing reads the layer's feedback before the next step overwrites it.
+    feeds_back: bool
 
 # A run of samples or outputs of the LayerStep at address `step`.
 struct Band:

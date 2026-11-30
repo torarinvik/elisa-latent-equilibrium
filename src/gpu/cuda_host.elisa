@@ -257,7 +257,7 @@ module Matrices:
             status <- cuMemsetD8Async(trainer.workspace.losses.address, 0, size_of(f64), trainer.stream) if status == 0
             for step in 0..<plan.steps |status|:
                 for index in 0..<plan.layer_count |status|:
-                    status <- layer_step(trainer, Layout::dispatch_for(layers, plan, index, step), plan, phase_events(events, plan, index, step)) if status == 0
+                    status <- layer_step(trainer, Layout::dispatch_for(layers, plan, index, step), plan, step + 1 == plan.steps, phase_events(events, plan, index, step)) if status == 0
                 status <- add_squares(trainer, plan) if status == 0 and plan.supervised != 0
             status <- cuStreamSynchronize(trainer.stream) if status == 0
             status
@@ -276,12 +276,13 @@ module Matrices:
             if events != 0:
                 _ = cuEventRecord((events.cast[uintptr&] can Unsafe.PointerCast)[offset], trainer.stream)
 
-        def layer_step(trainer: mutable Trainer&, call: Dispatch, plan: ChunkPlan, events: uintptr) -> i32 can[Unsafe.PointerCast]:
+        def layer_step(trainer: mutable Trainer&, call: Dispatch, plan: ChunkPlan, final_step: bool, events: uintptr) -> i32 can[Unsafe.PointerCast]:
             mark(trainer, events, 0)
             status: mutable i32 = forward(trainer, call)
             mark(trainer, events, 1)
             mark(trainer, events, 2)
-            status <- feedback(trainer, call) if status == 0
+            # A timed step runs every phase, so that each has a time.
+            status <- feedback(trainer, call) if status == 0 and (events != 0 or Layout::feeds_back(call, final_step))
             mark(trainer, events, 3)
             if plan.eta != 0.0:
                 mark(trainer, events, 4)
