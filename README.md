@@ -67,6 +67,11 @@ from 1.01 to 0.25 µs for a batch of two with layer widths 2 → 3 → 1.
 For a batch of 32 with widths 64 → 96 → 16, the same change measured
 153.19 and 151.65 µs per step, respectively.
 
+Feedback now accumulates each output's contribution across a contiguous weight
+row. On the larger workload above, this reduced time per step in a 32-step call
+from about 152 to 57 µs with fixed weights, and from about 241 to 146 µs with
+learning enabled (`eta=1e-5`). The benchmark runs both settings.
+
 ## License
 
 The [Zero-Clause BSD license](LICENSE) permits reuse and redistribution without attribution.

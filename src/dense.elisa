@@ -34,10 +34,15 @@ module DenseLayer:
                 advance_trace(soma, rates, position, drive, time_step, membrane_time, rate_time)
 
         def propagate_feedback(weights: view[f32], errors: view[f32], feedback: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
+            feedback_offset: usize = sample * input_count
             for feature in 0..<input_count:
-                signal: f32 = for output in 0..<output_count |total: f32 = 0.0| -> total:
-                    total <- total + weights[output * input_count + feature] * errors[sample * output_count + output]
-                feedback[sample * input_count + feature] <- signal
+                feedback[feedback_offset + feature] <- 0.0
+            for output in 0..<output_count:
+                output_error: f32 = errors[sample * output_count + output]
+                weight_offset: usize = output * input_count
+                for feature in 0..<input_count:
+                    position: usize = feedback_offset + feature
+                    feedback[position] <- feedback[position] + weights[weight_offset + feature] * output_error
 
         def learn_parameters(weights: mutable view[f32], bias: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, learning_rate: f32) -> void:
             requires batch_size > 0
