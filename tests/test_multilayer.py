@@ -23,12 +23,12 @@ class MultilayerTests(unittest.TestCase):
         whole, chunked = model(), model()
         reference = [initial(weights, 2) for weights in WEIGHTS]
         trajectory = whole.run(INPUTS, SIGNALS, record_layer=1, **OPTIONS)
-        for snapshot, inputs, signals in zip(trajectory, INPUTS, SIGNALS):
+        for snapshot, inputs, signals in zip(trajectory.tolist(), INPUTS, SIGNALS):
             for position, layer in enumerate(reference):
                 incoming = signals if position == len(reference) - 1 else reference[position + 1]["feedback"]
                 reference_step(layer, inputs, incoming, OPTIONS["eta"])
                 inputs = layer["rates"]
-            for actual, expected in zip(sum(snapshot.tolist(), []), sum(reference[1]["rates"], [])):
+            for actual, expected in zip(sum(snapshot, []), sum(reference[1]["rates"], [])):
                 self.assertTrue(isclose(actual, expected, rel_tol=2e-6, abs_tol=2e-6))
         for actual, expected in zip(whole.layers, reference):
             for field, matrix in expected.items():
@@ -42,12 +42,19 @@ class MultilayerTests(unittest.TestCase):
         resumed = MultilayerGLE.from_state_dict(checkpoint)
         live = resumed.layers[1].rates_view
         after_resume = resumed.run(INPUTS[3:], SIGNALS[3:], record_layer=1, **OPTIONS)
-        self.assertEqual(trajectory, initial_chunk + remaining)
+        self.assertEqual(trajectory.tolist(), initial_chunk.tolist() + remaining.tolist())
         self.assertEqual(after_resume, remaining)
-        self.assertEqual(live, trajectory[-1])
-        self.assertTrue(trajectory[-1].readonly)
+        self.assertEqual(live.tolist(), trajectory.tolist()[-1])
+        self.assertTrue(trajectory.readonly)
         self.assertEqual(resumed.state_dict(), whole.state_dict())
         self.assertEqual(chunked.state_dict(), whole.state_dict())
+
+    def test_empty_chunks(self):
+        network = model()
+        before = network.state_dict()
+        self.assertIsNone(network.run([], [], **OPTIONS))
+        self.assertEqual(network.run([], [], record_layer=0, **OPTIONS).tolist(), [])
+        self.assertEqual(before, network.state_dict())
 
     def test_invalid_chunk_leaves_state_intact(self):
         network = model()
@@ -71,5 +78,5 @@ class MultilayerTests(unittest.TestCase):
         self.assertIsNone(actual.run(inputs, signals, **OPTIONS))
         expected.run(INPUTS, SIGNALS, **OPTIONS)
         self.assertEqual(actual.state_dict(), expected.state_dict())
-        with self.assertRaisesRegex(TypeError, r"signals\[0\].*FP32"):
+        with self.assertRaisesRegex(TypeError, r"signals.*FP32"):
             actual.run(inputs, signals.astype(np.float64), **OPTIONS)

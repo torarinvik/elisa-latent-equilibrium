@@ -2,7 +2,6 @@
 
 from array import array
 from collections.abc import Sequence
-from itertools import zip_longest
 from math import isfinite
 from operator import index
 
@@ -189,6 +188,31 @@ class TwoLayerGLE:
             raise ValueError("state buffers must match the layer dimensions")
 
 
+def _sequence_buffer(values, rows, columns, name):
+    """Normalize a sequence of matrices into one native FP32 buffer."""
+    try:
+        view = memoryview(values)
+    except TypeError:
+        view = None
+    if view is not None and view.ndim == 3:
+        if view.shape[1:] != (rows, columns):
+            raise ValueError(f"{name} expects shape (steps, {rows}, {columns}), received {view.shape}")
+        if view.format != "f":
+            raise TypeError(f"{name} expects native FP32, received format {view.format!r}; convert to float32")
+        packed = array("f")
+        packed.frombytes(view.cast("B") if view.c_contiguous else view.tobytes())
+        return packed
+
+    packed = array("f")
+    for position, frame in enumerate(values):
+        if type(frame) is array and frame.typecode == "f" and len(frame) == rows * columns:
+            packed.extend(frame)
+        else:
+            packed.frombytes(_matrix(frame, rows, columns, f"{name}[{position}]",
+                                     borrow=True).tobytes())
+    return packed
+
+
 class MultilayerGLE:
     """A chain of dense layers with staggered, one-step feedback at each connection."""
 
@@ -226,43 +250,41 @@ class MultilayerGLE:
     def run(self, inputs, signals, *, dt, tau_m, tau_r, eta, record_layer=None):
         """Train on paired sequences of batch matrices, taking one step per pair.
 
-        With record_layer set, return independent read-only FP32 rate matrices,
-        one per step. Negative indices select layers from the end of the chain.
+        With record_layer set, return a read-only FP32 snapshot with shape
+        (steps, batch, selected width). An empty chunk returns an empty view.
+        Negative indices select layers from the end of the chain.
         """
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
         states = self._validated_state()
-        recorded = None if record_layer is None else self.layers[index(record_layer)]
+        layer_count = len(states)
+        recorded_index = layer_count
+        if record_layer is not None:
+            recorded_index = index(record_layer)
+            if recorded_index < 0:
+                recorded_index += layer_count
+            if not 0 <= recorded_index < layer_count:
+                raise IndexError("record_layer is out of range")
         first, last = self.layers[0], self.layers[-1]
-        frames = []
-        # Snapshot and validate the chunk before touching state, including inputs
-        # exported by a layer or supplied through a strided NumPy view.
-        missing = object()
-        for position, (frame, signal) in enumerate(zip_longest(inputs, signals, fillvalue=missing)):
-            if frame is missing or signal is missing:
-                raise ValueError("inputs and signals must contain the same number of frames")
-            frames.append((
-                _matrix(frame, first.batch, first.inputs, f"inputs[{position}]"),
-                _matrix(signal, last.batch, last.outputs, f"signals[{position}]"),
-            ))
+        batch = first.batch
+        frames = _sequence_buffer(inputs, batch, first.inputs, "inputs")
+        incoming = _sequence_buffer(signals, batch, last.outputs, "signals")
+        steps = len(frames) // (batch * first.inputs)
+        if len(incoming) != steps * batch * last.outputs:
+            raise ValueError("inputs and signals must contain the same number of frames")
+        if steps == 0:
+            return None if record_layer is None else memoryview(array("f")).toreadonly()
 
-        calls = []
-        for position, (layer, state) in enumerate(zip(self.layers, states)):
-            upstream = None if position == 0 else states[position - 1][4]
-            downstream = None if position + 1 == len(states) else states[position + 1][6]
-            calls.append((state, upstream, downstream, (layer.batch, layer.inputs, layer.outputs, 1, *integration)))
-
-        trajectory = []
-        advance = _cpu.advance
-        for frame, signal in frames:
-            for state, upstream, downstream, parameters in calls:
-                advance(*state, frame if upstream is None else upstream,
-                        signal if downstream is None else downstream, *parameters)
-            if recorded is not None:
-                snapshot = recorded.rates[:]
-                trajectory.append(memoryview(snapshot).cast("B").cast(
-                    "f", (recorded.batch, recorded.outputs)
-                ).toreadonly())
-        return None if recorded is None else tuple(trajectory)
+        recorded_width = 0 if record_layer is None else self.layers[recorded_index].outputs
+        stride = batch * recorded_width
+        trajectory = array("f", [0]) * (steps * stride)
+        records = [dict(zip(_STATE_FIELDS, state)) for state in states]
+        if not _cpu.advance_sequence(records, frames, incoming, trajectory, recorded_index,
+                                     batch, steps, *integration):
+            raise ValueError("state and sequence buffers must match layer dimensions")
+        if record_layer is None:
+            return None
+        captured = memoryview(trajectory).toreadonly()
+        return captured.cast("B").cast("f", (steps, batch, recorded_width))
 
     def state_dict(self):
         """Return detached Python data containing parameters and all dynamic state."""

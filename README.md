@@ -1,6 +1,6 @@
 # Elisa Latent Equilibrium
 
-A dense, linear latent-equilibrium layer with a native Elisa CPU kernel and a Python API. Each step updates the membrane and error traces, propagates feedback through the current weights, then applies a batch-averaged parameter update. The kernel uses FP32 throughout.
+A dense, linear latent-equilibrium training library with native Elisa CPU kernels and a Python API. Each step updates the membrane and error traces, propagates feedback through the current weights, then applies a batch-averaged parameter update. The kernel uses FP32 throughout.
 
 ## Build and test
 
@@ -78,6 +78,49 @@ from about 152 to 57 µs with fixed weights, and from about 241 to 146 µs with
 learning enabled (`eta=1e-5`). Accumulating gradients for 32 adjacent features
 at a time then reduced the learning workload to about 83 µs per step. Each
 feature still sums the batch in sample order. The benchmark runs both settings.
+
+## Multilayer training
+
+After building, run `python -m examples.multilayer` with `PYTHONPATH` set as above.
+The example trains widths 2 → 3 → 1 → 2 on a changing sequence, saves a JSON
+checkpoint to a temporary file, resumes training, and records the first layer's
+rates. To change the experiment, call
+`examples.multilayer.main(widths=(4, 6, 3, 2), steps=32)`.
+
+Construct `MultilayerGLE` from an ordered sequence of `DenseGLE` layers with
+the same batch size and matching adjacent widths. Call `run(inputs, signals,
+dt=..., tau_m=..., tau_r=..., eta=...)` for each chunk. The model takes one
+learning step per frame. At each step Elisa processes layers in input-to-output
+order, using the preceding layer's new rates and the next layer's feedback from
+the previous step. The last layer receives the external error signal.
+
+Pass input and signal sequences as iterables of batch matrices or as native FP32
+buffers with shape `(steps, batch, width)`. Use the first layer's input width
+for inputs and the last layer's output width for signals. Contiguous buffers
+are copied in bulk and strided buffers are packed in logical order. NumPy
+users can pass `np.asarray(values, dtype=np.float32)`. Both sequences must
+contain the same number of frames. Elisa runs all layers and steps in one
+native call for a nonempty chunk.
+
+Pass `record_layer=0` for a read-only FP32 snapshot of that layer's rates
+with shape `(steps, batch, layer.outputs)`. Use `record_layer=-1` to select
+the output layer. Convert with `.tolist()` or `np.asarray(trajectory)`.
+An empty recorded chunk returns an empty FP32 view. Omit `record_layer` to
+skip trajectory allocation and capture. The individual layers' `rates_view`
+and `feedback_view` remain live across calls.
+
+`state_dict()` copies all parameters and dynamic state, including the
+feedback required by the next step. Save it as JSON for finite training
+state and pass the loaded dictionary to `MultilayerGLE.from_state_dict()`.
+Resume with the remaining frames and the same integration parameters.
+The three-layer reference test checks learned parameters and trajectories at
+absolute and relative tolerance `2e-6`. It also checks exact FP32 agreement
+between uninterrupted, chunked, and checkpoint-resumed runs of the same sequence.
+
+Run `python -m benchmarks.multilayer` to benchmark learning with changing
+inputs and signals. It reports median chunk latency, timing range, throughput,
+and peak traced Python allocations with and without trajectory capture.
+The profiling output includes the native call and Python input conversion.
 
 ## License
 

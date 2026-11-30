@@ -86,6 +86,22 @@ module DenseLayer:
             if eta != 0.0:
                 learn_parameters(layer.weights, layer.bias, layer.errors, inputs, batch, width, outputs, eta)
 
+        def sequence_step(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], batch: Dimension, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> void:
+            requires batch > 0
+            for position in 0..<layers.count:
+                layer: LayerBuffers = layers[position]
+                upstream: view[f32] = inputs if position == 0 else layers[position - 1].rates
+                downstream: view[f32] = signals if position + 1 == layers.count else layers[position + 1].feedback
+                step(layer, upstream, downstream, batch, upstream.len / batch, layer.bias.len, dt, tau_m, tau_r, eta)
+
+        def sequence_shape_valid(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], batch: Dimension) -> bool:
+            for position in 0..<layers.count:
+                layer: LayerBuffers = layers[position]
+                upstream: view[f32] = inputs if position == 0 else layers[position - 1].rates
+                downstream: view[f32] = signals if position + 1 == layers.count else layers[position + 1].feedback
+                return false if not shape_valid(layer, upstream, downstream, batch, upstream.len / batch, layer.bias.len)
+            true
+
     public:
         def advance(weights: mutable view[f32], bias: mutable view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], feedback: mutable view[f32], inputs: view[f32], signals: view[f32], batch: usize, width: usize, outputs: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> bool:
             region layer_scope:
@@ -105,6 +121,29 @@ module DenseLayer:
                 step(output, hidden.rates, signals, batch, hidden_count, outputs, dt, tau_m, tau_r, eta)
             true
 
+        def advance_sequence(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> bool:
+            return false if batch == 0 or steps == 0 or layers.count == 0
+            region sequence_scope:
+                input_stride: usize = inputs.len / steps
+                signal_stride: usize = signals.len / steps
+                record_stride: usize = layers[record_layer].rates.len if record_layer < layers.count else 0
+                return false if:
+                    inputs.len % steps != 0 or signals.len % steps != 0
+                    trajectory.len % steps != 0 or trajectory.len / steps != record_stride
+                    not sequence_shape_valid(layers, inputs[0:input_stride], signals[0:signal_stride], batch)
+                for iteration in 0..<steps:
+                    region sequence_frame:
+                        input_offset: usize = iteration * input_stride
+                        signal_offset: usize = iteration * signal_stride
+                        sequence_step(layers, inputs[input_offset:input_offset + input_stride], signals[signal_offset:signal_offset + signal_stride], batch, dt, tau_m, tau_r, eta)
+                    if record_stride != 0:
+                        rates: view[f32] = layers[record_layer].rates
+                        record_offset: usize = iteration * record_stride
+                        for element in 0..<record_stride:
+                            trajectory[record_offset + element] <- rates[element]
+            true
+
 export pymodule _cpu:
     fn advance = DenseLayer::advance
     fn advance_pair = DenseLayer::advance_pair
+    fn advance_sequence = DenseLayer::advance_sequence
