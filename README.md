@@ -18,7 +18,7 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 | --- | --- | --- | --- |
 | CPU | Elisa Stage1 with Python module support and CPython development headers | `make` | `python3 -m examples.regression --device cpu` |
 | Metal | Apple Silicon Mac with Xcode Command Line Tools | `make metal` | `python3 -m examples.regression --device metal` |
-| CUDA | Linux with an NVIDIA GPU and the CUDA toolkit | `make cuda` | `python3 -m examples.regression --device cuda` |
+| CUDA | Linux with an NVIDIA GPU, the CUDA toolkit, and an Elisa Stage1 that supports `-emit ptx` | `make cuda` | `python3 -m examples.regression --device cuda` |
 
 Set `ELISAC=/path/to/elisac-stage1` or `NVCC=/path/to/nvcc` on the build
 command if the compiler is outside your `PATH`. Use the same interpreter
@@ -77,6 +77,18 @@ The CPU backend runs a chunk in Elisa. Metal and CUDA run the full update
 on the GPU and reuse model state and workspace across calls. A GPU
 loss-only call returns one scalar. Requesting a trajectory also reads
 back the recorded rates.
+
+The CUDA kernels are written in Elisa
+([`src/gpu/cuda_kernels.elisa`](src/gpu/cuda_kernels.elisa)) and compiled
+to PTX, which the NVIDIA driver compiles for the installed GPU when a
+model is created. `CUDA_KERNEL_TARGET` on the build command sets the
+oldest GPU generation the kernels support, `sm_70` by default.
+
+CUDA picks one of two paths per chunk. Small layers run the whole chunk
+in a single kernel launch. Once a layer's forward pass reaches about a
+million multiply-accumulates, each phase becomes a cuBLAS matrix multiply,
+whose summation order can differ from the CPU's in the last bits. Phase
+timing always uses the matrix path.
 
 ## Checkpoint and resume
 

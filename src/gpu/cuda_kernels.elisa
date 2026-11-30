@@ -1,0 +1,325 @@
+"""
+NVIDIA GPU kernels for training, compiled to PTX with `-emit ptx`.
+
+`train_chunk` runs a whole chunk in one launch. The remaining kernels serve
+the matrix-multiply path used for wide layers. The structs mirror `layout.h`
+and the host's `ChunkPlan` field for field, because the host passes them by
+value.
+"""
+include "std:elisacore_runtime_atomics.elisa"
+
+@intrinsic("llvm.nvvm.read.ptx.sreg.tid.x")
+extern thread_in_block() -> i32
+@intrinsic("llvm.nvvm.read.ptx.sreg.ntid.x")
+extern threads_per_block() -> i32
+@intrinsic("llvm.nvvm.read.ptx.sreg.ctaid.x")
+extern block_in_grid() -> i32
+@intrinsic("llvm.nvvm.read.ptx.sreg.nctaid.x")
+extern blocks_in_grid() -> i32
+# Holds a block's threads until all of them arrive.
+@intrinsic("llvm.nvvm.barrier.cta.sync.all")
+extern block_barrier(identifier: i32) -> void
+
+# Where one layer's buffers start inside the packed model state.
+struct LayerLayout:
+    inputs: u32
+    outputs: u32
+    weights: u32
+    bias: u32
+    soma: u32
+    error_state: u32
+    rates: u32
+    errors: u32
+    feedback: u32
+
+# Everything a kernel needs to find one chunk's data and settings.
+struct ChunkPlan:
+    layer_count: u32
+    batch: u32
+    steps: u32
+    input_stride: u32
+    signal_offset: u32
+    signal_stride: u32
+    capture_offset: u32
+    capture_stride: u32
+    record_layer: u32
+    supervised: u32
+    dt: f32
+    tau_m: f32
+    tau_r: f32
+    eta: f32
+
+# One layer's work for one step. The flags are 32-bit so the layout matches C.
+struct Dispatch:
+    layer: LayerLayout
+    batch: u32
+    input: u32
+    signal: u32
+    squares: u32
+    capture: u32
+    external_input: u32
+    external_signal: u32
+    supervised: u32
+    recording: u32
+    dt: f32
+    tau_m: f32
+    tau_r: f32
+    eta: f32
+
+module Training:
+    public:
+        def dispatch_for(layers: LayerLayout&, plan: ChunkPlan, index: u32, step: u32) -> Dispatch:
+            requires index < plan.layer_count
+            first: bool = index == 0
+            last: bool = index + 1 == plan.layer_count
+            Dispatch{
+                layer: layers[index],
+                batch: plan.batch,
+                input: step * plan.input_stride if first else layers[index - 1].rates,
+                signal: plan.signal_offset + step * plan.signal_stride if last else layers[index + 1].feedback,
+                squares: 0,
+                capture: plan.capture_offset + step * plan.capture_stride,
+                external_input: flag(first),
+                external_signal: flag(last),
+                supervised: flag(last and plan.supervised != 0),
+                recording: flag(index == plan.record_layer),
+                dt: plan.dt,
+                tau_m: plan.tau_m,
+                tau_r: plan.tau_r,
+                eta: plan.eta
+            }
+
+        """
+        Advances one neuron's soma and error traces from its summed input.
+        Returns the squared output error, or zero for an unsupervised layer.
+        """
+        def advance_neuron(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32, drive: f32) -> f32:
+            signal: f32 = error_signal(state, chunk, call, index, advance_soma(state, chunk, call, index, drive))
+            advance_error(state, call, index, signal)
+            signal * signal if call.supervised != 0 else 0.0
+
+        # Element `index` is one (sample, output) pair of the layer.
+        def forward_element(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> f32:
+            advance_neuron(state, chunk, call, index, weighted_input(state, chunk, call, index))
+
+        # Element `index` is one (sample, input) pair of the layer.
+        def feedback_element(state: mutable f32&, call: Dispatch, index: u32) -> void:
+            state[call.layer.feedback + index] <- weighted_errors(state, call, index)
+
+        # Elements below `inputs * outputs` are weights. The rest are biases.
+        def learn_element(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> void:
+            weight_count: u32 = call.layer.inputs * call.layer.outputs
+            if index < weight_count:
+                state[call.layer.weights + index] <- state[call.layer.weights + index] + call.eta * weight_gradient(state, chunk, call, index) / call.batch.f32()
+            else:
+                state[call.layer.bias + index - weight_count] <- state[call.layer.bias + index - weight_count] + call.eta * bias_gradient(state, call, index - weight_count) / call.batch.f32()
+
+    private:
+        def flag(condition: bool) -> u32:
+            1 if condition else 0
+
+        # A layer's input: the chunk's frames for the first layer, else the previous layer's rates.
+        def presynaptic(state: mutable f32&, chunk: mutable f32&, call: Dispatch, position: u32) -> f32:
+            chunk[position] if call.external_input != 0 else state[position]
+
+        # Moves the soma toward `drive` and returns the neuron's prospective rate.
+        def advance_soma(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32, drive: f32) -> f32:
+            soma: f32 = state[call.layer.soma + index]
+            membrane_slope: f32 = (drive - soma) / call.tau_m
+            state[call.layer.soma + index] <- soma + call.dt * membrane_slope
+            state[call.layer.rates + index] <- soma + call.tau_r * membrane_slope
+            if call.recording != 0:
+                chunk[call.capture + index] <- soma + call.tau_r * membrane_slope
+            soma + call.tau_r * membrane_slope
+
+        # What the error trace follows: the target minus the rate for a supervised
+        # layer, else the feedback from the layer above.
+        def error_signal(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32, rate: f32) -> f32:
+            incoming: f32 = chunk[call.signal + index] if call.external_signal != 0 else state[call.signal + index]
+            incoming - rate if call.supervised != 0 else incoming
+
+        # Moves the error trace toward `signal` and stores the prospective error.
+        def advance_error(state: mutable f32&, call: Dispatch, index: u32, signal: f32) -> void:
+            error_trace: f32 = state[call.layer.error_state + index]
+            error_slope: f32 = (signal - error_trace) / call.tau_r
+            state[call.layer.error_state + index] <- error_trace + call.dt * error_slope
+            state[call.layer.errors + index] <- error_trace + call.tau_m * error_slope
+
+        # The bias plus the weighted inputs of one (sample, output) pair.
+        def weighted_input(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> f32:
+            output: u32 = index % call.layer.outputs
+            row: u32 = call.input + (index / call.layer.outputs) * call.layer.inputs
+            weights: u32 = call.layer.weights + output * call.layer.inputs
+            for feature in 0..<call.layer.inputs |total: f32 = state[call.layer.bias + output]| -> total:
+                total <- total + state[weights + feature] * presynaptic(state, chunk, call, row + feature)
+
+        """
+        The loops below walk a column of a row-major buffer. They step running
+        positions instead of multiplying by the loop counter, which the GPU
+        pays for on every iteration.
+        """
+
+        # One sample's errors weighted by the column of weights that leaves one input.
+        def weighted_errors(state: mutable f32&, call: Dispatch, index: u32) -> f32:
+            for position in 0..<call.layer.outputs |total: f32 = 0.0, weight: u32 = call.layer.weights + index % call.layer.inputs| -> total:
+                total <- total + state[weight] * state[call.layer.errors + (index / call.layer.inputs) * call.layer.outputs + position]
+                weight <- weight + call.layer.inputs
+
+        # The batch sum of error times input for the weight at `index`.
+        def weight_gradient(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> f32:
+            for sample in 0..<call.batch |total: f32 = 0.0, output_error: u32 = call.layer.errors + index / call.layer.inputs, input: u32 = call.input + index % call.layer.inputs| -> total:
+                total <- total + state[output_error] * presynaptic(state, chunk, call, input)
+                output_error <- output_error + call.layer.outputs
+                input <- input + call.layer.inputs
+
+        # The batch sum of one output's errors.
+        def bias_gradient(state: mutable f32&, call: Dispatch, output: u32) -> f32:
+            for sample in 0..<call.batch |total: f32 = 0.0, output_error: u32 = call.layer.errors + output| -> total:
+                total <- total + state[output_error]
+                output_error <- output_error + call.layer.outputs
+
+module Grid:
+    public:
+        # This thread's index among all threads of the launch.
+        def thread_in_grid() -> u32:
+            block_in_grid().u32() * threads_per_block().u32() + thread_in_block().u32()
+
+        def threads_in_grid() -> u32:
+            blocks_in_grid().u32() * threads_per_block().u32()
+
+        """
+        Holds every thread of the launch until all have arrived. `completed`
+        counts the earlier barriers of this launch, and the host zeroes
+        `arrivals` before it. One thread per block announces its block and
+        waits for the others, so all blocks must be resident at once. A
+        block-local barrier is several times cheaper, so one block uses that.
+        """
+        def barrier(arrivals: mutable AtomicCell[i64]&, completed: u32) -> void can[Atomics.Rmw, Atomics.Load]:
+            block_barrier(0)
+            if blocks_in_grid() > 1:
+                if thread_in_block() == 0:
+                    wanted: i64 = (completed.i64() + 1) * blocks_in_grid().i64()
+                    _ = atomic_fetch_add_acqrel(arrivals, 1)
+                    while atomic_load_acquire(arrivals) < wanted:
+                        pass
+                block_barrier(0)
+
+module Chunk:
+    public:
+        """
+        Every thread in the grid shares each layer's elements evenly, and a
+        barrier separates the stages of a step. Stage `s` runs three tasks that
+        touch disjoint memory: the forward pass of layer `s`, the feedback of
+        layer `s - 1`, and the parameter update of layer `s - 2`. Each layer
+        therefore still sees the same values as when its three tasks run one
+        after another: feedback reads weights before their update, and the
+        next layer reads rates already advanced.
+        """
+        def train(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, partial_losses: mutable f64&, arrivals: mutable AtomicCell[i64]&) -> void can[Atomics.Rmw, Atomics.Load]:
+            thread: u32 = Grid::thread_in_grid()
+            threads: u32 = Grid::threads_in_grid()
+            # Learning adds a stage, because updates trail the forward pass by two stages.
+            stages: u32 = plan.layer_count + (2 if plan.eta != 0.0 else 1)
+            squared_error: f64 = for step in 0..<plan.steps |total: f64 = 0.0| -> total:
+                for stage in 0..<stages |total|:
+                    total <- total + run_stage(state, chunk, layers, plan, stage, step, thread, threads)
+                    Grid::barrier(arrivals, step * stages + stage)
+            if plan.supervised != 0:
+                partial_losses[thread] <- squared_error
+                Grid::barrier(arrivals, plan.steps * stages)
+                if thread == 0:
+                    # Thread zero leaves the chunk's summed squared error in the first slot.
+                    partial_losses[0] <- sum(partial_losses, threads)
+
+        # Adds `count` partial sums in order.
+        def sum(partials: mutable f64&, count: u32) -> f64:
+            for index in 0..<count |total: f64 = 0.0| -> total:
+                total <- total + partials[index]
+
+    private:
+        # Runs this thread's share of one stage and returns its squared error.
+        def run_stage(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, stage: u32, step: u32, thread: u32, threads: u32) -> f64:
+            squared_error: f64 = forward_share(state, chunk, Training::dispatch_for(layers, plan, stage, step), thread, threads) if stage < plan.layer_count else 0.0
+            if stage >= 1 and stage <= plan.layer_count:
+                feedback_share(state, Training::dispatch_for(layers, plan, stage - 1, step), thread, threads)
+            if plan.eta != 0.0 and stage >= 2:
+                learn_share(state, chunk, Training::dispatch_for(layers, plan, stage - 2, step), thread, threads)
+            squared_error
+
+        def forward_share(state: mutable f32&, chunk: mutable f32&, call: Dispatch, thread: u32, threads: u32) -> f64:
+            total: mutable f64 = 0.0
+            while index < call.batch * call.layer.outputs |index: u32 = thread|:
+                total <- total + Training::forward_element(state, chunk, call, index).f64()
+                index <- index + threads
+            total
+
+        def feedback_share(state: mutable f32&, call: Dispatch, thread: u32, threads: u32) -> void:
+            count: u32 = call.batch * call.layer.inputs
+            while index < count |index: u32 = thread|:
+                Training::feedback_element(state, call, index)
+                index <- index + threads
+
+        def learn_share(state: mutable f32&, chunk: mutable f32&, call: Dispatch, thread: u32, threads: u32) -> void:
+            count: u32 = call.layer.outputs * (call.layer.inputs + 1)
+            while index < count |index: u32 = thread|:
+                Training::learn_element(state, chunk, call, index)
+                index <- index + threads
+
+module Matrices:
+    public:
+        # Finishes a forward pass whose weighted sums a matrix multiply already wrote.
+        def advance_layer(state: mutable f32&, chunk: mutable f32&, sums: f32&, squares: mutable f32&, call: Dispatch) -> void:
+            index: u32 = Grid::thread_in_grid()
+            if index < call.batch * call.layer.outputs:
+                square: f32 = Training::advance_neuron(state, chunk, call, index, sums[index] + state[call.layer.bias + index % call.layer.outputs])
+                if call.supervised != 0:
+                    squares[index] <- square
+
+        def learn_bias(state: mutable f32&, chunk: mutable f32&, call: Dispatch) -> void:
+            output: u32 = Grid::thread_in_grid()
+            if output < call.layer.outputs:
+                Training::learn_element(state, chunk, call, call.layer.inputs * call.layer.outputs + output)
+
+        """
+        Adds one step's squared errors to the running total in `total[0]`.
+        Runs as a single block whose threads leave their shares in `partials`,
+        which needs one slot per thread.
+        """
+        def add_squares(squares: f32&, count: u32, total: mutable f64&, partials: mutable f64&) -> void:
+            thread: u32 = thread_in_block().u32()
+            threads: u32 = threads_per_block().u32()
+            partials[thread] <- strided_sum(squares, count, thread, threads)
+            block_barrier(0)
+            if thread == 0:
+                total[0] <- total[0] + Chunk::sum(partials, threads)
+
+    private:
+        # Adds every `stride`-th value of `values` starting at `first`.
+        def strided_sum(values: f32&, count: u32, first: u32, stride: u32) -> f64:
+            total: mutable f64 = 0.0
+            while index < count |index: u32 = first|:
+                total <- total + values[index].f64()
+                index <- index + stride
+            total
+
+# Kernel entry points. Each exported name is what the host looks up in the PTX.
+@callconv(ptx_kernel)
+def train_chunk_entry(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, partial_losses: mutable f64&, arrivals: mutable AtomicCell[i64]&) -> void can[Atomics.Rmw, Atomics.Load]:
+    Chunk::train(state, chunk, layers, plan, partial_losses, arrivals)
+
+@callconv(ptx_kernel)
+def advance_layer_entry(state: mutable f32&, chunk: mutable f32&, sums: f32&, squares: mutable f32&, call: Dispatch) -> void:
+    Matrices::advance_layer(state, chunk, sums, squares, call)
+
+@callconv(ptx_kernel)
+def learn_bias_entry(state: mutable f32&, chunk: mutable f32&, call: Dispatch) -> void:
+    Matrices::learn_bias(state, chunk, call)
+
+@callconv(ptx_kernel)
+def add_squares_entry(squares: f32&, count: u32, total: mutable f64&, partials: mutable f64&) -> void:
+    Matrices::add_squares(squares, count, total, partials)
+
+export fn train_chunk(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, partial_losses: mutable f64&, arrivals: mutable AtomicCell[i64]&) -> void = train_chunk_entry
+export fn advance_layer(state: mutable f32&, chunk: mutable f32&, sums: f32&, squares: mutable f32&, call: Dispatch) -> void = advance_layer_entry
+export fn learn_bias(state: mutable f32&, chunk: mutable f32&, call: Dispatch) -> void = learn_bias_entry
+export fn add_squares(squares: f32&, count: u32, total: mutable f64&, partials: mutable f64&) -> void = add_squares_entry

@@ -65,10 +65,12 @@ class GPUTraining:
         self._layout = (c_uint * len(offsets))(*offsets)
         self._layer_count = len(layers)
         self._signal_stride = layers[-1].batch * layers[-1].outputs
-        source = b""
+        # Each backend compiles its kernels on the device from text shipped beside it.
         if device == "metal":
             folder = library.with_name("_metal_sources")
             source = (folder / "layout.h").read_bytes() + b"\n" + (folder / "training.h").read_bytes()
+        else:
+            source = library.with_name("_cuda_kernels.ptx").read_bytes()
         error = create_string_buffer(1024)
         self._handle = native.elisa_gpu_create(source, _pointer(initial), self._count, error)
         if not self._handle:
