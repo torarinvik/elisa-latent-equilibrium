@@ -122,6 +122,30 @@ inputs and signals. It reports median chunk latency, timing range, throughput,
 and peak traced Python allocations with and without trajectory capture.
 The profiling output includes the native call and Python input conversion.
 
+### Supervised regression
+
+Run `python -m examples.regression` after building. It trains a two-layer
+linear model on seeded synthetic data, writes and reloads a JSON checkpoint,
+then evaluates on held-out data alongside a frozen-weight control.
+
+Pass targets to `network.train(inputs, targets, dt=..., tau_m=..., tau_r=...,
+eta=...)`. Targets have the same shape as the model's output rates. The
+nonempty chunk returns mean squared error across steps, batch samples, and
+output coordinates. It needs no trajectory buffer. Use `record_layer` to
+return `(mean_loss, trajectory)`. Set `eta=0` for evaluation with frozen
+weights. Evaluation still advances dynamic state, so use a copy made with
+`from_state_dict` to preserve the live training state when needed.
+
+At each step, the hidden layers consume the downstream feedback from the
+previous step. The output layer computes its current prospective rate
+from its membrane trace and the current hidden rates, then uses
+`target - rate` to drive its error trace. It propagates feedback using
+the pre-update weights and then applies the parameter update. The reported
+loss squares the FP32 residuals in FP64 and averages over all elements.
+To combine losses across chunks, weight each loss by its element count.
+The reference tests use absolute and relative tolerances of `2e-6` and
+check exact checkpoint-resume agreement for the tested FP32 state.
+
 ### Training benchmark results
 
 Measured on Apple M5 with CPython 3.9.6 and the Stage1 compiler using the

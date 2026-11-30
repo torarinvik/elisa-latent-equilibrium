@@ -254,6 +254,18 @@ class MultilayerGLE:
         (steps, batch, selected width). An empty chunk returns an empty view.
         Negative indices select layers from the end of the chain.
         """
+        return self._run(inputs, signals, "signals", dt, tau_m, tau_r, eta, record_layer)
+
+    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, record_layer=None):
+        """Train on targets and return pre-update mean squared error.
+
+        With record_layer set, return (mean_loss, trajectory). An empty
+        chunk has no mean loss. Set eta=0 to evaluate with frozen weights.
+        """
+        return self._run(inputs, targets, "targets", dt, tau_m, tau_r, eta, record_layer)
+
+    def _run(self, inputs, values, values_name, dt, tau_m, tau_r, eta, record_layer):
+        supervised = values_name == "targets"
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
         states = self._validated_state()
         layer_count = len(states)
@@ -267,24 +279,33 @@ class MultilayerGLE:
         first, last = self.layers[0], self.layers[-1]
         batch = first.batch
         frames = _sequence_buffer(inputs, batch, first.inputs, "inputs")
-        incoming = _sequence_buffer(signals, batch, last.outputs, "signals")
+        incoming = _sequence_buffer(values, batch, last.outputs, values_name)
         steps = len(frames) // (batch * first.inputs)
         if len(incoming) != steps * batch * last.outputs:
-            raise ValueError("inputs and signals must contain the same number of frames")
+            raise ValueError(f"inputs and {values_name} must contain the same number of frames")
         if steps == 0:
+            if supervised:
+                raise ValueError("targets must contain at least one frame")
             return None if record_layer is None else memoryview(array("f")).toreadonly()
 
         recorded_width = 0 if record_layer is None else self.layers[recorded_index].outputs
         stride = batch * recorded_width
         trajectory = array("f", [0]) * (steps * stride)
         records = [dict(zip(_STATE_FIELDS, state)) for state in states]
-        if not _cpu.advance_sequence(records, frames, incoming, trajectory, recorded_index,
-                                     batch, steps, *integration):
+        arguments = (records, frames, incoming, trajectory, recorded_index, batch, steps, *integration)
+        if supervised:
+            loss = _cpu.train_sequence(*arguments)
+            valid = loss != -1.0
+        else:
+            loss = None
+            valid = _cpu.advance_sequence(*arguments)
+        if not valid:
             raise ValueError("state and sequence buffers must match layer dimensions")
         if record_layer is None:
-            return None
-        captured = memoryview(trajectory).toreadonly()
-        return captured.cast("B").cast("f", (steps, batch, recorded_width))
+            return loss
+        captured = memoryview(trajectory).toreadonly().cast("B").cast(
+            "f", (steps, batch, recorded_width))
+        return (loss, captured) if supervised else captured
 
     def state_dict(self):
         """Return detached Python data containing parameters and all dynamic state."""
