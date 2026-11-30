@@ -1,0 +1,68 @@
+"""
+How a neuron's prospective potential becomes its rate.
+"""
+
+extern tanhf(value: f32) -> f32
+extern expf(value: f32) -> f32
+
+module Activation:
+    public:
+        const LINEAR: usize = 0
+        const HYPERBOLIC_TANGENT: usize = 1
+        const LOGISTIC: usize = 2
+        const RECTIFIER: usize = 3
+        # Normalised exponentials over a layer's neurons, for an output layer.
+        const SOFTMAX: usize = 4
+
+        def is_known(kind: usize) -> bool:
+            kind <= SOFTMAX
+
+        # The rate of one neuron. A softmax layer is finished by `normalise`.
+        def rate(kind: usize, potential: f32) -> f32:
+            if kind == HYPERBOLIC_TANGENT:
+                tanhf(potential)
+            elif kind == LOGISTIC:
+                1.0 / (1.0 + expf(-potential))
+            elif kind == RECTIFIER:
+                potential if potential > 0.0 else 0.0
+            else:
+                potential
+
+        """
+        The slope of the activation at a neuron, found from its rate. A
+        softmax layer is trained on the difference between target and rate,
+        which already is the gradient of its cross-entropy, so its slope is one.
+        """
+        def slope(kind: usize, rate: f32) -> f32:
+            if kind == HYPERBOLIC_TANGENT:
+                1.0 - rate * rate
+            elif kind == LOGISTIC:
+                rate * (1.0 - rate)
+            elif kind == RECTIFIER:
+                1.0 if rate > 0.0 else 0.0
+            else:
+                1.0
+
+        # Turns `count` potentials from `first` on into rates that sum to one.
+        def normalise(potentials: mutable view[f32], first: usize, count: usize) -> void:
+            requires count > 0 and first + count <= potentials.len
+            exponentiate(potentials, first, count, highest_of(potentials, first, count))
+            scale(potentials, first, count, 1.0 / sum_of(potentials, first, count))
+
+    private:
+        def highest_of(values: view[f32], first: usize, count: usize) -> f32:
+            for position in first..<first + count |largest: f32 = values[first]| -> largest:
+                largest <- values[position] if values[position] > largest else largest
+
+        def sum_of(values: view[f32], first: usize, count: usize) -> f32:
+            for position in first..<first + count |total: f32 = 0.0| -> total:
+                total <- total + values[position]
+
+        # Each value becomes e raised to its distance below `highest`, which cannot overflow.
+        def exponentiate(values: mutable view[f32], first: usize, count: usize, highest: f32) -> void:
+            for position in first..<first + count:
+                values[position] <- expf(values[position] - highest)
+
+        def scale(values: mutable view[f32], first: usize, count: usize, factor: f32) -> void:
+            for position in first..<first + count:
+                values[position] <- values[position] * factor

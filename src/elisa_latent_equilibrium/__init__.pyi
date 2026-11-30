@@ -7,8 +7,13 @@ if sys.version_info >= (3, 12):
     from collections.abc import Buffer
 else:
     from typing_extensions import Buffer
+if sys.version_info >= (3, 11):
+    from typing import NotRequired
+else:
+    from typing_extensions import NotRequired
 
 _Matrix = Iterable[float] | Sequence[Sequence[float]] | Buffer
+_Activation = Literal["linear", "tanh", "logistic", "relu", "softmax"]
 
 class DenseGLE:
     batch: int
@@ -21,9 +26,18 @@ class DenseGLE:
     rates: array[float]
     errors: array[float]
     feedback: array[float]
+    activation: _Activation
+    tau_m: array[float] | None
+    tau_r: array[float] | None
+    backward_weights: array[float] | None
+    error_slope: array[float] | None
 
     def __init__(self, batch: SupportsIndex, inputs: SupportsIndex, outputs: SupportsIndex,
-                 weights: _Matrix, *, bias: Iterable[float] | None = None) -> None: ...
+                 weights: _Matrix, *, bias: Iterable[float] | None = None,
+                 activation: _Activation = "linear", tau_m: Iterable[float] | None = None,
+                 tau_r: Iterable[float] | None = None, backward_weights: _Matrix | None = None) -> None: ...
+    @property
+    def is_plain(self) -> bool: ...
     @property
     def rates_view(self) -> memoryview: ...
     @property
@@ -57,6 +71,11 @@ class _LayerState(TypedDict):
     rates: list[float]
     errors: list[float]
     feedback: list[float]
+    activation: NotRequired[_Activation]
+    tau_m: NotRequired[list[float]]
+    tau_r: NotRequired[list[float]]
+    backward_weights: NotRequired[list[float]]
+    error_slope: NotRequired[list[float]]
 
 class _Checkpoint(TypedDict):
     version: int
@@ -79,20 +98,20 @@ class MultilayerGLE:
     def layers(self) -> tuple[DenseGLE, ...]: ...
     @overload
     def run(self, inputs: Iterable[_Matrix], signals: Iterable[_Matrix], *,
-            dt: float, tau_m: float, tau_r: float, eta: float,
+            dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0,
             record_layer: None = None, threads: SupportsIndex | None = None) -> None: ...
     @overload
     def run(self, inputs: Iterable[_Matrix], signals: Iterable[_Matrix], *,
-            dt: float, tau_m: float, tau_r: float, eta: float,
+            dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0,
             record_layer: SupportsIndex, threads: SupportsIndex | None = None) -> memoryview: ...
     @overload
     def train(self, inputs: Iterable[_Matrix] | Buffer, targets: Iterable[_Matrix] | Buffer, *,
-              dt: float, tau_m: float, tau_r: float, eta: float,
+              dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0,
               record_layer: None = None, vectorized: bool = False,
               threads: SupportsIndex | None = None) -> float: ...
     @overload
     def train(self, inputs: Iterable[_Matrix] | Buffer, targets: Iterable[_Matrix] | Buffer, *,
-              dt: float, tau_m: float, tau_r: float, eta: float,
+              dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0,
               record_layer: SupportsIndex, vectorized: bool = False,
               threads: SupportsIndex | None = None) -> tuple[float, memoryview]: ...
     def state_dict(self) -> _Checkpoint: ...
@@ -112,7 +131,7 @@ class GLEPopulation:
     def device_metrics(self) -> _PopulationMetrics | None: ...
     def train(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
               targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *,
-              dt: float, tau_m: float, tau_r: float, eta: float,
+              dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0,
               threads: SupportsIndex | None = None) -> tuple[float, ...]: ...
     def state_dicts(self) -> list[_Checkpoint]: ...
     @classmethod

@@ -62,6 +62,32 @@ restored copy when you need to preserve the training state.
 Use `run(inputs, signals, **settings)` when your experiment supplies
 output error signals directly. `examples.multilayer` shows that workflow.
 
+## Activations, time constants and learned feedback
+
+A layer is linear by default, takes its time constants from each call, and
+sends errors to its inputs through its transposed weights. Each of these
+can be changed per layer:
+
+```python
+DenseGLE(batch, inputs, outputs, weights,
+         activation="tanh",              # or "logistic", "relu", "softmax"
+         tau_m=membrane_times,           # one per neuron
+         tau_r=prospective_times,        # one per neuron
+         backward_weights=backward)      # shape (inputs, outputs)
+```
+
+`"softmax"` is for a last layer trained on targets; its error is the
+difference between target and rate. Backward weights carry errors in
+place of the transposed weights. With `eta_backward=` on `run()` or
+`train()` they learn to carry what the forward weights imply, from each
+error potential and its second difference in time. The loss stays the mean
+squared distance between rates and targets for every activation.
+
+Layers that use any of these options run on the CPU. Metal and CUDA
+accept plain layers and refuse the rest when the network is created.
+`python3 -m examples.sequence_classification` trains such a network to
+classify sequences that arrive one value per step.
+
 ## Train many networks together
 
 `GLEPopulation` trains independent networks of one shape, each on its own

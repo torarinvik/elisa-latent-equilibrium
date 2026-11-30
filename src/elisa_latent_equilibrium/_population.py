@@ -1,8 +1,8 @@
 """Networks of one shape trained side by side."""
 from array import array
 
-from . import (MultilayerGLE, _STATE_FIELDS, _cpu_backend, _sequence_buffer, _step_parameters,
-               _thread_count)
+from . import (MultilayerGLE, _STATE_FIELDS, _cpu_backend, _learning_rate, _sequence_buffer,
+               _step_parameters, _thread_count)
 
 
 class GLEPopulation:
@@ -54,7 +54,7 @@ class GLEPopulation:
             return None
         return {"seconds": self._gpu.seconds, "allocated_bytes": self._gpu.memory_bytes}
 
-    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, threads=None):
+    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, eta_backward=0.0, threads=None):
         """Train every network on its own chunk and return each pre-update mean squared error.
 
         Inputs hold one sequence per network: FP32 with shape
@@ -62,12 +62,17 @@ class GLEPopulation:
         sequences MultilayerGLE.train accepts. Targets match, with the output
         width. Every network takes the same number of steps. On the CPU,
         threads caps how many threads share the networks; the result does
-        not depend on it.
+        not depend on it. eta_backward is the learning rate of the layers'
+        backward weights, which learn on the CPU.
         """
         width, outputs = self._shape[0][1], self._shape[-1][2]
+        backward_rate = _learning_rate(eta_backward, "eta_backward")
         if self._device == "cpu":
-            return self._train_on_cpu(inputs, targets, _step_parameters(1, dt, tau_m, tau_r, eta)[1:],
+            return self._train_on_cpu(inputs, targets,
+                                      (*_step_parameters(1, dt, tau_m, tau_r, eta)[1:], backward_rate),
                                       _thread_count(threads))
+        if backward_rate:
+            raise ValueError("backward weights learn on the CPU; eta_backward must be 0 on a GPU")
         if self._gpu is None:
             return tuple(member.train(self._sequence(chunk, width), self._sequence(target, outputs),
                                       dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta)
@@ -95,9 +100,12 @@ class GLEPopulation:
             raise ValueError("targets must contain at least one frame")
         records = [dict(zip(_STATE_FIELDS, state))
                    for member in self._members for state in member._validated_state()]
+        models = [model for member in self._members for model in member._models(integration[0])]
+        if models and len(models) != len(records):
+            raise ValueError("networks must all be plain or all use the same kind of layers")
         losses = array("d", [0.0]) * self._count
-        valid = _cpu_backend().train_population(records, frames, wanted, losses, self._count, batch, steps,
-                                                *integration, False, threads)
+        valid = _cpu_backend().train_population(records, models, frames, wanted, losses, self._count, batch,
+                                                steps, *integration, False, threads)
         if not valid or any(loss == -1.0 for loss in losses):
             raise ValueError("state and sequence buffers must match layer dimensions")
         return tuple(losses)

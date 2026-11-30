@@ -7,6 +7,8 @@ from operator import index
 import os
 
 _STATE_FIELDS = ("weights", "bias", "soma", "error_state", "rates", "errors", "feedback")
+# The activations a layer can use, in the order the CPU backend numbers them.
+_ACTIVATIONS = ("linear", "tanh", "logistic", "relu", "softmax")
 # Past this many threads the wide layers gain little, so more must be asked for.
 _DEFAULT_THREAD_LIMIT = 16
 
@@ -86,6 +88,25 @@ def _thread_count(threads):
     return count
 
 
+def _time_constants(values, count, name):
+    """One positive, finite FP32 time constant per neuron."""
+    constants = _buffer(values, count, name)
+    if not all(isfinite(value) and value > 0 for value in constants):
+        raise ValueError(f"{name} expects positive, finite time constants")
+    return constants
+
+
+def _learning_rate(value, name):
+    """A finite FP32 learning rate."""
+    try:
+        rate = array("f", [value])[0]
+    except (TypeError, OverflowError) as error:
+        raise type(error)(f"{name} expects a finite FP32 number") from error
+    if not isfinite(rate):
+        raise ValueError(f"{name} expects a finite FP32 number")
+    return rate
+
+
 def _step_parameters(steps, dt, tau_m, tau_r, eta):
     try:
         steps = index(steps)
@@ -117,18 +138,36 @@ def _step_parameters(steps, dt, tau_m, tau_r, eta):
 
 
 class DenseGLE:
-    """One linear GLE layer with persistent FP32 state.
+    """One GLE layer with persistent FP32 state.
 
     Weights have shape (outputs, inputs) and bias has length outputs.
     The constructor copies both so each layer owns its parameters.
+
+    A plain layer is linear, takes its time constants from each call, and
+    sends errors to its inputs through its transposed weights. activation
+    names another rate function: "tanh", "logistic", "relu", or "softmax"
+    for a last layer trained on targets. tau_m and tau_r give each neuron
+    its own membrane and prospective time constant. backward_weights, of
+    shape (inputs, outputs), carry the errors instead of the transposed
+    weights, and learn to follow them when a call sets eta_backward. Layers
+    that use any of these run on the CPU.
     """
 
-    def __init__(self, batch, inputs, outputs, weights, *, bias=None):
+    def __init__(self, batch, inputs, outputs, weights, *, bias=None, activation="linear",
+                 tau_m=None, tau_r=None, backward_weights=None):
         self.batch, self.inputs, self.outputs = map(index, (batch, inputs, outputs))
         if min(self.batch, self.inputs, self.outputs) < 1:
             raise ValueError("layer dimensions must be positive")
+        if activation not in _ACTIVATIONS:
+            raise ValueError(f"unknown activation {activation!r}; choose one of {', '.join(_ACTIVATIONS)}")
         batch, inputs, outputs = self.batch, self.inputs, self.outputs
         self.weights = _matrix(weights, outputs, inputs, "weights")
+        self.activation = activation
+        self.tau_m = None if tau_m is None else _time_constants(tau_m, outputs, "tau_m")
+        self.tau_r = None if tau_r is None else _time_constants(tau_r, outputs, "tau_r")
+        self.backward_weights = (None if backward_weights is None
+                                 else array("f", _matrix(backward_weights, inputs, outputs, "backward_weights")))
+        self.error_slope = None if backward_weights is None else array("f", [0]) * (batch * outputs)
         zeros = array("f", [0])
         self.bias = zeros * outputs if bias is None else _buffer(bias, outputs, "bias")
         self.soma = zeros * (batch * outputs)
@@ -136,6 +175,24 @@ class DenseGLE:
         self.rates = zeros * (batch * outputs)
         self.errors = zeros * (batch * outputs)
         self.feedback = zeros * (batch * inputs)
+
+    @property
+    def is_plain(self):
+        """Whether the layer is linear, shares the call's time constants, and has no backward weights."""
+        return (self.activation == "linear" and self.tau_m is None and self.tau_r is None
+                and self.backward_weights is None)
+
+    def _model(self, dt):
+        """What sets the layer apart from a plain one, as the CPU backend takes it."""
+        empty = array("f")
+        for name in ("tau_m", "tau_r"):
+            if getattr(self, name) is not None and min(getattr(self, name)) < dt:
+                raise ValueError(f"every {name} must be at least dt")
+        return {"activation": _ACTIVATIONS.index(self.activation),
+                "tau_m": empty if self.tau_m is None else self.tau_m,
+                "tau_r": empty if self.tau_r is None else self.tau_r,
+                "backward": empty if self.backward_weights is None else self.backward_weights,
+                "error_slope": empty if self.error_slope is None else self.error_slope}
 
     @property
     def rates_view(self):
@@ -153,6 +210,8 @@ class DenseGLE:
         for field in (self.soma, self.error_state, self.rates, self.errors):
             field[:] = zeros
         self.feedback[:] = zeros if self.inputs == self.outputs else array("f", [0]) * len(self.feedback)
+        if self.error_slope is not None:
+            self.error_slope[:] = zeros
 
     def _state_buffers(self):
         state = tuple(getattr(self, name) for name in _STATE_FIELDS)
@@ -238,6 +297,20 @@ def _sequence_buffer(values, rows, columns, name):
     return packed
 
 
+_MODEL_FIELDS = ("activation", "tau_m", "tau_r", "backward_weights")
+
+
+def _model_state(layer):
+    """The checkpoint entries of a layer that is not plain; a plain layer adds none."""
+    if getattr(layer, "is_plain", True):
+        return {}
+    state = {"activation": layer.activation}
+    for name in ("tau_m", "tau_r", "backward_weights", "error_slope"):
+        if getattr(layer, name) is not None:
+            state[name] = list(getattr(layer, name))
+    return state
+
+
 class MultilayerGLE:
     """A chain of dense layers with staggered, one-step feedback at each connection."""
 
@@ -250,6 +323,11 @@ class MultilayerGLE:
         self._device = device
         self._gpu = None
         states = self._validated_state()
+        if device != "cpu" and not all(layer.is_plain for layer in self._layers):
+            raise ValueError("activations, per-neuron time constants and backward weights run on the CPU; "
+                             'use device="cpu"')
+        if any(layer.activation == "softmax" for layer in self._layers[:-1]):
+            raise ValueError("softmax is an activation for the last layer")
         if device != "cpu":
             from ._gpu import GPUTraining
             self._gpu = GPUTraining(device, self._layers, states)
@@ -298,19 +376,21 @@ class MultilayerGLE:
             width = layer.outputs
         return states
 
-    def run(self, inputs, signals, *, dt, tau_m, tau_r, eta, record_layer=None, threads=None):
+    def run(self, inputs, signals, *, dt, tau_m, tau_r, eta, eta_backward=0.0, record_layer=None,
+            threads=None):
         """Train on paired sequences of batch matrices, taking one step per pair.
 
         With record_layer set, return a read-only FP32 snapshot with shape
         (steps, batch, selected width). An empty chunk returns an empty view.
         Negative indices select layers from the end of the chain. On the CPU,
         threads caps how many threads wide layers spread over; the result
-        does not depend on it.
+        does not depend on it. eta_backward is the learning rate of the
+        layers' backward weights.
         """
         return self._run(inputs, signals, "signals", dt, tau_m, tau_r, eta, record_layer,
-                         threads=threads)
+                         threads=threads, eta_backward=eta_backward)
 
-    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, record_layer=None,
+    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, eta_backward=0.0, record_layer=None,
               vectorized=False, threads=None):
         """Train on targets and return pre-update mean squared error.
 
@@ -319,15 +399,24 @@ class MultilayerGLE:
         With vectorized=True, wide projections may reassociate FP32
         arithmetic. Use it when all projection arithmetic stays finite.
         On the CPU, threads caps how many threads wide layers spread over;
-        the result does not depend on it.
+        the result does not depend on it. eta_backward is the learning rate
+        of the layers' backward weights. The loss is the mean squared
+        distance between rates and targets for every activation.
         """
         return self._run(inputs, targets, "targets", dt, tau_m, tau_r, eta, record_layer,
-                         vectorized=vectorized, threads=threads)
+                         vectorized=vectorized, threads=threads, eta_backward=eta_backward)
+
+    def _models(self, dt):
+        """One model per layer for the CPU backend, or none when every layer is plain."""
+        return [] if all(layer.is_plain for layer in self._layers) else [layer._model(dt) for layer in self._layers]
 
     def _run(self, inputs, values, values_name, dt, tau_m, tau_r, eta, record_layer, *, vectorized=False,
-             threads=None):
+             threads=None, eta_backward=0.0):
         supervised = values_name == "targets"
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
+        integration.append(_learning_rate(eta_backward, "eta_backward"))
+        if self._gpu is not None and integration.pop():
+            raise ValueError("backward weights learn on the CPU; eta_backward must be 0 on a GPU")
         states = self._validated_state() if self._gpu is None else None
         layer_count = len(self._layers)
         recorded_index = layer_count
@@ -358,7 +447,8 @@ class MultilayerGLE:
         else:
             _cpu = _cpu_backend()
             records = [dict(zip(_STATE_FIELDS, state)) for state in states]
-            arguments = (records, frames, incoming, trajectory, recorded_index, batch, steps, *integration)
+            arguments = (records, self._models(integration[0]), frames, incoming, trajectory, recorded_index,
+                         batch, steps, *integration)
             if supervised:
                 loss = _cpu.train_sequence(*arguments, vectorized, _thread_count(threads))
                 valid = loss != -1.0
@@ -380,7 +470,8 @@ class MultilayerGLE:
             "version": 1,
             "layers": [
                 {"batch": layer.batch, "inputs": layer.inputs, "outputs": layer.outputs,
-                 **{name: list(buffer) for name, buffer in zip(_STATE_FIELDS, state)}}
+                 **{name: list(buffer) for name, buffer in zip(_STATE_FIELDS, state)},
+                 **_model_state(layer)}
                 for layer, state in zip(self._layers, states)
             ],
         }
@@ -393,8 +484,9 @@ class MultilayerGLE:
         layers = []
         for position, state in enumerate(checkpoint["layers"]):
             layer = DenseGLE(state["batch"], state["inputs"], state["outputs"],
-                             state["weights"], bias=state["bias"])
-            for name in _STATE_FIELDS[2:]:
+                             state["weights"], bias=state["bias"],
+                             **{name: state[name] for name in _MODEL_FIELDS if name in state})
+            for name in (*_STATE_FIELDS[2:], *(("error_slope",) if "error_slope" in state else ())):
                 buffer = getattr(layer, name)
                 buffer[:] = _buffer(state[name], len(buffer), f"layers[{position}].{name}")
             layers.append(layer)

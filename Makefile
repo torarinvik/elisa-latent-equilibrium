@@ -1,7 +1,9 @@
 ELISAC ?= elisac-stage1
 PYTHON ?= python3
 
-src/elisa_latent_equilibrium/_cpu.so: src/dense.elisa
+CPU_SOURCES := src/dense.elisa src/dense_types.elisa src/dense_activation.elisa src/dense_general.elisa
+
+src/elisa_latent_equilibrium/_cpu.so: $(CPU_SOURCES)
 	ELISA_STAGE1_PIC=1 PYTHON_BIN="$(PYTHON)" "$(ELISAC)" -Wnever-leak=strict -O2 -emit pymodule-so -o "$@" "$<"
 
 .PHONY: test

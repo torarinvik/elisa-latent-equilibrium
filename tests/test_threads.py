@@ -59,6 +59,29 @@ class ThreadTests(unittest.TestCase):
                 with self.subTest(method=method, vectorized=vectorized, threads=threads):
                     self.assertEqual(self.trained(method, threads, vectorized), alone)
 
+    def test_extended_layers_are_identical_on_any_number_of_threads(self):
+        random = Random(9)
+
+        def layer(inputs, outputs, activation):
+            return DenseGLE(self.BATCH, inputs, outputs,
+                            [random.uniform(-.2, .2) for _ in range(inputs * outputs)], activation=activation,
+                            tau_m=[random.uniform(.5, 2.) for _ in range(outputs)],
+                            backward_weights=[random.uniform(-.2, .2) for _ in range(inputs * outputs)])
+
+        def trained(threads):
+            random.seed(9)
+            model = MultilayerGLE(layer(inputs, outputs, activation) for (inputs, outputs), activation
+                                  in zip(zip(self.WIDTHS, self.WIDTHS[1:]), ("tanh", "logistic", "softmax")))
+            loss = model.train(packed(1, (self.STEPS, self.BATCH, self.WIDTHS[0])),
+                               packed(2, (self.STEPS, self.BATCH, self.WIDTHS[-1])),
+                               threads=threads, eta_backward=.001, **OPTIONS)
+            return loss, model.state_dict()
+
+        alone = trained(1)
+        for threads in (2, 5):
+            with self.subTest(threads=threads):
+                self.assertEqual(trained(threads), alone)
+
     def test_thread_count_is_validated(self):
         model = network(7, 2, (3, 2))
         for threads in (0, -1):

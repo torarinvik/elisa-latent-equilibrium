@@ -1,0 +1,109 @@
+"""
+The records the dense CPU backend passes between its functions and threads.
+"""
+
+law Positive(self: usize) = self > 0
+type Dimension = usize is Positive
+
+struct LayerBuffers:
+    weights: mutable view[f32]
+    bias: mutable view[f32]
+    soma: mutable view[f32]
+    error_state: mutable view[f32]
+    rates: mutable view[f32]
+    errors: mutable view[f32]
+    feedback: mutable view[f32]
+
+"""
+What sets a layer apart from the plain one: linear neurons, the same time
+constants throughout the network, and feedback through the transposed
+forward weights. An empty view keeps the plain behaviour for its part.
+"""
+struct LayerModel:
+    # One of the kinds `Activation` names.
+    activation: usize
+    # Membrane and prospective time constants, one per neuron.
+    tau_m: view[f32]
+    tau_r: view[f32]
+    # Weights that carry errors to the layer's inputs, stored with inputs as rows.
+    backward: mutable view[f32]
+    # Each error potential's slope at the previous step, one per sample and neuron.
+    error_slope: mutable view[f32]
+
+"""
+Per-step values that learning the backward weights needs. `corrected_m`
+and `corrected_r` hold each neuron's error potential with its second
+difference scaled out by the membrane and by the prospective time constant.
+`pull` holds, per input, how far the backward weights are from carrying the
+error the forward weights imply.
+"""
+struct BackwardScratch:
+    corrected_m: mutable view[f32]
+    corrected_r: mutable view[f32]
+    pull: mutable view[f32]
+
+# How a chunk integrates and learns.
+struct Rule:
+    dt: f32
+    tau_m: f32
+    tau_r: f32
+    eta: f32
+    # The learning rate of the backward weights.
+    eta_backward: f32
+    vectorized: bool
+    # Whether the last layer is trained on targets instead of driven by error signals.
+    supervised: bool
+
+# The threads a chunk may use. `pool` is the address of their ThreadPool, or zero for one worker.
+struct Workers:
+    pool: uintptr
+    count: usize
+
+# Everything one step of one layer reads and writes.
+struct LayerStep:
+    layer: LayerBuffers
+    model: LayerModel
+    scratch: BackwardScratch
+    transposed: mutable view[f32]
+    inputs: view[f32]
+    signals: view[f32]
+    # One entry per sample, filled when the layer is trained on targets.
+    squared_errors: mutable view[f64]
+    batch: Dimension
+    width: usize
+    outputs: usize
+    dt: f32
+    tau_m: f32
+    tau_r: f32
+    eta: f32
+    eta_backward: f32
+    vectorized: bool
+    supervised: bool
+
+# A run of samples or outputs of the LayerStep at address `step`.
+struct Band:
+    step: uintptr
+    first: usize
+    stop: usize
+
+"""
+Networks of one shape, each with its own chunk. `layers` and `models` are
+the addresses of their LayerBuffers and LayerModel arrays.
+"""
+struct PopulationRun:
+    layers: uintptr
+    models: uintptr
+    layer_count: usize
+    network_count: Dimension
+    inputs: view[f32]
+    targets: view[f32]
+    losses: mutable view[f64]
+    batch: usize
+    steps: usize
+    rule: Rule
+
+# A run of networks of the PopulationRun at address `run`.
+struct NetworkBand:
+    run: uintptr
+    first: usize
+    stop: usize

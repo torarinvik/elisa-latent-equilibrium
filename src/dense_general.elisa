@@ -1,0 +1,143 @@
+"""
+Neurons beyond the plain layer: an activation, a time constant per neuron,
+and backward weights that learn to carry errors to the layer's inputs.
+
+Backward weights follow the forward weights by descending on how far the
+error they carry is from the error the transposed forward weights would
+carry, with each error potential corrected for its own low-pass filtering.
+"""
+
+extend DenseLayer:
+    private:
+        def is_plain(model: LayerModel) -> bool:
+            model.activation == Activation::LINEAR and model.tau_m.len == 0 and model.tau_r.len == 0 and model.backward.len == 0
+
+        def learns_backward(work: LayerStep&) -> bool:
+            work.eta_backward != 0.0 and work.model.backward.len != 0
+
+        # A neuron's own time constant, or the network's where the layer names none.
+        def time_of(per_neuron: view[f32], output: usize, shared: f32) -> f32:
+            per_neuron[output] if per_neuron.len != 0 else shared
+
+        def model_valid(model: LayerModel, layer: LayerBuffers, is_last: bool) -> bool:
+            return false if:
+                not Activation::is_known(model.activation)
+                model.activation == Activation::SOFTMAX and not is_last
+                model.tau_m.len != 0 and model.tau_m.len != layer.bias.len
+                model.tau_r.len != 0 and model.tau_r.len != layer.bias.len
+                model.backward.len != 0 and model.backward.len != layer.weights.len
+                model.backward.len != 0 and model.error_slope.len != layer.rates.len
+            true
+
+        def models_valid(layers: darray[LayerBuffers], models: darray[LayerModel]) -> bool:
+            return true if models.count == 0
+            return false if models.count != layers.count
+            for position in 0..<layers.count:
+                return false if not model_valid(models[position], layers[position], position + 1 == layers.count)
+            true
+
+        # The plain model, whose every part is an empty view of `layer`.
+        def plain_model(layer: LayerBuffers) -> LayerModel:
+            LayerModel{activation: Activation::LINEAR, tau_m: layer.bias[0:0], tau_r: layer.bias[0:0], backward: layer.weights[0:0], error_slope: layer.rates[0:0]}
+
+        def model_of(models: darray[LayerModel], layers: darray[LayerBuffers], position: usize) -> LayerModel:
+            models[position] if models.count != 0 else plain_model(layers[position])
+
+        """
+        Records, before an error potential moves toward `instantaneous`, the
+        potential with its second difference scaled out by each time constant.
+        """
+        def note_curvature(error_state: view[f32], error_slope: mutable view[f32], corrected_m: mutable view[f32], corrected_r: mutable view[f32], position: usize, instantaneous: f32, time_step: f32, membrane_time: f32, rate_time: f32) -> void:
+            slope: f32 = (instantaneous - error_state[position]) / rate_time
+            correct(error_state, corrected_m, corrected_r, position, (slope - error_slope[position]) / time_step, membrane_time, rate_time)
+            error_slope[position] <- slope
+
+        def correct(error_state: view[f32], corrected_m: mutable view[f32], corrected_r: mutable view[f32], position: usize, curvature: f32, membrane_time: f32, rate_time: f32) -> void:
+            corrected_m[position] <- error_state[position] - membrane_time * membrane_time * curvature
+            corrected_r[position] <- error_state[position] - rate_time * rate_time * curvature
+
+        def advance_error(work: LayerStep&, position: usize, output: usize, instantaneous: f32) -> void:
+            if learns_backward(work):
+                note_curvature(work.layer.error_state, work.model.error_slope, work.scratch.corrected_m, work.scratch.corrected_r, position, instantaneous, work.dt, time_of(work.model.tau_m, output, work.tau_m), time_of(work.model.tau_r, output, work.tau_r))
+            advance_trace(work.layer.error_state, work.layer.errors, position, instantaneous, work.dt, time_of(work.model.tau_r, output, work.tau_r), time_of(work.model.tau_m, output, work.tau_m))
+
+        # Writes one sample's drives into `drives`, each summed over its own row of the weights.
+        def project_each(weights: view[f32], bias: view[f32], inputs: view[f32], drives: mutable view[f32], sample: usize, input_count: usize, output_count: usize, vectorized: bool) -> void:
+            for output in 0..<output_count:
+                drives[sample * output_count + output] <- project_rate(weights, inputs, bias[output], output * input_count, sample * input_count, input_count, vectorized)
+
+        def activate(rates: mutable view[f32], position: usize, kind: usize) -> void:
+            rates[position] <- Activation::rate(kind, rates[position])
+
+        # Advances one sample's membrane potentials and turns the prospective ones into rates.
+        def advance_potentials(work: LayerStep&, sample: usize) -> void:
+            if work.transposed.len != 0:
+                project_all(work.transposed, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs)
+            else:
+                project_each(work.layer.weights, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs, work.vectorized)
+            for output in 0..<work.outputs:
+                position: usize = sample * work.outputs + output
+                advance_trace(work.layer.soma, work.layer.rates, position, work.layer.rates[position], work.dt, time_of(work.model.tau_m, output, work.tau_m), time_of(work.model.tau_r, output, work.tau_r))
+                activate(work.layer.rates, position, work.model.activation)
+            if work.model.activation == Activation::SOFTMAX:
+                Activation::normalise(work.layer.rates, sample * work.outputs, work.outputs)
+
+        """
+        One sample of a layer driven by incoming error signals. The errors
+        move first, because the slope of the activation comes from the rates
+        of the previous step.
+        """
+        def update_neurons_general(work: LayerStep&, sample: usize) -> void:
+            for output in 0..<work.outputs:
+                position: usize = sample * work.outputs + output
+                advance_error(work, position, output, Activation::slope(work.model.activation, work.layer.rates[position]) * work.signals[position])
+            advance_potentials(work, sample)
+
+        # Moves one output neuron's error toward its target and returns how far its rate was from it.
+        def target_error(work: LayerStep&, position: usize, output: usize) -> f64:
+            difference: f32 = work.signals[position] - work.layer.rates[position]
+            advance_error(work, position, output, Activation::slope(work.model.activation, work.layer.rates[position]) * difference)
+            difference.f64()
+
+        # One sample of a layer trained on targets; returns the squared distance of its rates from them.
+        def target_neurons_general(work: LayerStep&, sample: usize) -> f64:
+            advance_potentials(work, sample)
+            for output in 0..<work.outputs |squared_error: f64 = 0.0| -> squared_error:
+                difference: f64 = target_error(work, sample * work.outputs + output, output)
+                squared_error <- squared_error + difference * difference
+
+        # Sends one sample's errors to the layer's inputs through the backward weights.
+        def carry_back(backward: view[f32], errors: view[f32], feedback: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
+            for feature in 0..<input_count:
+                feedback[sample * input_count + feature] <- for output in 0..<output_count |total: f32 = 0.0| -> total:
+                    total <- total + backward[feature * output_count + output] * errors[sample * output_count + output]
+
+        # Per input: the error the forward weights imply less the error the backward weights carry.
+        def note_pull(weights: view[f32], backward: view[f32], corrected_m: view[f32], corrected_r: view[f32], pull: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
+            propagate_feedback(weights, corrected_r, pull, sample, input_count, output_count)
+            for feature in 0..<input_count:
+                carried: f32 = for output in 0..<output_count |total: f32 = 0.0| -> total:
+                    total <- total + backward[feature * output_count + output] * corrected_m[sample * output_count + output]
+                pull[sample * input_count + feature] <- pull[sample * input_count + feature] - carried
+
+        def propagate_feedback_general(work: LayerStep&, sample: usize) -> void:
+            if work.model.backward.len != 0:
+                carry_back(work.model.backward, work.layer.errors, work.layer.feedback, sample, work.width, work.outputs)
+            else:
+                propagate_feedback(work.layer.weights, work.layer.errors, work.layer.feedback, sample, work.width, work.outputs)
+            if learns_backward(work):
+                note_pull(work.layer.weights, work.model.backward, work.scratch.corrected_m, work.scratch.corrected_r, work.scratch.pull, sample, work.width, work.outputs)
+
+        # Learns the backward weights of inputs `first` up to `stop`.
+        def learn_backward(work: LayerStep&, first: usize, stop: usize) -> void:
+            if learns_backward(work):
+                if work.outputs >= 64:
+                    learn_weights[128](work.model.backward, work.model.backward[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, work.eta_backward)
+                else:
+                    learn_weights[32](work.model.backward, work.model.backward[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, work.eta_backward)
+
+        def learn_backward_band(band: Band) -> i64 can[Unsafe.PointerCast]:
+            region band_scope:
+                work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
+                learn_backward(work, band.first, band.stop)
+            0
