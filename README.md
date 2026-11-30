@@ -62,6 +62,30 @@ restored copy when you need to preserve the training state.
 Use `run(inputs, signals, **settings)` when your experiment supplies
 output error signals directly. `examples.multilayer` shows that workflow.
 
+## Train many networks together
+
+`GLEPopulation` trains independent networks of one shape, each on its own
+data:
+
+```python
+from elisa_latent_equilibrium import GLEPopulation
+
+population = GLEPopulation(networks, device="cuda")
+losses = population.train(inputs, targets, **settings)
+```
+
+`networks` are CPU `MultilayerGLE` models with the same batch size and layer
+widths. Inputs and targets hold one chunk per network: an FP32 buffer of
+shape `(networks, steps, batch, width)`, or a sequence of the chunks
+`MultilayerGLE.train()` accepts. `train()` returns one loss per network.
+`state_dicts()` and `GLEPopulation.from_state_dicts()` save and restore the
+whole population.
+
+On CUDA every network trains in the same kernel launch, so a network too
+small to fill the GPU alone costs little more as part of a population. An
+FP32 buffer backed by `bytes` is uploaded without copying. Other devices
+train the networks one after another.
+
 ## How a training step works
 
 1. The network visits its layers in input-to-output order. Each hidden
@@ -87,8 +111,8 @@ to PTX, which the NVIDIA driver compiles for the installed GPU when a
 model is created. `CUDA_KERNEL_TARGET` on the build command sets the
 oldest GPU generation the kernels support, `sm_70` by default.
 
-CUDA picks one of two paths per chunk. Small layers run the whole chunk
-in a single kernel launch. Once a layer's forward pass reaches about a
+CUDA picks one of two paths per chunk. Small layers, and every population
+of more than one network, run the whole chunk in a single kernel launch. Once a layer's forward pass reaches about a
 million multiply-accumulates, each phase becomes a cuBLAS matrix multiply,
 whose summation order can differ from the CPU's in the last bits. Phase
 timing always uses the matrix path.
@@ -124,7 +148,8 @@ check GPU training and checkpoint moves.
 Use `python3 -m benchmarks.devices cpu metal` or
 `python3 -m benchmarks.devices cpu cuda` to compare backends on your machine.
 Use `--sweep` to compare batch sizes and `--phases` to time individual GPU
-training phases.
+training phases. `python3 -m benchmarks.population cpu cuda` times a
+population against the number of networks trained together.
 
 ## License
 

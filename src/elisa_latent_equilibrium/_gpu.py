@@ -25,7 +25,9 @@ def _pointer(values):
 
 
 class GPUTraining:
-    def __init__(self, device, layers, states):
+    """Model state on a GPU. `states` holds every layer of every network, network by network."""
+
+    def __init__(self, device, layers, states, networks=1):
         self._handle = None
         self._failed = False
         self._lock = Lock()
@@ -50,14 +52,22 @@ class GPUTraining:
             c_uint, c_uint, c_float, c_float, c_float, c_float, c_void_p,
             c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
         ]
+        if networks > 1:
+            # Layer count is followed by the network count. The rest matches elisa_gpu_run.
+            native.elisa_gpu_run_networks.argtypes = [
+                c_void_p, c_void_p, c_uint, c_uint, *native.elisa_gpu_run.argtypes[3:]]
 
         initial = array("f")
         offsets = []
         self._counts = tuple(tuple(map(len, state)) for state in states)
-        for layer, state in zip(layers, states):
-            offsets.extend((layer.inputs, layer.outputs))
+        self._networks = networks
+        # Kernels find later networks from the first one's offsets.
+        for position, state in enumerate(states):
+            if position < len(layers):
+                offsets.extend((layers[position].inputs, layers[position].outputs))
             for part in state:
-                offsets.append(len(initial))
+                if position < len(layers):
+                    offsets.append(len(initial))
                 initial.extend(part)
         self._count = len(initial)
         if self._count > _UINT_MAX:
@@ -84,29 +94,36 @@ class GPUTraining:
             self._library.elisa_gpu_destroy(self._handle)
 
     def run(self, frames, signals, trajectory, record_layer, batch, steps, supervised, parameters):
-        loss = c_float()
+        """Run one chunk per network. Returns one loss per network, or one float for a single network."""
+        losses = (c_float * self._networks)()
         seconds = c_double()
         memory = c_ulonglong()
         phases = (c_double * 3)() if os.environ.get("ELISA_GPU_PROFILE") == "1" else None
         error = create_string_buffer(1024)
         workspace = len(frames) + len(signals) + len(trajectory)
         if supervised:
-            workspace += self._signal_stride + steps + 1
+            workspace += self._networks * self._signal_stride + steps + 1
         if workspace > _UINT_MAX:
             raise ValueError("chunk exceeds the GPU backend's 32-bit indexing limit")
         with self._lock:
             self._check_state()
-            status = self._library.elisa_gpu_run(
-                self._handle, self._layout, self._layer_count, _pointer(frames),
-                _pointer(signals), batch, steps, record_layer, supervised, *parameters,
-                byref(loss), _pointer(trajectory), byref(seconds), byref(memory), phases, error,
-            )
+            shared = (_pointer(frames), _pointer(signals), batch, steps, record_layer, supervised,
+                      *parameters, losses, _pointer(trajectory), byref(seconds), byref(memory),
+                      phases, error)
+            if self._networks > 1:
+                status = self._library.elisa_gpu_run_networks(
+                    self._handle, self._layout, self._layer_count, self._networks, *shared)
+            else:
+                status = self._library.elisa_gpu_run(
+                    self._handle, self._layout, self._layer_count, *shared)
             if not status:
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))
             self.seconds, self.memory_bytes = seconds.value, memory.value
             self.phase_seconds = tuple(phases) if phases is not None else None
-        return loss.value if supervised else None
+        if not supervised:
+            return None
+        return tuple(losses) if self._networks > 1 else losses[0]
 
     def _check_state(self):
         if self._failed:

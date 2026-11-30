@@ -16,8 +16,16 @@ struct LayerLayout:
     errors: u32
     feedback: u32
 
-# Everything a kernel needs to find one chunk's data and settings.
+"""
+Everything a kernel needs to find one chunk's data and settings. A chunk
+trains `network_count` networks of one shape side by side. Network `n` keeps
+its state `n * state_stride` values after the first network's, and its
+frames, signals and recorded rates follow the previous network's in the
+chunk buffer.
+"""
 struct ChunkPlan:
+    network_count: u32
+    state_stride: u32
     layer_count: u32
     batch: u32
     steps: u32
@@ -74,6 +82,39 @@ module Layout:
                 eta: plan.eta
             }
 
+        # `call`, which describes the first network, moved to network `network`.
+        def for_network(call: Dispatch, plan: ChunkPlan, network: u32) -> Dispatch:
+            requires network < plan.network_count
+            Dispatch{
+                layer: shifted(call.layer, network * plan.state_stride),
+                batch: call.batch,
+                input: call.input + network * (plan.steps * plan.input_stride if call.external_input != 0 else plan.state_stride),
+                signal: call.signal + network * (plan.steps * plan.signal_stride if call.external_signal != 0 else plan.state_stride),
+                squares: call.squares,
+                capture: call.capture + network * plan.steps * plan.capture_stride,
+                external_input: call.external_input,
+                external_signal: call.external_signal,
+                supervised: call.supervised,
+                recording: call.recording,
+                dt: call.dt,
+                tau_m: call.tau_m,
+                tau_r: call.tau_r,
+                eta: call.eta
+            }
+
     private:
+        def shifted(layer: LayerLayout, offset: u32) -> LayerLayout:
+            LayerLayout{
+                inputs: layer.inputs,
+                outputs: layer.outputs,
+                weights: layer.weights + offset,
+                bias: layer.bias + offset,
+                soma: layer.soma + offset,
+                error_state: layer.error_state + offset,
+                rates: layer.rates + offset,
+                errors: layer.errors + offset,
+                feedback: layer.feedback + offset
+            }
+
         def flag(condition: bool) -> u32:
             1 if condition else 0

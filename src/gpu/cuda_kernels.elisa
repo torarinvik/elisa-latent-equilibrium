@@ -55,6 +55,15 @@ module Products:
                 left_position <- left_position + left_walk.step
                 right_position <- right_position + right_walk.step
 
+"""
+Where the single-launch kernel adds up squared errors. `elements` has one
+running sum per output element of every network, which the host zeroes
+before the launch. `networks` receives one total per network.
+"""
+struct SquaredErrors:
+    elements: mutable f64&
+    networks: mutable f64&
+
 module Training:
     public:
         """
@@ -162,55 +171,67 @@ module Chunk:
         after another: feedback reads weights before their update, and the
         next layer reads rates already advanced.
         """
-        def train(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, partial_losses: mutable f64&, arrivals: mutable AtomicCell[i64]&) -> void can[Atomics.Rmw, Atomics.Load]:
+        def train(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, sums: SquaredErrors, arrivals: mutable AtomicCell[i64]&) -> void can[Atomics.Rmw, Atomics.Load]:
             thread: u32 = Grid::thread_in_grid()
             threads: u32 = Grid::threads_in_grid()
             # Learning adds a stage, because updates trail the forward pass by two stages.
-            stages: u32 = plan.layer_count + (2 if plan.eta != 0.0 else 1)
-            squared_error: f64 = for step in 0..<plan.steps |total: f64 = 0.0| -> total:
-                for stage in 0..<stages |total|:
-                    total <- total + run_stage(state, chunk, layers, plan, stage, step, thread, threads)
+            for step in 0..<plan.steps |stages: u32 = plan.layer_count + (2 if plan.eta != 0.0 else 1)|:
+                for stage in 0..<stages:
+                    run_stage(state, chunk, layers, plan, sums.elements, stage, step, thread, threads)
                     Grid::barrier(arrivals, step * stages + stage)
             if plan.supervised != 0:
-                partial_losses[thread] <- squared_error
-                Grid::barrier(arrivals, plan.steps * stages)
-                if thread == 0:
-                    # Thread zero leaves the chunk's summed squared error in the first slot.
-                    partial_losses[0] <- sum(partial_losses, threads)
+                total_networks(sums, plan, thread, threads)
 
-        # Adds `count` partial sums in order.
-        def sum(partials: mutable f64&, count: u32) -> f64:
+        # Adds `count` values in order.
+        def sum(values: f64&, count: u32) -> f64:
             for index in 0..<count |total: f64 = 0.0| -> total:
-                total <- total + partials[index]
+                total <- total + values[index]
 
     private:
-        # Runs this thread's share of one stage and returns its squared error.
-        def run_stage(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, stage: u32, step: u32, thread: u32, threads: u32) -> f64:
-            squared_error: f64 = forward_share(state, chunk, Layout::dispatch_for(layers, plan, stage, step), thread, threads) if stage < plan.layer_count else 0.0
+        # Runs this thread's share of one stage.
+        def run_stage(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, element_sums: mutable f64&, stage: u32, step: u32, thread: u32, threads: u32) -> void:
+            if stage < plan.layer_count:
+                forward_share(state, chunk, element_sums, Layout::dispatch_for(layers, plan, stage, step), plan, thread, threads)
             if stage >= 1 and stage <= plan.layer_count:
-                feedback_share(state, Layout::dispatch_for(layers, plan, stage - 1, step), thread, threads)
+                feedback_share(state, Layout::dispatch_for(layers, plan, stage - 1, step), plan, thread, threads)
             if plan.eta != 0.0 and stage >= 2:
-                learn_share(state, chunk, Layout::dispatch_for(layers, plan, stage - 2, step), thread, threads)
-            squared_error
+                learn_share(state, chunk, Layout::dispatch_for(layers, plan, stage - 2, step), plan, thread, threads)
 
-        def forward_share(state: mutable f32&, chunk: mutable f32&, call: Dispatch, thread: u32, threads: u32) -> f64:
-            total: mutable f64 = 0.0
-            while index < call.batch * call.layer.outputs |index: u32 = thread|:
-                total <- total + Training::forward_element(state, chunk, call, index).f64()
+        """
+        Each share below covers every `threads`-th element of every network,
+        starting at `thread`. `call` describes the first network.
+        """
+
+        # An element is one (sample, output) pair. A supervised layer adds its squared error to the element's running sum.
+        def forward_share(state: mutable f32&, chunk: mutable f32&, element_sums: mutable f64&, call: Dispatch, plan: ChunkPlan, thread: u32, threads: u32) -> void:
+            count: u32 = call.batch * call.layer.outputs
+            while index < plan.network_count * count |index: u32 = thread|:
+                forward_one(state, chunk, element_sums, Layout::for_network(call, plan, index / count), index, index % count)
                 index <- index + threads
-            total
 
-        def feedback_share(state: mutable f32&, call: Dispatch, thread: u32, threads: u32) -> void:
+        # Advances element `local` of the network `call` describes, whose running sum is `element_sums[index]`.
+        def forward_one(state: mutable f32&, chunk: mutable f32&, element_sums: mutable f64&, call: Dispatch, index: u32, local: u32) -> void:
+            square: f32 = Training::forward_element(state, chunk, call, local)
+            if call.supervised != 0:
+                element_sums[index] <- element_sums[index] + square.f64()
+
+        def feedback_share(state: mutable f32&, call: Dispatch, plan: ChunkPlan, thread: u32, threads: u32) -> void:
             count: u32 = call.batch * call.layer.inputs
-            while index < count |index: u32 = thread|:
-                Training::feedback_element(state, call, index)
+            while index < plan.network_count * count |index: u32 = thread|:
+                Training::feedback_element(state, Layout::for_network(call, plan, index / count), index % count)
                 index <- index + threads
 
-        def learn_share(state: mutable f32&, chunk: mutable f32&, call: Dispatch, thread: u32, threads: u32) -> void:
+        def learn_share(state: mutable f32&, chunk: mutable f32&, call: Dispatch, plan: ChunkPlan, thread: u32, threads: u32) -> void:
             count: u32 = call.layer.outputs * (call.layer.inputs + 1)
-            while index < count |index: u32 = thread|:
-                Training::learn_element(state, chunk, call, index)
+            while index < plan.network_count * count |index: u32 = thread|:
+                Training::learn_element(state, chunk, Layout::for_network(call, plan, index / count), index % count)
                 index <- index + threads
+
+        # Leaves each network's summed squared error in `sums.networks`.
+        def total_networks(sums: SquaredErrors, plan: ChunkPlan, thread: u32, threads: u32) -> void:
+            while network < plan.network_count |network: u32 = thread|:
+                sums.networks[network] <- sum(&sums.elements[network * plan.signal_stride], plan.signal_stride)
+                network <- network + threads
 
 module Matrices:
     public:
@@ -251,8 +272,8 @@ module Matrices:
 
 # Kernel entry points. Each exported name is what the host looks up in the PTX.
 @callconv(ptx_kernel)
-def train_chunk_entry(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, partial_losses: mutable f64&, arrivals: mutable AtomicCell[i64]&) -> void can[Atomics.Rmw, Atomics.Load]:
-    Chunk::train(state, chunk, layers, plan, partial_losses, arrivals)
+def train_chunk_entry(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, element_sums: mutable f64&, network_sums: mutable f64&, arrivals: mutable AtomicCell[i64]&) -> void can[Atomics.Rmw, Atomics.Load]:
+    Chunk::train(state, chunk, layers, plan, SquaredErrors{elements: element_sums, networks: network_sums}, arrivals)
 
 @callconv(ptx_kernel)
 def advance_layer_entry(state: mutable f32&, chunk: mutable f32&, sums: f32&, squares: mutable f32&, call: Dispatch) -> void:
@@ -266,7 +287,7 @@ def learn_bias_entry(state: mutable f32&, chunk: mutable f32&, call: Dispatch) -
 def add_squares_entry(squares: f32&, count: u32, total: mutable f64&, partials: mutable f64&) -> void:
     Matrices::add_squares(squares, count, total, partials)
 
-export fn train_chunk(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, partial_losses: mutable f64&, arrivals: mutable AtomicCell[i64]&) -> void = train_chunk_entry
+export fn train_chunk(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, element_sums: mutable f64&, network_sums: mutable f64&, arrivals: mutable AtomicCell[i64]&) -> void = train_chunk_entry
 export fn advance_layer(state: mutable f32&, chunk: mutable f32&, sums: f32&, squares: mutable f32&, call: Dispatch) -> void = advance_layer_entry
 export fn learn_bias(state: mutable f32&, chunk: mutable f32&, call: Dispatch) -> void = learn_bias_entry
 export fn add_squares(squares: f32&, count: u32, total: mutable f64&, partials: mutable f64&) -> void = add_squares_entry

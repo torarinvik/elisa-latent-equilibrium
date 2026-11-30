@@ -377,3 +377,6 @@ class MultilayerGLE:
                 buffer[:] = _buffer(state[name], len(buffer), f"layers[{position}].{name}")
             layers.append(layer)
         return cls(layers, device=device)
+
+
+from ._population import GLEPopulation  # noqa: E402  (imports names defined above)

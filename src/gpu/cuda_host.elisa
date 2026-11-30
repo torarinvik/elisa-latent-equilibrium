@@ -40,7 +40,10 @@ struct Workspace:
     sums: mutable DeviceBuffer[f32]
     squares: mutable DeviceBuffer[f32]
     layouts: mutable DeviceBuffer[LayerLayout]
-    # Slot zero is a chunk's summed squared error. The rest are per-thread shares.
+    # One running sum of squared errors per output element of every network.
+    element_sums: mutable DeviceBuffer[f64]
+    # A chunk's summed squared error per network. The matrix path keeps its one
+    # total in slot zero and per-thread shares in the rest.
     losses: mutable DeviceBuffer[f64]
     # The grid-wide barrier's arrival counter, zeroed before each launch.
     arrivals: mutable DeviceBuffer[i64]
@@ -54,6 +57,8 @@ struct Trainer:
     matrices: mutable uintptr
     # The widest grid `train_chunk` may use: one block per multiprocessor.
     resident_blocks: mutable u32
+    # The length of the packed state of all networks together.
+    state_count: mutable u32
     kernels: mutable Kernels
     workspace: mutable Workspace
 
@@ -122,16 +127,19 @@ module Message:
 
 module Plan:
     public:
-        def build(layers: LayerLayout&, layer_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> ChunkPlan:
-            requires layer_count > 0
+        # The chunk buffer holds every network's frames, then their signals, then their recorded rates.
+        def build(layers: LayerLayout&, layer_count: u32, network_count: u32, state_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> ChunkPlan:
+            requires layer_count > 0 and network_count > 0
             ChunkPlan{
+                network_count: network_count,
+                state_stride: state_count / network_count,
                 layer_count: layer_count,
                 batch: batch,
                 steps: steps,
                 input_stride: batch * layers[0].inputs,
-                signal_offset: steps * batch * layers[0].inputs,
+                signal_offset: network_count * steps * batch * layers[0].inputs,
                 signal_stride: batch * layers[layer_count - 1].outputs,
-                capture_offset: steps * batch * (layers[0].inputs + layers[layer_count - 1].outputs),
+                capture_offset: network_count * steps * batch * (layers[0].inputs + layers[layer_count - 1].outputs),
                 capture_stride: batch * layers[record_layer].outputs if record_layer < layer_count else 0,
                 record_layer: record_layer,
                 supervised: supervised,
@@ -141,10 +149,23 @@ module Plan:
                 eta: eta
             }
 
-        # The most elements any single task of a step has to cover.
+        # The most elements any single task of a step has to cover, over all networks.
         def widest_task(layers: LayerLayout&, plan: ChunkPlan) -> usize:
+            plan.network_count.usize() * widest_network_task(layers, plan)
+
+        def widest_network_task(layers: LayerLayout&, plan: ChunkPlan) -> usize:
             for index in 0..<plan.layer_count |widest: usize = 0| -> widest:
                 widest <- larger(widest, larger(plan.batch.usize() * larger(layers[index].inputs.usize(), layers[index].outputs.usize()), layers[index].outputs.usize() * (layers[index].inputs.usize() + 1)))
+
+        # How many values each network's frames, signals and recorded rates take in the chunk buffer.
+        def frame_count(plan: ChunkPlan) -> usize:
+            plan.network_count.usize() * plan.steps.usize() * plan.input_stride.usize()
+
+        def signal_count(plan: ChunkPlan) -> usize:
+            plan.network_count.usize() * plan.steps.usize() * plan.signal_stride.usize()
+
+        def capture_count(plan: ChunkPlan) -> usize:
+            plan.network_count.usize() * plan.steps.usize() * plan.capture_stride.usize()
 
         # The multiply-accumulate count of the largest layer's forward pass.
         def largest_product(layers: LayerLayout&, plan: ChunkPlan) -> usize:
@@ -170,8 +191,8 @@ module Launch:
             cuLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, 0, trainer.stream, (&arguments[0]).cast[uintptr], 0)
 
         # As `start`, for a kernel whose blocks must all be resident at once.
-        def start_cooperative(trainer: Trainer&, kernel: uintptr, blocks: u32, threads: u32, first: uintptr, second: uintptr, third: uintptr, fourth: uintptr, fifth: uintptr, sixth: uintptr) -> i32 can[Unsafe.PointerCast]:
-            arguments: mutable uintptr[6] = [first, second, third, fourth, fifth, sixth]
+        def start_cooperative(trainer: Trainer&, kernel: uintptr, blocks: u32, threads: u32, first: uintptr, second: uintptr, third: uintptr, fourth: uintptr, fifth: uintptr, sixth: uintptr, seventh: uintptr) -> i32 can[Unsafe.PointerCast]:
+            arguments: mutable uintptr[7] = [first, second, third, fourth, fifth, sixth, seventh]
             cuLaunchCooperativeKernel(kernel, blocks, 1, 1, threads, 1, 1, 0, trainer.stream, (&arguments[0]).cast[uintptr])
 
         # The number of `GROUP_THREADS` blocks that cover `count` elements.
@@ -194,14 +215,16 @@ module Resident:
             left if left < right else right
 
         def run_blocks(trainer: mutable Trainer&, plan: ChunkPlan, blocks: u32) -> i32 can[Unsafe.PointerCast]:
-            status: mutable i32 = Buffer::reserve[f64](&trainer.workspace.losses, blocks.usize() * CHUNK_THREADS.usize())
+            status: mutable i32 = Buffer::reserve[f64](&trainer.workspace.losses, plan.network_count.usize())
+            status <- Buffer::reserve[f64](&trainer.workspace.element_sums, plan.network_count.usize() * plan.signal_stride.usize()) if status == 0
+            status <- cuMemsetD8Async(trainer.workspace.element_sums.address, 0, plan.network_count.usize() * plan.signal_stride.usize() * size_of(f64), trainer.stream) if status == 0
             status <- cuMemsetD8Async(trainer.workspace.arrivals.address, 0, size_of(i64), trainer.stream) if status == 0
             status <- launch(trainer, plan, blocks) if status == 0
             status
 
         def launch(trainer: mutable Trainer&, plan: ChunkPlan, blocks: u32) -> i32 can[Unsafe.PointerCast]:
             launch_plan: mutable ChunkPlan = plan
-            Launch::start_cooperative(trainer, trainer.kernels.train_chunk, blocks, CHUNK_THREADS, (&trainer.workspace.state.address).cast[uintptr], (&trainer.workspace.chunk.address).cast[uintptr], (&trainer.workspace.layouts.address).cast[uintptr], (&launch_plan).cast[uintptr], (&trainer.workspace.losses.address).cast[uintptr], (&trainer.workspace.arrivals.address).cast[uintptr])
+            Launch::start_cooperative(trainer, trainer.kernels.train_chunk, blocks, CHUNK_THREADS, (&trainer.workspace.state.address).cast[uintptr], (&trainer.workspace.chunk.address).cast[uintptr], (&trainer.workspace.layouts.address).cast[uintptr], (&launch_plan).cast[uintptr], (&trainer.workspace.element_sums.address).cast[uintptr], (&trainer.workspace.losses.address).cast[uintptr], (&trainer.workspace.arrivals.address).cast[uintptr])
 
 module Matrices:
     public:
