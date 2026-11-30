@@ -18,10 +18,11 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 | --- | --- | --- | --- |
 | CPU | Elisa Stage1 with Python module support and CPython development headers | `make` | `python3 -m examples.regression --device cpu` |
 | Metal | Apple Silicon Mac with Xcode Command Line Tools | `make metal` | `python3 -m examples.regression --device metal` |
-| CUDA | Linux with an NVIDIA GPU, the CUDA toolkit, and an Elisa Stage1 that supports `-emit ptx` | `make cuda` | `python3 -m examples.regression --device cuda` |
+| CUDA | Linux with an NVIDIA GPU, the CUDA toolkit's cuBLAS, a C compiler to link, and an Elisa Stage1 that supports `-emit ptx` | `make cuda` | `python3 -m examples.regression --device cuda` |
 
-Set `ELISAC=/path/to/elisac-stage1` or `NVCC=/path/to/nvcc` on the build
-command if the compiler is outside your `PATH`. Use the same interpreter
+Set `ELISAC=/path/to/elisac-stage1` on the build command if the compiler
+is outside your `PATH`, and `CUDA_LIBRARIES=/path/to/cuda/lib64` if cuBLAS
+is not under `/usr/local/cuda/lib64`. Use the same interpreter
 to build and import the CPU extension. For example, use
 `make -B PYTHON=python3.14` when switching to Python 3.14.
 
@@ -78,8 +79,10 @@ on the GPU and reuse model state and workspace across calls. A GPU
 loss-only call returns one scalar. Requesting a trajectory also reads
 back the recorded rates.
 
-The CUDA kernels are written in Elisa
-([`src/gpu/cuda_kernels.elisa`](src/gpu/cuda_kernels.elisa)) and compiled
+The CUDA backend is written in Elisa. The host
+([`src/gpu/cuda.elisa`](src/gpu/cuda.elisa)) calls the CUDA driver API and
+cuBLAS directly. The kernels
+([`src/gpu/cuda_kernels.elisa`](src/gpu/cuda_kernels.elisa)) are compiled
 to PTX, which the NVIDIA driver compiles for the installed GPU when a
 model is created. `CUDA_KERNEL_TARGET` on the build command sets the
 oldest GPU generation the kernels support, `sm_70` by default.

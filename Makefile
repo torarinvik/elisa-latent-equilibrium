@@ -16,18 +16,23 @@ src/elisa_latent_equilibrium/_metal.dylib: src/gpu/metal.mm src/gpu/layout.h src
 	mkdir -p src/elisa_latent_equilibrium/_metal_sources
 	cp src/gpu/layout.h src/gpu/training.h src/elisa_latent_equilibrium/_metal_sources/
 
-NVCC ?= nvcc
-CUDA_ARCH ?= native
+# Where the CUDA toolkit keeps cuBLAS.
+CUDA_LIBRARIES ?= /usr/local/cuda/lib64
 # The oldest GPU generation the kernels must run on.
 CUDA_KERNEL_TARGET ?= sm_70
+CUDA_HOST_SOURCES := src/gpu/cuda.elisa src/gpu/cuda_host.elisa src/gpu/cuda_driver.elisa src/gpu/cuda_layout.elisa
 
 .PHONY: cuda
 cuda: src/elisa_latent_equilibrium/_cuda.so src/elisa_latent_equilibrium/_cuda_kernels.ptx
 
-src/elisa_latent_equilibrium/_cuda.so: src/gpu/cuda.cu src/gpu/layout.h
-	$(NVCC) -O3 -std=c++17 -arch=$(CUDA_ARCH) --shared -Xcompiler=-fPIC $< -o $@ -lcublas -lcuda
+build/cuda_host.o: $(CUDA_HOST_SOURCES)
+	mkdir -p build
+	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
+
+src/elisa_latent_equilibrium/_cuda.so: build/cuda_host.o
+	$(CC) -shared -o "$@" "$<" -L"$(CUDA_LIBRARIES)" -Wl,-rpath,"$(CUDA_LIBRARIES)" -lcublas -lcuda
 
 # Kernel indices are unsigned and bounded by the 32-bit state size the host checks,
 # so wrapping arithmetic drops overflow traps the GPU has no use for.
-src/elisa_latent_equilibrium/_cuda_kernels.ptx: src/gpu/cuda_kernels.elisa
+src/elisa_latent_equilibrium/_cuda_kernels.ptx: src/gpu/cuda_kernels.elisa src/gpu/cuda_layout.elisa
 	"$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(CUDA_KERNEL_TARGET) -emit ptx -o "$@" "$<"

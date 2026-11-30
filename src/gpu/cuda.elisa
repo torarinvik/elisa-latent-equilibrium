@@ -1,0 +1,236 @@
+"""
+The CUDA backend's C interface: create a trainer, run chunks on it, read its
+state back, and destroy it. Every entry point makes the trainer's context
+current first, because Python may call from any thread.
+"""
+include "./cuda_host.elisa"
+
+extern calloc(count: usize, size: usize) -> uintptr
+
+module Phases:
+    public:
+        # Allocates and creates `count` events. Returns zero if either step fails.
+        def create(count: usize) -> uintptr can[Unsafe.PointerCast]:
+            events: uintptr = calloc(count, size_of(uintptr))
+            return 0 if events == 0
+            if create_each((events.cast[mutable uintptr&] can Unsafe.PointerCast), count) != 0:
+                destroy(events, count)
+                return 0
+            events
+
+        def destroy(events: uintptr, count: usize) -> void can[Unsafe.PointerCast]:
+            if events != 0:
+                destroy_each((events.cast[uintptr&] can Unsafe.PointerCast), count)
+                free(events)
+
+        # Adds each phase's duration, summed over layers, to `phase_seconds`.
+        def collect(events: uintptr&, plan: ChunkPlan, phase_seconds: mutable f64&) -> i32:
+            status: mutable i32 = 0
+            for index in 0..<plan.layer_count |status, phase_seconds|:
+                for phase in 0..<Matrices::phase_count(plan) |status, phase_seconds|:
+                    status <- add_duration(events, ((index * Matrices::phase_count(plan) + phase) * 2).usize(), phase_seconds, phase.usize()) if status == 0
+            status
+
+        # The time the stream spent between two recorded events.
+        def seconds_between(start: uintptr, end: uintptr) -> (status: i32, seconds: f64):
+            milliseconds: mutable f32 = 0.0
+            (status: cuEventElapsedTime(&milliseconds, start, end), seconds: milliseconds.f64() / 1000.0)
+
+    private:
+        def create_each(events: mutable uintptr&, count: usize) -> i32:
+            status: mutable i32 = 0
+            for index in 0..<count |status, events|:
+                status <- cuEventCreate(&events[index], 0) if status == 0
+            status
+
+        def destroy_each(events: uintptr&, count: usize) -> void:
+            for index in 0..<count:
+                if events[index] != 0:
+                    _ = cuEventDestroy_v2(events[index])
+
+        def add_duration(events: uintptr&, first: usize, phase_seconds: mutable f64&, phase: usize) -> i32:
+            elapsed: (status: i32, seconds: f64) = seconds_between(events[first], events[first + 1])
+            phase_seconds[phase] <- phase_seconds[phase] + elapsed.seconds
+            elapsed.status
+
+module Session:
+    public:
+        # Returns a trainer handle, or zero with `message` describing the failure.
+        def create(kernel_ptx: uintptr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr can[Unsafe.PointerCast]:
+            adopt(calloc(1, size_of(Trainer)), kernel_ptx, initial_state, count, message)
+
+        def destroy(handle: uintptr) -> void can[Unsafe.PointerCast]:
+            if handle != 0:
+                close(handle.cast[mutable Trainer&] can Unsafe.PointerCast)
+                free(handle)
+
+        # Copies the packed model state to `destination`. Returns one on success.
+        def read(handle: uintptr, destination: uintptr, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            status: i32 = read_state((handle.cast[Trainer&] can Unsafe.PointerCast), destination, count)
+            Message::describe(message, status) if status != 0
+            1 if status == 0 else 0
+
+        """
+        Runs one chunk. Returns one on success, else zero with `message`
+        describing the failure. `trajectory` and `phase_seconds` are host
+        addresses that may be zero.
+        """
+        def run(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            status: i32 = run_plan((handle.cast[mutable Trainer&] can Unsafe.PointerCast), layers, Plan::build(layers, layer_count, batch, steps, record_layer, supervised, dt, tau_m, tau_r, eta), inputs, signals, loss, trajectory, gpu_seconds, memory_bytes, phase_seconds)
+            Message::describe(message, status) if status != 0
+            1 if status == 0 else 0
+
+    private:
+        def adopt(handle: uintptr, kernel_ptx: uintptr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr can[Unsafe.PointerCast]:
+            keep_if_open(handle, open((handle.cast[mutable Trainer&] can Unsafe.PointerCast), kernel_ptx, initial_state, count) if handle != 0 else MATRIX_FAILURE, message)
+
+        def keep_if_open(handle: uintptr, status: i32, message: mutable u8&) -> uintptr can[Unsafe.PointerCast]:
+            return handle if status == 0
+            Message::describe(message, status)
+            destroy(handle)
+            0
+
+        def open(trainer: mutable Trainer&, kernel_ptx: uintptr, initial_state: uintptr, count: u32) -> i32:
+            status: mutable i32 = cuInit(0)
+            status <- cuDeviceGet(&trainer.device, 0) if status == 0
+            status <- cuDevicePrimaryCtxRetain(&trainer.context, trainer.device) if status == 0
+            status <- cuCtxSetCurrent(trainer.context) if status == 0
+            status <- cuStreamCreate(&trainer.stream, CUDA_STREAM_NON_BLOCKING) if status == 0
+            status <- cuEventCreate(&trainer.start, 0) if status == 0
+            status <- cuEventCreate(&trainer.end, 0) if status == 0
+            status <- load_kernels(&trainer.kernels, kernel_ptx) if status == 0
+            status <- read_block_limit(trainer) if status == 0
+            status <- Buffer::reserve[i64](&trainer.workspace.arrivals, 1) if status == 0
+            status <- Buffer::reserve[f32](&trainer.workspace.state, count.usize()) if status == 0
+            status <- cuMemcpyHtoD_v2(trainer.workspace.state.address, initial_state, count.usize() * size_of(f32)) if status == 0
+            status <- open_matrices(trainer) if status == 0
+            status
+
+        def load_kernels(kernels: mutable Kernels&, kernel_ptx: uintptr) -> i32:
+            status: mutable i32 = cuModuleLoadData(&kernels.loaded, kernel_ptx)
+            status <- cuModuleGetFunction(&kernels.train_chunk, kernels.loaded, "train_chunk") if status == 0
+            status <- cuModuleGetFunction(&kernels.advance_layer, kernels.loaded, "advance_layer") if status == 0
+            status <- cuModuleGetFunction(&kernels.learn_bias, kernels.loaded, "learn_bias") if status == 0
+            status <- cuModuleGetFunction(&kernels.add_squares, kernels.loaded, "add_squares") if status == 0
+            status
+
+        # The grid-wide barrier grows too costly beyond one block per multiprocessor.
+        def read_block_limit(trainer: mutable Trainer&) -> i32:
+            processors: (status: i32, count: i32) = processor_count(trainer.device)
+            trainer.resident_blocks <- processors.count.u32() if processors.count > 0 else 1
+            processors.status
+
+        def processor_count(device: i32) -> (status: i32, count: i32):
+            count: mutable i32 = 0
+            (status: cuDeviceGetAttribute(&count, CUDA_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device), count: count)
+
+        def open_matrices(trainer: mutable Trainer&) -> i32:
+            return MATRIX_FAILURE if cublasCreate_v2(&trainer.matrices) != 0
+            MATRIX_FAILURE if cublasSetStream_v2(trainer.matrices, trainer.stream) != 0 else 0
+
+        # Releases everything `open` acquired. Safe after a partly failed `open`.
+        def close(trainer: mutable Trainer&) -> void:
+            if trainer.context != 0:
+                _ = cuCtxSetCurrent(trainer.context)
+                close_device_state(trainer)
+                _ = cuDevicePrimaryCtxRelease_v2(trainer.device)
+
+        def close_device_state(trainer: mutable Trainer&) -> void:
+            if trainer.stream != 0:
+                _ = cuStreamSynchronize(trainer.stream)
+            if trainer.matrices != 0:
+                _ = cublasDestroy_v2(trainer.matrices)
+            release_workspace(&trainer.workspace)
+            if trainer.start != 0:
+                _ = cuEventDestroy_v2(trainer.start)
+            if trainer.end != 0:
+                _ = cuEventDestroy_v2(trainer.end)
+            if trainer.kernels.loaded != 0:
+                _ = cuModuleUnload(trainer.kernels.loaded)
+            if trainer.stream != 0:
+                _ = cuStreamDestroy_v2(trainer.stream)
+
+        def release_workspace(workspace: mutable Workspace&) -> void:
+            Buffer::release[f32](&workspace.state)
+            Buffer::release[f32](&workspace.chunk)
+            Buffer::release[f32](&workspace.sums)
+            Buffer::release[f32](&workspace.squares)
+            Buffer::release[LayerLayout](&workspace.layouts)
+            Buffer::release[f64](&workspace.losses)
+            Buffer::release[i64](&workspace.arrivals)
+
+        def workspace_bytes(workspace: Workspace&) -> usize:
+            Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals)
+
+        def read_state(trainer: Trainer&, destination: uintptr, count: u32) -> i32:
+            status: mutable i32 = cuCtxSetCurrent(trainer.context)
+            status <- cuMemcpyDtoH_v2(destination, trainer.workspace.state.address, count.usize() * size_of(f32)) if status == 0
+            status
+
+        def run_plan(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, inputs: uintptr, signals: uintptr, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = cuCtxSetCurrent(trainer.context)
+            status <- upload(trainer, layers, plan, inputs, signals) if status == 0
+            status <- cuEventRecord(trainer.start, trainer.stream) if status == 0
+            status <- execute(trainer, layers, plan, phase_seconds) if status == 0
+            status <- cuEventRecord(trainer.end, trainer.stream) if status == 0
+            status <- cuEventSynchronize(trainer.end) if status == 0
+            status <- download(trainer, plan, loss, trajectory, gpu_seconds) if status == 0
+            # A failed chunk may leave work queued. Let it drain before reporting.
+            if status != 0:
+                _ = cuStreamSynchronize(trainer.stream)
+            memory_bytes[0] <- workspace_bytes(&trainer.workspace).u64()
+            status
+
+        # The chunk buffer holds the input frames, then the signals, then the recorded rates.
+        def upload(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, inputs: uintptr, signals: uintptr) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = Buffer::reserve[f32](&trainer.workspace.chunk, plan.capture_offset.usize() + plan.steps.usize() * plan.capture_stride.usize())
+            status <- Buffer::reserve[LayerLayout](&trainer.workspace.layouts, plan.layer_count.usize()) if status == 0
+            status <- cuMemcpyHtoDAsync_v2(trainer.workspace.layouts.address, layers.cast[uintptr], plan.layer_count.usize() * size_of(LayerLayout), trainer.stream) if status == 0
+            status <- cuMemcpyHtoDAsync_v2(trainer.workspace.chunk.address, inputs, plan.signal_offset.usize() * size_of(f32), trainer.stream) if status == 0
+            status <- cuMemcpyHtoDAsync_v2(Buffer::float_at(&trainer.workspace.chunk, plan.signal_offset), signals, plan.steps.usize() * plan.signal_stride.usize() * size_of(f32), trainer.stream) if status == 0
+            status
+
+        # Phase timing needs separate launches, which only the matrix path has.
+        def execute(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, phase_seconds: uintptr) -> i32 can[Unsafe.PointerCast]:
+            return timed_matrices(trainer, layers, plan, phase_seconds.cast[mutable f64&] can Unsafe.PointerCast) if phase_seconds != 0
+            return Matrices::run(trainer, layers, plan, 0) if Plan::largest_product(layers, plan) >= MATRIX_THRESHOLD
+            Resident::run(trainer, layers, plan)
+
+        def timed_matrices(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, phase_seconds: mutable f64&) -> i32 can[Unsafe.PointerCast]:
+            timed_run(trainer, layers, plan, phase_seconds, Phases::create(event_count(plan)))
+
+        def event_count(plan: ChunkPlan) -> usize:
+            (plan.layer_count * Matrices::phase_count(plan) * 2).usize()
+
+        def timed_run(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, phase_seconds: mutable f64&, events: uintptr) -> i32 can[Unsafe.PointerCast]:
+            return MATRIX_FAILURE if events == 0
+            status: mutable i32 = Matrices::run(trainer, layers, plan, events)
+            status <- Phases::collect((events.cast[uintptr&] can Unsafe.PointerCast), plan, phase_seconds) if status == 0
+            Phases::destroy(events, event_count(plan))
+            status
+
+        def download(trainer: Trainer&, plan: ChunkPlan, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = read_seconds(trainer, gpu_seconds)
+            status <- read_loss(trainer, plan, loss) if status == 0 and plan.supervised != 0
+            status <- cuMemcpyDtoH_v2(trajectory, Buffer::float_at(&trainer.workspace.chunk, plan.capture_offset), plan.steps.usize() * plan.capture_stride.usize() * size_of(f32)) if status == 0 and plan.capture_stride != 0
+            status
+
+        def read_seconds(trainer: Trainer&, gpu_seconds: mutable f64&) -> i32:
+            elapsed: (status: i32, seconds: f64) = Phases::seconds_between(trainer.start, trainer.end)
+            gpu_seconds[0] <- elapsed.seconds
+            elapsed.status
+
+        # The loss is the mean squared error over every output of every step.
+        def read_loss(trainer: Trainer&, plan: ChunkPlan, loss: mutable f32&) -> i32 can[Unsafe.PointerCast]:
+            squared_error: (status: i32, total: f64) = read_squared_error(trainer)
+            loss[0] <- (squared_error.total / (plan.signal_stride.f64() * plan.steps.f64())).f32()
+            squared_error.status
+
+        def read_squared_error(trainer: Trainer&) -> (status: i32, total: f64):
+            total: mutable f64 = 0.0
+            (status: cuMemcpyDtoH_v2((&total).cast[uintptr], trainer.workspace.losses.address, size_of(f64)), total: total)
+
+export fn elisa_gpu_create(kernel_ptx: uintptr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr = Session::create
+export fn elisa_gpu_destroy(handle: uintptr) -> void = Session::destroy
+export fn elisa_gpu_read(handle: uintptr, destination: uintptr, count: u32, message: mutable u8&) -> i32 = Session::read
+export fn elisa_gpu_run(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run
