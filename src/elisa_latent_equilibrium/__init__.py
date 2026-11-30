@@ -20,7 +20,7 @@ def _matrix(values, rows, columns, name, *, state=(), borrow=False):
     try:
         view = memoryview(values)
     except TypeError:
-        if isinstance(values, (list, tuple)) and values and isinstance(values[0], Sequence):
+        if isinstance(values, Sequence) and not isinstance(values, str) and len(values) and isinstance(values[0], Sequence):
             if len(values) != rows:
                 raise ValueError(f"{name} expects {rows} rows, received {len(values)}")
             result = array("f")

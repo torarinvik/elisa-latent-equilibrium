@@ -16,6 +16,10 @@ The Elisa kernel lives in `src/dense.elisa` and the Python package in
 `src/elisa_latent_equilibrium/`. To run Python from the checkout, set
 `export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"` in your shell.
 
+To check both the Python example and the generated native binding signature, run
+`pyright examples/two_layer.py tests/test_native_interface.py` after building.
+The native interface test also runs under `make test`.
+
 ## Run a layer
 
 ```python
