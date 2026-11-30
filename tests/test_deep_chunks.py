@@ -1,0 +1,66 @@
+"""A deep network's chunk must end where the same steps end when each is a chunk of its own.
+
+A backend may run the later layers of one step beside the first layers of
+the next. A chunk of one step leaves it nothing to overlap, so the two ways
+agree only if the overlap changes nothing.
+"""
+import os
+from math import isfinite
+from random import Random
+import unittest
+
+from elisa_latent_equilibrium import DenseGLE, GLEPopulation, MultilayerGLE
+
+
+DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
+BATCH, STEPS, NETWORKS = 3, 9, 2
+WIDTHS = (2, 5, 4, 6, 3, 5, 4, 6, 3)
+PLAIN = ("linear",) * 8
+EXTENDED = ("tanh", "logistic", "relu", "linear", "tanh", "relu", "tanh", "softmax")
+
+
+def matrix(random, rows, columns, scale=.3):
+    return [[random.uniform(-scale, scale) for _ in range(columns)] for _ in range(rows)]
+
+
+def network(seed, activations, extended):
+    random = Random(seed)
+    return MultilayerGLE([
+        DenseGLE(BATCH, inputs, outputs, matrix(random, outputs, inputs), activation=activation,
+                 tau_m=[random.uniform(.3, 1.) for _ in range(outputs)] if extended else None,
+                 backward_weights=matrix(random, inputs, outputs) if extended else None)
+        for (inputs, outputs), activation in zip(zip(WIDTHS, WIDTHS[1:]), activations)])
+
+
+def frames(seed, width):
+    random = Random(seed)
+    return [matrix(random, BATCH, width, 1.) for _ in range(STEPS)]
+
+
+class DeepChunkTests(unittest.TestCase):
+    CASES = (("plain", PLAIN, False, dict(dt=.05, tau_m=.5, tau_r=.3, eta=.005)),
+             ("extended", EXTENDED, True, dict(dt=.05, tau_m=.5, tau_r=.3, eta=.005, eta_backward=.001)),
+             ("no learning", EXTENDED, True, dict(dt=.05, tau_m=.5, tau_r=.3, eta=0.)))
+
+    def test_one_network(self):
+        inputs, targets = frames(1, WIDTHS[0]), frames(2, WIDTHS[-1])
+        for name, activations, extended, options in self.CASES:
+            with self.subTest(name):
+                whole, stepped = (MultilayerGLE.from_state_dict(network(3, activations, extended).state_dict(),
+                                                                device=DEVICE) for _ in range(2))
+                whole.train(inputs, targets, **options)
+                for frame, target in zip(inputs, targets):
+                    stepped.train([frame], [target], **options)
+                self.assertTrue(all(map(isfinite, whole.layers[-1].rates)))
+                self.assertEqual(stepped.state_dict(), whole.state_dict())
+
+    def test_a_population(self):
+        inputs, targets = frames(4, WIDTHS[0]), frames(5, WIDTHS[-1])
+        for name, activations, extended, options in self.CASES:
+            with self.subTest(name):
+                whole, stepped = (GLEPopulation([network(6 + member, activations, extended)
+                                                 for member in range(NETWORKS)], device=DEVICE) for _ in range(2))
+                whole.train([inputs] * NETWORKS, [targets] * NETWORKS, **options)
+                for frame, target in zip(inputs, targets):
+                    stepped.train([[frame]] * NETWORKS, [[target]] * NETWORKS, **options)
+                self.assertEqual(stepped.state_dicts(), whole.state_dicts())
