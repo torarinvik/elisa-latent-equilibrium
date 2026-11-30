@@ -1,0 +1,51 @@
+# Local workspace
+.DS_Store
+/temp/
+.venv/
+/venv/
+
+# Build trees and Python distributions
+build/
+dist/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+*.egg-info/
+*.egg
+*.whl
+
+# Native objects, libraries, executables, and debug symbols
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.pyd
+*.exe
+*.dSYM/
+*.pdb
+
+# Compiler and GPU outputs
+*.bc
+*.ptx
+*.cubin
+*.fatbin
+*.air
+*.metallib
+*.spv
+/elisa_latent_equilibrium/_cpu.pyi
+
+# Python bytecode, test results, and tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/

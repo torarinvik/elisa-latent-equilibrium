@@ -1,0 +1,68 @@
+from array import array
+import unittest
+from elisa_latent_equilibrium import DenseGLE
+
+
+class DenseTrajectory(unittest.TestCase):
+    def test_two_steps(self):
+        for chunks in ((2,), (1, 1)):
+            layer = DenseGLE(2, 2, 1, [1, -1])
+            for n in chunks:
+                layer.advance([2, 1, 1, 3], [1, -1], steps=n,
+                              dt=.5, tau_m=2, tau_r=1, eta=.25)
+            expected = dict(weights=[1.4375, -1.875], bias=[0],
+                            soma=[.4375, -1.1875], rates=[.625, -1.875],
+                            errors=[1.5, -1.5], error_state=[.75, -.75],
+                            feedback=[1.875, -2.25, -1.875, 2.25])
+            for name, values in expected.items():
+                self.assertEqual(list(getattr(layer, name)), values, name)
+
+    def test_two_outputs(self):
+        layer = DenseGLE(1, 1, 2, [3, -2], bias=[1, 2])
+        layer.advance([2], [1, 3], dt=1, tau_m=1, tau_r=1, eta=.5)
+        self.assertEqual(list(layer.rates), [7, -2])
+        self.assertEqual(list(layer.feedback), [-3])
+        self.assertEqual(list(layer.weights), [4, 1])
+        self.assertEqual(list(layer.bias), [1.5, 3.5])
+
+    def test_reject_bad_input_before_writing(self):
+        layer = DenseGLE(2, 1, 1, [1])
+        with self.assertRaises(ValueError):
+            layer.advance([0], [1, 1], dt=1, tau_m=1, tau_r=1, eta=1)
+        self.assertEqual(list(layer.weights), [1])
+
+    def test_matrix_buffers_match_flat_trajectory(self):
+        def matrix(values, rows, columns):
+            return memoryview(array("f", values)).cast("B").cast("f", (rows, columns))
+
+        weights = matrix([1, -1, 2, 3], 2, 2)
+        inputs = matrix([2, 1, 1, 3], 2, 2)
+        signals = matrix([1, 2, -1, 3], 2, 2).toreadonly()
+        layer = DenseGLE(2, 2, 2, weights)
+        reference = DenseGLE(2, 2, 2, [1, -1, 2, 3])
+        options = dict(steps=3, dt=.5, tau_m=2, tau_r=1, eta=.25)
+        layer.advance(inputs, signals, **options)
+        reference.advance([2, 1, 1, 3], [1, 2, -1, 3], **options)
+        self.assertEqual(vars(layer), vars(reference))
+        self.assertEqual(weights.tolist(), [[1, -1], [2, 3]])
+
+    def test_input_overlapping_state_is_snapshotted(self):
+        layer = DenseGLE(1, 1, 1, [2])
+        reference = DenseGLE(1, 1, 1, [2])
+        options = dict(steps=3, dt=1, tau_m=1, tau_r=1, eta=.5)
+        layer.advance(memoryview(layer.weights), [1], **options)
+        reference.advance([2], [1], **options)
+        self.assertEqual(vars(layer), vars(reference))
+
+    def test_wrong_matrix_shape_rejected_before_update(self):
+        layer = DenseGLE(1, 2, 2, [1, 2, 3, 4])
+        transposed = memoryview(array("f", [1, 2])).cast("B").cast("f", (2, 1))
+        with self.assertRaisesRegex(ValueError, "signals expects 1 by 2"):
+            layer.advance([1, 2], transposed, dt=1, tau_m=1, tau_r=1, eta=1)
+        self.assertEqual(list(layer.soma), [0, 0])
+
+    def test_strided_input_matches_flat_values(self):
+        layer = DenseGLE(1, 2, 1, [2, 3])
+        values = memoryview(array("f", [1, 99, 4, 99]))[::2]
+        layer.advance(values, [0], dt=1, tau_m=1, tau_r=1, eta=0)
+        self.assertEqual(list(layer.rates), [14])

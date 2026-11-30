@@ -1,0 +1,64 @@
+module DenseLayer:
+    private:
+        law Positive(self: usize) = self > 0
+        type Dimension = usize is Positive
+
+        def matches_matrix(length: usize, rows: Dimension, columns: Dimension) -> bool:
+            # Division avoids overflow when validating dimensions from Python.
+            length / columns == rows and length % columns == 0
+
+        def advance_trace(state: mutable view[f32], prospective: mutable view[f32], position: usize, target: f32, time_step: f32, decay_time: f32, prediction_time: f32) -> void:
+            requires position < state.len and position < prospective.len
+            slope: f32 = (target - state[position]) / decay_time
+            prospective[position] <- state[position] + prediction_time * slope
+            state[position] <- state[position] + time_step * slope
+
+        def update_neurons(weights: view[f32], bias: view[f32], inputs: view[f32], signals: view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], sample: usize, input_count: usize, output_count: usize, time_step: f32, membrane_time: f32, rate_time: f32) -> void:
+            for output in 0..<output_count:
+                position: usize = sample * output_count + output
+                advance_trace(error_state, errors, position, signals[position], time_step, rate_time, membrane_time)
+                drive: f32 =
+                    weight_offset: usize = output * input_count
+                    input_offset: usize = sample * input_count
+                    for feature in 0..<input_count |total: f32 = bias[output]| -> total:
+                        total <- total + weights[weight_offset + feature] * inputs[input_offset + feature]
+                advance_trace(soma, rates, position, drive, time_step, membrane_time, rate_time)
+
+        def propagate_feedback(weights: view[f32], errors: view[f32], feedback: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
+            for feature in 0..<input_count:
+                signal: f32 = for output in 0..<output_count |total: f32 = 0.0| -> total:
+                    total <- total + weights[output * input_count + feature] * errors[sample * output_count + output]
+                feedback[sample * input_count + feature] <- signal
+
+        def learn_parameters(weights: mutable view[f32], bias: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, learning_rate: f32) -> void:
+            requires batch_size > 0
+            for output in 0..<output_count:
+                for feature in 0..<input_count:
+                    gradient: f32 = for sample in 0..<batch_size |total: f32 = 0.0| -> total:
+                        total <- total + errors[sample * output_count + output] * inputs[sample * input_count + feature]
+                    position: usize = output * input_count + feature
+                    weights[position] <- weights[position] + learning_rate * gradient / batch_size.f32()
+                bias_gradient: f32 = for sample in 0..<batch_size |total: f32 = 0.0| -> total:
+                    total <- total + errors[sample * output_count + output]
+                bias[output] <- bias[output] + learning_rate * bias_gradient / batch_size.f32()
+
+    public:
+        # Linear activation, tied feedback weights and one SGD update per time step.
+        def advance(weights: mutable view[f32], bias: mutable view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], feedback: mutable view[f32], inputs: view[f32], signals: view[f32], batch: usize, width: usize, outputs: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> bool:
+            return false if: 
+                batch == 0 or width == 0 or outputs == 0
+                not matches_matrix(weights.len, outputs, width)
+                not matches_matrix(inputs.len, batch, width)
+                not matches_matrix(signals.len, batch, outputs)
+                bias.len != outputs or feedback.len != inputs.len
+                soma.len != signals.len or error_state.len != signals.len
+                rates.len != signals.len or errors.len != signals.len
+            for step in 0..<steps:
+                for sample in 0..<batch:
+                    update_neurons(weights, bias, inputs, signals, soma, error_state, rates, errors, sample, width, outputs, dt, tau_m, tau_r)
+                    propagate_feedback(weights, errors, feedback, sample, width, outputs)
+                learn_parameters(weights, bias, errors, inputs, batch, width, outputs, eta)
+            true
+
+export pymodule _cpu:
+    fn advance = DenseLayer::advance

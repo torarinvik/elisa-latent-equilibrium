@@ -1,0 +1,88 @@
+"""Dense FP32 latent-equilibrium reference operations."""
+
+from array import array
+from math import isfinite
+from operator import index
+
+from . import _cpu
+
+
+def _buffer(values, size, name):
+    result = array("f", values)
+    if len(result) != size:
+        raise ValueError(f"{name} expects {size} values, received {len(result)}")
+    return result
+
+
+def _matrix(values, rows, columns, name, *, state=(), borrow=False):
+    """Normalize flat iterables and row-major FP32 matrices for the native view."""
+    try:
+        view = memoryview(values)
+    except TypeError:
+        return _buffer(values, rows * columns, name)
+
+    if view.ndim == 1 and view.format != "f":
+        return _buffer(values, rows * columns, name)
+    if view.shape not in ((rows * columns,), (rows, columns)):
+        raise ValueError(f"{name} expects {rows} by {columns} or {rows * columns} flat values, received {view.shape}")
+    if view.format != "f":
+        raise TypeError(f"{name} expects a native FP32 matrix, received format {view.format!r}")
+
+    # An array owns its allocation. Other exporters can hide a shared base
+    # (for example through frombuffer), so snapshot those before state updates.
+    if borrow and view.c_contiguous and type(view.obj) in (array, bytes) and all(
+        view.obj is not field for field in state
+    ):
+        return view if view.ndim == 1 else view.cast("B").cast("f")
+    result = array("f")
+    result.frombytes(view.cast("B") if view.c_contiguous else view.tobytes())
+    return result
+
+
+class DenseGLE:
+    """One linear GLE layer with persistent FP32 state.
+
+    Weights have shape (outputs, inputs) and bias has length outputs.
+    The constructor copies both so each layer owns its parameters.
+    """
+
+    def __init__(self, batch, inputs, outputs, weights, *, bias=None):
+        self.batch, self.inputs, self.outputs = map(index, (batch, inputs, outputs))
+        if min(self.batch, self.inputs, self.outputs) < 1:
+            raise ValueError("layer dimensions must be positive")
+        batch, inputs, outputs = self.batch, self.inputs, self.outputs
+        self.weights = _matrix(weights, outputs, inputs, "weights")
+        zeros = array("f", [0])
+        self.bias = zeros * outputs if bias is None else _buffer(bias, outputs, "bias")
+        self.soma = zeros * (batch * outputs)
+        self.error_state = zeros * (batch * outputs)
+        self.rates = zeros * (batch * outputs)
+        self.errors = zeros * (batch * outputs)
+        self.feedback = zeros * (batch * inputs)
+
+    def advance(self, inputs, signals, *, steps=1, dt, tau_m, tau_r, eta):
+        """Advance with fixed inputs and incoming errors. Eta is the SGD gain per step.
+
+        Inputs have shape (batch, inputs) and signals have shape (batch, outputs).
+        Pass flat numeric iterables or two-dimensional native FP32 buffers.
+        Contiguous FP32 views backed by independent Python arrays can be borrowed
+        for this call. Inputs sharing layer state are snapshotted before stepping.
+        """
+        steps = index(steps)
+        dt, tau_m, tau_r, eta = array("f", (dt, tau_m, tau_r, eta))
+        if steps < 0 or not all(map(isfinite, (dt, tau_m, tau_r, eta))):
+            raise ValueError("expected nonnegative steps and finite FP32 parameters")
+        if not 0 < dt <= min(tau_m, tau_r):
+            raise ValueError("dt must be positive and at most both time constants")
+        b, i, o = self.batch, self.inputs, self.outputs
+        state = (self.weights, self.bias, self.soma, self.error_state,
+                 self.rates, self.errors, self.feedback)
+        if len({id(x) for x in state}) != len(state) or any(
+            type(x) is not array or x.typecode != "f" for x in state
+        ):
+            raise ValueError("state buffers must be independent FP32 arrays")
+        input_values = _matrix(inputs, b, i, "inputs", state=state, borrow=True)
+        signal_values = _matrix(signals, b, o, "signals", state=state, borrow=True)
+        if not _cpu.advance(*state, input_values, signal_values,
+                            b, i, o, steps, dt, tau_m, tau_r, eta):
+            raise ValueError("state buffers must match the layer dimensions")
