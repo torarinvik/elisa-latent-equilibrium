@@ -40,6 +40,18 @@ class DenseTrajectory(unittest.TestCase):
             layer.advance([0], [1, 1], dt=1, tau_m=1, tau_r=1, eta=1)
         self.assertEqual(list(layer.weights), [1])
 
+    def test_conversion_errors_name_the_argument_before_updating_state(self):
+        with self.assertRaisesRegex(TypeError, "bias expects numeric FP32 input of length 1"):
+            DenseGLE(2, 1, 1, [1.], bias=[object()])
+        layer = DenseGLE(2, 1, 1, [1.])
+        options = dict(dt=1., tau_m=1., tau_r=1., eta=.5)
+        with self.assertRaisesRegex(TypeError, "inputs expects numeric FP32 input of length 2"):
+            layer.advance(iter([2., None]), [1., 1.], **options)
+        with self.assertRaisesRegex(TypeError, "signals row 1 expects numeric FP32 input of length 1"):
+            layer.advance([[2.], [3.]], [[1.], [None]], **options)
+        self.assertEqual(layer.weights.tolist(), [1.])
+        self.assertEqual(layer.rates.tolist(), [0., 0.])
+
     def test_matrix_buffers_match_flat_trajectory(self):
         def matrix(values, rows, columns):
             return memoryview(array("f", values)).cast("B").cast("f", (rows, columns))

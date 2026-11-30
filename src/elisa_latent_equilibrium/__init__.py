@@ -12,7 +12,10 @@ _STATE_FIELDS = ("weights", "bias", "soma", "error_state", "rates", "errors", "f
 
 
 def _buffer(values, size, name):
-    result = array("f", values)
+    try:
+        result = array("f", values)
+    except TypeError as error:
+        raise TypeError(f"{name} expects numeric FP32 input of length {size}") from error
     if len(result) != size:
         raise ValueError(f"{name} expects {size} values, received {len(result)}")
     return result
@@ -30,7 +33,12 @@ def _matrix(values, rows, columns, name, *, state=(), borrow=False):
             for position, row in enumerate(values):
                 if not isinstance(row, Sequence) or len(row) != columns:
                     raise ValueError(f"{name} row {position} expects {columns} values")
-                result.extend(row)
+                try:
+                    result.extend(row)
+                except TypeError as error:
+                    raise TypeError(
+                        f"{name} row {position} expects numeric FP32 input of length {columns}"
+                    ) from error
             return result
         return _buffer(values, rows * columns, name)
 
