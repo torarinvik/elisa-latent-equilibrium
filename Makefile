@@ -4,7 +4,7 @@ PYTHON ?= python3
 CPU_SOURCES := src/dense.elisa src/dense_types.elisa src/dense_activation.elisa src/dense_general.elisa
 
 src/elisa_latent_equilibrium/_cpu.so: $(CPU_SOURCES)
-	ELISA_STAGE1_PIC=1 PYTHON_BIN="$(PYTHON)" "$(ELISAC)" -Wnever-leak=strict -O2 -emit pymodule-so -o "$@" "$<"
+	PYTHON_BIN="$(PYTHON)" "$(ELISAC)" -Wnever-leak=strict -O2 -emit pymodule-so -o "$@" "$<"
 
 .PHONY: test
 test: src/elisa_latent_equilibrium/_cpu.so
