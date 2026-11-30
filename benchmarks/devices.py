@@ -43,12 +43,11 @@ def measure(device, batch, widths, steps, profile=False):
         print(f"  GPU {median(execution) * 1000:.2f} ms, "
               f"{trainer.device_metrics['allocated_bytes'] / 1024:.1f} KiB allocated")
 
-    if device == "cpu":
-        tracemalloc.start()
-        trainer.train(inputs, targets, **options)
-        _, peak = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
-        print(f"  {peak / 1024:.1f} KiB peak traced Python allocations (excluding prepared model and inputs)")
+    tracemalloc.start()
+    trainer.train(inputs, targets, **options)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    print(f"  {peak / 1024:.1f} KiB peak traced Python allocations (excluding prepared model and inputs)")
     if profile and device != "cpu":
         previous = os.environ.get("ELISA_GPU_PROFILE")
         os.environ["ELISA_GPU_PROFILE"] = "1"

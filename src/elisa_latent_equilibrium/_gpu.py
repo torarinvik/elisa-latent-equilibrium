@@ -14,8 +14,13 @@ _UINT_MAX = 2**32 - 1
 def _pointer(values):
     if not len(values):
         return None
+    view = memoryview(values)
+    if type(view.obj) is bytes and view.nbytes == len(view.obj):
+        # A full view starts at the first byte. ctypes keeps this owner alive
+        # until native submission, including any asynchronous upload, finishes.
+        return c_char_p(view.obj)
     buffer_type = c_float * len(values)
-    return (buffer_type.from_buffer_copy(values) if memoryview(values).readonly
+    return (buffer_type.from_buffer_copy(values) if view.readonly
             else buffer_type.from_buffer(values))
 
 
@@ -26,6 +31,8 @@ class GPUTraining:
         self._lock = Lock()
         if device == "metal" and sys.platform != "darwin":
             raise RuntimeError("Metal requires macOS and a Metal-capable GPU")
+        if device == "cuda" and not sys.platform.startswith("linux"):
+            raise RuntimeError("CUDA requires Linux with a compatible NVIDIA GPU and CUDA toolkit")
         extension = ".dylib" if device == "metal" else ".so"
         library = Path(__file__).with_name("_" + device + extension)
         try:
