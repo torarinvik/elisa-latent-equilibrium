@@ -9,6 +9,7 @@ struct LayerBuffers:
 
 module DenseLayer:
     private:
+        const GRADIENT_BLOCK_WIDTH: usize = 32
         law Positive(self: usize) = self > 0
         type Dimension = usize is Positive
 
@@ -47,11 +48,21 @@ module DenseLayer:
         def learn_parameters(weights: mutable view[f32], bias: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, learning_rate: f32) -> void:
             requires batch_size > 0
             for output in 0..<output_count:
-                for feature in 0..<input_count:
-                    gradient: f32 = for sample in 0..<batch_size |total: f32 = 0.0| -> total:
-                        total <- total + errors[sample * output_count + output] * inputs[sample * input_count + feature]
-                    position: usize = output * input_count + feature
-                    weights[position] <- weights[position] + learning_rate * gradient / batch_size.f32()
+                # Reduce independent features together, in the original batch order.
+                while first_feature < input_count |first_feature: usize = 0|:
+                    count: usize =
+                        remaining: usize = input_count - first_feature
+                        remaining if remaining < GRADIENT_BLOCK_WIDTH else GRADIENT_BLOCK_WIDTH
+                    region weight_block:
+                        gradients: f32[GRADIENT_BLOCK_WIDTH] = for sample in 0..<batch_size |sums: f32[GRADIENT_BLOCK_WIDTH] = zeroed| -> sums:
+                            output_error: f32 = errors[sample * output_count + output]
+                            input_offset: usize = sample * input_count + first_feature
+                            for lane in 0..<count:
+                                sums[lane] <- sums[lane] + output_error * inputs[input_offset + lane]
+                        for lane in 0..<count:
+                            position: usize = output * input_count + first_feature + lane
+                            weights[position] <- weights[position] + learning_rate * gradients[lane] / batch_size.f32()
+                    first_feature <- first_feature + count
                 bias_gradient: f32 = for sample in 0..<batch_size |total: f32 = 0.0| -> total:
                     total <- total + errors[sample * output_count + output]
                 bias[output] <- bias[output] + learning_rate * bias_gradient / batch_size.f32()

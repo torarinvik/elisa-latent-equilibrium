@@ -26,6 +26,18 @@ class DenseTrajectory(unittest.TestCase):
                 self.assertEqual((layer.weights.tobytes(), layer.bias.tobytes()), parameters)
                 self.assertGreater(layer.errors[0], 1e29)
 
+    def test_weight_updates_across_full_and_partial_feature_blocks(self):
+        for width in (31, 32, 33, 65):
+            with self.subTest(width=width):
+                layer = DenseGLE(2, width, 2, [0.] * (2 * width))
+                left = list(range(width))
+                right = [3 - feature for feature in left]
+                layer.advance([left, right], [[1., 2.], [-1., 0.]],
+                              dt=1., tau_m=1., tau_r=1., eta=1.)
+                expected = [(a - b) / 2 for a, b in zip(left, right)] + left
+                self.assertEqual(layer.weights.tolist(), expected)
+                self.assertEqual(layer.bias.tolist(), [0., 1.])
+
     def test_two_outputs(self):
         layer = DenseGLE(1, 1, 2, [3, -2], bias=[1, 2])
         layer.advance([2], [1, 3], dt=1, tau_m=1, tau_r=1, eta=.5)

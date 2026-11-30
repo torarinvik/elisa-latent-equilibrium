@@ -70,7 +70,9 @@ For a batch of 32 with widths 64 → 96 → 16, the same change measured
 Feedback now accumulates each output's contribution across a contiguous weight
 row. On the larger workload above, this reduced time per step in a 32-step call
 from about 152 to 57 µs with fixed weights, and from about 241 to 146 µs with
-learning enabled (`eta=1e-5`). The benchmark runs both settings.
+learning enabled (`eta=1e-5`). Accumulating gradients for 32 adjacent features
+at a time then reduced the learning workload to about 83 µs per step. Each
+feature still sums the batch in sample order. The benchmark runs both settings.
 
 ## License
 
