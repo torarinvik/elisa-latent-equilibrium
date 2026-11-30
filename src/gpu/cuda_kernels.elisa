@@ -19,6 +19,42 @@ extern blocks_in_grid() -> i32
 @intrinsic("llvm.nvvm.barrier.cta.sync.all")
 extern block_barrier(identifier: i32) -> void
 
+# Where a sum starts in a buffer and how far apart its values lie.
+struct Walk:
+    first: u32
+    step: u32
+
+module Products:
+    public:
+        """
+        Adds `count` products to `start`, in order. Product `k` multiplies
+        `left[left_walk.first + k * left_walk.step]` by the matching value
+        of `right`. A thread spends a long sum waiting on memory, one read
+        after another, so the main loop takes four products per round to let
+        their reads overlap.
+        """
+        def sum(left: f32&, left_walk: Walk, right: f32&, right_walk: Walk, count: u32, start: f32) -> f32:
+            rest(left, skip(left_walk, count / 4 * 4), right, skip(right_walk, count / 4 * 4), count % 4, fours(left, left_walk, right, right_walk, count / 4, start))
+
+    private:
+        def skip(walk: Walk, count: u32) -> Walk:
+            Walk{first: walk.first + count * walk.step, step: walk.step}
+
+        def fours(left: f32&, left_walk: Walk, right: f32&, right_walk: Walk, rounds: u32, start: f32) -> f32:
+            for round in 0..<rounds |total: f32 = start, left_position: u32 = left_walk.first, right_position: u32 = right_walk.first| -> total:
+                total <- total + left[left_position] * right[right_position]
+                total <- total + left[left_position + left_walk.step] * right[right_position + right_walk.step]
+                total <- total + left[left_position + 2 * left_walk.step] * right[right_position + 2 * right_walk.step]
+                total <- total + left[left_position + 3 * left_walk.step] * right[right_position + 3 * right_walk.step]
+                left_position <- left_position + 4 * left_walk.step
+                right_position <- right_position + 4 * right_walk.step
+
+        def rest(left: f32&, left_walk: Walk, right: f32&, right_walk: Walk, count: u32, start: f32) -> f32:
+            for index in 0..<count |total: f32 = start, left_position: u32 = left_walk.first, right_position: u32 = right_walk.first| -> total:
+                total <- total + left[left_position] * right[right_position]
+                left_position <- left_position + left_walk.step
+                right_position <- right_position + right_walk.step
+
 module Training:
     public:
         """
@@ -47,10 +83,6 @@ module Training:
                 state[call.layer.bias + index - weight_count] <- state[call.layer.bias + index - weight_count] + call.eta * bias_gradient(state, call, index - weight_count) / call.batch.f32()
 
     private:
-        # A layer's input: the chunk's frames for the first layer, else the previous layer's rates.
-        def presynaptic(state: mutable f32&, chunk: mutable f32&, call: Dispatch, position: u32) -> f32:
-            chunk[position] if call.external_input != 0 else state[position]
-
         # Moves the soma toward `drive` and returns the neuron's prospective rate.
         def advance_soma(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32, drive: f32) -> f32:
             soma: f32 = state[call.layer.soma + index]
@@ -77,29 +109,15 @@ module Training:
         # The bias plus the weighted inputs of one (sample, output) pair.
         def weighted_input(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> f32:
             output: u32 = index % call.layer.outputs
-            row: u32 = call.input + (index / call.layer.outputs) * call.layer.inputs
-            weights: u32 = call.layer.weights + output * call.layer.inputs
-            for feature in 0..<call.layer.inputs |total: f32 = state[call.layer.bias + output]| -> total:
-                total <- total + state[weights + feature] * presynaptic(state, chunk, call, row + feature)
-
-        """
-        The loops below walk a column of a row-major buffer. They step running
-        positions instead of multiplying by the loop counter, which the GPU
-        pays for on every iteration.
-        """
+            Products::sum(state, Walk{first: call.layer.weights + output * call.layer.inputs, step: 1}, chunk if call.external_input != 0 else state, Walk{first: call.input + (index / call.layer.outputs) * call.layer.inputs, step: 1}, call.layer.inputs, state[call.layer.bias + output])
 
         # One sample's errors weighted by the column of weights that leaves one input.
         def weighted_errors(state: mutable f32&, call: Dispatch, index: u32) -> f32:
-            for position in 0..<call.layer.outputs |total: f32 = 0.0, weight: u32 = call.layer.weights + index % call.layer.inputs| -> total:
-                total <- total + state[weight] * state[call.layer.errors + (index / call.layer.inputs) * call.layer.outputs + position]
-                weight <- weight + call.layer.inputs
+            Products::sum(state, Walk{first: call.layer.weights + index % call.layer.inputs, step: call.layer.inputs}, state, Walk{first: call.layer.errors + (index / call.layer.inputs) * call.layer.outputs, step: 1}, call.layer.outputs, 0.0)
 
         # The batch sum of error times input for the weight at `index`.
         def weight_gradient(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> f32:
-            for sample in 0..<call.batch |total: f32 = 0.0, output_error: u32 = call.layer.errors + index / call.layer.inputs, input: u32 = call.input + index % call.layer.inputs| -> total:
-                total <- total + state[output_error] * presynaptic(state, chunk, call, input)
-                output_error <- output_error + call.layer.outputs
-                input <- input + call.layer.inputs
+            Products::sum(state, Walk{first: call.layer.errors + index / call.layer.inputs, step: call.layer.outputs}, chunk if call.external_input != 0 else state, Walk{first: call.input + index % call.layer.inputs, step: call.layer.inputs}, call.batch, 0.0)
 
         # The batch sum of one output's errors.
         def bias_gradient(state: mutable f32&, call: Dispatch, output: u32) -> f32:
