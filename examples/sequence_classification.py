@@ -9,8 +9,7 @@ ones unless --transposed-feedback is given.
 
 By default the sequences are synthetic: ten fixed smooth shapes, each
 sample a shifted, scaled and noisy copy. --data reads MNIST-1D instead,
-from the pickle its authors publish. Unpickling runs code from the file,
-so only pass a file you trust.
+from the pickle its authors publish, and needs NumPy to do so.
 """
 import argparse
 from array import array
@@ -62,7 +61,7 @@ def normal_matrix(random, rows, columns, scale=1.):
     return [random.gauss(0., deviation) for _ in range(rows * columns)]
 
 
-def build(random, batch, hidden, depth, dt, slow, learn_backward):
+def build(random, batch, hidden, depth, dt, slow, learn_backward, device):
     """One input, `depth` hidden layers of `hidden` neurons, ten softmax outputs."""
     layers = []
     widths = (1, *(hidden,) * depth, CLASSES)
@@ -78,7 +77,7 @@ def build(random, batch, hidden, depth, dt, slow, learn_backward):
         layers.append(DenseGLE(batch, inputs, outputs, normal_matrix(random, outputs, inputs),
                                activation="softmax" if is_output else "tanh",
                                tau_m=tau_m, tau_r=[dt] * outputs, backward_weights=backward))
-    return MultilayerGLE(layers)
+    return MultilayerGLE(layers, device=device)
 
 
 def batches(samples, labels, batch, points):
@@ -97,8 +96,7 @@ def accuracy(model, samples, labels, batch, points, settings):
     """The share of samples whose strongest output, averaged over the last quarter, is their class."""
     correct = total = 0
     for inputs, targets, chosen in batches(samples, labels, batch, points):
-        for layer in model.layers:
-            layer.reset_state()
+        model.reset_state()
         _, rates = model.train(inputs, targets, eta=0., record_layer=-1, **settings)
         for row, label in enumerate(chosen):
             votes = [sum(rates[step, row, column] for step in range(3 * points // 4, points))
@@ -108,12 +106,24 @@ def accuracy(model, samples, labels, batch, points, settings):
     return correct / total
 
 
+class ArraysOnly(pickle.Unpickler):
+    """Reads a pickle of NumPy arrays and refuses anything else it would have to import."""
+
+    ALLOWED = {("numpy", "dtype"), ("numpy", "ndarray"), ("numpy.core.multiarray", "_reconstruct"),
+               ("numpy._core.multiarray", "_reconstruct")}
+
+    def find_class(self, module, name):
+        if (module, name) not in self.ALLOWED:
+            raise pickle.UnpicklingError(f"the data file asks for {module}.{name}, which is not array data")
+        return super().find_class(module, name)
+
+
 def load(path, random, train_count, test_count):
     if path is None:
         shapes = synthetic_shapes(random)
         return (*synthetic_samples(random, shapes, train_count), *synthetic_samples(random, shapes, test_count))
     with open(path, "rb") as file:
-        data = pickle.load(file)
+        data = ArraysOnly(file).load()
     return ([list(map(float, row)) for row in data["x"]], [int(label) for label in data["y"]],
             [list(map(float, row)) for row in data["x_test"]], [int(label) for label in data["y_test"]])
 
@@ -125,7 +135,7 @@ def main(arguments):
     if min(len(samples), len(held_out)) < arguments.batch:
         raise ValueError("the training and held-out sets must each fill at least one batch")
     model = build(random, arguments.batch, arguments.hidden, arguments.depth, arguments.dt, arguments.slow,
-                  not arguments.transposed_feedback)
+                  not arguments.transposed_feedback, arguments.device)
     settings = dict(dt=arguments.dt, tau_m=arguments.dt, tau_r=arguments.dt, threads=arguments.threads)
     result = 0.
     for epoch in range(arguments.epochs):
@@ -136,8 +146,7 @@ def main(arguments):
         losses = []
         for inputs, targets, _ in batches([samples[place] for place in order], [labels[place] for place in order],
                                           arguments.batch, arguments.points):
-            for layer in model.layers:
-                layer.reset_state()
+            model.reset_state()
             losses.append(model.train(inputs, targets, eta=arguments.eta * share,
                                       eta_backward=0. if arguments.transposed_feedback
                                       else arguments.eta_backward * share, **settings))
@@ -162,6 +171,7 @@ def parser():
     options.add_argument("--eta-backward", type=float, default=1e-5)
     options.add_argument("--transposed-feedback", action="store_true",
                          help="send errors through the transposed forward weights instead of learned ones")
+    options.add_argument("--device", default="cpu", choices=("cpu", "metal", "cuda"))
     options.add_argument("--threads", type=int)
     options.add_argument("--seed", type=int, default=7)
     return options

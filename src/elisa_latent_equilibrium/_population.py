@@ -66,6 +66,14 @@ class GLEPopulation:
             return None
         return {"seconds": self._gpu.seconds, "allocated_bytes": self._gpu.memory_bytes}
 
+    def reset_state(self):
+        """Start a new trajectory on every network, keeping the weights and biases."""
+        if self._gpu is not None:
+            self._gpu.reset()
+        else:
+            for member in self._members:
+                member.reset_state()
+
     def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, eta_backward=0.0, threads=None):
         """Train every network on its own chunk and return each pre-update mean squared error.
 

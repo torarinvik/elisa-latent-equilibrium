@@ -71,6 +71,15 @@ module Session:
             1 if status == 0 else 0
 
         """
+        Zeroes `range_count` runs of the packed state. `ranges` holds each
+        run's first value and its length, in turn. Returns one on success.
+        """
+        def zero(handle: uintptr, ranges: u32&, range_count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            status: i32 = zero_ranges((handle.cast[Trainer&] can Unsafe.PointerCast), ranges, range_count)
+            Message::describe(message, status) if status != 0
+            1 if status == 0 else 0
+
+        """
         Trains `network_count` networks of one shape on one chunk each. Returns
         one on success, else zero with `message` describing the failure.
         `losses` receives one mean squared error per network. `trajectory` and
@@ -173,6 +182,13 @@ module Session:
         def workspace_bytes(workspace: Workspace&) -> usize:
             Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.element_sums) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals)
 
+        # The stream runs these in order with the chunks around them.
+        def zero_ranges(trainer: Trainer&, ranges: u32&, range_count: u32) -> i32:
+            status: mutable i32 = cuCtxSetCurrent(trainer.context)
+            for index in 0..<range_count |status|:
+                status <- cuMemsetD8Async(Buffer::float_at(&trainer.workspace.state, ranges[2 * index]), 0, ranges[2 * index + 1].usize() * size_of(f32), trainer.stream) if status == 0
+            status
+
         def read_state(trainer: Trainer&, destination: uintptr, count: u32) -> i32:
             status: mutable i32 = cuCtxSetCurrent(trainer.context)
             status <- cuMemcpyDtoH_v2(destination, trainer.workspace.state.address, count.usize() * size_of(f32)) if status == 0
@@ -251,5 +267,6 @@ module Session:
 export fn elisa_gpu_create(kernel_ptx: uintptr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr = Session::create
 export fn elisa_gpu_destroy(handle: uintptr) -> void = Session::destroy
 export fn elisa_gpu_read(handle: uintptr, destination: uintptr, count: u32, message: mutable u8&) -> i32 = Session::read
+export fn elisa_gpu_zero(handle: uintptr, ranges: u32&, range_count: u32, message: mutable u8&) -> i32 = Session::zero
 export fn elisa_gpu_run(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run_one
 export fn elisa_gpu_run_networks(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run

@@ -13,6 +13,9 @@ _UINT_MAX = 2**32 - 1
 _ABSENT = _UINT_MAX
 # How many buffers every layer has, ahead of the parts only some layers have.
 _PLAIN_PARTS = 7
+# Where `device_state` puts what a new trajectory starts from zero: the soma and error
+# potentials, rates, errors and feedback, and each error's last slope.
+_DYNAMIC_PARTS = (2, 3, 4, 5, 6, 10)
 
 
 def device_state(layer, state):
@@ -69,6 +72,7 @@ class GPUTraining:
         native.elisa_gpu_destroy.argtypes = [c_void_p]
         native.elisa_gpu_destroy.restype = None
         native.elisa_gpu_read.argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
+        native.elisa_gpu_zero.argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
         native.elisa_gpu_run.argtypes = [
             c_void_p, c_void_p, c_uint, c_void_p, c_void_p, c_uint, c_uint,
             c_uint, c_uint, c_float, c_float, c_float, c_float, c_float, c_void_p,
@@ -81,6 +85,7 @@ class GPUTraining:
 
         initial = array("f")
         offsets = []
+        dynamic = []
         self._counts = tuple(tuple(None if part is None else len(part) for part in state)
                              for state in states)
         self._networks = networks
@@ -95,11 +100,14 @@ class GPUTraining:
                 if described:
                     offsets.append(_ABSENT if part is None else len(initial))
                 if part is not None:
+                    if slot in _DYNAMIC_PARTS:
+                        dynamic.extend((len(initial), len(part)))
                     initial.extend(part)
         self._count = len(initial)
         if self._count > _UINT_MAX:
             raise ValueError("model state exceeds the GPU backend's 32-bit indexing limit")
         self._layout = (c_uint * len(offsets))(*offsets)
+        self._dynamic = (c_uint * len(dynamic))(*dynamic)
         self._layer_count = len(layers)
         self._signal_stride = layers[-1].batch * layers[-1].outputs
         # Each backend compiles its kernels on the device from text shipped beside it.
@@ -151,6 +159,15 @@ class GPUTraining:
         if not supervised:
             return None
         return tuple(losses) if self._networks > 1 else losses[0]
+
+    def reset(self):
+        """Start a new trajectory on every network, keeping the weights and biases."""
+        error = create_string_buffer(1024)
+        with self._lock:
+            self._check_state()
+            if not self._library.elisa_gpu_zero(self._handle, self._dynamic, len(self._dynamic) // 2, error):
+                self._failed = True
+                raise RuntimeError(error.value.decode(errors="replace"))
 
     def _check_state(self):
         if self._failed:

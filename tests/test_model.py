@@ -126,6 +126,20 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(losses, tuple(member.train(inputs, targets, **self.OPTIONS) for member in alone))
         self.assertEqual(together.state_dicts(), [member.state_dict() for member in alone])
 
+    def test_a_reset_starts_the_same_trajectory_again(self):
+        inputs, targets = frames(8, WIDTHS[0]), frames(9, WIDTHS[-1], .5)
+        frozen = dict(self.OPTIONS, eta=0., eta_backward=0.)
+        network, _ = build(14)
+        first = network.train(inputs, targets, **frozen)
+        network.reset_state()
+        self.assertEqual(network.train(inputs, targets, **frozen), first)
+        population = GLEPopulation([build(seed)[0] if DEVICE == "cpu" else
+                                    MultilayerGLE.from_state_dict(build(seed)[0].state_dict())
+                                    for seed in (15, 16)], device=DEVICE)
+        together = population.train([inputs] * 2, [targets] * 2, **frozen)
+        population.reset_state()
+        self.assertEqual(population.train([inputs] * 2, [targets] * 2, **frozen), together)
+
     def test_unsupported_models_are_refused(self):
         weights = [[.1, .2], [.3, .4]]
         with self.assertRaises(ValueError):

@@ -13,6 +13,7 @@ extern MTLCreateSystemDefaultDevice() -> uintptr
 extern calloc(count: usize, size: usize) -> uintptr
 extern free(address: uintptr) -> void
 extern memcpy(destination: uintptr, source: uintptr, bytes: usize) -> uintptr
+extern memset(destination: uintptr, value: i32, bytes: usize) -> uintptr
 
 # The size of the caller's failure message buffer.
 const MESSAGE_CAPACITY: usize = 1024

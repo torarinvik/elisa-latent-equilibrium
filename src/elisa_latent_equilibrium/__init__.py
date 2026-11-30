@@ -368,6 +368,14 @@ class MultilayerGLE:
             return self._layers
         return self.from_state_dict(self.state_dict()).layers
 
+    def reset_state(self):
+        """Start a new trajectory with the current weights and biases."""
+        if self._gpu is not None:
+            self._gpu.reset()
+        else:
+            for layer in self._layers:
+                layer.reset_state()
+
     def _validated_state(self):
         states = []
         seen = set()
