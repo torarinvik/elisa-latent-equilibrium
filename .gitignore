@@ -36,7 +36,7 @@ CMakeCache.txt
 *.air
 *.metallib
 *.spv
-/elisa_latent_equilibrium/_cpu.pyi
+/src/elisa_latent_equilibrium/_cpu.pyi
 
 # Python bytecode, test results, and tool caches
 __pycache__/

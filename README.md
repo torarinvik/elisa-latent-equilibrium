@@ -12,6 +12,10 @@ make test PYTHON=python3.14
 
 Set `ELISAC=/path/to/elisac-stage1` on the same command to select a compiler. Run `make -B test` with your chosen variables when switching Python installations.
 
+The Elisa kernel lives in `src/dense.elisa` and the Python package in
+`src/elisa_latent_equilibrium/`. To run Python from the checkout, set
+`export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"` in your shell.
+
 ## Run a layer
 
 ```python
