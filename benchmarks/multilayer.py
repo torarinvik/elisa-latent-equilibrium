@@ -2,7 +2,6 @@
 from array import array
 import cProfile
 import platform
-from pstats import Stats
 from random import Random
 from statistics import median
 from time import perf_counter
@@ -50,11 +49,19 @@ def measure(batch, widths, steps=128):
 
     model = network()
     profile = cProfile.Profile()
-    profile.runcall(run, model)
-    Stats(profile).strip_dirs().sort_stats("cumulative").print_stats(9)
+    profile.runcall(model.run, inputs, signals, dt=.25, tau_m=2., tau_r=1., eta=1e-4)
+    elapsed_by_name = {entry.code.co_name if hasattr(entry.code, "co_name") else entry.code:
+                       entry for entry in profile.getstats()}
+    native = elapsed_by_name["<built-in method elisa_latent_equilibrium._cpu.advance_sequence>"]
+    normalization = elapsed_by_name["_sequence_buffer"]
+    total = elapsed_by_name["run"].totaltime
+    print(f"  profile: {native.callcount} native call in {native.totaltime * 1000:.3f} ms, "
+          f"input conversion {normalization.totaltime * 1000:.3f} ms, other Python "
+          f"{(total - native.totaltime - normalization.totaltime) * 1000:.3f} ms")
 
 
 if __name__ == "__main__":
     print(platform.platform(), platform.python_version())
     measure(2, (2, 3, 1))
     measure(32, (64, 96, 16))
+    measure(32, (128, 192, 32), steps=64)

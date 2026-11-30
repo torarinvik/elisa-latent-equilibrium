@@ -9,7 +9,6 @@ struct LayerBuffers:
 
 module DenseLayer:
     private:
-        const GRADIENT_BLOCK_WIDTH: usize = 32
         law Positive(self: usize) = self > 0
         type Dimension = usize is Positive
 
@@ -45,16 +44,16 @@ module DenseLayer:
                     position: usize = feedback_offset + feature
                     feedback[position] <- feedback[position] + weights[weight_offset + feature] * output_error
 
-        def learn_parameters(weights: mutable view[f32], bias: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, learning_rate: f32) -> void:
+        def learn_parameters[BlockWidth: usize](weights: mutable view[f32], bias: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, learning_rate: f32) -> void:
             requires batch_size > 0
             for output in 0..<output_count:
                 # Reduce independent features together, in the original batch order.
                 while first_feature < input_count |first_feature: usize = 0|:
                     count: usize =
                         remaining: usize = input_count - first_feature
-                        remaining if remaining < GRADIENT_BLOCK_WIDTH else GRADIENT_BLOCK_WIDTH
+                        remaining if remaining < BlockWidth else BlockWidth
                     region weight_block:
-                        gradients: f32[GRADIENT_BLOCK_WIDTH] = for sample in 0..<batch_size |sums: f32[GRADIENT_BLOCK_WIDTH] = zeroed| -> sums:
+                        gradients: f32[BlockWidth] = for sample in 0..<batch_size |sums: f32[BlockWidth] = zeroed| -> sums:
                             output_error: f32 = errors[sample * output_count + output]
                             input_offset: usize = sample * input_count + first_feature
                             for lane in 0..<count:
@@ -84,7 +83,11 @@ module DenseLayer:
                 update_neurons(layer.weights, layer.bias, inputs, signals, layer.soma, layer.error_state, layer.rates, layer.errors, sample, width, outputs, dt, tau_m, tau_r)
                 propagate_feedback(layer.weights, layer.errors, layer.feedback, sample, width, outputs)
             if eta != 0.0:
-                learn_parameters(layer.weights, layer.bias, layer.errors, inputs, batch, width, outputs, eta)
+                # Wider blocks reuse each batch error across more contiguous features.
+                if width >= 64:
+                    learn_parameters[128](layer.weights, layer.bias, layer.errors, inputs, batch, width, outputs, eta)
+                else:
+                    learn_parameters[32](layer.weights, layer.bias, layer.errors, inputs, batch, width, outputs, eta)
 
         def sequence_step(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], batch: Dimension, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> void:
             requires batch > 0

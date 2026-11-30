@@ -27,7 +27,7 @@ class DenseTrajectory(unittest.TestCase):
                 self.assertGreater(layer.errors[0], 1e29)
 
     def test_weight_updates_across_full_and_partial_feature_blocks(self):
-        for width in (31, 32, 33, 65):
+        for width in (31, 32, 33, 63, 64, 65, 127, 128, 129, 257):
             with self.subTest(width=width):
                 layer = DenseGLE(2, width, 2, [0.] * (2 * width))
                 left = list(range(width))

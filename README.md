@@ -122,6 +122,34 @@ inputs and signals. It reports median chunk latency, timing range, throughput,
 and peak traced Python allocations with and without trajectory capture.
 The profiling output includes the native call and Python input conversion.
 
+### Training benchmark results
+
+Measured on Apple M5 with CPython 3.9.6 and the Stage1 compiler using the
+Makefile's `-O2`. The benchmark uses deterministic, changing FP32 inputs and
+signals with `eta=1e-4`. Each reported chunk latency is a median of 11 runs.
+Peak memory is measured with `tracemalloc` during the call and excludes
+the preallocated model and input data.
+
+| Workload | Chunk latency before → after | Samples per second before → after | Peak traced Python memory before → after |
+| --- | ---: | ---: | ---: |
+| Batch 2, widths 2 → 3 → 1, 128 steps | 0.198 → 0.047 ms | 1.29 → 5.50 million | 20.8 → 9.0 KiB |
+| Same, recording output rates | 0.233 → 0.047 ms | 1.10 → 5.48 million | 73.4 → 10.0 KiB |
+| Batch 32, widths 64 → 96 → 16, 128 steps | 10.589 → 9.838 ms | 387,000 → 416,000 | 1,297.8 → 1,291.6 KiB |
+| Same, recording output rates | 10.684 → 9.883 ms | 383,000 → 414,000 | 1,605.4 → 1,547.6 KiB |
+
+The baseline is commit `061cb95`, which made a native call for each layer
+at every step. One Elisa call per chunk now handles update order and optional
+rate capture. You can reproduce the two workloads by running
+`python -m benchmarks.multilayer` in each revision.
+
+For batch 32 with widths 128 → 192 → 32 and 64 steps, increasing the
+gradient block width from 32 to 128 features on layers with at least 64 input
+features reduced chunk time from about 22.9 to 19.8 ms. Each gradient still
+sums the batch in sample order. The larger profiler run spent 19.76 ms in
+the native call and 0.05 ms converting frames, so dense numerical work
+dominates that workload. In the small workload, frame conversion accounts
+for more time than the native call in the instrumented run.
+
 ## License
 
 The [Zero-Clause BSD license](LICENSE) permits reuse and redistribution without attribution.
