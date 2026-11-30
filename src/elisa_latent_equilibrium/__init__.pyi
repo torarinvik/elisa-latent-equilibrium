@@ -1,7 +1,7 @@
 from array import array
 from collections.abc import Iterable, Sequence
 import sys
-from typing import SupportsIndex, TypedDict, overload
+from typing import Literal, SupportsIndex, TypedDict, overload
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
@@ -62,8 +62,18 @@ class _Checkpoint(TypedDict):
     version: int
     layers: list[_LayerState]
 
+class _DeviceMetrics(TypedDict):
+    seconds: float
+    allocated_bytes: int
+
+_Device = Literal["cpu", "metal", "cuda"]
+
 class MultilayerGLE:
-    def __init__(self, layers: Iterable[DenseGLE]) -> None: ...
+    def __init__(self, layers: Iterable[DenseGLE], *, device: _Device = "cpu") -> None: ...
+    @property
+    def device(self) -> _Device: ...
+    @property
+    def device_metrics(self) -> _DeviceMetrics | None: ...
     @property
     def layers(self) -> tuple[DenseGLE, ...]: ...
     @overload
@@ -84,4 +94,4 @@ class MultilayerGLE:
               record_layer: SupportsIndex, vectorized: bool = False) -> tuple[float, memoryview]: ...
     def state_dict(self) -> _Checkpoint: ...
     @classmethod
-    def from_state_dict(cls, checkpoint: _Checkpoint) -> MultilayerGLE: ...
+    def from_state_dict(cls, checkpoint: _Checkpoint, *, device: _Device = "cpu") -> MultilayerGLE: ...

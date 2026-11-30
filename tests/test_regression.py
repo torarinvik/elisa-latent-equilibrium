@@ -1,6 +1,7 @@
 from array import array
 import json
 from math import isclose
+import os
 from random import Random
 import unittest
 
@@ -10,11 +11,17 @@ from test_two_layer import initial, project, reference_step
 
 
 class RegressionTests(unittest.TestCase):
+    device = os.environ.get("ELISA_TEST_DEVICE", "cpu")
+
     def test_scalar_update_uses_new_rate_and_old_weight(self):
         layer = DenseGLE(1, 1, 1, [2])
-        network = MultilayerGLE([layer])
+        network = MultilayerGLE([layer], device=self.device)
         loss, trajectory = network.train([[[3]]], [[[5]]], record_layer=0, **OPTIONS)
         self.assertEqual(loss, 4)
+        self.assertEqual(network.device, self.device)
+        if self.device != "cpu":
+            self.assertGreater(network.device_metrics["seconds"], 0.)
+        layer = network.layers[0]
         self.assertEqual(trajectory.tolist(), [[[3]]])
         self.assertEqual(layer.soma.tolist(), [.75])
         self.assertEqual(layer.error_state.tolist(), [.5])
@@ -24,7 +31,7 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(layer.bias.tolist(), [.25])
 
     def test_multilayer_reference_and_resume(self):
-        network, split = model(), model()
+        network, split = model(device=self.device), model(device=self.device)
         loss, prediction = network.train(INPUTS, SIGNALS, record_layer=-1, **OPTIONS)
 
         reference = [initial(weights, 2) for weights in WEIGHTS]
@@ -50,10 +57,34 @@ class RegressionTests(unittest.TestCase):
                 self.assert_close(getattr(actual, field), sum(matrix, []))
 
         first = split.train(INPUTS[:3], SIGNALS[:3], **OPTIONS)
-        resumed = MultilayerGLE.from_state_dict(json.loads(json.dumps(split.state_dict())))
+        resumed = MultilayerGLE.from_state_dict(json.loads(json.dumps(split.state_dict())),
+                                                 device=self.device)
         tail = resumed.train(INPUTS[3:], SIGNALS[3:], **OPTIONS)
         self.assert_close([loss], [(3 * first + 5 * tail) / 8])
         self.assertEqual(resumed.state_dict(), network.state_dict())
+
+    @unittest.skipUnless(os.environ.get("ELISA_TEST_DEVICE") in ("metal", "cuda"),
+                         "cross-device resume needs a selected GPU backend")
+    def test_portable_checkpoint_and_partial_workgroups(self):
+        random = Random(233)
+        batch, widths = 3, (19, 35, 5)
+        initial = MultilayerGLE(DenseGLE(batch, width, outputs,
+                                         [random.uniform(-.05, .05) for _ in range(width * outputs)])
+                               for width, outputs in zip(widths, widths[1:])).state_dict()
+        inputs = [[random.uniform(-1., 1.) for _ in range(batch * widths[0])] for _ in range(5)]
+        signals = [[random.uniform(-.1, .1) for _ in range(batch * widths[-1])] for _ in range(5)]
+        reference = MultilayerGLE.from_state_dict(initial)
+        rates = reference.run(inputs, signals, record_layer=0, **OPTIONS).tolist()
+        for first, second in (("cpu", self.device), (self.device, "cpu")):
+            trainer = MultilayerGLE.from_state_dict(initial, device=first)
+            trainer.run(inputs[:2], signals[:2], **OPTIONS)
+            resumed = MultilayerGLE.from_state_dict(trainer.state_dict(), device=second)
+            recorded = resumed.run(inputs[2:], signals[2:], record_layer=0, **OPTIONS).tolist()
+            for actual, expected in zip(recorded, rates[2:]):
+                self.assert_close(sum(actual, []), sum(expected, []))
+            for actual, expected in zip(resumed.layers, reference.layers):
+                for field in ("weights", "bias", "soma", "rates", "errors", "error_state", "feedback"):
+                    self.assert_close(getattr(actual, field), getattr(expected, field))
 
     def test_vectorized_projection_with_immutable_chunks_and_tail_features(self):
         random = Random(177)

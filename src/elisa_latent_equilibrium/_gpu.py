@@ -1,0 +1,115 @@
+"""Native GPU command submission and packed model state."""
+from array import array
+from ctypes import (CDLL, byref, c_char_p, c_double, c_float, c_uint, c_ulonglong,
+                    c_void_p, create_string_buffer)
+from pathlib import Path
+import sys
+from threading import Lock
+
+
+_UINT_MAX = 2**32 - 1
+
+
+def _pointer(values):
+    if not len(values):
+        return None
+    buffer_type = c_float * len(values)
+    return (buffer_type.from_buffer_copy(values) if memoryview(values).readonly
+            else buffer_type.from_buffer(values))
+
+
+class GPUTraining:
+    def __init__(self, device, layers, states):
+        self._handle = None
+        self._failed = False
+        self._lock = Lock()
+        if device == "metal" and sys.platform != "darwin":
+            raise RuntimeError("Metal requires macOS and a Metal-capable GPU")
+        extension = ".dylib" if device == "metal" else ".so"
+        library = Path(__file__).with_name("_" + device + extension)
+        try:
+            self._library = CDLL(str(library))
+        except OSError as error:
+            raise RuntimeError(f"unable to load the {device} backend; run make {device}: {error}") from error
+        native = self._library
+        native.elisa_gpu_create.argtypes = [c_char_p, c_void_p, c_uint, c_void_p]
+        native.elisa_gpu_create.restype = c_void_p
+        native.elisa_gpu_destroy.argtypes = [c_void_p]
+        native.elisa_gpu_destroy.restype = None
+        native.elisa_gpu_read.argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
+        native.elisa_gpu_run.argtypes = [
+            c_void_p, c_void_p, c_uint, c_void_p, c_void_p, c_uint, c_uint,
+            c_uint, c_uint, c_float, c_float, c_float, c_float, c_void_p,
+            c_void_p, c_void_p, c_void_p, c_void_p,
+        ]
+
+        initial = array("f")
+        offsets = []
+        self._counts = tuple(tuple(map(len, state)) for state in states)
+        for layer, state in zip(layers, states):
+            offsets.extend((layer.inputs, layer.outputs))
+            for part in state:
+                offsets.append(len(initial))
+                initial.extend(part)
+        self._count = len(initial)
+        if self._count > _UINT_MAX:
+            raise ValueError("model state exceeds the GPU backend's 32-bit indexing limit")
+        self._layout = (c_uint * len(offsets))(*offsets)
+        self._layer_count = len(layers)
+        self._signal_stride = layers[-1].batch * layers[-1].outputs
+        source = b""
+        if device == "metal":
+            folder = library.with_name("_metal_sources")
+            source = (folder / "layout.h").read_bytes() + b"\n" + (folder / "training.h").read_bytes()
+        error = create_string_buffer(1024)
+        self._handle = native.elisa_gpu_create(source, _pointer(initial), self._count, error)
+        if not self._handle:
+            raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
+        self.seconds = 0.
+        self.memory_bytes = 0
+
+    def __del__(self):
+        if self._handle:
+            self._library.elisa_gpu_destroy(self._handle)
+
+    def run(self, frames, signals, trajectory, record_layer, batch, steps, supervised, parameters):
+        loss = c_float()
+        seconds = c_double()
+        memory = c_ulonglong()
+        error = create_string_buffer(1024)
+        workspace = len(frames) + len(signals) + len(trajectory)
+        if supervised:
+            workspace += self._signal_stride + steps + 1
+        if workspace > _UINT_MAX:
+            raise ValueError("chunk exceeds the GPU backend's 32-bit indexing limit")
+        with self._lock:
+            self._check_state()
+            status = self._library.elisa_gpu_run(
+                self._handle, self._layout, self._layer_count, _pointer(frames),
+                _pointer(signals), batch, steps, record_layer, supervised, *parameters,
+                byref(loss), _pointer(trajectory), byref(seconds), byref(memory), error,
+            )
+            if not status:
+                self._failed = True
+                raise RuntimeError(error.value.decode(errors="replace"))
+            self.seconds, self.memory_bytes = seconds.value, memory.value
+        return loss.value if supervised else None
+
+    def _check_state(self):
+        if self._failed:
+            raise RuntimeError("GPU training failed previously; restore a checkpoint to continue")
+
+    def snapshot(self):
+        state = array("f", [0.]) * self._count
+        error = create_string_buffer(1024)
+        with self._lock:
+            self._check_state()
+            if not self._library.elisa_gpu_read(self._handle, _pointer(state), self._count, error):
+                raise RuntimeError(error.value.decode(errors="replace"))
+        offset = 0
+        for counts in self._counts:
+            layer = []
+            for count in counts:
+                layer.append(state[offset:offset + count])
+                offset += count
+            yield layer

@@ -13,9 +13,9 @@ INPUTS = [[[step / 8, 2.], [-1., (step - 2) / 4]] for step in range(8)]
 SIGNALS = [[[.5, -step / 16], [-.25, .125]] for step in range(8)]
 
 
-def model():
-    return MultilayerGLE(DenseGLE(2, len(weights[0]), len(weights), weights)
-                         for weights in WEIGHTS)
+def model(*, device="cpu"):
+    return MultilayerGLE((DenseGLE(2, len(weights[0]), len(weights), weights)
+                          for weights in WEIGHTS), device=device)
 
 
 class MultilayerTests(unittest.TestCase):

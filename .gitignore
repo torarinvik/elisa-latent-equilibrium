@@ -49,3 +49,5 @@ __pycache__/
 .coverage
 .coverage.*
 htmlcov/
+
+/src/elisa_latent_equilibrium/_metal_sources/

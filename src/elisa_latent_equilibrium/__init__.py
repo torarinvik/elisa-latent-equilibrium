@@ -5,10 +5,15 @@ from collections.abc import Sequence
 from math import isfinite
 from operator import index
 
-from . import _cpu
-
-
 _STATE_FIELDS = ("weights", "bias", "soma", "error_state", "rates", "errors", "feedback")
+
+
+def _cpu_backend():
+    try:
+        from . import _cpu
+    except ImportError as error:
+        raise RuntimeError("unable to load the CPU backend; build it with make") from error
+    return _cpu
 
 
 def _buffer(values, size, name):
@@ -154,7 +159,7 @@ class DenseGLE:
         state = self._state_buffers()
         input_values = _matrix(inputs, b, i, "inputs", state=state, borrow=True)
         signal_values = _matrix(signals, b, o, "signals", state=state, borrow=True)
-        if not _cpu.advance(*state, input_values, signal_values,
+        if not _cpu_backend().advance(*state, input_values, signal_values,
                             b, i, o, *parameters):
             raise ValueError("state buffers must match the layer dimensions")
 
@@ -182,7 +187,7 @@ class TwoLayerGLE:
             raise ValueError("hidden and output state buffers must be independent")
         if hidden.batch != output.batch or hidden.outputs != output.inputs:
             raise ValueError("hidden and output dimensions must agree at the connection")
-        if not _cpu.advance_pair(dict(zip(_STATE_FIELDS, first)), dict(zip(_STATE_FIELDS, second)),
+        if not _cpu_backend().advance_pair(dict(zip(_STATE_FIELDS, first)), dict(zip(_STATE_FIELDS, second)),
                                  batch, incoming, hidden.batch, hidden.inputs,
                                  hidden.outputs, output.outputs, steps, dt, tau_m, tau_r, eta):
             raise ValueError("state buffers must match the layer dimensions")
@@ -220,23 +225,48 @@ def _sequence_buffer(values, rows, columns, name):
 class MultilayerGLE:
     """A chain of dense layers with staggered, one-step feedback at each connection."""
 
-    def __init__(self, layers):
+    def __init__(self, layers, *, device="cpu"):
         self._layers = tuple(layers)
         if not self._layers:
             raise ValueError("layers must contain at least one DenseGLE")
-        self._validated_state()
+        if device not in ("cpu", "metal", "cuda"):
+            raise ValueError(f"unknown device {device!r}; choose cpu, metal, or cuda")
+        self._device = device
+        self._gpu = None
+        states = self._validated_state()
+        if device != "cpu":
+            from ._gpu import GPUTraining
+            self._gpu = GPUTraining(device, self._layers, states)
+            # Only these private shape templates remain on the host.
+            from types import SimpleNamespace
+            self._layers = tuple(SimpleNamespace(batch=layer.batch, inputs=layer.inputs,
+                                                 outputs=layer.outputs)
+                                 for layer in self._layers)
+
+    @property
+    def device(self):
+        return self._device
+
+    @property
+    def device_metrics(self):
+        """GPU execution time and allocated device memory for the last chunk."""
+        if self._gpu is None:
+            return None
+        return {"seconds": self._gpu.seconds, "allocated_bytes": self._gpu.memory_bytes}
 
     @property
     def layers(self):
-        """The live layers, ordered from input to output."""
-        return self._layers
+        """Live CPU layers or detached snapshots of the GPU layers."""
+        if self._gpu is None:
+            return self._layers
+        return self.from_state_dict(self.state_dict()).layers
 
     def _validated_state(self):
         states = []
         seen = set()
-        batch = self.layers[0].batch
-        width = self.layers[0].inputs
-        for position, layer in enumerate(self.layers):
+        batch = self._layers[0].batch
+        width = self._layers[0].inputs
+        for position, layer in enumerate(self._layers):
             if layer.batch != batch or layer.inputs != width or min(batch, width, layer.outputs) < 1:
                 raise ValueError(f"layers[{position}] dimensions must match the preceding connection")
             state = layer._state_buffers()
@@ -275,8 +305,8 @@ class MultilayerGLE:
     def _run(self, inputs, values, values_name, dt, tau_m, tau_r, eta, record_layer, *, vectorized=False):
         supervised = values_name == "targets"
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
-        states = self._validated_state()
-        layer_count = len(states)
+        states = self._validated_state() if self._gpu is None else None
+        layer_count = len(self._layers)
         recorded_index = layer_count
         if record_layer is not None:
             recorded_index = index(record_layer)
@@ -284,7 +314,7 @@ class MultilayerGLE:
                 recorded_index += layer_count
             if not 0 <= recorded_index < layer_count:
                 raise IndexError("record_layer is out of range")
-        first, last = self.layers[0], self.layers[-1]
+        first, last = self._layers[0], self._layers[-1]
         batch = first.batch
         frames = _sequence_buffer(inputs, batch, first.inputs, "inputs")
         incoming = _sequence_buffer(values, batch, last.outputs, values_name)
@@ -296,19 +326,24 @@ class MultilayerGLE:
                 raise ValueError("targets must contain at least one frame")
             return None if record_layer is None else memoryview(array("f")).toreadonly()
 
-        recorded_width = 0 if record_layer is None else self.layers[recorded_index].outputs
+        recorded_width = 0 if record_layer is None else self._layers[recorded_index].outputs
         stride = batch * recorded_width
         trajectory = array("f", [0]) * (steps * stride)
-        records = [dict(zip(_STATE_FIELDS, state)) for state in states]
-        arguments = (records, frames, incoming, trajectory, recorded_index, batch, steps, *integration)
-        if supervised:
-            loss = _cpu.train_sequence(*arguments, vectorized)
-            valid = loss != -1.0
+        if self._gpu is not None:
+            loss = self._gpu.run(frames, incoming, trajectory, recorded_index, batch, steps,
+                                 supervised, integration)
         else:
-            loss = None
-            valid = _cpu.advance_sequence(*arguments)
-        if not valid:
-            raise ValueError("state and sequence buffers must match layer dimensions")
+            _cpu = _cpu_backend()
+            records = [dict(zip(_STATE_FIELDS, state)) for state in states]
+            arguments = (records, frames, incoming, trajectory, recorded_index, batch, steps, *integration)
+            if supervised:
+                loss = _cpu.train_sequence(*arguments, vectorized)
+                valid = loss != -1.0
+            else:
+                loss = None
+                valid = _cpu.advance_sequence(*arguments)
+            if not valid:
+                raise ValueError("state and sequence buffers must match layer dimensions")
         if record_layer is None:
             return loss
         captured = memoryview(trajectory).toreadonly().cast("B").cast(
@@ -317,18 +352,18 @@ class MultilayerGLE:
 
     def state_dict(self):
         """Return detached Python data containing parameters and all dynamic state."""
-        states = self._validated_state()
+        states = self._gpu.snapshot() if self._gpu is not None else self._validated_state()
         return {
             "version": 1,
             "layers": [
                 {"batch": layer.batch, "inputs": layer.inputs, "outputs": layer.outputs,
                  **{name: list(buffer) for name, buffer in zip(_STATE_FIELDS, state)}}
-                for layer, state in zip(self.layers, states)
+                for layer, state in zip(self._layers, states)
             ],
         }
 
     @classmethod
-    def from_state_dict(cls, checkpoint):
+    def from_state_dict(cls, checkpoint, *, device="cpu"):
         """Create an independent network from a checkpoint produced by state_dict."""
         if checkpoint["version"] != 1:
             raise ValueError("unsupported checkpoint version")
@@ -340,4 +375,4 @@ class MultilayerGLE:
                 buffer = getattr(layer, name)
                 buffer[:] = _buffer(state[name], len(buffer), f"layers[{position}].{name}")
             layers.append(layer)
-        return cls(layers)
+        return cls(layers, device=device)

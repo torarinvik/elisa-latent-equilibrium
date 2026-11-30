@@ -122,6 +122,38 @@ inputs and signals. It reports median chunk latency, timing range, throughput,
 and peak traced Python allocations with and without trajectory capture.
 The profiling output includes the native call and Python input conversion.
 
+### Select a training device
+
+`MultilayerGLE(layers, device="cpu")` uses the Elisa CPU backend.
+On Apple Silicon, run `make metal` and select `device="metal"`. On Linux
+with the NVIDIA CUDA toolkit, run `make cuda` and select `device="cuda"`.
+Set `NVCC` to the compiler path if it is outside `PATH`. The build defaults
+to the installed GPU architecture. Set `CUDA_ARCH` to a specific target,
+such as `sm_80` for an A100, when building for another machine.
+
+Both GPU backends run the staggered update on the device and reuse device
+state and workspace across calls. Loss-only calls read back one FP32
+scalar. Recording a layer also reads back that trajectory. The GPU
+`layers` property returns detached snapshots. CPU layers remain live.
+`device` identifies the selected backend, and `device_metrics` reports GPU
+execution seconds and allocated GPU buffer bytes for the last chunk.
+
+Run `make` to build the CPU extension and add `src` to `PYTHONPATH` as
+described above. To run on a GPU, build its backend and pass the matching
+flag to `python -m examples.regression --device metal` or
+`python -m examples.regression --device cuda`. Run the GPU correctness suite
+with `ELISA_TEST_DEVICE=metal make test` or `ELISA_TEST_DEVICE=cuda make test`.
+The tests cover the independent reference, same-device resume, and moving
+state to and from CPU at absolute and relative tolerances of `2e-6`.
+To move a checkpoint, pass its state to
+`MultilayerGLE.from_state_dict(state, device="cuda")` or choose another backend.
+
+Run `python -m benchmarks.devices cpu metal` or
+`python -m benchmarks.devices cpu cuda` for synchronized same-host
+comparisons. First-call time includes model construction. Sustained
+timings include host transfers, and GPU-only timings use Metal command
+buffer timestamps or CUDA events.
+
 ### Supervised regression
 
 Run `python -m examples.regression` after building. It trains a two-layer
