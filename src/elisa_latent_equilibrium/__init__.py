@@ -2,6 +2,7 @@
 
 from array import array
 from collections.abc import Sequence
+from itertools import zip_longest
 from math import isfinite
 from operator import index
 
@@ -186,3 +187,106 @@ class TwoLayerGLE:
                                  batch, incoming, hidden.batch, hidden.inputs,
                                  hidden.outputs, output.outputs, steps, dt, tau_m, tau_r, eta):
             raise ValueError("state buffers must match the layer dimensions")
+
+
+class MultilayerGLE:
+    """A chain of dense layers with staggered, one-step feedback at each connection."""
+
+    def __init__(self, layers):
+        self._layers = tuple(layers)
+        if not self._layers:
+            raise ValueError("layers must contain at least one DenseGLE")
+        self._validated_state()
+
+    @property
+    def layers(self):
+        """The live layers, ordered from input to output."""
+        return self._layers
+
+    def _validated_state(self):
+        states = []
+        seen = set()
+        batch = self.layers[0].batch
+        width = self.layers[0].inputs
+        for position, layer in enumerate(self.layers):
+            if layer.batch != batch or layer.inputs != width or min(batch, width, layer.outputs) < 1:
+                raise ValueError(f"layers[{position}] dimensions must match the preceding connection")
+            state = layer._state_buffers()
+            sizes = (width * layer.outputs, layer.outputs, *((batch * layer.outputs,) * 4), batch * width)
+            for name, buffer, size in zip(_STATE_FIELDS, state, sizes):
+                if len(buffer) != size:
+                    raise ValueError(f"layers[{position}].{name} expects {size} values, received {len(buffer)}")
+                if id(buffer) in seen:
+                    raise ValueError(f"layers[{position}].{name} must have independent storage")
+                seen.add(id(buffer))
+            states.append(state)
+            width = layer.outputs
+        return states
+
+    def run(self, inputs, signals, *, dt, tau_m, tau_r, eta, record_layer=None):
+        """Train on paired sequences of batch matrices, taking one step per pair.
+
+        With record_layer set, return independent read-only FP32 rate matrices,
+        one per step. Negative indices select layers from the end of the chain.
+        """
+        _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
+        states = self._validated_state()
+        recorded = None if record_layer is None else self.layers[index(record_layer)]
+        first, last = self.layers[0], self.layers[-1]
+        frames = []
+        # Snapshot and validate the chunk before touching state, including inputs
+        # exported by a layer or supplied through a strided NumPy view.
+        missing = object()
+        for position, (frame, signal) in enumerate(zip_longest(inputs, signals, fillvalue=missing)):
+            if frame is missing or signal is missing:
+                raise ValueError("inputs and signals must contain the same number of frames")
+            frames.append((
+                _matrix(frame, first.batch, first.inputs, f"inputs[{position}]"),
+                _matrix(signal, last.batch, last.outputs, f"signals[{position}]"),
+            ))
+
+        calls = []
+        for position, (layer, state) in enumerate(zip(self.layers, states)):
+            upstream = None if position == 0 else states[position - 1][4]
+            downstream = None if position + 1 == len(states) else states[position + 1][6]
+            calls.append((state, upstream, downstream, (layer.batch, layer.inputs, layer.outputs, 1, *integration)))
+
+        trajectory = []
+        advance = _cpu.advance
+        for frame, signal in frames:
+            for state, upstream, downstream, parameters in calls:
+                advance(*state, frame if upstream is None else upstream,
+                        signal if downstream is None else downstream, *parameters)
+            if recorded is not None:
+                snapshot = recorded.rates[:]
+                trajectory.append(memoryview(snapshot).cast("B").cast(
+                    "f", (recorded.batch, recorded.outputs)
+                ).toreadonly())
+        return None if recorded is None else tuple(trajectory)
+
+    def state_dict(self):
+        """Return detached Python data containing parameters and all dynamic state."""
+        states = self._validated_state()
+        return {
+            "version": 1,
+            "layers": [
+                {"batch": layer.batch, "inputs": layer.inputs, "outputs": layer.outputs,
+                 **{name: list(buffer) for name, buffer in zip(_STATE_FIELDS, state)}}
+                for layer, state in zip(self.layers, states)
+            ],
+        }
+
+    @classmethod
+    def from_state_dict(cls, checkpoint):
+        """Create an independent network from a checkpoint produced by state_dict."""
+        if checkpoint["version"] != 1:
+            raise ValueError("unsupported checkpoint version")
+        layers = []
+        for position, state in enumerate(checkpoint["layers"]):
+            layer = DenseGLE(state["batch"], state["inputs"], state["outputs"],
+                             state["weights"], bias=state["bias"])
+            for name in _STATE_FIELDS[2:]:
+                buffer = getattr(layer, name)
+                buffer[:] = _buffer(state[name], len(buffer), f"layers[{position}].{name}")
+            layers.append(layer)
+        return cls(layers)

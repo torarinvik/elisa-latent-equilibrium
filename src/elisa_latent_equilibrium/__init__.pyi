@@ -1,7 +1,7 @@
 from array import array
 from collections.abc import Iterable, Sequence
 import sys
-from typing import SupportsIndex
+from typing import SupportsIndex, TypedDict, overload
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
@@ -44,3 +44,36 @@ class TwoLayerGLE:
 
 def _matrix(values: _Matrix, rows: int, columns: int, name: str, *,
             state: Sequence[array[float]] = (), borrow: bool = False) -> array[float] | memoryview: ...
+
+
+class _LayerState(TypedDict):
+    batch: int
+    inputs: int
+    outputs: int
+    weights: list[float]
+    bias: list[float]
+    soma: list[float]
+    error_state: list[float]
+    rates: list[float]
+    errors: list[float]
+    feedback: list[float]
+
+class _Checkpoint(TypedDict):
+    version: int
+    layers: list[_LayerState]
+
+class MultilayerGLE:
+    def __init__(self, layers: Iterable[DenseGLE]) -> None: ...
+    @property
+    def layers(self) -> tuple[DenseGLE, ...]: ...
+    @overload
+    def run(self, inputs: Iterable[_Matrix], signals: Iterable[_Matrix], *,
+            dt: float, tau_m: float, tau_r: float, eta: float,
+            record_layer: None = None) -> None: ...
+    @overload
+    def run(self, inputs: Iterable[_Matrix], signals: Iterable[_Matrix], *,
+            dt: float, tau_m: float, tau_r: float, eta: float,
+            record_layer: SupportsIndex) -> tuple[memoryview, ...]: ...
+    def state_dict(self) -> _Checkpoint: ...
+    @classmethod
+    def from_state_dict(cls, checkpoint: _Checkpoint) -> MultilayerGLE: ...

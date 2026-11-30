@@ -1,0 +1,75 @@
+import json
+from math import isclose
+import unittest
+
+from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
+from test_two_layer import initial, reference_step
+
+
+WEIGHTS = ([[1., 0.], [0., 1.], [.5, -.5]],
+           [[.5, -1., .25]], [[.5], [-.25]])
+OPTIONS = dict(dt=.25, tau_m=2., tau_r=1., eta=.0625)
+INPUTS = [[[step / 8, 2.], [-1., (step - 2) / 4]] for step in range(8)]
+SIGNALS = [[[.5, -step / 16], [-.25, .125]] for step in range(8)]
+
+
+def model():
+    return MultilayerGLE(DenseGLE(2, len(weights[0]), len(weights), weights)
+                         for weights in WEIGHTS)
+
+
+class MultilayerTests(unittest.TestCase):
+    def test_reference_and_checkpoint(self):
+        whole, chunked = model(), model()
+        reference = [initial(weights, 2) for weights in WEIGHTS]
+        trajectory = whole.run(INPUTS, SIGNALS, record_layer=1, **OPTIONS)
+        for snapshot, inputs, signals in zip(trajectory, INPUTS, SIGNALS):
+            for position, layer in enumerate(reference):
+                incoming = signals if position == len(reference) - 1 else reference[position + 1]["feedback"]
+                reference_step(layer, inputs, incoming, OPTIONS["eta"])
+                inputs = layer["rates"]
+            for actual, expected in zip(sum(snapshot.tolist(), []), sum(reference[1]["rates"], [])):
+                self.assertTrue(isclose(actual, expected, rel_tol=2e-6, abs_tol=2e-6))
+        for actual, expected in zip(whole.layers, reference):
+            for field, matrix in expected.items():
+                self.assertEqual(len(getattr(actual, field)), len(sum(matrix, [])))
+                for x, y in zip(getattr(actual, field), sum(matrix, [])):
+                    self.assertTrue(isclose(x, y, rel_tol=2e-6, abs_tol=2e-6), (field, x, y))
+
+        initial_chunk = chunked.run(INPUTS[:3], SIGNALS[:3], record_layer=1, **OPTIONS)
+        checkpoint = json.loads(json.dumps(chunked.state_dict()))
+        remaining = chunked.run(INPUTS[3:], SIGNALS[3:], record_layer=1, **OPTIONS)
+        resumed = MultilayerGLE.from_state_dict(checkpoint)
+        live = resumed.layers[1].rates_view
+        after_resume = resumed.run(INPUTS[3:], SIGNALS[3:], record_layer=1, **OPTIONS)
+        self.assertEqual(trajectory, initial_chunk + remaining)
+        self.assertEqual(after_resume, remaining)
+        self.assertEqual(live, trajectory[-1])
+        self.assertTrue(trajectory[-1].readonly)
+        self.assertEqual(resumed.state_dict(), whole.state_dict())
+        self.assertEqual(chunked.state_dict(), whole.state_dict())
+
+    def test_invalid_chunk_leaves_state_intact(self):
+        network = model()
+        before = network.state_dict()
+        with self.assertRaisesRegex(ValueError, r"signals\[1\]"):
+            network.run(INPUTS[:2], [SIGNALS[0], [[0]]], **OPTIONS)
+        with self.assertRaises(ValueError):
+            network.run(INPUTS[:2], SIGNALS[:1], **OPTIONS)
+        self.assertEqual(before, network.state_dict())
+
+    def test_numpy_strided_inputs(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy is optional")
+        inputs = np.zeros((len(INPUTS), 2, 4), dtype=np.float32)[:, :, ::2]
+        inputs[:] = INPUTS
+        inputs.setflags(write=False)
+        signals = np.array(SIGNALS, dtype=np.float32)
+        actual, expected = model(), model()
+        self.assertIsNone(actual.run(inputs, signals, **OPTIONS))
+        expected.run(INPUTS, SIGNALS, **OPTIONS)
+        self.assertEqual(actual.state_dict(), expected.state_dict())
+        with self.assertRaisesRegex(TypeError, r"signals\[0\].*FP32"):
+            actual.run(inputs, signals.astype(np.float64), **OPTIONS)
