@@ -66,6 +66,13 @@ module Rates:
                 Gpu::logistic(potential)
             elif kind == RECTIFIER:
                 potential if potential > 0.0 else 0.0
+            elif kind == LEAKY_RECTIFIER:
+                potential if potential > 0.0 else LEAK * potential
+            elif kind == EXPONENTIAL_LINEAR:
+                potential if potential > 0.0 else Gpu::exponential(potential) - 1.0
+            elif kind == SOFTPLUS:
+                # e is only raised to a nonpositive power, which cannot overflow.
+                (potential if potential > 0.0 else 0.0) + Gpu::natural_logarithm(1.0 + Gpu::exponential(-Gpu::absolute(potential)))
             else:
                 potential
 
@@ -81,6 +88,12 @@ module Rates:
                 rate * (1.0 - rate)
             elif kind == RECTIFIER:
                 1.0 if rate > 0.0 else 0.0
+            elif kind == LEAKY_RECTIFIER:
+                1.0 if rate > 0.0 else LEAK
+            elif kind == EXPONENTIAL_LINEAR:
+                1.0 if rate > 0.0 else rate + 1.0
+            elif kind == SOFTPLUS:
+                1.0 - Gpu::exponential(-rate)
             else:
                 1.0
 

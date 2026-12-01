@@ -14,6 +14,12 @@ const HYPERBOLIC_TANGENT: u32 = 1
 const LOGISTIC: u32 = 2
 const RECTIFIER: u32 = 3
 const SOFTMAX: u32 = 4
+const LEAKY_RECTIFIER: u32 = 5
+const EXPONENTIAL_LINEAR: u32 = 6
+const SOFTPLUS: u32 = 7
+
+# The slope of the leaky rectifier below zero.
+const LEAK: f32 = 0.01
 
 """
 Where a layer with backward weights keeps what Phaseless Alignment Learning

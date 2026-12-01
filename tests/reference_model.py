@@ -9,7 +9,7 @@ Phaseless Alignment Learning draws its noise exactly as the backends do,
 from 32-bit integer hashes, so the reference sees the same noise bits.
 """
 from array import array
-from math import exp, sqrt, tanh
+from math import exp, log, sqrt, tanh
 
 
 RATE = {
@@ -18,6 +18,9 @@ RATE = {
     "logistic": lambda potential: 1. / (1. + exp(-potential)),
     "relu": lambda potential: max(potential, 0.),
     "softmax": lambda potential: potential,
+    "leaky_relu": lambda potential: potential if potential > 0. else 0.01 * potential,
+    "elu": lambda potential: potential if potential > 0. else exp(potential) - 1.,
+    "softplus": lambda potential: max(potential, 0.) + log(1. + exp(-abs(potential))),
 }
 SLOPE = {
     "linear": lambda rate: 1.,
@@ -25,6 +28,9 @@ SLOPE = {
     "logistic": lambda rate: rate * (1. - rate),
     "relu": lambda rate: 1. if rate > 0. else 0.,
     "softmax": lambda rate: 1.,
+    "leaky_relu": lambda rate: 1. if rate > 0. else 0.01,
+    "elu": lambda rate: 1. if rate > 0. else rate + 1.,
+    "softplus": lambda rate: 1. - exp(-rate),
 }
 
 

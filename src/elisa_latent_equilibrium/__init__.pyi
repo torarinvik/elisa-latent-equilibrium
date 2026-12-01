@@ -13,7 +13,7 @@ else:
     from typing_extensions import NotRequired
 
 _Matrix = Iterable[float] | Sequence[Sequence[float]] | Buffer
-_Activation = Literal["linear", "tanh", "logistic", "relu", "softmax"]
+_Activation = Literal["linear", "tanh", "logistic", "relu", "softmax", "leaky_relu", "elu", "softplus"]
 
 class DenseGLE:
     batch: int

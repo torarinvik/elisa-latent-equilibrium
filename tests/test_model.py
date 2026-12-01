@@ -79,7 +79,8 @@ class ModelTests(unittest.TestCase):
                 self.compare(network, reference, True, frames(1, WIDTHS[0]), targets)
 
     def test_error_signals_match_the_reference(self):
-        for activations in (("relu", "tanh", "logistic"), ("linear", "linear", "linear"), ("tanh", "relu", "softmax")):
+        for activations in (("relu", "tanh", "logistic"), ("linear", "linear", "linear"), ("tanh", "relu", "softmax"),
+                            ("leaky_relu", "elu", "softplus"), ("softplus", "leaky_relu", "softmax")):
             with self.subTest(activations=activations):
                 network, reference = build(12, activations=activations)
                 self.compare(network, reference, False, frames(2, WIDTHS[0]), frames(3, WIDTHS[-1], .3))

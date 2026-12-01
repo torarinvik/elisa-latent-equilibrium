@@ -39,6 +39,10 @@ static inline float rate_of(unsigned int activation, float potential) {
     if (activation == HYPERBOLIC_TANGENT) return tanh(potential);
     if (activation == LOGISTIC) return 1.0f / (1.0f + exp(-potential));
     if (activation == RECTIFIER) return potential > 0.0f ? potential : 0.0f;
+    if (activation == LEAKY_RECTIFIER) return potential > 0.0f ? potential : LEAK * potential;
+    if (activation == EXPONENTIAL_LINEAR) return potential > 0.0f ? potential : exp(potential) - 1.0f;
+    // e is only raised to a nonpositive power, which cannot overflow.
+    if (activation == SOFTPLUS) return fmax(potential, 0.0f) + log(1.0f + exp(-fabs(potential)));
     return potential;
 }
 
@@ -48,6 +52,9 @@ static inline float slope_of(unsigned int activation, float rate) {
     if (activation == HYPERBOLIC_TANGENT) return 1.0f - rate * rate;
     if (activation == LOGISTIC) return rate * (1.0f - rate);
     if (activation == RECTIFIER) return rate > 0.0f ? 1.0f : 0.0f;
+    if (activation == LEAKY_RECTIFIER) return rate > 0.0f ? 1.0f : LEAK;
+    if (activation == EXPONENTIAL_LINEAR) return rate > 0.0f ? 1.0f : rate + 1.0f;
+    if (activation == SOFTPLUS) return 1.0f - exp(-rate);
     return 1.0f;
 }
 

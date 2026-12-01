@@ -89,11 +89,22 @@ can be changed per layer:
 
 ```python
 DenseGLE(batch, inputs, outputs, weights,
-         activation="tanh",              # or "logistic", "relu", "softmax"
+         activation="tanh",              # or another name from the table below
          tau_m=membrane_times,           # one per neuron
          tau_r=prospective_times,        # one per neuron
          backward_weights=backward)      # shape (inputs, outputs)
 ```
+
+| Activation | Rate |
+| --- | --- |
+| `"linear"` | the potential itself |
+| `"tanh"` | hyperbolic tangent |
+| `"logistic"` | 1 / (1 + e^-x) |
+| `"relu"` | max(x, 0) |
+| `"leaky_relu"` | x above zero, 0.01 x below |
+| `"elu"` | x above zero, e^x - 1 below |
+| `"softplus"` | log(1 + e^x) |
+| `"softmax"` | normalised exponentials over the layer |
 
 `"softmax"` is for a last layer trained on targets; its error is the
 difference between target and rate. Backward weights carry errors in

@@ -8,7 +8,7 @@ import os
 
 _STATE_FIELDS = ("weights", "bias", "soma", "error_state", "rates", "errors", "feedback")
 # The activations a layer can use, in the order the CPU backend numbers them.
-_ACTIVATIONS = ("linear", "tanh", "logistic", "relu", "softmax")
+_ACTIVATIONS = ("linear", "tanh", "logistic", "relu", "softmax", "leaky_relu", "elu", "softplus")
 # Past this many threads the wide layers gain little, so more must be asked for.
 _DEFAULT_THREAD_LIMIT = 16
 # Noise seeds and step counts are 32-bit on every backend.
@@ -171,8 +171,8 @@ class DenseGLE:
 
     A plain layer is linear, takes its time constants from each call, and
     sends errors to its inputs through its transposed weights. activation
-    names another rate function: "tanh", "logistic", "relu", or "softmax"
-    for a last layer trained on targets. tau_m and tau_r give each neuron
+    names another rate function: "tanh", "logistic", "relu", "leaky_relu",
+    "elu", "softplus", or "softmax" for a last layer trained on targets. tau_m and tau_r give each neuron
     its own membrane and prospective time constant. backward_weights, of
     shape (inputs, outputs), carry the errors instead of the transposed
     weights, and learn to follow them when a call sets eta_backward.

@@ -17,6 +17,7 @@ BATCH, STEPS, NETWORKS = 3, 9, 2
 WIDTHS = (2, 5, 4, 6, 3, 5, 4, 6, 3)
 PLAIN = ("linear",) * 8
 EXTENDED = ("tanh", "logistic", "relu", "linear", "tanh", "relu", "tanh", "softmax")
+SMOOTH = ("leaky_relu", "elu", "softplus", "tanh", "leaky_relu", "softplus", "elu", "softmax")
 # Layers large enough that a backend stops running segments side by side.
 LARGE_WIDTHS, LARGE_BATCH, LARGE_STEPS = (512, 512, 4), 64, 3
 
@@ -42,7 +43,8 @@ def frames(seed, width):
 class DeepChunkTests(unittest.TestCase):
     CASES = (("plain", PLAIN, False, dict(dt=.05, tau_m=.5, tau_r=.3, eta=.005)),
              ("extended", EXTENDED, True, dict(dt=.05, tau_m=.5, tau_r=.3, eta=.005, eta_backward=.001)),
-             ("no learning", EXTENDED, True, dict(dt=.05, tau_m=.5, tau_r=.3, eta=0.)))
+             ("no learning", EXTENDED, True, dict(dt=.05, tau_m=.5, tau_r=.3, eta=0.)),
+             ("smooth rectifiers", SMOOTH, True, dict(dt=.05, tau_m=.5, tau_r=.3, eta=.005, eta_backward=.001)))
 
     def test_one_network(self):
         inputs, targets = frames(1, WIDTHS[0]), frames(2, WIDTHS[-1])

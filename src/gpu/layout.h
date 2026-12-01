@@ -8,6 +8,12 @@
 #define LOGISTIC 2u
 #define RECTIFIER 3u
 #define SOFTMAX 4u
+#define LEAKY_RECTIFIER 5u
+#define EXPONENTIAL_LINEAR 6u
+#define SOFTPLUS 7u
+
+// The slope of the leaky rectifier below zero.
+#define LEAK 0.01f
 
 // Where a layer with backward weights keeps what Phaseless Alignment Learning needs: the aligned
 // weights, each neuron's rate change over the step, and the noise each input's neuron received.

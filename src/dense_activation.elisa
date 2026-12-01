@@ -4,6 +4,7 @@ How a neuron's prospective potential becomes its rate.
 
 extern tanhf(value: f32) -> f32
 extern expf(value: f32) -> f32
+extern logf(value: f32) -> f32
 
 module Activation:
     public:
@@ -13,9 +14,17 @@ module Activation:
         const RECTIFIER: usize = 3
         # Normalised exponentials over a layer's neurons, for an output layer.
         const SOFTMAX: usize = 4
+        # A rectifier that passes a small fraction of a negative potential.
+        const LEAKY_RECTIFIER: usize = 5
+        # The exponential linear unit: e to the potential, less one, below zero.
+        const EXPONENTIAL_LINEAR: usize = 6
+        # A smooth rectifier: the logarithm of one plus e to the potential.
+        const SOFTPLUS: usize = 7
+        # The slope of the leaky rectifier below zero.
+        const LEAK: f32 = 0.01
 
         def is_known(kind: usize) -> bool:
-            kind <= SOFTMAX
+            kind <= SOFTPLUS
 
         # The rate of one neuron. A softmax layer is finished by `normalise`.
         def rate(kind: usize, potential: f32) -> f32:
@@ -25,6 +34,12 @@ module Activation:
                 1.0 / (1.0 + expf(-potential))
             elif kind == RECTIFIER:
                 potential if potential > 0.0 else 0.0
+            elif kind == LEAKY_RECTIFIER:
+                potential if potential > 0.0 else LEAK * potential
+            elif kind == EXPONENTIAL_LINEAR:
+                potential if potential > 0.0 else expf(potential) - 1.0
+            elif kind == SOFTPLUS:
+                softplus(potential)
             else:
                 potential
 
@@ -40,6 +55,12 @@ module Activation:
                 rate * (1.0 - rate)
             elif kind == RECTIFIER:
                 1.0 if rate > 0.0 else 0.0
+            elif kind == LEAKY_RECTIFIER:
+                1.0 if rate > 0.0 else LEAK
+            elif kind == EXPONENTIAL_LINEAR:
+                1.0 if rate > 0.0 else rate + 1.0
+            elif kind == SOFTPLUS:
+                1.0 - expf(-rate)
             else:
                 1.0
 
@@ -50,6 +71,12 @@ module Activation:
             scale(potentials, first, count, 1.0 / sum_of(potentials, first, count))
 
     private:
+        # Written so that e is only raised to a nonpositive power, which cannot overflow.
+        def softplus(potential: f32) -> f32:
+            magnitude: f32 = potential if potential > 0.0 else -potential
+            positive_part: f32 = potential if potential > 0.0 else 0.0
+            positive_part + logf(1.0 + expf(-magnitude))
+
         def highest_of(values: view[f32], first: usize, count: usize) -> f32:
             for position in first..<first + count |largest: f32 = values[first]| -> largest:
                 largest <- values[position] if values[position] > largest else largest
