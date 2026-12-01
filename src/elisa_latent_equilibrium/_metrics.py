@@ -1,4 +1,5 @@
 """Targets for classification and measures of how well rates match them."""
+from itertools import groupby
 from math import log
 from operator import index
 
@@ -120,3 +121,54 @@ def cross_entropy(rates, labels, *, floor=1e-12):
     if len(labels) != len(rows):
         raise ValueError(f"expected {len(rows)} labels, received {len(labels)}")
     return -sum(log(max(row[label], floor)) for row, label in zip(rows, labels)) / len(rows)
+
+
+def balanced_accuracy(rates, labels):
+    """The mean over the classes among the labels of the share of each class's rows predicted as it.
+
+    Takes the same shapes as `accuracy`. Every class that occurs counts the
+    same however many rows carry it, so always guessing a common class
+    scores no better than chance.
+    """
+    scores = class_scores(confusion_matrix(rates, labels))
+    recalls = [score["recall"] for score in scores if score["support"]]
+    return sum(recalls) / len(recalls)
+
+
+def _area(scored):
+    """The share of (inside, outside) pairs of (score, inside) entries where inside scores higher, ties half."""
+    inside = sum(member for _, member in scored)
+    outside = len(scored) - inside
+    rank_sum, first = 0.0, 1
+    for _, group in groupby(sorted(scored), key=lambda entry: entry[0]):
+        members = [member for _, member in group]
+        # Equal scores share the mean of the ranks they span.
+        rank_sum += sum(members) * (first + (len(members) - 1) / 2)
+        first += len(members)
+    return (rank_sum - inside * (inside + 1) / 2) / (inside * outside)
+
+
+def roc_auc(rates, labels):
+    """The area under the ROC curve: the chance a row of a class outranks a row outside it.
+
+    Takes the same shapes as `accuracy`. With two classes it is the area of
+    column 1 for label 1; with more, the mean of each class's area against
+    the rest, over the classes with rows both in and outside them. Equal
+    rates count half.
+    """
+    rows = _rows(rates, "rates")
+    labels = [index(label) for label in labels]
+    if len(labels) != len(rows):
+        raise ValueError(f"expected {len(rows)} labels, received {len(labels)}")
+    classes = len(rows[0])
+    if classes < 2:
+        raise ValueError("roc_auc needs at least two classes")
+    for position, label in enumerate(labels):
+        if not 0 <= label < classes:
+            raise ValueError(f"labels[{position}] is {label}, outside 0 to {classes - 1}")
+    columns = (1,) if classes == 2 else range(classes)
+    areas = [_area([(row[column], int(label == column)) for row, label in zip(rows, labels)])
+             for column in columns if 0 < labels.count(column) < len(labels)]
+    if not areas:
+        raise ValueError("roc_auc needs rows both inside and outside a class")
+    return sum(areas) / len(areas)

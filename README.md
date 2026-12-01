@@ -186,7 +186,11 @@ For classification, `one_hot(labels, classes)` builds target rows,
 or the last step of what `predict()` returns. `confusion_matrix(rates, labels)` counts each label, by row,
 against the class with the largest rate, by column, and
 `class_scores(matrix)` reads each class's precision, recall, F1 score and
-support from it.
+support from it. `balanced_accuracy(rates, labels)` averages each class's recall, so
+a rare class counts as much as a common one, and `roc_auc(rates, labels)`
+is the chance that a row of a class gets a higher rate in that class's
+column than a row outside it: column 1 for two classes, and the mean over
+the classes against the rest for more.
 
 For real-valued targets, `mean_squared_error(predictions, targets)`,
 `mean_absolute_error(predictions, targets)` and `r2_score(predictions,
@@ -400,6 +404,7 @@ each thread takes the next network nobody has taken.
 | `two_moons`, `spirals` | Small labelled point sets to try a classifier on |
 | `one_hot`, `predicted_labels`, `accuracy`, `top_k_accuracy`, `cross_entropy` | Classification targets, predictions and scores |
 | `confusion_matrix`, `class_scores` | Per-class counts, and precision, recall and F1 from them |
+| `balanced_accuracy`, `roc_auc` | Scores that a rare class weighs on as much as a common one |
 | `mean_squared_error`, `mean_absolute_error`, `r2_score` | Regression scores against real-valued targets |
 | `step_decay`, `exponential_decay`, `linear_decay`, `cosine_decay`, `cosine_restarts`, `warmup`, `reduce_on_plateau` | Learning-rate schedules for `fit` |
 

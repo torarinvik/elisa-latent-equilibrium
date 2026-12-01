@@ -2,9 +2,9 @@
 from math import log
 import unittest
 
-from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, class_scores, confusion_matrix,
-                                      cross_entropy, mean_absolute_error, mean_squared_error, one_hot,
-                                      predicted_labels, r2_score, top_k_accuracy)
+from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, balanced_accuracy, class_scores,
+                                      confusion_matrix, cross_entropy, mean_absolute_error, mean_squared_error,
+                                      one_hot, predicted_labels, r2_score, roc_auc, top_k_accuracy)
 from test_workflow import BATCH, DEVICE, SETTINGS, frames
 
 
@@ -60,6 +60,31 @@ class MetricTests(unittest.TestCase):
         self.assertEqual(scores[2], {"precision": 0., "recall": 0., "f1": 0., "support": 0})
         with self.assertRaises(ValueError):
             class_scores([[1, 0]])
+
+    def test_balanced_accuracy_weighs_every_class_alike(self):
+        common = [[1., 0.]] * 4
+        self.assertEqual(accuracy(common, [0, 0, 0, 1]), .75)
+        self.assertEqual(balanced_accuracy(common, [0, 0, 0, 1]), .5)
+        self.assertEqual(balanced_accuracy([[1., 0.], [0., 1.], [0., 1.]], [0, 1, 1]), 1.)
+        # A class nobody carries does not count.
+        self.assertEqual(balanced_accuracy([[1., 0., 0.], [0., 1., 0.]], [0, 0]), .5)
+
+    def test_roc_auc_is_the_chance_a_class_row_outranks_another(self):
+        rates = [[.9, .1], [.6, .4], [.65, .35], [.2, .8]]
+        self.assertEqual(roc_auc(rates, [0, 0, 1, 1]), .75)
+        self.assertEqual(roc_auc(rates, [0, 1, 0, 1]), 1.)
+        self.assertEqual(roc_auc([[0., .5], [0., .5], [0., .7]], [0, 1, 1]), .75)
+        # A (steps, batch, classes) view is scored at its last step.
+        self.assertEqual(roc_auc([[[0., 0.]] * 4, rates], [0, 0, 1, 1]), .75)
+        three = [[.8, .1, .1], [.1, .8, .1], [.1, .1, .8], [.5, .05, .45]]
+        # Classes 0 and 2 rank perfectly; class 1's second row ranks below both rows outside it.
+        self.assertAlmostEqual(roc_auc(three, [0, 1, 2, 1]), (1. + .5 + 1.) / 3)
+        with self.assertRaisesRegex(ValueError, "both inside and outside"):
+            roc_auc([[0., 1.], [1., 0.]], [1, 1])
+        for wrong in (lambda: roc_auc([[1.]], [0]), lambda: roc_auc(rates, [0, 1]),
+                      lambda: roc_auc(rates, [0, 1, 2, 0])):
+            with self.assertRaises(ValueError):
+                wrong()
 
     def test_regression_scores_compare_every_value(self):
         predicted, expected = [[1., 2.], [3., 5.]], [[1., 4.], [2., 5.]]
