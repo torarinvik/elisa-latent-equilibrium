@@ -64,6 +64,23 @@ keeps the weights and biases.
 Use `run(inputs, signals, **settings)` when your experiment supplies
 output error signals directly. `examples.multilayer` shows that workflow.
 
+## Supported methods
+
+The layers follow Generalized Latent Equilibrium. Two related methods
+are settings of the same layers, and one is not included:
+
+| Method | What it adds | How to use it |
+| --- | --- | --- |
+| Latent Equilibrium (LE) | Continuous learning with local rules | Set `tau_r` equal to `tau_m`. Rates then follow their inputs without lag, and errors reach each layer at once. |
+| Generalized Latent Equilibrium (GLE) | Credit assignment across time | Give `tau_m` and `tau_r` different values, per call or per neuron. |
+| Variational Latent Equilibrium (VLE) | Backward weights that learn to correct GLE's errors | Give each layer `backward_weights=` and pass `eta_backward=` to `run()` or `train()`. |
+| Phaseless Alignment Learning (PAL) | Feedback weights learned without reading the forward weights | Not included. |
+
+The VLE rule for backward weights reads the forward weights, so it is not
+local in space; the VLE paper makes it local by combining it with PAL.
+Without `eta_backward`, backward weights stay fixed, which is feedback
+alignment.
+
 ## Activations, time constants and learned feedback
 
 A layer is linear by default, takes its time constants from each call, and

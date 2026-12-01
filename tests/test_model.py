@@ -1,5 +1,5 @@
 """Activations, per-neuron time constants and learned backward weights."""
-from math import isclose, sqrt
+from math import isclose, sqrt, tanh
 import os
 from random import Random
 import unittest
@@ -116,6 +116,22 @@ class ModelTests(unittest.TestCase):
                         dt=DT, tau_m=.4, tau_r=.4, eta=0., eta_backward=.02)
         self.assertLess(abs(before), .5)
         self.assertGreater(alignment(), .98)
+
+    def test_equal_time_constants_follow_the_input_at_once(self):
+        # With tau_r equal to tau_m a layer is a Latent Equilibrium layer: its rates carry no lag.
+        random = Random(5)
+        first, second = matrix(random, 4, 3, .6), matrix(random, 2, 4, .6)
+        network = MultilayerGLE([DenseGLE(1, 3, 4, first, activation="tanh"),
+                                 DenseGLE(1, 4, 2, second, activation="tanh")], device=DEVICE)
+        inputs = [[[random.uniform(-1, 1) for _ in range(3)]] for _ in range(5)]
+        _, rates = network.train(inputs, [[[0., 0.]]] * 5, record_layer=-1, dt=DT, tau_m=.4, tau_r=.4, eta=0.)
+
+        def layer(weights, values):
+            return [tanh(sum(weight * value for weight, value in zip(row, values))) for row in weights]
+
+        for frame, recorded in zip(inputs, rates.tolist()):
+            for rate, expected in zip(recorded[0], layer(second, layer(first, frame[0]))):
+                self.assertTrue(isclose(rate, expected, rel_tol=1e-5, abs_tol=1e-6), (rate, expected))
 
     def test_populations_and_threads_train_the_same_networks(self):
         inputs, targets = frames(6, WIDTHS[0]), frames(7, WIDTHS[-1], .5)
