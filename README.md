@@ -354,6 +354,10 @@ network's loss with learning off; both leave the population unchanged.
 `copy()` makes an independent population, and `network(position)` takes one
 network out as a `MultilayerGLE`, for example the best one of a sweep.
 
+`python3 -m examples.ensemble` trains eight differently seeded networks on
+the two-moons set together, restores the epoch with the lowest mean
+validation loss, and averages their votes on held-out samples.
+
 On a GPU every network trains in the same kernel launches, so a network
 too small to fill the GPU alone costs little more as part of a population.
 An FP32 buffer backed by `bytes` is uploaded without copying. On the CPU
