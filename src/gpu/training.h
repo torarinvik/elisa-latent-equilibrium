@@ -25,6 +25,9 @@ static inline Dispatch for_network(PopulationDispatch every, unsigned int networ
     call.layer.corrected_m = moved(call.layer.corrected_m, offset);
     call.layer.corrected_r = moved(call.layer.corrected_r, offset);
     call.layer.pull = moved(call.layer.pull, offset);
+    call.layer.alignment.aligned = moved(call.layer.alignment.aligned, offset);
+    call.layer.alignment.rate_change = moved(call.layer.alignment.rate_change, offset);
+    call.layer.alignment.input_noise = moved(call.layer.alignment.input_noise, offset);
     call.input += network * every.strides.input;
     call.signal += network * every.strides.signal;
     call.squares += network * every.strides.squares;
@@ -56,6 +59,29 @@ static inline float time_of(const device float *state, unsigned int per_neuron,
 
 static inline bool learns_backward(Dispatch call) {
     return call.layer.backward != ABSENT && call.eta_backward != 0.0f;
+}
+
+// Phaseless Alignment Learning: whether the backward weights learn against the aligned weights
+// instead of the forward weights, and whether the aligned weights learn, which needs noisy inputs.
+static inline bool reads_aligned(Dispatch call) {
+    return call.layer.backward != ABSENT && call.alignment.scale != 0.0f;
+}
+
+static inline bool learns_aligned(Dispatch call) {
+    return reads_aligned(call) && call.alignment.rate != 0.0f && !call.external_input;
+}
+
+// The hash `noise.elisa` draws noise with: a bijective mix of 32 bits.
+static inline unsigned int mix_bits(unsigned int value) {
+    value = (value ^ (value >> 16)) * 0x7FEB352Du;
+    value = (value ^ (value >> 15)) * 0x846CA68Bu;
+    return value ^ (value >> 16);
+}
+
+// The noise of element `index` of stream `key`: an odd count below 2^24 in size, scaled.
+static inline float noise_value(unsigned int key, unsigned int index, float scale) {
+    const unsigned int bits = mix_bits(key ^ mix_bits(index + 0x9E3779B9u));
+    return float(int((bits >> 7) | 1u) - 16777216) * scale;
 }
 
 // Moves one error potential toward `instantaneous`. Where the backward weights learn, first
@@ -95,15 +121,18 @@ static inline float advance_signal(device float *state, device float *chunk, Dis
     return square;
 }
 
-// Advances one neuron's soma and error traces from its summed input. A layer driven by
-// error signals takes its slope from the rate of the step before; one trained on targets,
-// from its new rate. A softmax layer only stores its potential, for `settle` to finish.
+// Advances one neuron's soma and error traces from its summed input, joined by its noise where
+// the layer's neurons receive noise. A layer driven by error signals takes its slope from the
+// rate of the step before; one trained on targets, from its new rate. A softmax layer only
+// stores its potential, for `settle` to finish.
 static inline float advance_neuron(device float *state, device float *chunk,
-                             Dispatch call, unsigned int index, float drive) {
+                             Dispatch call, unsigned int index, float input) {
     const LayerLayout layer = call.layer;
     const unsigned int output = index % layer.outputs;
     const float tau_m = time_of(state, layer.tau_m, output, call.tau_m);
     const float tau_r = time_of(state, layer.tau_r, output, call.tau_r);
+    const float drive = call.alignment.noisy
+        ? input + noise_value(call.alignment.key, index, call.alignment.scale) : input;
     const float soma = state[layer.soma + index];
     const float membrane_slope = (drive - soma) / tau_m;
     const float potential = soma + tau_r * membrane_slope;
@@ -111,10 +140,12 @@ static inline float advance_neuron(device float *state, device float *chunk,
     state[layer.soma + index] = soma + call.dt * membrane_slope;
     if (layer.activation == SOFTMAX) {
         state[layer.rates + index] = potential;
+        if (learns_aligned(call)) state[layer.alignment.rate_change + index] = earlier_rate;
         return 0;
     }
     const float rate = rate_of(layer.activation, potential);
     state[layer.rates + index] = rate;
+    if (learns_aligned(call)) state[layer.alignment.rate_change + index] = rate - earlier_rate;
     return advance_signal(state, chunk, call, index, rate, call.supervised ? rate : earlier_rate);
 }
 
@@ -153,6 +184,9 @@ static inline void settle_sample(device float *state, device float *chunk, Dispa
         const unsigned int index = sample * layer.outputs + output;
         const float rate = state[first + output] * factor;
         state[first + output] = rate;
+        // `advance_neuron` kept the rate of the step before here.
+        if (learns_aligned(call))
+            state[layer.alignment.rate_change + index] = rate - state[layer.alignment.rate_change + index];
         const float square = advance_signal(state, chunk, call, index, rate, rate);
         if (call.supervised) chunk[call.squares + index] = square;
     }
@@ -175,12 +209,22 @@ static inline void feedback_element(device float *state, Dispatch call, unsigned
                      * state[layer.errors + row + output];
     }
     state[layer.feedback + index] = total;
+    if (learns_aligned(call))
+        state[layer.alignment.input_noise + index] =
+            noise_value(call.alignment.input_key, index, call.alignment.scale);
     if (!learns_backward(call)) return;
-    // The error the forward weights imply less the error the backward weights carry.
+    // The error the forward weights imply less the error the backward weights carry. With
+    // Phaseless Alignment Learning the aligned weights say what the forward weights imply.
     float implied = 0;
-    for (unsigned int output = 0; output < layer.outputs; ++output)
-        implied += state[layer.weights + output * layer.inputs + feature]
-                   * state[layer.corrected_r + row + output];
+    if (reads_aligned(call)) {
+        for (unsigned int output = 0; output < layer.outputs; ++output)
+            implied += state[layer.alignment.aligned + feature * layer.outputs + output]
+                       * state[layer.corrected_r + row + output];
+    } else {
+        for (unsigned int output = 0; output < layer.outputs; ++output)
+            implied += state[layer.weights + output * layer.inputs + feature]
+                       * state[layer.corrected_r + row + output];
+    }
     float carried = 0;
     for (unsigned int output = 0; output < layer.outputs; ++output)
         carried += state[layer.backward + feature * layer.outputs + output]
@@ -210,16 +254,29 @@ static inline void learn_element(device float *state, device float *chunk,
     }
 }
 
-// Element `index` is one backward weight, from one output to one input.
+// Element `index` is one backward weight, from one output to one input, and its aligned weight.
+// The aligned weight moves toward the batch's correlation of its input's noise with its output's
+// rate change, less its decay.
 static inline void learn_backward_element(device float *state, Dispatch call, unsigned int index) {
     const LayerLayout layer = call.layer;
     const unsigned int feature = index / layer.outputs;
     const unsigned int output = index % layer.outputs;
-    float gradient = 0;
-    for (unsigned int sample = 0; sample < call.batch; ++sample)
-        gradient += state[layer.pull + sample * layer.inputs + feature]
-                    * state[layer.corrected_m + sample * layer.outputs + output];
-    state[layer.backward + index] += call.eta_backward * gradient / float(call.batch);
+    if (learns_backward(call)) {
+        float gradient = 0;
+        for (unsigned int sample = 0; sample < call.batch; ++sample)
+            gradient += state[layer.pull + sample * layer.inputs + feature]
+                        * state[layer.corrected_m + sample * layer.outputs + output];
+        state[layer.backward + index] += call.eta_backward * gradient / float(call.batch);
+    }
+    if (learns_aligned(call)) {
+        float correlation = 0;
+        for (unsigned int sample = 0; sample < call.batch; ++sample)
+            correlation += state[layer.alignment.rate_change + sample * layer.outputs + output]
+                           * state[layer.alignment.input_noise + sample * layer.inputs + feature];
+        const float aligned = state[layer.alignment.aligned + index];
+        state[layer.alignment.aligned + index] =
+            aligned + call.alignment.rate * (correlation / float(call.batch) - call.alignment.decay * aligned);
+    }
 }
 
 // Each function below runs one thread of a segment. A segment covers every network of the

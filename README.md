@@ -66,18 +66,18 @@ output error signals directly. `examples.multilayer` shows that workflow.
 
 ## Supported methods
 
-The layers follow Generalized Latent Equilibrium. Two related methods
-are settings of the same layers, and one is not included:
+The layers follow Generalized Latent Equilibrium. Three related methods
+are settings of the same layers:
 
 | Method | What it adds | How to use it |
 | --- | --- | --- |
 | Latent Equilibrium (LE) | Continuous learning with local rules | Set `tau_r` equal to `tau_m`. Rates then follow their inputs without lag, and errors reach each layer at once. |
 | Generalized Latent Equilibrium (GLE) | Credit assignment across time | Give `tau_m` and `tau_r` different values, per call or per neuron. |
 | Variational Latent Equilibrium (VLE) | Backward weights that learn to correct GLE's errors | Give each layer `backward_weights=` and pass `eta_backward=` to `run()` or `train()`. |
-| Phaseless Alignment Learning (PAL) | Feedback weights learned without reading the forward weights | Not included. |
+| Phaseless Alignment Learning (PAL) | Feedback weights learned without reading the forward weights | Also pass `pal_noise=` and `pal_rate=`. See [Phaseless Alignment Learning](#phaseless-alignment-learning). |
 
-The VLE rule for backward weights reads the forward weights, so it is not
-local in space; the VLE paper makes it local by combining it with PAL.
+On its own, the VLE rule for backward weights reads the forward weights,
+so it is not local in space. With PAL it is, as the VLE paper proposes.
 Without `eta_backward`, backward weights stay fixed, which is feedback
 alignment.
 
@@ -108,6 +108,41 @@ classify sequences that arrive one value per step. Pass `--data` with the
 MNIST-1D pickle its authors publish to train on that instead of the
 built-in shapes, and `--device` to pick where it runs. Training is plain
 gradient descent at every step; the example has no adaptive optimiser.
+
+### Phaseless Alignment Learning
+
+PAL makes learning the backward weights local. Neurons below a layer with
+backward weights receive a little noise at every step. The forward weights
+carry that noise into the layer's own rates, so its correlation with how
+those rates change follows the forward weights. Each layer with backward
+weights keeps `aligned_weights` that learn from this correlation. The
+backward weights then learn against the aligned weights wherever the VLE
+rule would read the forward weights.
+
+```python
+network.train(inputs, targets, dt=0.1, tau_m=0.4, tau_r=0.4, eta=0.01,
+              eta_backward=0.02, pal_noise=0.1, pal_rate=2.0, pal_seed=0)
+```
+
+- `pal_noise` is the standard deviation of the uniform noise added to each
+  such neuron's drive. Zero, the default, turns PAL off. The noise also
+  reaches the forward pass and the loss, so keep it small next to the rates.
+- `pal_rate` is the learning rate of the aligned weights, and `pal_decay`
+  how fast they decay. `pal_decay` defaults to `pal_noise` squared. With
+  linear neurons and `tau_r` equal to `tau_m`, the aligned weights then
+  settle at the transposed forward weights. Activation slopes scale them down.
+- Each step draws fresh noise, and the layer above correlates it with how
+  its rates changed over that step. This is PAL with its noise and
+  high-pass time constants equal to the step: noise reaches the layer above
+  within the step it is drawn.
+- The noise depends only on `pal_seed`, the network's step count, the layer
+  and the neuron, so the same calls repeat on any device and any number of
+  threads. Checkpoints keep the step count, so a resumed run draws the noise
+  it would have drawn. The networks of a population draw the same noise.
+- Aligned weights start as a copy of the backward weights unless
+  `DenseGLE(aligned_weights=...)` gives them, and checkpoints keep them. The
+  first layer's inputs are data, which receive no noise, so its aligned
+  weights do not learn.
 
 ## Train many networks together
 
@@ -203,10 +238,11 @@ resumed = MultilayerGLE.from_state_dict(
 )
 ```
 
-A checkpoint contains weights, biases, and the traces and feedback needed
-for the next step. Resume with the next chunk and the same training
-settings. Choose another built backend in `from_state_dict()` to move
-the checkpoint to a different device.
+A checkpoint contains weights, biases, the traces and feedback needed
+for the next step, and the step count that picks PAL's noise. Resume with
+the next chunk and the same training settings. Choose another built
+backend in `from_state_dict()` to move the checkpoint to a different
+device.
 
 Use `network.layers` to inspect weights, rates, and feedback. CPU layers
 are live. GPU layers are detached snapshots taken when you access the

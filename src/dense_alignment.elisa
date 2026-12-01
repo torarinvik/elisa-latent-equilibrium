@@ -1,0 +1,125 @@
+"""
+Phaseless Alignment Learning on the CPU. Neurons below a layer with backward
+weights receive a little noise at every step. The layer above sees that noise
+again in how its own rates change, carried there by the forward weights, so
+the correlation of the two follows the forward weights without reading them.
+
+Each such layer keeps aligned weights that learn from this correlation and
+decay. Its backward weights then learn against the aligned weights wherever
+the variational rule would read the forward weights. Each step draws fresh
+noise, and the layer above correlates it with its rate change over that step:
+the limit of the noise and high-pass time constants equal to the step.
+"""
+
+extend DenseLayer:
+    private:
+        # Wider rows reuse each sample's input noise across more contiguous outputs.
+        const WIDE_ALIGNED_ROW: usize = 64
+
+        # Whether the layer's backward weights learn against its aligned weights instead of its forward weights.
+        def reads_aligned(work: LayerStep&) -> bool:
+            work.alignment.scale != 0.0 and work.model.backward.len != 0
+
+        # Whether the layer's aligned weights learn, which needs neurons below that receive noise.
+        def learns_aligned(work: LayerStep&) -> bool:
+            reads_aligned(work) and work.alignment.inputs_noisy and work.alignment.rate != 0.0
+
+        """
+        What one layer's step needs of Phaseless Alignment Learning at step
+        `step` of a chunk. A layer's neurons receive noise where the layer
+        above has backward weights to align.
+        """
+        def alignment_step(models: darray[LayerModel], alignment: Alignment, position: usize, step: usize) -> AlignmentStep:
+            requires models.count == 0 or position < models.count
+            absolute: u32 = alignment.first_step + step.u32()
+            AlignmentStep{
+                scale: Noise::scale_for(alignment.deviation),
+                rate: alignment.rate,
+                decay: alignment.decay,
+                noisy: alignment.deviation != 0.0 and position + 1 < models.count and models[position + 1].backward.len != 0,
+                key: Noise::key(alignment.seed, absolute, position.u32()),
+                input_key: Noise::key(alignment.seed, absolute, position.u32() - 1) if position > 0 else 0,
+                inputs_noisy: position > 0
+            }
+
+        # Learning by noise turned off.
+        def quiet_alignment() -> Alignment:
+            Alignment{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0}
+
+        def quiet_step() -> AlignmentStep:
+            AlignmentStep{scale: 0.0, rate: 0.0, decay: 0.0, noisy: false, key: 0, input_key: 0, inputs_noisy: false}
+
+        # Adds each neuron's noise to one sample's drives, which its rates hold until they advance.
+        def add_noise(work: LayerStep&, sample: usize) -> void:
+            if work.alignment.noisy:
+                add_drawn_noise(work.layer.rates, work.alignment.key, work.alignment.scale, sample * work.outputs, (sample + 1) * work.outputs)
+
+        # Keeps one sample's rates before they move, for `note_rate_changes` to subtract.
+        def keep_rates(work: LayerStep&, sample: usize) -> void:
+            if learns_aligned(work):
+                copy_run(work.layer.rates, work.scratch.rate_change, sample * work.outputs, (sample + 1) * work.outputs)
+
+        def note_rate_changes(work: LayerStep&, sample: usize) -> void:
+            if learns_aligned(work):
+                subtract_run(work.layer.rates, work.scratch.rate_change, sample * work.outputs, (sample + 1) * work.outputs)
+
+        # Draws again the noise that one sample's inputs received as the neurons of the layer below.
+        def note_input_noise(work: LayerStep&, sample: usize) -> void:
+            if learns_aligned(work):
+                draw_noise(work.scratch.input_noise, work.alignment.input_key, work.alignment.scale, sample * work.width, (sample + 1) * work.width)
+
+        def copy_run(source: view[f32], destination: mutable view[f32], first: usize, stop: usize) -> void:
+            requires stop <= source.len and stop <= destination.len
+            for position in first..<stop:
+                destination[position] <- source[position]
+
+        # Leaves `current` less what `differences` held in each position of the run.
+        def subtract_run(current: view[f32], differences: mutable view[f32], first: usize, stop: usize) -> void:
+            requires stop <= current.len and stop <= differences.len
+            for position in first..<stop:
+                differences[position] <- current[position] - differences[position]
+
+        def draw_noise(noise: mutable view[f32], key: u32, scale: f32, first: usize, stop: usize) -> void:
+            requires stop <= noise.len
+            for position in first..<stop:
+                noise[position] <- Noise::value(key, position.u32(), scale)
+
+        def add_drawn_noise(values: mutable view[f32], key: u32, scale: f32, first: usize, stop: usize) -> void:
+            requires stop <= values.len
+            for position in first..<stop:
+                values[position] <- values[position] + Noise::value(key, position.u32(), scale)
+
+        # Learns the aligned weights of inputs `first` up to `stop`. They keep no transposed copy.
+        def learn_aligned(work: LayerStep&, first: usize, stop: usize) -> void:
+            if learns_aligned(work):
+                if work.outputs >= WIDE_ALIGNED_ROW:
+                    learn_aligned_rows[128](work, first, stop)
+                else:
+                    learn_aligned_rows[32](work, first, stop)
+
+        def learn_aligned_rows[BlockWidth: usize](work: LayerStep&, first: usize, stop: usize) -> void:
+            requires stop <= work.width
+            for feature in first..<stop:
+                while first_output < work.outputs |first_output: usize = 0|:
+                    count: usize =
+                        remaining: usize = work.outputs - first_output
+                        remaining if remaining < BlockWidth else BlockWidth
+                    learn_aligned_block[BlockWidth](work, feature, first_output, count)
+                    first_output <- first_output + count
+
+        """
+        Moves `count` neighbouring aligned weights of one input toward the
+        batch's correlation of that input's noise with each output's rate
+        change, less their decay.
+        """
+        def learn_aligned_block[BlockWidth: usize](work: LayerStep&, feature: usize, first_output: usize, count: usize) -> void:
+            requires count <= BlockWidth and first_output + count <= work.outputs
+            correlations: mutable f32[BlockWidth] = zeroed
+            add_scaled_rows(correlations[0:count], work.scratch.rate_change[first_output:work.batch * work.outputs], work.scratch.input_noise[feature:work.batch * work.width], work.outputs, work.width, work.batch)
+            move_aligned(work.model.aligned[feature * work.outputs + first_output:feature * work.outputs + first_output + count], correlations[0:count], work.batch, work.alignment)
+
+        # Moves each aligned weight toward its batch correlation, less its decay.
+        def move_aligned(aligned: mutable view[f32], correlations: view[f32], batch: Dimension, alignment: AlignmentStep) -> void:
+            requires correlations.len == aligned.len
+            for lane in 0..<aligned.len:
+                aligned[lane] <- aligned[lane] + alignment.rate * (correlations[lane] / batch.f32() - alignment.decay * aligned[lane])

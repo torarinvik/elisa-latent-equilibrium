@@ -11,6 +11,8 @@ _STATE_FIELDS = ("weights", "bias", "soma", "error_state", "rates", "errors", "f
 _ACTIVATIONS = ("linear", "tanh", "logistic", "relu", "softmax")
 # Past this many threads the wide layers gain little, so more must be asked for.
 _DEFAULT_THREAD_LIMIT = 16
+# Noise seeds and step counts are 32-bit on every backend.
+_COUNTER_RANGE = 2**32
 
 
 def _cpu_backend():
@@ -96,8 +98,8 @@ def _time_constants(values, count, name):
     return constants
 
 
-def _learning_rate(value, name):
-    """A finite FP32 learning rate."""
+def _finite_fp32(value, name):
+    """A finite FP32 number."""
     try:
         rate = array("f", [value])[0]
     except (TypeError, OverflowError) as error:
@@ -112,6 +114,23 @@ def _check_time_constants(layer, dt):
     for name in ("tau_m", "tau_r"):
         if getattr(layer, name) is not None and min(getattr(layer, name)) < dt:
             raise ValueError(f"every {name} must be at least dt")
+
+
+def _alignment(pal_noise, pal_rate, pal_decay, pal_seed, step):
+    """Phaseless Alignment Learning settings, as every backend takes them."""
+    deviation = _finite_fp32(pal_noise, "pal_noise")
+    decay = (array("f", [deviation * deviation])[0] if pal_decay is None
+             else _finite_fp32(pal_decay, "pal_decay"))
+    if deviation < 0 or decay < 0:
+        raise ValueError("pal_noise and pal_decay must not be negative")
+    try:
+        seed = index(pal_seed)
+    except TypeError as error:
+        raise TypeError("pal_seed expects an integer") from error
+    if not 0 <= seed < _COUNTER_RANGE:
+        raise ValueError("pal_seed must be a nonnegative 32-bit integer")
+    return {"deviation": deviation, "rate": _finite_fp32(pal_rate, "pal_rate"), "decay": decay,
+            "seed": seed, "first_step": step % _COUNTER_RANGE}
 
 
 def _step_parameters(steps, dt, tau_m, tau_r, eta):
@@ -157,10 +176,13 @@ class DenseGLE:
     its own membrane and prospective time constant. backward_weights, of
     shape (inputs, outputs), carry the errors instead of the transposed
     weights, and learn to follow them when a call sets eta_backward.
+    aligned_weights, of the same shape, are what Phaseless Alignment
+    Learning aligns to the forward weights; they start as a copy of the
+    backward weights unless given.
     """
 
     def __init__(self, batch, inputs, outputs, weights, *, bias=None, activation="linear",
-                 tau_m=None, tau_r=None, backward_weights=None):
+                 tau_m=None, tau_r=None, backward_weights=None, aligned_weights=None):
         self.batch, self.inputs, self.outputs = map(index, (batch, inputs, outputs))
         if min(self.batch, self.inputs, self.outputs) < 1:
             raise ValueError("layer dimensions must be positive")
@@ -173,6 +195,11 @@ class DenseGLE:
         self.tau_r = None if tau_r is None else _time_constants(tau_r, outputs, "tau_r")
         self.backward_weights = (None if backward_weights is None
                                  else array("f", _matrix(backward_weights, inputs, outputs, "backward_weights")))
+        if aligned_weights is not None and backward_weights is None:
+            raise ValueError("aligned_weights belong to a layer with backward_weights")
+        self.aligned_weights = (None if backward_weights is None
+                                else array("f", self.backward_weights) if aligned_weights is None
+                                else array("f", _matrix(aligned_weights, inputs, outputs, "aligned_weights")))
         self.error_slope = None if backward_weights is None else array("f", [0]) * (batch * outputs)
         zeros = array("f", [0])
         self.bias = zeros * outputs if bias is None else _buffer(bias, outputs, "bias")
@@ -196,7 +223,8 @@ class DenseGLE:
                 "tau_m": empty if self.tau_m is None else self.tau_m,
                 "tau_r": empty if self.tau_r is None else self.tau_r,
                 "backward": empty if self.backward_weights is None else self.backward_weights,
-                "error_slope": empty if self.error_slope is None else self.error_slope}
+                "error_slope": empty if self.error_slope is None else self.error_slope,
+                "aligned": empty if self.aligned_weights is None else self.aligned_weights}
 
     @property
     def rates_view(self):
@@ -301,9 +329,9 @@ def _sequence_buffer(values, rows, columns, name):
     return packed
 
 
-_MODEL_FIELDS = ("activation", "tau_m", "tau_r", "backward_weights")
-# The parts of a layer's state that only some layers have, in the order the backends keep them.
-_MODEL_PARTS = ("tau_m", "tau_r", "backward_weights", "error_slope")
+_MODEL_FIELDS = ("activation", "tau_m", "tau_r", "backward_weights", "aligned_weights")
+# The parts of a layer's state that only some layers have, in the order checkpoints list them.
+_MODEL_PARTS = ("tau_m", "tau_r", "backward_weights", "error_slope", "aligned_weights")
 
 
 def _layer_checkpoint(layer, parts):
@@ -334,6 +362,8 @@ class MultilayerGLE:
             raise ValueError(f"unknown device {device!r}; choose cpu, metal, or cuda")
         self._device = device
         self._gpu = None
+        # How many steps the network has taken, which picks the noise Phaseless Alignment Learning draws.
+        self._steps = 0
         states = self._validated_state()
         if any(layer.activation == "softmax" for layer in self._layers[:-1]):
             raise ValueError("softmax is an activation for the last layer")
@@ -396,8 +426,8 @@ class MultilayerGLE:
             width = layer.outputs
         return states
 
-    def run(self, inputs, signals, *, dt, tau_m, tau_r, eta, eta_backward=0.0, record_layer=None,
-            threads=None):
+    def run(self, inputs, signals, *, dt, tau_m, tau_r, eta, eta_backward=0.0, pal_noise=0.0,
+            pal_rate=0.0, pal_decay=None, pal_seed=0, record_layer=None, threads=None):
         """Train on paired sequences of batch matrices, taking one step per pair.
 
         With record_layer set, return a read-only FP32 snapshot with shape
@@ -406,12 +436,22 @@ class MultilayerGLE:
         threads caps how many threads wide layers spread over; the result
         does not depend on it. eta_backward is the learning rate of the
         layers' backward weights.
+
+        A positive pal_noise turns on Phaseless Alignment Learning: neurons
+        below a layer with backward weights receive uniform noise of that
+        standard deviation at every step, the layer's aligned weights learn
+        from it at pal_rate and decay by pal_decay, and eta_backward then
+        trains the backward weights against the aligned weights instead of
+        the forward weights. pal_decay defaults to pal_noise squared. The
+        noise depends on pal_seed and the network's step count, so a run
+        repeats.
         """
         return self._run(inputs, signals, "signals", dt, tau_m, tau_r, eta, record_layer,
-                         threads=threads, eta_backward=eta_backward)
+                         threads=threads, eta_backward=eta_backward,
+                         alignment=(pal_noise, pal_rate, pal_decay, pal_seed))
 
-    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, eta_backward=0.0, record_layer=None,
-              vectorized=False, threads=None):
+    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, eta_backward=0.0, pal_noise=0.0,
+              pal_rate=0.0, pal_decay=None, pal_seed=0, record_layer=None, vectorized=False, threads=None):
         """Train on targets and return pre-update mean squared error.
 
         With record_layer set, return (mean_loss, trajectory). An empty
@@ -420,21 +460,24 @@ class MultilayerGLE:
         arithmetic. Use it when all projection arithmetic stays finite.
         On the CPU, threads caps how many threads wide layers spread over;
         the result does not depend on it. eta_backward is the learning rate
-        of the layers' backward weights. The loss is the mean squared
-        distance between rates and targets for every activation.
+        of the layers' backward weights, and the pal_ settings turn on
+        Phaseless Alignment Learning as run() describes. The loss is the mean
+        squared distance between rates and targets for every activation.
         """
         return self._run(inputs, targets, "targets", dt, tau_m, tau_r, eta, record_layer,
-                         vectorized=vectorized, threads=threads, eta_backward=eta_backward)
+                         vectorized=vectorized, threads=threads, eta_backward=eta_backward,
+                         alignment=(pal_noise, pal_rate, pal_decay, pal_seed))
 
     def _models(self, dt):
         """One model per layer for the CPU backend, or none when every layer is plain."""
         return [] if all(layer.is_plain for layer in self._layers) else [layer._model(dt) for layer in self._layers]
 
     def _run(self, inputs, values, values_name, dt, tau_m, tau_r, eta, record_layer, *, vectorized=False,
-             threads=None, eta_backward=0.0):
+             threads=None, eta_backward=0.0, alignment=(0.0, 0.0, None, 0)):
         supervised = values_name == "targets"
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
-        integration.append(_learning_rate(eta_backward, "eta_backward"))
+        integration.append(_finite_fp32(eta_backward, "eta_backward"))
+        alignment = _alignment(*alignment, self._steps)
         if self._gpu is not None:
             for layer in self._layers:
                 _check_time_constants(layer, integration[0])
@@ -464,12 +507,12 @@ class MultilayerGLE:
         trajectory = array("f", [0]) * (steps * stride)
         if self._gpu is not None:
             loss = self._gpu.run(frames, incoming, trajectory, recorded_index, batch, steps,
-                                 supervised, integration)
+                                 supervised, integration, alignment)
         else:
             _cpu = _cpu_backend()
             records = [dict(zip(_STATE_FIELDS, state)) for state in states]
             arguments = (records, self._models(integration[0]), frames, incoming, trajectory, recorded_index,
-                         batch, steps, *integration)
+                         batch, steps, *integration, alignment)
             if supervised:
                 loss = _cpu.train_sequence(*arguments, vectorized, _thread_count(threads))
                 valid = loss != -1.0
@@ -478,6 +521,7 @@ class MultilayerGLE:
                 valid = _cpu.advance_sequence(*arguments, _thread_count(threads))
             if not valid:
                 raise ValueError("state and sequence buffers must match layer dimensions")
+        self._steps += steps
         if record_layer is None:
             return loss
         captured = memoryview(trajectory).toreadonly().cast("B").cast(
@@ -490,7 +534,7 @@ class MultilayerGLE:
             parts = self._gpu.snapshot()
         else:
             parts = (_host_parts(layer, state) for layer, state in zip(self._layers, self._validated_state()))
-        return {"version": 1,
+        return {"version": 1, "steps": self._steps,
                 "layers": [_layer_checkpoint(layer, state) for layer, state in zip(self._layers, parts)]}
 
     @classmethod
@@ -507,7 +551,9 @@ class MultilayerGLE:
                 buffer = getattr(layer, name)
                 buffer[:] = _buffer(state[name], len(buffer), f"layers[{position}].{name}")
             layers.append(layer)
-        return cls(layers, device=device)
+        network = cls(layers, device=device)
+        network._steps = index(checkpoint.get("steps", 0))
+        return network
 
 
 from ._population import GLEPopulation  # noqa: E402  (imports names defined above)

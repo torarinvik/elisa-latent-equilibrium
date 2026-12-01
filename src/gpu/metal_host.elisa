@@ -86,6 +86,7 @@ struct Integration:
     tau_r: f32
     eta: f32
     eta_backward: f32
+    alignment: AlignmentPlan
 
 """
 One chunk's size, and where its parts start in the chunk buffer, counted
@@ -218,7 +219,8 @@ module Shape:
                     tau_m: shape.rule.tau_m,
                     tau_r: shape.rule.tau_r,
                     eta: shape.rule.eta,
-                    eta_backward: shape.rule.eta_backward
+                    eta_backward: shape.rule.eta_backward,
+                    alignment: Layout::alignment_for(layers, shape.layer_count, shape.rule.alignment, index, step)
                 },
                 strides: NetworkStrides{
                     count: shape.network_count,

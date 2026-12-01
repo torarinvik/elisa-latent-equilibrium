@@ -130,7 +130,7 @@ module Message:
 module Plan:
     public:
         # The chunk buffer holds every network's frames, then their signals, then their recorded rates.
-        def build(layers: LayerLayout&, layer_count: u32, network_count: u32, state_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32) -> ChunkPlan:
+        def build(layers: LayerLayout&, layer_count: u32, network_count: u32, state_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, alignment: AlignmentPlan) -> ChunkPlan:
             requires layer_count > 0 and network_count > 0
             ChunkPlan{
                 network_count: network_count,
@@ -149,7 +149,8 @@ module Plan:
                 tau_m: tau_m,
                 tau_r: tau_r,
                 eta: eta,
-                eta_backward: eta_backward
+                eta_backward: eta_backward,
+                alignment: alignment
             }
 
         # Whether every layer is linear, shares the call's time constants, and has no backward weights.

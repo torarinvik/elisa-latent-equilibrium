@@ -4,6 +4,7 @@ structs to kernels by value, and Python fills `LayerLayout` through the C
 interface, so every field is 32 bits wide and the order matches `layout.h`,
 which the Metal kernels read.
 """
+include "../noise.elisa"
 
 # The offset of a part a layer does not have.
 const ABSENT: u32 = 0xFFFFFFFF
@@ -15,10 +16,21 @@ const RECTIFIER: u32 = 3
 const SOFTMAX: u32 = 4
 
 """
+Where a layer with backward weights keeps what Phaseless Alignment Learning
+needs: the aligned weights, shaped as the backward weights, each neuron's
+rate change over the step, and the noise each input's neuron received. Each
+is ABSENT where the layer has no backward weights.
+"""
+struct AlignmentLayout:
+    aligned: u32
+    rate_change: u32
+    input_noise: u32
+
+"""
 Where one layer's buffers start inside the packed model state. `tau_m` and
 `tau_r` hold one time constant per neuron, or are ABSENT to use the call's.
 `backward` holds weights that carry errors to the inputs, with inputs as
-rows, or is ABSENT to use the transposed weights. The last four parts are
+rows, or is ABSENT to use the transposed weights. The next four parts are
 what learning the backward weights keeps: each error's last slope, the
 errors with their second difference scaled out by each time constant, and
 the pull on each input.
@@ -41,6 +53,35 @@ struct LayerLayout:
     corrected_m: u32
     corrected_r: u32
     pull: u32
+    alignment: AlignmentLayout
+
+"""
+How a chunk runs Phaseless Alignment Learning. Neurons below a layer with
+backward weights receive noise of standard deviation `deviation`, and zero
+turns learning by noise off. Aligned weights learn at `rate` and decay by
+`decay`. `seed` and `first_step`, the network's step count when the chunk
+starts, pick the noise.
+"""
+struct AlignmentPlan:
+    deviation: f32
+    rate: f32
+    decay: f32
+    seed: u32
+    first_step: u32
+
+"""
+What one layer's step needs of Phaseless Alignment Learning. `scale` is the
+noise one count of a drawn integer is worth, or zero where learning by noise
+is off. The layer's own neurons receive noise from stream `key` when `noisy`
+is one. `input_key` is the stream of the layer below.
+"""
+struct AlignmentCall:
+    scale: f32
+    rate: f32
+    decay: f32
+    noisy: u32
+    key: u32
+    input_key: u32
 
 """
 Everything a kernel needs to find one chunk's data and settings. A chunk
@@ -67,6 +108,7 @@ struct ChunkPlan:
     tau_r: f32
     eta: f32
     eta_backward: f32
+    alignment: AlignmentPlan
 
 # One layer's work for one step. The flags are 32-bit so the layout matches C.
 struct Dispatch:
@@ -85,6 +127,7 @@ struct Dispatch:
     tau_r: f32
     eta: f32
     eta_backward: f32
+    alignment: AlignmentCall
 
 """
 One sum per network over `count` values, written to that network's `loss`.
@@ -121,8 +164,34 @@ module Layout:
                 tau_m: plan.tau_m,
                 tau_r: plan.tau_r,
                 eta: plan.eta,
-                eta_backward: plan.eta_backward
+                eta_backward: plan.eta_backward,
+                alignment: alignment_for(layers, plan.layer_count, plan.alignment, index, step)
             }
+
+        """
+        What Phaseless Alignment Learning gives layer `index` at step `step`
+        of a chunk. A layer's neurons receive noise where the layer above has
+        backward weights to align.
+        """
+        def alignment_for(layers: LayerLayout&, layer_count: u32, plan: AlignmentPlan, index: u32, step: u32) -> AlignmentCall:
+            requires index < layer_count
+            absolute: u32 = plan.first_step + step
+            AlignmentCall{
+                scale: Noise::scale_for(plan.deviation),
+                rate: plan.rate,
+                decay: plan.decay,
+                noisy: flag(plan.deviation != 0.0 and index + 1 < layer_count and layers[index + 1].backward != ABSENT),
+                key: Noise::key(plan.seed, absolute, index),
+                input_key: Noise::key(plan.seed, absolute, index - 1) if index > 0 else 0
+            }
+
+        # Whether a step learns the layer's backward weights, its aligned weights, or both.
+        def learns_backward_weights(call: Dispatch) -> bool:
+            call.layer.backward != ABSENT and (call.eta_backward != 0.0 or learns_aligned(call))
+
+        # Whether the layer's aligned weights learn, which needs neurons below that receive noise.
+        def learns_aligned(call: Dispatch) -> bool:
+            call.layer.backward != ABSENT and call.alignment.scale != 0.0 and call.alignment.rate != 0.0 and call.external_input == 0
 
         """
         Whether a step must work out the layer's feedback. No layer reads the
@@ -150,7 +219,8 @@ module Layout:
                 tau_m: call.tau_m,
                 tau_r: call.tau_r,
                 eta: call.eta,
-                eta_backward: call.eta_backward
+                eta_backward: call.eta_backward,
+                alignment: call.alignment
             }
 
     private:
@@ -172,7 +242,8 @@ module Layout:
                 error_slope: moved(layer.error_slope, offset),
                 corrected_m: moved(layer.corrected_m, offset),
                 corrected_r: moved(layer.corrected_r, offset),
-                pull: moved(layer.pull, offset)
+                pull: moved(layer.pull, offset),
+                alignment: AlignmentLayout{aligned: moved(layer.alignment.aligned, offset), rate_change: moved(layer.alignment.rate_change, offset), input_noise: moved(layer.alignment.input_noise, offset)}
             }
 
         # A part's offset `offset` values on, or ABSENT where the layer has no such part.

@@ -29,18 +29,37 @@ struct LayerModel:
     backward: mutable view[f32]
     # Each error potential's slope at the previous step, one per sample and neuron.
     error_slope: mutable view[f32]
+    # Weights that Phaseless Alignment Learning aligns to the forward weights, shaped as `backward`.
+    aligned: mutable view[f32]
 
 """
 Per-step values that learning the backward weights needs. `corrected_m`
 and `corrected_r` hold each neuron's error potential with its second
 difference scaled out by the membrane and by the prospective time constant.
 `pull` holds, per input, how far the backward weights are from carrying the
-error the forward weights imply.
+error the forward weights imply. `rate_change` holds each neuron's rate less
+its rate at the previous step, and `input_noise` the noise each input's
+neuron received at this step.
 """
 struct BackwardScratch:
     corrected_m: mutable view[f32]
     corrected_r: mutable view[f32]
     pull: mutable view[f32]
+    rate_change: mutable view[f32]
+    input_noise: mutable view[f32]
+
+"""
+How Phaseless Alignment Learning runs. Neurons below a layer with backward
+weights receive noise of standard deviation `deviation`, and zero turns
+learning by noise off. The layer's aligned weights learn at `rate` and decay
+by `decay`. `seed` and `first_step` pick the noise.
+"""
+struct Alignment:
+    deviation: f32
+    rate: f32
+    decay: f32
+    seed: u32
+    first_step: u32
 
 # How a chunk integrates and learns.
 struct Rule:
@@ -53,11 +72,29 @@ struct Rule:
     vectorized: bool
     # Whether the last layer is trained on targets instead of driven by error signals.
     supervised: bool
+    alignment: Alignment
 
 # The threads a chunk may use. `pool` is the address of their ThreadPool, or zero for one worker.
 struct Workers:
     pool: uintptr
     count: usize
+
+"""
+What one layer's step needs of Phaseless Alignment Learning. `scale` is the
+noise one count of a drawn integer is worth, or zero where learning by noise
+is off. The layer's own neurons receive noise from stream `key` when `noisy`,
+which they do below a layer with backward weights. `input_key` is the stream
+of the layer below, whose neurons are the layer's inputs.
+"""
+struct AlignmentStep:
+    scale: f32
+    rate: f32
+    decay: f32
+    noisy: bool
+    key: u32
+    input_key: u32
+    # False for the first layer, whose inputs are data and receive no noise.
+    inputs_noisy: bool
 
 # Everything one step of one layer reads and writes.
 struct LayerStep:
@@ -72,15 +109,12 @@ struct LayerStep:
     batch: Dimension
     width: usize
     outputs: usize
-    dt: f32
-    tau_m: f32
-    tau_r: f32
-    eta: f32
-    eta_backward: f32
-    vectorized: bool
+    rule: Rule
+    # Whether this layer is trained on targets, which only the last layer of a supervised chunk is.
     supervised: bool
     # False where nothing reads the layer's feedback before the next step overwrites it.
     feeds_back: bool
+    alignment: AlignmentStep
 
 # A run of samples or outputs of the LayerStep at address `step`.
 struct Band:

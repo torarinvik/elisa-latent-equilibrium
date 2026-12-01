@@ -9,6 +9,12 @@
 #define RECTIFIER 3u
 #define SOFTMAX 4u
 
+// Where a layer with backward weights keeps what Phaseless Alignment Learning needs: the aligned
+// weights, each neuron's rate change over the step, and the noise each input's neuron received.
+struct AlignmentLayout {
+    unsigned int aligned, rate_change, input_noise;
+};
+
 struct LayerLayout {
     unsigned int inputs, outputs;
     unsigned int weights, bias, soma, error_state, rates, errors, feedback;
@@ -20,6 +26,15 @@ struct LayerLayout {
     // What learning the backward weights keeps: each error's last slope, the errors with their
     // second difference scaled out by each time constant, and the pull on each input.
     unsigned int error_slope, corrected_m, corrected_r, pull;
+    AlignmentLayout alignment;
+};
+
+// What one layer's step needs of Phaseless Alignment Learning. `scale` is the noise one count of
+// a drawn integer is worth, or zero where it is off. The layer's neurons receive noise from stream
+// `key` when `noisy` is set; `input_key` is the stream of the layer below.
+struct AlignmentCall {
+    float scale, rate, decay;
+    unsigned int noisy, key, input_key;
 };
 
 struct Dispatch {
@@ -27,6 +42,7 @@ struct Dispatch {
     unsigned int batch, input, signal, squares, capture;
     unsigned int external_input, external_signal, supervised, recording;
     float dt, tau_m, tau_r, eta, eta_backward;
+    AlignmentCall alignment;
 };
 
 // How far apart the networks of a population lie. Network `n` keeps each part

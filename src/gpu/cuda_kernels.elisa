@@ -96,17 +96,21 @@ struct SquaredErrors:
 module Training:
     public:
         """
-        Advances one neuron's soma and error traces from its summed input.
-        Returns the squared output error, or zero for an unsupervised layer.
-        A layer driven by error signals takes the slope of its activation
-        from the rate of the step before; one trained on targets, from its
-        new rate. A softmax layer only stores its potential, for `normalise`
-        and `settle_element` to finish.
+        Advances one neuron's soma and error traces from its summed input,
+        joined by its noise where the layer's neurons receive noise. Returns
+        the squared output error, or zero for an unsupervised layer. A layer
+        driven by error signals takes the slope of its activation from the
+        rate of the step before; one trained on targets, from its new rate.
+        A softmax layer only stores its potential, for `normalise` and
+        `settle_element` to finish.
         """
-        def advance_neuron(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32, drive: f32) -> f32:
+        def advance_neuron(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32, input: f32) -> f32:
             earlier_rate: f32 = state[call.layer.rates + index]
-            rate: f32 = Rates::rate(call.layer.activation, advance_soma(state, call, index, drive))
+            rate: f32 = Rates::rate(call.layer.activation, advance_soma(state, call, index, with_noise(call, index, input)))
             state[call.layer.rates + index] <- rate
+            if Layout::learns_aligned(call):
+                # A softmax layer keeps its earlier rate here until `settle_element` has its new one.
+                state[call.layer.alignment.rate_change + index] <- earlier_rate if call.layer.activation == SOFTMAX else rate - earlier_rate
             return 0.0 if call.layer.activation == SOFTMAX
             advance_signal(state, chunk, call, index, rate, rate if call.supervised != 0 else earlier_rate)
 
@@ -125,6 +129,8 @@ module Training:
 
         # Moves the error of one neuron of a softmax layer once its sample is normalised. Returns its squared error.
         def settle_element(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> f32:
+            if Layout::learns_aligned(call):
+                state[call.layer.alignment.rate_change + index] <- state[call.layer.rates + index] - state[call.layer.alignment.rate_change + index]
             advance_signal(state, chunk, call, index, state[call.layer.rates + index], state[call.layer.rates + index])
 
         # Element `index` is one (sample, output) pair of the layer.
@@ -135,19 +141,31 @@ module Training:
         Element `index` is one (sample, input) pair of the layer. Where the
         backward weights learn, it also notes the pull on them: the error
         the forward weights imply less the error the backward weights carry.
+        With Phaseless Alignment Learning the aligned weights say what the
+        forward weights imply, and the noise the input's neuron received is
+        drawn again for the aligned weights to learn from.
         """
         def feedback_element(state: mutable f32&, call: Dispatch, index: u32) -> void:
-            state[call.layer.feedback + index] <- carried_errors(state, call, index, call.layer.errors) if call.layer.backward != ABSENT else weighted_errors(state, call, index, call.layer.errors)
+            state[call.layer.feedback + index] <- carried_errors(state, call, index, call.layer.backward, call.layer.errors) if call.layer.backward != ABSENT else weighted_errors(state, call, index, call.layer.errors)
+            if Layout::learns_aligned(call):
+                state[call.layer.alignment.input_noise + index] <- Noise::value(call.alignment.input_key, index, call.alignment.scale)
             if learns_backward(call):
-                state[call.layer.pull + index] <- weighted_errors(state, call, index, call.layer.corrected_r) - carried_errors(state, call, index, call.layer.corrected_m)
+                state[call.layer.pull + index] <- implied_errors(state, call, index) - carried_errors(state, call, index, call.layer.backward, call.layer.corrected_m)
 
-        # Element `index` is one backward weight, from one output to one input.
+        # Element `index` is one backward weight, from one output to one input, and its aligned weight.
         def learn_backward_element(state: mutable f32&, call: Dispatch, index: u32) -> void:
-            gradient: f32 = Products::sum(state, Walk{first: call.layer.pull + index / call.layer.outputs, step: call.layer.inputs}, state, Walk{first: call.layer.corrected_m + index % call.layer.outputs, step: call.layer.outputs}, call.batch, 0.0)
-            state[call.layer.backward + index] <- state[call.layer.backward + index] + call.eta_backward * gradient / call.batch.f32()
+            if learns_backward(call):
+                gradient: f32 = Products::sum(state, Walk{first: call.layer.pull + index / call.layer.outputs, step: call.layer.inputs}, state, Walk{first: call.layer.corrected_m + index % call.layer.outputs, step: call.layer.outputs}, call.batch, 0.0)
+                state[call.layer.backward + index] <- state[call.layer.backward + index] + call.eta_backward * gradient / call.batch.f32()
+            if Layout::learns_aligned(call):
+                learn_aligned_element(state, call, index)
 
         def learns_backward(call: Dispatch) -> bool:
             call.layer.backward != ABSENT and call.eta_backward != 0.0
+
+        # Whether the backward weights learn against the aligned weights instead of the forward weights.
+        def reads_aligned(call: Dispatch) -> bool:
+            call.layer.backward != ABSENT and call.alignment.scale != 0.0
 
         # Elements below `inputs * outputs` are weights. The rest are biases.
         def learn_element(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> void:
@@ -158,6 +176,23 @@ module Training:
                 state[call.layer.bias + index - weight_count] <- state[call.layer.bias + index - weight_count] + call.eta * bias_gradient(state, call, index - weight_count) / call.batch.f32()
 
     private:
+        # The drive of neuron `index`, with its noise where the layer's neurons receive noise.
+        def with_noise(call: Dispatch, index: u32, input: f32) -> f32:
+            input + Noise::value(call.alignment.key, index, call.alignment.scale) if call.alignment.noisy != 0 else input
+
+        """
+        Moves one aligned weight toward the batch's correlation of its
+        input's noise with its output's rate change, less its decay.
+        """
+        def learn_aligned_element(state: mutable f32&, call: Dispatch, index: u32) -> void:
+            correlation: f32 = Products::sum(state, Walk{first: call.layer.alignment.rate_change + index % call.layer.outputs, step: call.layer.outputs}, state, Walk{first: call.layer.alignment.input_noise + index / call.layer.outputs, step: call.layer.inputs}, call.batch, 0.0)
+            aligned: f32 = state[call.layer.alignment.aligned + index]
+            state[call.layer.alignment.aligned + index] <- aligned + call.alignment.rate * (correlation / call.batch.f32() - call.alignment.decay * aligned)
+
+        # The error one input's neuron is due: what the aligned weights, or else the forward weights, carry from `corrected_r`.
+        def implied_errors(state: mutable f32&, call: Dispatch, index: u32) -> f32:
+            carried_errors(state, call, index, call.layer.alignment.aligned, call.layer.corrected_r) if reads_aligned(call) else weighted_errors(state, call, index, call.layer.corrected_r)
+
         # A neuron's own time constant, or the call's where the layer names none.
         def time_of(state: f32&, per_neuron: u32, output: u32, shared: f32) -> f32:
             state[per_neuron + output] if per_neuron != ABSENT else shared
@@ -221,9 +256,9 @@ module Training:
         def weighted_errors(state: mutable f32&, call: Dispatch, index: u32, errors: u32) -> f32:
             Products::sum(state, Walk{first: call.layer.weights + index % call.layer.inputs, step: call.layer.inputs}, state, Walk{first: errors + (index / call.layer.inputs) * call.layer.outputs, step: 1}, call.layer.outputs, 0.0)
 
-        # One sample's `errors` weighted by the row of backward weights that reaches one input.
-        def carried_errors(state: mutable f32&, call: Dispatch, index: u32, errors: u32) -> f32:
-            Products::sum(state, Walk{first: call.layer.backward + (index % call.layer.inputs) * call.layer.outputs, step: 1}, state, Walk{first: errors + (index / call.layer.inputs) * call.layer.outputs, step: 1}, call.layer.outputs, 0.0)
+        # One sample's `errors` weighted by the row of `matrix`, shaped as the backward weights, that reaches one input.
+        def carried_errors(state: mutable f32&, call: Dispatch, index: u32, matrix: u32, errors: u32) -> f32:
+            Products::sum(state, Walk{first: matrix + (index % call.layer.inputs) * call.layer.outputs, step: 1}, state, Walk{first: errors + (index / call.layer.inputs) * call.layer.outputs, step: 1}, call.layer.outputs, 0.0)
 
         # The batch sum of error times input for the weight at `index`.
         def weight_gradient(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> f32:
@@ -290,7 +325,7 @@ module Chunk:
 
     private:
         def learns(plan: ChunkPlan) -> bool:
-            plan.eta != 0.0 or plan.eta_backward != 0.0
+            plan.eta != 0.0 or plan.eta_backward != 0.0 or (plan.alignment.deviation != 0.0 and plan.alignment.rate != 0.0)
 
         # Learning adds a stage, because updates trail the forward pass by two stages.
         def stages_per_step(plan: ChunkPlan) -> u32:
@@ -321,10 +356,14 @@ module Chunk:
             if stage >= 1 and stage <= plan.layer_count:
                 feedback_stage(state, Layout::dispatch_for(layers, plan, stage - 1, step), plan, step, thread, threads)
             if stage >= 2:
-                if plan.eta != 0.0:
-                    learn_share(state, chunk, Layout::dispatch_for(layers, plan, stage - 2, step), plan, thread, threads)
-                if plan.eta_backward != 0.0 and layers[stage - 2].backward != ABSENT:
-                    learn_backward_share(state, Layout::dispatch_for(layers, plan, stage - 2, step), plan, thread, threads)
+                learn_stage(state, chunk, Layout::dispatch_for(layers, plan, stage - 2, step), plan, thread, threads)
+
+        # The parameter updates of the layer `call` describes.
+        def learn_stage(state: mutable f32&, chunk: mutable f32&, call: Dispatch, plan: ChunkPlan, thread: u32, threads: u32) -> void:
+            if plan.eta != 0.0:
+                learn_share(state, chunk, call, plan, thread, threads)
+            if Layout::learns_backward_weights(call):
+                learn_backward_share(state, call, plan, thread, threads)
 
         """
         Each share below covers every `threads`-th element of every network,

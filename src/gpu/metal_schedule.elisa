@@ -33,6 +33,7 @@ const ERRORS_PART: u32 = 4
 const TRACES_PART: u32 = 8
 const FEEDBACK_PART: u32 = 16
 const BACKWARD_PART: u32 = 32
+# Aligned weights count as backward weights, each neuron's rate change as a corrected error, and the noise of the inputs as their pull.
 const CORRECTED_PART: u32 = 64
 const PULL_PART: u32 = 128
 const PARTS_PER_LAYER: u32 = 8
@@ -174,7 +175,7 @@ module Schedule:
                 planner <- place(planner, working(every, FEEDBACK_WORK, call.batch * call.layer.inputs, first_timed_slot), Access{layer: layer, reads: WEIGHTS_PART | ERRORS_PART | BACKWARD_PART | CORRECTED_PART, writes: FEEDBACK_PART | PULL_PART, reads_below: 0, reads_above: 0, chunk_writes: 0})
             if call.eta != 0.0:
                 planner <- place(planner, working(every, LEARN_WORK, call.layer.outputs * (call.layer.inputs + 1), first_timed_slot), Access{layer: layer, reads: ERRORS_PART, writes: WEIGHTS_PART, reads_below: RATES_PART, reads_above: 0, chunk_writes: 0})
-            place(planner, working(every, LEARN_BACKWARD_WORK, call.layer.inputs * call.layer.outputs, first_timed_slot), Access{layer: layer, reads: PULL_PART | CORRECTED_PART, writes: BACKWARD_PART, reads_below: 0, reads_above: 0, chunk_writes: 0}) if call.eta_backward != 0.0 and call.layer.backward != ABSENT else planner
+            place(planner, working(every, LEARN_BACKWARD_WORK, call.layer.inputs * call.layer.outputs, first_timed_slot), Access{layer: layer, reads: PULL_PART | CORRECTED_PART, writes: BACKWARD_PART, reads_below: 0, reads_above: 0, chunk_writes: 0}) if Layout::learns_backward_weights(call) else planner
 
         # What advancing a layer's neurons touches, whether in the forward pass or in settling.
         def advancing(call: Dispatch, layer: u32) -> Access:

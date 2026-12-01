@@ -1,0 +1,47 @@
+"""
+Counter-based noise for Phaseless Alignment Learning. Every value is a hash
+of where and when it is drawn, so any device and any number of threads draw
+the same values in any order, and a layer above can draw again the noise a
+layer below received.
+
+A stream is one layer's neurons at one step. Its values are uniform with
+zero mean, and the integer arithmetic before the one scaling multiply is
+exact, so every backend gets the same bits.
+"""
+
+module Noise:
+    public:
+        # The stream of layer `layer`'s neurons at step `step` of a run seeded with `seed`.
+        def key(seed: u32, step: u32, layer: u32) -> u32:
+            mix(seed + mix(step + mix(layer + GOLDEN_RATIO)))
+
+        # How much noise one count of a drawn integer is worth, for noise of standard deviation `deviation`.
+        def scale_for(deviation: f32) -> f32:
+            deviation * COUNT_FOR_UNIT_DEVIATION
+
+        # The noise of element `index` of stream `key`, with the standard deviation `scale` was made for.
+        def value(key: u32, index: u32, scale: f32) -> f32:
+            centered(mix(key ^ mix(index + GOLDEN_RATIO))).f32() * scale
+
+    private:
+        # The golden ratio's fraction of 2^32, which keeps small counts apart before mixing.
+        const GOLDEN_RATIO: u32 = 0x9E3779B9
+        """
+        Centred counts are odd integers below 2^24 in size, uniform over that
+        range. The square root of three over 2^24 gives them unit standard
+        deviation.
+        """
+        const COUNT_FOR_UNIT_DEVIATION: f32 = 1.0323827126512697e-07
+        const HALF_RANGE: i32 = 16777216
+
+        # A bijective mix of 32 bits in which each input bit flips about half the output bits.
+        def mix(value: u32) -> u32:
+            second: u32 =
+                first: u32 = (value ^ (value >> 16)) * 0x7FEB352D
+                (first ^ (first >> 15)) * 0x846CA68B
+            second ^ (second >> 16)
+
+        # An odd count between -2^24 and 2^24 from the top 24 bits of `bits`.
+        def centered(bits: u32) -> i32:
+            ensure result > -HALF_RANGE and result < HALF_RANGE
+            ((bits >> 7) | 1).i32() - HALF_RANGE

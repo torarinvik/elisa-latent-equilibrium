@@ -68,19 +68,21 @@ class ThreadTests(unittest.TestCase):
                             tau_m=[random.uniform(.5, 2.) for _ in range(outputs)],
                             backward_weights=[random.uniform(-.2, .2) for _ in range(inputs * outputs)])
 
-        def trained(threads):
+        def trained(threads, **learning):
             random.seed(9)
             model = MultilayerGLE(layer(inputs, outputs, activation) for (inputs, outputs), activation
                                   in zip(zip(self.WIDTHS, self.WIDTHS[1:]), ("tanh", "logistic", "softmax")))
             loss = model.train(packed(1, (self.STEPS, self.BATCH, self.WIDTHS[0])),
                                packed(2, (self.STEPS, self.BATCH, self.WIDTHS[-1])),
-                               threads=threads, eta_backward=.001, **OPTIONS)
+                               threads=threads, eta_backward=.001, **learning, **OPTIONS)
             return loss, model.state_dict()
 
-        alone = trained(1)
-        for threads in (2, 5):
-            with self.subTest(threads=threads):
-                self.assertEqual(trained(threads), alone)
+        # The second setting adds Phaseless Alignment Learning, whose noise must not depend on threads either.
+        for learning in ({}, dict(pal_noise=.05, pal_rate=.5)):
+            alone = trained(1, **learning)
+            for threads in (2, 5):
+                with self.subTest(threads=threads, **learning):
+                    self.assertEqual(trained(threads, **learning), alone)
 
     def test_thread_count_is_validated(self):
         model = network(7, 2, (3, 2))

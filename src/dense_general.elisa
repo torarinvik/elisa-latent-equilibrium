@@ -5,6 +5,8 @@ and backward weights that learn to carry errors to the layer's inputs.
 Backward weights follow the forward weights by descending on how far the
 error they carry is from the error the transposed forward weights would
 carry, with each error potential corrected for its own low-pass filtering.
+With Phaseless Alignment Learning the layer's aligned weights stand in for
+the transposed forward weights, see `dense_alignment.elisa`.
 """
 
 extend DenseLayer:
@@ -13,7 +15,7 @@ extend DenseLayer:
             model.activation == Activation::LINEAR and model.tau_m.len == 0 and model.tau_r.len == 0 and model.backward.len == 0
 
         def learns_backward(work: LayerStep&) -> bool:
-            work.eta_backward != 0.0 and work.model.backward.len != 0
+            work.rule.eta_backward != 0.0 and work.model.backward.len != 0
 
         # A neuron's own time constant, or the network's where the layer names none.
         def time_of(per_neuron: view[f32], output: usize, shared: f32) -> f32:
@@ -27,6 +29,7 @@ extend DenseLayer:
                 model.tau_r.len != 0 and model.tau_r.len != layer.bias.len
                 model.backward.len != 0 and model.backward.len != layer.weights.len
                 model.backward.len != 0 and model.error_slope.len != layer.rates.len
+                model.aligned.len != model.backward.len
             true
 
         def models_valid(layers: darray[LayerBuffers], models: darray[LayerModel]) -> bool:
@@ -38,7 +41,7 @@ extend DenseLayer:
 
         # The plain model, whose every part is an empty view of `layer`.
         def plain_model(layer: LayerBuffers) -> LayerModel:
-            LayerModel{activation: Activation::LINEAR, tau_m: layer.bias[0:0], tau_r: layer.bias[0:0], backward: layer.weights[0:0], error_slope: layer.rates[0:0]}
+            LayerModel{activation: Activation::LINEAR, tau_m: layer.bias[0:0], tau_r: layer.bias[0:0], backward: layer.weights[0:0], error_slope: layer.rates[0:0], aligned: layer.weights[0:0]}
 
         def model_of(models: darray[LayerModel], layers: darray[LayerBuffers], position: usize) -> LayerModel:
             models[position] if models.count != 0 else plain_model(layers[position])
@@ -58,8 +61,8 @@ extend DenseLayer:
 
         def advance_error(work: LayerStep&, position: usize, output: usize, instantaneous: f32) -> void:
             if learns_backward(work):
-                note_curvature(work.layer.error_state, work.model.error_slope, work.scratch.corrected_m, work.scratch.corrected_r, position, instantaneous, work.dt, time_of(work.model.tau_m, output, work.tau_m), time_of(work.model.tau_r, output, work.tau_r))
-            advance_trace(work.layer.error_state, work.layer.errors, position, instantaneous, work.dt, time_of(work.model.tau_r, output, work.tau_r), time_of(work.model.tau_m, output, work.tau_m))
+                note_curvature(work.layer.error_state, work.model.error_slope, work.scratch.corrected_m, work.scratch.corrected_r, position, instantaneous, work.rule.dt, time_of(work.model.tau_m, output, work.rule.tau_m), time_of(work.model.tau_r, output, work.rule.tau_r))
+            advance_trace(work.layer.error_state, work.layer.errors, position, instantaneous, work.rule.dt, time_of(work.model.tau_r, output, work.rule.tau_r), time_of(work.model.tau_m, output, work.rule.tau_m))
 
         # Writes one sample's drives into `drives`, each summed over its own row of the weights.
         def project_each(weights: view[f32], bias: view[f32], inputs: view[f32], drives: mutable view[f32], sample: usize, input_count: usize, output_count: usize, vectorized: bool) -> void:
@@ -69,18 +72,25 @@ extend DenseLayer:
         def activate(rates: mutable view[f32], position: usize, kind: usize) -> void:
             rates[position] <- Activation::rate(kind, rates[position])
 
-        # Advances one sample's membrane potentials and turns the prospective ones into rates.
+        """
+        Advances one sample's membrane potentials and turns the prospective
+        ones into rates. Where the layer's neurons receive noise, it joins
+        their drive.
+        """
         def advance_potentials(work: LayerStep&, sample: usize) -> void:
+            keep_rates(work, sample)
             if work.transposed.len != 0:
                 project_all(work.transposed, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs)
             else:
-                project_each(work.layer.weights, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs, work.vectorized)
+                project_each(work.layer.weights, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs, work.rule.vectorized)
+            add_noise(work, sample)
             for output in 0..<work.outputs:
                 position: usize = sample * work.outputs + output
-                advance_trace(work.layer.soma, work.layer.rates, position, work.layer.rates[position], work.dt, time_of(work.model.tau_m, output, work.tau_m), time_of(work.model.tau_r, output, work.tau_r))
+                advance_trace(work.layer.soma, work.layer.rates, position, work.layer.rates[position], work.rule.dt, time_of(work.model.tau_m, output, work.rule.tau_m), time_of(work.model.tau_r, output, work.rule.tau_r))
                 activate(work.layer.rates, position, work.model.activation)
             if work.model.activation == Activation::SOFTMAX:
                 Activation::normalise(work.layer.rates, sample * work.outputs, work.outputs)
+            note_rate_changes(work, sample)
 
         """
         One sample of a layer driven by incoming error signals. The errors
@@ -112,9 +122,21 @@ extend DenseLayer:
                 feedback[sample * input_count + feature] <- for output in 0..<output_count |total: f32 = 0.0| -> total:
                     total <- total + backward[feature * output_count + output] * errors[sample * output_count + output]
 
-        # Per input: the error the forward weights imply less the error the backward weights carry.
-        def note_pull(weights: view[f32], backward: view[f32], corrected_m: view[f32], corrected_r: view[f32], pull: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
-            propagate_feedback(weights, corrected_r, pull, sample, input_count, output_count)
+        """
+        Per input: the error the forward weights imply less the error the
+        backward weights carry. With Phaseless Alignment Learning the aligned
+        weights say what the forward weights imply, so this reads no forward
+        weight.
+        """
+        def note_pull(work: LayerStep&, sample: usize) -> void:
+            if reads_aligned(work):
+                carry_back(work.model.aligned, work.scratch.corrected_r, work.scratch.pull, sample, work.width, work.outputs)
+            else:
+                propagate_feedback(work.layer.weights, work.scratch.corrected_r, work.scratch.pull, sample, work.width, work.outputs)
+            subtract_carried(work.model.backward, work.scratch.corrected_m, work.scratch.pull, sample, work.width, work.outputs)
+
+        # Takes from each input's pull the error the backward weights carry from `corrected_m`.
+        def subtract_carried(backward: view[f32], corrected_m: view[f32], pull: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
             for feature in 0..<input_count:
                 carried: f32 = for output in 0..<output_count |total: f32 = 0.0| -> total:
                     total <- total + backward[feature * output_count + output] * corrected_m[sample * output_count + output]
@@ -124,7 +146,8 @@ extend DenseLayer:
             if work.feeds_back:
                 send_errors_back(work, sample)
             if learns_backward(work):
-                note_pull(work.layer.weights, work.model.backward, work.scratch.corrected_m, work.scratch.corrected_r, work.scratch.pull, sample, work.width, work.outputs)
+                note_pull(work, sample)
+            note_input_noise(work, sample)
 
         def send_errors_back(work: LayerStep&, sample: usize) -> void:
             if work.model.backward.len != 0:
@@ -132,13 +155,14 @@ extend DenseLayer:
             else:
                 propagate_feedback(work.layer.weights, work.layer.errors, work.layer.feedback, sample, work.width, work.outputs)
 
-        # Learns the backward weights of inputs `first` up to `stop`. They keep no transposed copy.
+        # Learns the backward and aligned weights of inputs `first` up to `stop`. They keep no transposed copy.
         def learn_backward(work: LayerStep&, first: usize, stop: usize) -> void:
             if learns_backward(work):
                 if work.outputs >= 64:
-                    learn_weights[128](work.model.backward, work.transposed[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, work.eta_backward)
+                    learn_weights[128](work.model.backward, work.transposed[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, work.rule.eta_backward)
                 else:
-                    learn_weights[32](work.model.backward, work.transposed[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, work.eta_backward)
+                    learn_weights[32](work.model.backward, work.transposed[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, work.rule.eta_backward)
+            learn_aligned(work, first, stop)
 
         def learn_backward_band(band: Band) -> i64 can[Unsafe.PointerCast]:
             region band_scope:

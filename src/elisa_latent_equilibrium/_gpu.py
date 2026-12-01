@@ -16,19 +16,23 @@ _PLAIN_PARTS = 7
 # Where `device_state` puts what a new trajectory starts from zero: the soma and error
 # potentials, rates, errors and feedback, and each error's last slope.
 _DYNAMIC_PARTS = (2, 3, 4, 5, 6, 10)
+# Where `device_state` puts the parts a checkpoint keeps, in the order checkpoints list them:
+# the seven buffers, the time constants, the backward weights, the last slopes, the aligned weights.
+_CHECKPOINT_PARTS = (*range(11), 14)
 
 
 def device_state(layer, state):
     """A layer's device state: its seven buffers, then each further part, or None where it has none.
 
     The further parts are the per-neuron time constants, the backward
-    weights, and what learning those keeps between and within steps.
+    weights, what learning those keeps between and within steps, and the
+    aligned weights with what learning them keeps within a step.
     """
     learns = layer.backward_weights is not None
     zeros = lambda count: array("f", [0]) * count if learns else None
-    neurons = layer.batch * layer.outputs
+    neurons, inputs = layer.batch * layer.outputs, layer.batch * layer.inputs
     return (*state, layer.tau_m, layer.tau_r, layer.backward_weights, layer.error_slope,
-            zeros(neurons), zeros(neurons), zeros(layer.batch * layer.inputs))
+            zeros(neurons), zeros(neurons), zeros(inputs), layer.aligned_weights, zeros(neurons), zeros(inputs))
 
 
 def _pointer(values):
@@ -75,7 +79,8 @@ class GPUTraining:
         native.elisa_gpu_zero.argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
         native.elisa_gpu_run.argtypes = [
             c_void_p, c_void_p, c_uint, c_void_p, c_void_p, c_uint, c_uint,
-            c_uint, c_uint, c_float, c_float, c_float, c_float, c_float, c_void_p,
+            c_uint, c_uint, c_float, c_float, c_float, c_float, c_float,
+            c_float, c_float, c_float, c_uint, c_uint, c_void_p,
             c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
         ]
         if networks > 1:
@@ -128,8 +133,12 @@ class GPUTraining:
         if self._handle:
             self._library.elisa_gpu_destroy(self._handle)
 
-    def run(self, frames, signals, trajectory, record_layer, batch, steps, supervised, parameters):
-        """Run one chunk per network. Returns one loss per network, or one float for a single network."""
+    def run(self, frames, signals, trajectory, record_layer, batch, steps, supervised, parameters, alignment):
+        """Run one chunk per network. Returns one loss per network, or one float for a single network.
+
+        `parameters` holds dt, tau_m, tau_r, eta and eta_backward, and
+        `alignment` the Phaseless Alignment Learning settings.
+        """
         losses = (c_float * self._networks)()
         seconds = c_double()
         memory = c_ulonglong()
@@ -143,8 +152,8 @@ class GPUTraining:
         with self._lock:
             self._check_state()
             shared = (_pointer(frames), _pointer(signals), batch, steps, record_layer, supervised,
-                      *parameters, losses, _pointer(trajectory), byref(seconds), byref(memory),
-                      phases, error)
+                      *parameters, *(alignment[name] for name in ("deviation", "rate", "decay", "seed", "first_step")),
+                      losses, _pointer(trajectory), byref(seconds), byref(memory), phases, error)
             if self._networks > 1:
                 status = self._library.elisa_gpu_run_networks(
                     self._handle, self._layout, self._layer_count, self._networks, *shared)
@@ -186,4 +195,4 @@ class GPUTraining:
             for count in counts:
                 layer.append(None if count is None else state[offset:offset + count])
                 offset += count or 0
-            yield layer
+            yield [layer[slot] for slot in _CHECKPOINT_PARTS]
