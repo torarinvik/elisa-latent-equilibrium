@@ -222,57 +222,98 @@ static inline void learn_backward_element(device float *state, Dispatch call, un
     state[layer.backward + index] += call.eta_backward * gradient / float(call.batch);
 }
 
-// Each kernel below covers every network of the population: a thread's index counts
-// through the first network's elements, then the second's, and so on.
+// Each function below runs one thread of a segment. A segment covers every network of the
+// population: a thread's index counts through the first network's elements, then the
+// second's, and so on.
 
-kernel void forward(device float *state [[buffer(0)]], device float *chunk [[buffer(1)]],
-                    constant PopulationDispatch &every [[buffer(2)]],
-                    unsigned int index [[thread_position_in_grid]]) {
+static inline void forward_thread(device float *state, device float *chunk,
+                                  PopulationDispatch every, unsigned int index) {
     const unsigned int count = every.call.batch * every.call.layer.outputs;
-    if (index >= every.strides.count * count) return;
     const Dispatch call = for_network(every, index / count);
     const float square = forward_element(state, chunk, call, index % count);
     if (call.supervised && call.layer.activation != SOFTMAX) chunk[call.squares + index % count] = square;
 }
 
-kernel void settle(device float *state [[buffer(0)]], device float *chunk [[buffer(1)]],
-                   constant PopulationDispatch &every [[buffer(2)]],
-                   unsigned int index [[thread_position_in_grid]]) {
+static inline void settle_thread(device float *state, device float *chunk,
+                                 PopulationDispatch every, unsigned int index) {
     const unsigned int count = every.call.batch;
-    if (index >= every.strides.count * count) return;
     settle_sample(state, chunk, for_network(every, index / count), index % count);
 }
 
-kernel void feedback(device float *state [[buffer(0)]],
-                     constant PopulationDispatch &every [[buffer(2)]],
-                     unsigned int index [[thread_position_in_grid]]) {
+static inline void feedback_thread(device float *state, PopulationDispatch every, unsigned int index) {
     const unsigned int count = every.call.batch * every.call.layer.inputs;
-    if (index >= every.strides.count * count) return;
     feedback_element(state, for_network(every, index / count), index % count);
 }
 
-kernel void learn(device float *state [[buffer(0)]], device float *chunk [[buffer(1)]],
-                  constant PopulationDispatch &every [[buffer(2)]],
-                  unsigned int index [[thread_position_in_grid]]) {
+static inline void learn_thread(device float *state, device float *chunk,
+                                PopulationDispatch every, unsigned int index) {
     const unsigned int count = every.call.layer.outputs * (every.call.layer.inputs + 1);
-    if (index >= every.strides.count * count) return;
     learn_element(state, chunk, for_network(every, index / count), index % count);
 }
 
-kernel void learn_backward(device float *state [[buffer(0)]],
-                           constant PopulationDispatch &every [[buffer(2)]],
-                           unsigned int index [[thread_position_in_grid]]) {
+static inline void learn_backward_thread(device float *state, PopulationDispatch every,
+                                         unsigned int index) {
     const unsigned int count = every.call.layer.inputs * every.call.layer.outputs;
-    if (index >= every.strides.count * count) return;
     learn_backward_element(state, for_network(every, index / count), index % count);
 }
 
 // Thread `network` sums that network's values.
-kernel void reduce_loss(device float *chunk [[buffer(1)]],
-                        constant LossReduction &call [[buffer(2)]],
-                        unsigned int network [[thread_position_in_grid]]) {
+static inline void reduce_thread(device float *chunk, LossReduction call, unsigned int network) {
     float total = 0;
     for (unsigned int index = 0; index < call.count; ++index)
         total += chunk[call.squares + network * call.square_stride + index];
     chunk[call.loss + network * call.loss_stride] = total / (float(call.count) * float(call.steps));
+}
+
+static inline void run_thread(device float *state, device float *chunk, unsigned int kind,
+                              PopulationDispatch every, LossReduction reduction, unsigned int index) {
+    if (kind == REDUCE_WORK) reduce_thread(chunk, reduction, index);
+    else if (kind == FORWARD_WORK) forward_thread(state, chunk, every, index);
+    else if (kind == SETTLE_WORK) settle_thread(state, chunk, every, index);
+    else if (kind == FEEDBACK_WORK) feedback_thread(state, every, index);
+    else if (kind == LEARN_WORK) learn_thread(state, chunk, every, index);
+    else learn_backward_thread(state, every, index);
+}
+
+// Runs one slot of the schedule: segments that share no memory one of them writes. The
+// slot's threads are dealt to its segments in turn.
+kernel void mixed(device float *state [[buffer(0)]], device float *chunk [[buffer(1)]],
+                  constant Slot &slot [[buffer(2)]],
+                  const device Segment *segments [[buffer(3)]],
+                  unsigned int index [[thread_position_in_grid]]) {
+    unsigned int remaining = index;
+    for (unsigned int position = slot.first; position < slot.first + slot.count; ++position) {
+        const unsigned int threads = segments[position].threads;
+        if (remaining < threads) {
+            run_thread(state, chunk, segments[position].kind, segments[position].every,
+                       segments[position].reduction, remaining);
+            return;
+        }
+        remaining -= threads;
+    }
+}
+
+// A kernel for a slot with one segment, whose settings reach it as `every`. `work` runs one
+// thread, where the segment has that many.
+#define SINGLE_SEGMENT_KERNEL(name, threads, work)                                               \
+    kernel void name(device float *state [[buffer(0)]], device float *chunk [[buffer(1)]],       \
+                     constant PopulationDispatch &every [[buffer(2)]],                           \
+                     unsigned int index [[thread_position_in_grid]]) {                           \
+        if (index < every.strides.count * (threads)) work;                                       \
+    }
+
+SINGLE_SEGMENT_KERNEL(forward, every.call.batch * every.call.layer.outputs,
+                      forward_thread(state, chunk, every, index))
+SINGLE_SEGMENT_KERNEL(feedback, every.call.batch * every.call.layer.inputs,
+                      feedback_thread(state, every, index))
+SINGLE_SEGMENT_KERNEL(learn, every.call.layer.outputs * (every.call.layer.inputs + 1),
+                      learn_thread(state, chunk, every, index))
+SINGLE_SEGMENT_KERNEL(settle, every.call.batch, settle_thread(state, chunk, every, index))
+SINGLE_SEGMENT_KERNEL(learn_backward, every.call.layer.inputs * every.call.layer.outputs,
+                      learn_backward_thread(state, every, index))
+
+// The kernel for a slot whose one segment sums. Thread `network` sums that network's values.
+kernel void reduce_loss(device float *chunk [[buffer(1)]], constant LossReduction &call [[buffer(2)]],
+                        unsigned int network [[thread_position_in_grid]]) {
+    reduce_thread(chunk, call, network);
 }

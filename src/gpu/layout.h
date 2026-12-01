@@ -47,3 +47,24 @@ struct LossReduction {
     unsigned int squares, loss, count, steps;
     unsigned int square_stride, loss_stride;
 };
+
+// What a segment's threads do.
+#define FORWARD_WORK 0u
+#define FEEDBACK_WORK 1u
+#define LEARN_WORK 2u
+#define SETTLE_WORK 3u
+#define LEARN_BACKWARD_WORK 4u
+#define REDUCE_WORK 5u
+
+// One piece of work for `threads` threads. A reducing segment reads `reduction` and the
+// others read `every`. `timed_slot` is the host's.
+struct Segment {
+    unsigned int kind, threads, timed_slot;
+    PopulationDispatch every;
+    LossReduction reduction;
+};
+
+// A run of segments that one dispatch covers.
+struct Slot {
+    unsigned int first, count;
+};

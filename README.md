@@ -147,6 +147,16 @@ Objective-C runtime
 ([`src/gpu/training.h`](src/gpu/training.h)) are Metal Shading Language,
 which the device compiles when a model is created.
 
+A chunk's work on Metal is a list of segments: each layer's forward pass,
+feedback and updates, step after step. The host
+([`src/gpu/metal_schedule.elisa`](src/gpu/metal_schedule.elisa)) puts every
+segment in the earliest dispatch that follows all earlier segments it shares
+written state with. Segments in one dispatch therefore run side by side, the
+later layers of one step beside the first layers of the next, and the result
+is the same as running them in order. A chunk with a layer large enough to
+fill the GPU alone gains nothing from sharing, so each of its segments gets a
+dispatch of its own, as does every segment under phase timing.
+
 The CUDA backend is written in Elisa. The host
 ([`src/gpu/cuda.elisa`](src/gpu/cuda.elisa)) calls the CUDA driver API and
 cuBLAS directly. The kernels

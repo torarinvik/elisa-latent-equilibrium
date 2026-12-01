@@ -4,6 +4,7 @@ its state back, and destroy it. Objects Metal hands out for the length of a
 call are returned to it by the autorelease pool each entry point opens.
 """
 include "./metal_host.elisa"
+include "./metal_schedule.elisa"
 
 module Kernels:
     public:
@@ -14,10 +15,33 @@ module Kernels:
                 forward: pipeline(device, library, "forward", failure),
                 feedback: pipeline(device, library, "feedback", failure),
                 learn: pipeline(device, library, "learn", failure),
-                reduce: pipeline(device, library, "reduce_loss", failure),
                 settle: pipeline(device, library, "settle", failure),
-                learn_backward: pipeline(device, library, "learn_backward", failure)
+                learn_backward: pipeline(device, library, "learn_backward", failure),
+                reduce: pipeline(device, library, "reduce_loss", failure),
+                mixed: pipeline(device, library, "mixed", failure)
             })
+
+        # The pipeline for a slot of `segment_count` segments, the first of which does `kind` of work.
+        def for_slot(pipelines: Pipelines, kind: u32, segment_count: u32) -> Pipeline:
+            return pipelines.mixed if segment_count != 1
+            return pipelines.forward if kind == FORWARD_WORK
+            return pipelines.feedback if kind == FEEDBACK_WORK
+            return pipelines.learn if kind == LEARN_WORK
+            return pipelines.settle if kind == SETTLE_WORK
+            pipelines.learn_backward if kind == LEARN_BACKWARD_WORK else pipelines.reduce
+
+        def are_built(pipelines: Pipelines) -> bool:
+            built: bool = pipelines.forward.state != 0 and pipelines.feedback.state != 0 and pipelines.learn.state != 0 and pipelines.settle.state != 0
+            built and pipelines.learn_backward.state != 0 and pipelines.reduce.state != 0 and pipelines.mixed.state != 0
+
+        def release(pipelines: Pipelines) -> void:
+            Objc::release(pipelines.mixed.state)
+            Objc::release(pipelines.reduce.state)
+            Objc::release(pipelines.learn_backward.state)
+            Objc::release(pipelines.settle.state)
+            Objc::release(pipelines.learn.state)
+            Objc::release(pipelines.feedback.state)
+            Objc::release(pipelines.forward.state)
 
     private:
         # Compiles the kernels' source text. Zero on failure, with the reason in `failure`.
@@ -100,50 +124,49 @@ module Session:
             1 if is_complete(trainer) else Message::fail_with(message, failure, "unable to allocate Metal training resources")
 
         def is_complete(trainer: Trainer&) -> bool:
-            return false if:
-                trainer.queue == 0 or trainer.state == 0
-                trainer.pipelines.forward.state == 0 or trainer.pipelines.feedback.state == 0
-                trainer.pipelines.learn.state == 0 or trainer.pipelines.reduce.state == 0
-                trainer.pipelines.settle.state == 0 or trainer.pipelines.learn_backward.state == 0
-            true
+            trainer.queue != 0 and trainer.state != 0 and Kernels::are_built(trainer.pipelines)
 
         def close(trainer: Trainer&) -> void:
+            Objc::release(trainer.schedule)
             Objc::release(trainer.chunk)
             Objc::release(trainer.state)
-            Objc::release(trainer.pipelines.learn_backward.state)
-            Objc::release(trainer.pipelines.settle.state)
-            Objc::release(trainer.pipelines.reduce.state)
-            Objc::release(trainer.pipelines.learn.state)
-            Objc::release(trainer.pipelines.feedback.state)
-            Objc::release(trainer.pipelines.forward.state)
+            Kernels::release(trainer.pipelines)
             Objc::release(trainer.queue)
             Objc::release(trainer.device)
 
 module Chunk:
     public:
         def run(trainer: mutable Trainer&, layers: LayerLayout&, shape: ChunkShape, inputs: uintptr, signals: uintptr, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            return Message::fail(message, "unable to allocate Metal training workspace") if not reserve(trainer, Shape::byte_count(shape))
+            return Message::fail(message, "unable to allocate Metal training workspace") if not reserve(trainer, Shape::byte_count(shape), Schedule::byte_count(shape))
             stage(Objc::call(trainer.chunk, "contents"), shape, inputs, signals)
             timed: uintptr = Profile::create(shape, phase_seconds)
             status: i32 =
-                command_buffer: uintptr = Objc::call(trainer.queue, "commandBuffer")
-                encoded: bool =
-                    encoder: uintptr = Encoder::begin(trainer, command_buffer)
-                    encode_steps(trainer, encoder, layers, shape, timed)
-                    Encoder::finish(encoder, command_buffer)
-                _ = Objc::call(command_buffer, "waitUntilCompleted")
-                finish(trainer, shape, command_buffer, encoded, timed, losses, trajectory, gpu_seconds, memory_bytes, phase_seconds, message)
+                table: SlotTable = Schedule::build(layers, shape, Objc::call(trainer.schedule, "contents"), timed != 0)
+                outcome: i32 =
+                    command_buffer: uintptr = Objc::call(trainer.queue, "commandBuffer")
+                    encoded: bool =
+                        encoder: uintptr = Encoder::begin(trainer, command_buffer)
+                        encode_slots(trainer, encoder, table, timed)
+                        Encoder::finish(encoder, command_buffer)
+                    _ = Objc::call(command_buffer, "waitUntilCompleted")
+                    finish(trainer, shape, command_buffer, encoded and table.slots != 0, timed, losses, trajectory, gpu_seconds, memory_bytes, phase_seconds, message)
+                Schedule::discard(table, outcome)
             Profile::close(timed, status)
 
     private:
-        # Makes the chunk buffer at least `bytes` long. False if the device has no room.
-        def reserve(trainer: mutable Trainer&, bytes: usize) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            return true if Objc::call(trainer.chunk, "length") >= bytes
+        # Makes the chunk and schedule buffers at least as long as asked. False if the device has no room.
+        def reserve(trainer: mutable Trainer&, chunk_bytes: usize, schedule_bytes: usize) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            trainer.chunk <- with_room(trainer, trainer.chunk, chunk_bytes)
+            trainer.schedule <- with_room(trainer, trainer.schedule, schedule_bytes)
+            Objc::call(trainer.chunk, "length") >= chunk_bytes and Objc::call(trainer.schedule, "length") >= schedule_bytes
+
+        # `buffer`, or a new buffer of `bytes` in its place where it is shorter and the device has room.
+        def with_room(trainer: Trainer&, buffer: uintptr, bytes: usize) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return buffer if Objc::call(buffer, "length") >= bytes
             larger: uintptr = Objc::send_two(trainer.device, Objc::selector("newBufferWithLength:options:"), bytes, STORAGE_SHARED)
-            if larger != 0:
-                Objc::release(trainer.chunk)
-                trainer.chunk <- larger
-            larger != 0
+            return buffer if larger == 0
+            Objc::release(buffer)
+            larger
 
         # Copies every network's input frames and signals to the start of the chunk buffer.
         def stage(staging: uintptr, shape: ChunkShape, inputs: uintptr, signals: uintptr) -> void:
@@ -153,55 +176,44 @@ module Chunk:
         def float_at(base: uintptr, index: u32) -> uintptr:
             base + index.usize() * size_of(f32)
 
-        def encode_steps(trainer: Trainer&, encoder: uintptr, layers: LayerLayout&, shape: ChunkShape, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            for step in 0..<shape.steps:
-                for index in 0..<shape.layer_count:
-                    # Only the first step is timed, one dispatch at a time.
-                    encode_layer(trainer, encoder, Shape::dispatch_for(layers, shape, index, step), step + 1 == shape.steps, index.usize() * SLOTS_PER_LAYER, timed if step == 0 else 0)
-                if shape.supervised != 0:
-                    reduce(trainer, encoder, Shape::step_reduction(shape, step), shape.network_count)
-            if shape.supervised != 0:
-                reduce(trainer, encoder, Shape::chunk_reduction(shape), shape.network_count)
+        # Encodes one dispatch per slot of the chunk's schedule.
+        def encode_slots(trainer: Trainer&, encoder: uintptr, table: SlotTable, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            if table.slots != 0:
+                slots: Slot& = table.slots.cast[Slot&] can Unsafe.PointerCast
+                segments: Segment& = Objc::call(trainer.schedule, "contents").cast[Segment&] can Unsafe.PointerCast
+                for slot in 1..<table.count + 1 |slots, segments|:
+                    first: Segment = segments[slots[slot].first]
+                    submit(trainer, encoder, Kernels::for_slot(trainer.pipelines, first.kind, slots[slot].count), settings_of(table, segments, slot, slots[slot]), settings_length(slots[slot], first.kind), Schedule::threads_in(segments, slots[slot]), first.timed_slot, timed)
 
-        # Each dispatch covers the layer's elements in every network.
-        def encode_layer(trainer: Trainer&, encoder: uintptr, every: PopulationDispatch, final_step: bool, first_slot: usize, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            layer: LayerLayout = every.call.layer
-            submit(trainer, encoder, trainer.pipelines.forward, every, every.call.batch * layer.outputs, first_slot + FORWARD_PHASE, timed)
-            # A softmax layer's rates depend on all of a sample's potentials, so one thread per sample finishes them.
-            if layer.activation == SOFTMAX:
-                submit(trainer, encoder, trainer.pipelines.settle, every, every.call.batch, first_slot + SETTLE_SLOT, timed)
-            # A timed step runs every phase, so that each has a time.
-            if timed != 0 or Layout::feeds_back(every.call, final_step):
-                submit(trainer, encoder, trainer.pipelines.feedback, every, every.call.batch * layer.inputs, first_slot + FEEDBACK_PHASE, timed)
-            if every.call.eta != 0.0:
-                submit(trainer, encoder, trainer.pipelines.learn, every, layer.outputs * (layer.inputs + 1), first_slot + LEARN_PHASE, timed)
-            if every.call.eta_backward != 0.0 and layer.backward != ABSENT:
-                submit(trainer, encoder, trainer.pipelines.learn_backward, every, layer.inputs * layer.outputs, first_slot + LEARN_BACKWARD_SLOT, timed)
+        # Where the kernel of slot number `slot` finds its settings: its segment's own where `run` has one segment, else the slot.
+        def settings_of(table: SlotTable, segments: Segment&, slot: u32, run: Slot) -> uintptr can[Unsafe.PointerCast]:
+            return table.slots + slot.usize() * size_of(Slot) if run.count != 1
+            address_of_reduction(&segments[run.first].reduction) if segments[run.first].kind == REDUCE_WORK else address_of_dispatch(&segments[run.first].every)
 
-        """
-        Encodes one dispatch of `count` elements per network, in a command
-        buffer of its own where it is being timed.
-        """
-        def submit(trainer: Trainer&, encoder: uintptr, pipeline: Pipeline, every: PopulationDispatch, count: u32, slot: usize, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            if timed == 0:
-                Encoder::dispatch(trainer.selectors, encoder, pipeline, address_of_dispatch(&every), size_of(PopulationDispatch), every.strides.count * count)
-            else:
-                command_buffer: uintptr = Objc::call(trainer.queue, "commandBuffer")
-                _ =
-                    isolated: uintptr = Encoder::begin(trainer, command_buffer)
-                    Encoder::dispatch(trainer.selectors, isolated, pipeline, address_of_dispatch(&every), size_of(PopulationDispatch), every.strides.count * count)
-                    Encoder::finish(isolated, command_buffer)
-                Profile::keep(timed, slot, command_buffer)
-
-        # One thread per network adds up that network's values.
-        def reduce(trainer: Trainer&, encoder: uintptr, reduction: LossReduction, network_count: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            Encoder::dispatch(trainer.selectors, encoder, trainer.pipelines.reduce, address_of_reduction(&reduction), size_of(LossReduction), network_count)
+        def settings_length(slot: Slot, kind: u32) -> usize:
+            return size_of(Slot) if slot.count != 1
+            size_of(LossReduction) if kind == REDUCE_WORK else size_of(PopulationDispatch)
 
         def address_of_dispatch(every: PopulationDispatch&) -> uintptr can[Unsafe.PointerCast]:
             every.cast[uintptr]
 
         def address_of_reduction(reduction: LossReduction&) -> uintptr can[Unsafe.PointerCast]:
             reduction.cast[uintptr]
+
+        """
+        Encodes one slot's dispatch of `threads` threads of `pipeline`, in a
+        command buffer of its own where its one segment is being timed.
+        """
+        def submit(trainer: Trainer&, encoder: uintptr, pipeline: Pipeline, settings: uintptr, length: usize, threads: u32, timed_slot: u32, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            if timed == 0 or timed_slot == ABSENT:
+                Encoder::dispatch(trainer.selectors, encoder, pipeline, settings, length, threads)
+            else:
+                command_buffer: uintptr = Objc::call(trainer.queue, "commandBuffer")
+                _ =
+                    isolated: uintptr = Encoder::begin(trainer, command_buffer)
+                    Encoder::dispatch(trainer.selectors, isolated, pipeline, settings, length, threads)
+                    Encoder::finish(isolated, command_buffer)
+                Profile::keep(timed, timed_slot.usize(), command_buffer)
 
         # Checks that the chunk ran and copies its results out. Returns one on success.
         def finish(trainer: Trainer&, shape: ChunkShape, command_buffer: uintptr, encoded: bool, timed: uintptr, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -211,7 +223,7 @@ module Chunk:
                 return Message::fail(message, "Metal phase profiling failed") if not Profile::collect((timed.cast[uintptr&] can Unsafe.PointerCast), shape, phase_seconds.cast[mutable f64&] can Unsafe.PointerCast)
             copy_results(Objc::call(trainer.chunk, "contents"), shape, losses, trajectory)
             gpu_seconds[0] <- Profile::seconds_on_device(command_buffer)
-            memory_bytes[0] <- (Objc::call(trainer.state, "length") + Objc::call(trainer.chunk, "length")).u64()
+            memory_bytes[0] <- (Objc::call(trainer.state, "length") + Objc::call(trainer.chunk, "length") + Objc::call(trainer.schedule, "length")).u64()
             1
 
         # Copies each network's loss and recorded rates out of the chunk buffer.

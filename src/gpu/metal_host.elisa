@@ -23,15 +23,16 @@ const STORAGE_SHARED: usize = 0
 const BARRIER_BUFFERS: usize = 1
 const BUFFER_COMPLETED: usize = 4
 const MATH_SAFE: usize = 0
-# The kernels' argument table: the model state, the chunk, and one call's settings.
+# The kernel's argument table: the model state, the chunk, one dispatch's settings, and the chunk's schedule.
 const STATE_SLOT: usize = 0
 const CHUNK_SLOT: usize = 1
 const SETTINGS_SLOT: usize = 2
+const SCHEDULE_SLOT: usize = 3
 # Forward, feedback and learning are timed apart when a caller asks for phases.
 const FORWARD_PHASE: usize = 0
 const FEEDBACK_PHASE: usize = 1
 const LEARN_PHASE: usize = 2
-# A layer's dispatches in one step, each timed in a slot of its own: the three
+# A layer's work in one step, each piece timed in a slot of its own: the three
 # phases, then settling a softmax layer and learning the backward weights.
 const SLOTS_PER_LAYER: usize = 5
 const SETTLE_SLOT: usize = 3
@@ -48,13 +49,15 @@ struct Pipeline:
     state: mutable uintptr
     width: mutable u32
 
+# One pipeline for each kind of work, for a slot with a single segment, and `mixed` for a slot with several.
 struct Pipelines:
     forward: mutable Pipeline
     feedback: mutable Pipeline
     learn: mutable Pipeline
-    reduce: mutable Pipeline
     settle: mutable Pipeline
     learn_backward: mutable Pipeline
+    reduce: mutable Pipeline
+    mixed: mutable Pipeline
 
 # The selectors every dispatch sends, looked up once.
 struct EncoderSelectors:
@@ -71,6 +74,8 @@ struct Trainer:
     # How many values the packed state of every network holds.
     state_count: mutable u32
     chunk: mutable uintptr
+    # The segments of the chunk being run, in the order its slots take them.
+    schedule: mutable uintptr
     pipelines: mutable Pipelines
     selectors: mutable EncoderSelectors
 
@@ -257,6 +262,7 @@ module Encoder:
             encoder: uintptr = Objc::call(command_buffer, "computeCommandEncoder")
             _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.state, 0, STATE_SLOT)
             _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.chunk, 0, CHUNK_SLOT)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.schedule, 0, SCHEDULE_SLOT)
             encoder
 
         """
@@ -283,9 +289,9 @@ module Encoder:
             extent.cast[uintptr]
 
 """
-Phase timing. Each dispatch of the first step runs in a command buffer of
-its own, kept in one slot per layer and dispatch, so the device reports how
-long that one dispatch took.
+Phase timing. Each piece of the first step's work runs in a command buffer
+of its own, kept in one slot per layer and piece, so the device reports how
+long that one piece took.
 """
 module Profile:
     public:

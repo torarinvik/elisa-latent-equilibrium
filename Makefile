@@ -13,7 +13,7 @@ test: src/elisa_latent_equilibrium/_cpu.so
 .PHONY: metal
 metal: src/elisa_latent_equilibrium/_metal.dylib
 
-METAL_HOST_SOURCES := src/gpu/metal.elisa src/gpu/metal_host.elisa src/gpu/objc_runtime.elisa src/gpu/layout.elisa
+METAL_HOST_SOURCES := src/gpu/metal.elisa src/gpu/metal_host.elisa src/gpu/metal_schedule.elisa src/gpu/objc_runtime.elisa src/gpu/layout.elisa
 
 build/metal_host.o: $(METAL_HOST_SOURCES)
 	mkdir -p build

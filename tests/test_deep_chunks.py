@@ -17,6 +17,8 @@ BATCH, STEPS, NETWORKS = 3, 9, 2
 WIDTHS = (2, 5, 4, 6, 3, 5, 4, 6, 3)
 PLAIN = ("linear",) * 8
 EXTENDED = ("tanh", "logistic", "relu", "linear", "tanh", "relu", "tanh", "softmax")
+# Layers large enough that a backend stops running segments side by side.
+LARGE_WIDTHS, LARGE_BATCH, LARGE_STEPS = (512, 512, 4), 64, 3
 
 
 def matrix(random, rows, columns, scale=.3):
@@ -53,6 +55,21 @@ class DeepChunkTests(unittest.TestCase):
                     stepped.train([frame], [target], **options)
                 self.assertTrue(all(map(isfinite, whole.layers[-1].rates)))
                 self.assertEqual(stepped.state_dict(), whole.state_dict())
+
+    def test_large_layers(self):
+        random = Random(8)
+        layers = [DenseGLE(LARGE_BATCH, inputs, outputs, matrix(random, outputs, inputs, .02))
+                  for inputs, outputs in zip(LARGE_WIDTHS, LARGE_WIDTHS[1:])]
+        inputs, targets = ([matrix(random, LARGE_BATCH, width, 1.) for _ in range(LARGE_STEPS)]
+                           for width in (LARGE_WIDTHS[0], LARGE_WIDTHS[-1]))
+        whole, stepped = (MultilayerGLE.from_state_dict(MultilayerGLE(layers).state_dict(), device=DEVICE)
+                          for _ in range(2))
+        options = dict(dt=.05, tau_m=.5, tau_r=.3, eta=.001)
+        loss = whole.train(inputs, targets, **options)
+        for frame, target in zip(inputs, targets):
+            stepped.train([frame], [target], **options)
+        self.assertTrue(isfinite(loss))
+        self.assertEqual(stepped.state_dict(), whole.state_dict())
 
     def test_a_population(self):
         inputs, targets = frames(4, WIDTHS[0]), frames(5, WIDTHS[-1])
