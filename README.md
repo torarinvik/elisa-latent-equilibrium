@@ -216,7 +216,11 @@ cross-validation. With `stratify=True` both hold out each class in
 proportion, to within one sample, which keeps rare classes on both sides
 of a split. `standardize(samples, reference)` shifts and
 scales each feature by its mean and standard deviation over `reference`,
-the samples themselves by default. `two_moons(count, noise=0.1)` and
+the samples themselves by default, and `unstandardize(samples,
+reference)` undoes it, so a network trained on standardized targets can
+report its predictions in the targets' own units. `rescale(samples,
+reference, low=0.0, high=1.0)` maps each feature's range over
+`reference` onto `low` to `high`. `two_moons(count, noise=0.1)` and
 `spirals(count, classes=3)` return small `(samples, labels)` point sets
 that no straight line separates, for trying a classifier:
 
@@ -399,7 +403,8 @@ each thread takes the next network nobody has taken.
 | `available_devices()` | The devices that can train here, `"cpu"` first |
 | `present`, `final_rates` | Turn samples into held frames, and read each sample's rates back |
 | `sequence_batches`, `mean_rates` | Turn sequences into frames, and average each row's rates over time |
-| `split`, `folds`, `standardize` | Hold out samples, make cross-validation folds, scale features |
+| `split`, `folds` | Hold out samples, by class with `stratify=True`, and make cross-validation folds |
+| `standardize`, `unstandardize`, `rescale` | Scale features by their spread or range, and scale back |
 | `read_csv`, `encode_labels` | Read samples and labels from a CSV file, and number text labels by class |
 | `two_moons`, `spirals` | Small labelled point sets to try a classifier on |
 | `one_hot`, `predicted_labels`, `accuracy`, `top_k_accuracy`, `cross_entropy` | Classification targets, predictions and scores |

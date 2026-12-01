@@ -5,7 +5,8 @@ from operator import index
 
 from ._arguments import (_alignment, _buffer, _check_time_constants, _eta_scale, _finite_fp32, _matrix,
                          _step_parameters, _thread_count, _time_constants, _weight_keep)
-from ._datasets import final_rates, folds, mean_rates, present, sequence_batches, split, standardize
+from ._datasets import (final_rates, folds, mean_rates, present, rescale, sequence_batches, split, standardize,
+                        unstandardize)
 from ._initialization import InitializedLayer
 from ._metrics import (accuracy, balanced_accuracy, class_scores, confusion_matrix, cross_entropy, one_hot,
                        predicted_labels, roc_auc, top_k_accuracy)
@@ -436,5 +437,5 @@ __all__ = ["DenseGLE", "FitHistory", "GLEPopulation", "MultilayerGLE", "TwoLayer
            "balanced_accuracy", "class_scores", "confusion_matrix", "cosine_decay", "cosine_restarts",
            "cross_entropy", "encode_labels", "exponential_decay", "final_rates", "folds", "linear_decay",
            "mean_absolute_error", "mean_rates", "mean_squared_error", "one_hot", "predicted_labels", "present",
-           "r2_score", "read_csv", "reduce_on_plateau", "roc_auc", "sequence_batches", "spirals", "split",
-           "standardize", "step_decay", "top_k_accuracy", "two_moons", "warmup"]
+           "r2_score", "read_csv", "reduce_on_plateau", "rescale", "roc_auc", "sequence_batches", "spirals", "split",
+           "standardize", "step_decay", "top_k_accuracy", "two_moons", "unstandardize", "warmup"]

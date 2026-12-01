@@ -1,10 +1,12 @@
 """Turning samples into frames, holding samples out, scaling features and the toy point sets."""
 from collections import Counter
+from math import sqrt
 from random import Random
 import unittest
 
 from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, final_rates, folds, mean_rates, one_hot,
-                                      present, sequence_batches, spirals, split, standardize, two_moons)
+                                      present, rescale, sequence_batches, spirals, split, standardize, two_moons,
+                                      unstandardize)
 from test_workflow import BATCH, DEVICE, SETTINGS, WIDTHS, frames, network
 
 
@@ -116,6 +118,23 @@ class DatasetTests(unittest.TestCase):
             standardize([[1., 2.]], reference=samples)
         with self.assertRaises(ValueError):
             standardize([])
+
+    def test_unstandardize_reads_scaled_values_in_the_reference_units(self):
+        targets = [[10., -1.], [14., -1.], [18., -1.]]
+        self.assertEqual(unstandardize(standardize(targets), targets), targets)
+        self.assertEqual(unstandardize([[0., 0.], [1., 2.]], targets), [[14., -1.], [14. + sqrt(32 / 3), 1.]])
+        with self.assertRaises(ValueError):
+            unstandardize([[1.]], targets)
+
+    def test_rescale_maps_each_feature_range_onto_low_and_high(self):
+        samples = [[1., 5., 2.], [3., 5., 4.], [5., 5., 10.]]
+        self.assertEqual(rescale(samples), [[0., 0., 0.], [.5, 0., .25], [1., 0., 1.]])
+        self.assertEqual(rescale(samples, low=-1., high=1.), [[-1., -1., -1.], [0., -1., -.5], [1., -1., 1.]])
+        self.assertEqual(rescale([[7., 5., 0.]], samples), [[1.5, 0., -.25]])
+        for wrong in (lambda: rescale(samples, low=1., high=1.), lambda: rescale([[1.]], samples),
+                      lambda: rescale([])):
+            with self.assertRaises(ValueError):
+                wrong()
 
     def test_a_held_dataset_trains_and_scores(self):
         random = Random(29)

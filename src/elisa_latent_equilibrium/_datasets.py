@@ -93,6 +93,23 @@ def final_rates(rates, steps, count=None):
     return rows if count is None else rows[:index(count)]
 
 
+def _reference_columns(rows, reference):
+    """The features of `reference`, the rows themselves when it is None, one tuple per feature."""
+    basis = rows if reference is None else _rows(reference, "reference")
+    if len(basis[0]) != len(rows[0]):
+        raise ValueError(f"reference has {len(basis[0])} features, samples have {len(rows[0])}")
+    return list(zip(*basis))
+
+
+def _moments(rows, reference):
+    """Each feature's mean over reference, and its standard deviation, or 1 where it does not vary."""
+    columns = _reference_columns(rows, reference)
+    means = [fsum(column) / len(column) for column in columns]
+    deviations = [sqrt(fsum((value - mean) ** 2 for value in column) / len(column))
+                  for column, mean in zip(columns, means)]
+    return means, [deviation if deviation > 0 else 1.0 for deviation in deviations]
+
+
 def standardize(samples, reference=None):
     """Each feature of the samples less its mean and divided by its standard deviation over `reference`.
 
@@ -101,15 +118,36 @@ def standardize(samples, reference=None):
     does not vary across reference is only shifted.
     """
     rows = _rows(samples, "samples")
-    basis = rows if reference is None else _rows(reference, "reference")
-    if len(basis[0]) != len(rows[0]):
-        raise ValueError(f"reference has {len(basis[0])} features, samples have {len(rows[0])}")
-    columns = list(zip(*basis))
-    means = [fsum(column) / len(basis) for column in columns]
-    deviations = [sqrt(fsum((value - mean) ** 2 for value in column) / len(basis))
-                  for column, mean in zip(columns, means)]
-    scales = [deviation if deviation > 0 else 1.0 for deviation in deviations]
+    means, scales = _moments(rows, reference)
     return [[(value - mean) / scale for value, mean, scale in zip(row, means, scales)] for row in rows]
+
+
+def unstandardize(samples, reference):
+    """Undo `standardize(..., reference)`: each feature times its standard deviation over reference, plus its mean.
+
+    A network trained on standardized targets predicts in their scaled
+    units; pass its rates and the unscaled training targets to read them in
+    the targets' own units.
+    """
+    rows = _rows(samples, "samples")
+    means, scales = _moments(rows, reference)
+    return [[value * scale + mean for value, mean, scale in zip(row, means, scales)] for row in rows]
+
+
+def rescale(samples, reference=None, *, low=0.0, high=1.0):
+    """Each feature mapped linearly so its smallest value over `reference` becomes `low` and its largest `high`.
+
+    reference defaults to the samples themselves; samples outside its range
+    land outside [low, high]. A feature that does not vary across reference
+    is only shifted, its value becoming low.
+    """
+    if not low < high:
+        raise ValueError("low must be less than high")
+    rows = _rows(samples, "samples")
+    columns = _reference_columns(rows, reference)
+    lowest = [min(column) for column in columns]
+    spans = [(max(column) - least) / (high - low) or 1.0 for column, least in zip(columns, lowest)]
+    return [[(value - least) / span + low for value, least, span in zip(row, lowest, spans)] for row in rows]
 
 
 def _order(labels, seed, stratify):
