@@ -11,8 +11,8 @@ import unittest
 from elisa_latent_equilibrium import (DenseGLE, GLEPopulation, MultilayerGLE, accuracy, available_devices,
                                       class_scores, confusion_matrix, cosine_decay, cross_entropy,
                                       exponential_decay, final_rates, folds, mean_absolute_error, mean_rates,
-                                      mean_squared_error, one_hot, present, r2_score, sequence_batches, split,
-                                      standardize, step_decay, top_k_accuracy, warmup)
+                                      mean_squared_error, one_hot, present, r2_score, reduce_on_plateau,
+                                      sequence_batches, split, standardize, step_decay, top_k_accuracy, warmup)
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -227,6 +227,34 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(trained.state_dict(), states[1])
         self.assertNotEqual(states[1], states[3])
 
+    def test_fit_lowers_eta_on_a_plateau_and_saves_each_best_pass(self):
+        trained, manual = network(), network()
+        # The validation loss improves until pass 1, so pass 3 runs at half the rate.
+        scripted = iter([.5, .2, .3, .4])
+        trained.evaluate = lambda inputs, targets, **settings: next(scripted)
+        inputs, targets = frames(40, WIDTHS[0]), frames(41, WIDTHS[-1])
+        schedule = reduce_on_plateau(.08, factor=.5, patience=1)
+        states = []
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "best.json"
+            trained.fit(inputs, targets, epochs=4, eta=1., schedule=schedule, checkpoint=path,
+                        validation=(frames(42, WIDTHS[0]), frames(43, WIDTHS[-1])),
+                        callback=lambda epoch, loss: states.append(trained.state_dict()), **SETTINGS)
+            saved = MultilayerGLE.load(path, device=DEVICE).state_dict()
+        manual.fit(inputs, targets, epochs=4, eta=1., schedule=[.08, .08, .08, .08 * .5].__getitem__, **SETTINGS)
+        self.assertEqual(trained.state_dict(), manual.state_dict())
+        self.assertEqual(schedule.eta, .08 * .25)
+        self.assertEqual(saved, states[1])
+        self.assertNotEqual(states[1], states[3])
+
+    def test_fit_saves_every_pass_without_validation(self):
+        trained = network()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "last.json"
+            trained.fit(frames(44, WIDTHS[0]), frames(45, WIDTHS[-1]), epochs=2, eta=.05, checkpoint=path,
+                        **SETTINGS)
+            self.assertEqual(MultilayerGLE.load(path, device=DEVICE).state_dict(), trained.state_dict())
+
     def test_fit_reports_validation_from_rest_and_needs_it_for_patience(self):
         trained, reference = network(), network()
         validation = (frames(21, WIDTHS[0]), frames(22, WIDTHS[-1]))
@@ -268,6 +296,18 @@ class ScheduleTests(unittest.TestCase):
         for wrong in (lambda: step_decay(1., .5, 0), lambda: cosine_decay(1., 0), lambda: warmup(lambda e: 1., 0)):
             with self.assertRaises(ValueError):
                 wrong()
+
+    def test_reduce_on_plateau_waits_for_patience_and_keeps_the_floor(self):
+        schedule = reduce_on_plateau(1., factor=.5, patience=2, floor=.3, min_delta=.01)
+        rates = []
+        for loss in (1., .995, .99, .5, .6, .7, .8, .9, 1.):
+            rates.append(schedule(len(rates)))
+            schedule.observe(loss)
+        self.assertEqual(rates, [1., 1., 1., .5, .5, .5, .3, .3, .3])
+        self.assertEqual(schedule.best, .5)
+        for wrong in (dict(factor=1.), dict(factor=0.), dict(patience=0), dict(floor=-1.), dict(min_delta=-.1)):
+            with self.assertRaises(ValueError):
+                reduce_on_plateau(1., **wrong)
 
 
 class DatasetTests(unittest.TestCase):

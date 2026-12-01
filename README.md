@@ -118,7 +118,10 @@ pass's training loss and validation loss.
 
 `step_decay(eta, factor, every)`, `exponential_decay(eta, factor)`,
 `cosine_decay(eta, epochs, floor=0.0)` and `warmup(schedule, epochs)`
-build common schedules.
+build common schedules. `reduce_on_plateau(eta, factor=0.5, patience=3)`
+multiplies `eta` by `factor` once the loss has not improved for `patience`
+passes; it hears the validation loss when `fit` has validation data, and
+the training loss otherwise, so each fit takes a new one.
 
 `validation=(inputs, targets)` evaluates the network from rest after each
 pass. `patience=` stops training once the validation loss has not improved
@@ -136,6 +139,9 @@ print(history.validation, history.best_epoch)
 
 The returned list holds the training losses; its `validation` and
 `best_epoch` attributes hold the validation losses and the best pass.
+`checkpoint=path` saves the network after each pass, or with validation
+data after each pass that sets a new best, so an interrupted fit keeps its
+progress.
 `load_state_dict(checkpoint)` puts a checkpoint's parameters and state into
 a network of the same shape on its own device, and `summary()` returns a
 table of the layers and their parameter counts. `with_batch(batch)` returns
@@ -310,7 +316,9 @@ whole population, and `save(path)` and `GLEPopulation.load(path)` keep it in
 a JSON file. `fit(inputs, targets, epochs=..., **settings)` trains
 every network for several passes as `MultilayerGLE.fit()` does and returns
 each pass's losses, one per network; `verbose=True` prints each pass's
-lowest, mean and highest loss. `evaluate(inputs, targets, **settings)` returns each
+lowest, mean and highest loss, `checkpoint=path` saves the population
+after each pass, and `reduce_on_plateau` hears the mean loss over the
+networks. `evaluate(inputs, targets, **settings)` returns each
 network's loss with learning off and leaves the population unchanged,
 `set_eta_scale(layer, scale)` freezes or scales a layer in every network,
 `copy()` makes an independent population, and `network(position)` takes one
@@ -337,7 +345,7 @@ each thread takes the next network nobody has taken.
 | `one_hot`, `accuracy`, `top_k_accuracy`, `cross_entropy` | Classification targets and scores |
 | `confusion_matrix`, `class_scores` | Per-class counts, and precision, recall and F1 from them |
 | `mean_squared_error`, `mean_absolute_error`, `r2_score` | Regression scores against real-valued targets |
-| `step_decay`, `exponential_decay`, `cosine_decay`, `warmup` | Learning-rate schedules for `fit` |
+| `step_decay`, `exponential_decay`, `cosine_decay`, `warmup`, `reduce_on_plateau` | Learning-rate schedules for `fit` |
 
 ## How a training step works
 

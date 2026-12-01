@@ -169,7 +169,7 @@ class NetworkWorkflow:
 
     def fit(self, inputs, targets, *, epochs, dt, tau_m, tau_r, eta, chunk_steps=None, schedule=None,
             reset_each_epoch=True, callback=None, validation=None, patience=None, restore_best=False,
-            shuffle=False, hold=1, seed=0, verbose=False, **settings):
+            shuffle=False, hold=1, seed=0, verbose=False, checkpoint=None, **settings):
         """Train for `epochs` passes over a sequence and return each pass's mean loss.
 
         Each pass trains on chunks of chunk_steps frames, all of them by
@@ -190,6 +190,11 @@ class NetworkWorkflow:
         for `patience` passes, and restore_best=True ends with the weights
         and state of the pass whose validation loss was lowest. The returned
         list is a FitHistory, which also keeps the validation losses.
+
+        A schedule with an observe(loss) method, such as `reduce_on_plateau`
+        returns, hears each pass's validation loss, or its training loss
+        without validation data. checkpoint, a path, is saved after each
+        pass, or with validation data after each pass that sets a new best.
         """
         epochs = index(epochs)
         if epochs < 0:
@@ -235,6 +240,10 @@ class NetworkWorkflow:
                     best_state = self.state_dict() if restore_best else None
                 else:
                     waited += 1
+            if hasattr(schedule, "observe"):
+                schedule.observe(history.validation[-1] if validation is not None else history[-1])
+            if checkpoint is not None and (validation is None or history.best_epoch == epoch):
+                self.save(checkpoint)
             if verbose:
                 print(_progress(epoch, epochs, history))
             if callback is not None and callback(epoch, history[-1]) is False:

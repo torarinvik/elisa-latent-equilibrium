@@ -8,7 +8,7 @@ from random import Random
 import tempfile
 import unittest
 
-from elisa_latent_equilibrium import DenseGLE, GLEPopulation, MultilayerGLE
+from elisa_latent_equilibrium import DenseGLE, GLEPopulation, MultilayerGLE, reduce_on_plateau
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -88,6 +88,18 @@ class PopulationTests(unittest.TestCase):
         self.assertEqual(population.state_dicts(), before)
         with self.assertRaises(IndexError):
             population.network(NETWORKS)
+
+    def test_fit_saves_each_pass_and_feeds_the_mean_loss_to_a_plateau_schedule(self):
+        inputs, targets = chunks(9, WIDTHS[0]), chunks(10, WIDTHS[-1])
+        population = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        schedule = reduce_on_plateau(.05, patience=1)
+        settings = {name: OPTIONS[name] for name in ("dt", "tau_m", "tau_r")}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "population.json"
+            history = population.fit(inputs, targets, epochs=2, eta=1., schedule=schedule, checkpoint=path,
+                                     **settings)
+            self.assertEqual(GLEPopulation.load(path, device=DEVICE).state_dicts(), population.state_dicts())
+        self.assertEqual(schedule.best, min(sum(losses) / len(losses) for losses in history))
 
     def test_fit_matches_chunked_training_and_follows_the_schedule(self):
         inputs, targets = chunks(7, WIDTHS[0]), chunks(8, WIDTHS[-1])
