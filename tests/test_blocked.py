@@ -6,9 +6,9 @@ from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
 
 
 SETTINGS = dict(dt=.1, tau_m=.4, tau_r=.3)
-# Wide enough for one sixteen-lane chunk and a remainder, at every layer.
-WIDTHS = (20, 37, 18, 5)
-ACTIVATIONS = ("tanh", "linear", "linear")
+# Widths that take pieces of sixteen, eight and four lanes, each with a remainder.
+WIDTHS = (20, 37, 18, 10, 6, 5)
+ACTIVATIONS = ("tanh", "linear", "linear", "tanh", "linear")
 # Four samples go together, and two go alone.
 BATCH, STEPS = 6, 4
 FIELDS = ("soma", "error_state", "rates", "errors", "feedback")
@@ -60,14 +60,19 @@ class BlockedSampleTests(unittest.TestCase):
 
     def test_trained_samples_match_one_by_one(self):
         self.check_each_sample_runs_as_it_would_alone(True, ACTIVATIONS)
-        self.check_each_sample_runs_as_it_would_alone(True, ("relu", "linear", "softmax"))
+        self.check_each_sample_runs_as_it_would_alone(True, ("relu", "linear", "elu", "linear", "softmax"))
 
 
 class BlockedOutputTests(unittest.TestCase):
     def test_an_output_learns_the_same_bits_in_any_position(self):
         """Moving the last output first moves it between a group of four and the one-at-a-time remainder."""
+        for inputs in (20, 10, 6):
+            with self.subTest(inputs=inputs):
+                self.check_last_output_learns_alike_first(inputs)
+
+    def check_last_output_learns_alike_first(self, inputs):
         random = Random(9)
-        inputs, outputs = 20, 5
+        outputs = 5
         weights, bias = matrix(random, outputs, inputs), matrix(random, 1, outputs)
         data, targets = frames(random, BATCH, inputs), frames(random, BATCH, outputs)
         order = [outputs - 1] + list(range(outputs - 1))

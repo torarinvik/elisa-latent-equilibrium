@@ -37,62 +37,77 @@ struct FourOutputs:
 
 extend DenseLayer:
     private:
-        # How many positions of each run the kernel keeps in registers.
+        # The most positions of each run the kernel keeps in registers.
         const BLOCK_LANES: usize = 16
         # How many runs share each row.
         const BLOCK_RUNS: usize = 4
-        # The registers the kernel keeps: every lane of every run.
-        const BLOCK_SIZE: usize = 64
+        # The fewest positions worth taking four runs at a time; narrower rows go one run at a time.
+        const NARROWEST_BLOCK: usize = 4
 
         """
-        Adds every row to sixteen positions of four runs, from `start`, and
-        stores the sums of lanes `first_stored` onward. Run `k` starts at
-        `totals[k * total_stride]` and adds row `r`, which starts at
-        `rows[r * row_stride]`, scaled by `scales[k * scale_stride + r * scale_step]`.
+        Adds every row to `Lanes` positions of four runs, from `start`, and
+        stores the sums of lanes `first_stored` onward; `Size` is four times
+        `Lanes`. Run `k` starts at `totals[k * total_stride]` and adds row `r`,
+        which starts at `rows[r * row_stride]`, scaled by
+        `scales[k * scale_stride + r * scale_step]`.
         """
-        def add_rows_to_four_runs(totals: mutable view[f32], rows: view[f32], scales: view[f32], shape: FourTotals, start: usize, first_stored: usize) -> void:
-            requires 3 * shape.total_stride + start + BLOCK_LANES <= totals.len
-            requires shape.row_count == 0 or (shape.row_count - 1) * shape.row_stride + start + BLOCK_LANES <= rows.len
+        def add_rows_to_four_runs[Lanes: usize, Size: usize](totals: mutable view[f32], rows: view[f32], scales: view[f32], shape: FourTotals, start: usize, first_stored: usize) -> void:
+            requires Size == BLOCK_RUNS * Lanes
+            requires 3 * shape.total_stride + start + Lanes <= totals.len
+            requires shape.row_count == 0 or (shape.row_count - 1) * shape.row_stride + start + Lanes <= rows.len
             requires shape.row_count == 0 or 3 * shape.scale_stride + (shape.row_count - 1) * shape.scale_step < scales.len
-            summed: f32[BLOCK_SIZE] = sums_of_four_runs(loaded_lanes(totals, shape, start), rows, scales, shape, start)
-            for lane in 0..<BLOCK_SIZE:
-                if lane % BLOCK_LANES >= first_stored:
-                    totals[(lane / BLOCK_LANES) * shape.total_stride + start + lane % BLOCK_LANES] <- summed[lane]
+            summed: f32[Size] = sums_of_four_runs[Lanes, Size](loaded_lanes[Lanes, Size](totals, shape, start), rows, scales, shape, start)
+            for lane in 0..<Size:
+                if lane % Lanes >= first_stored:
+                    totals[(lane / Lanes) * shape.total_stride + start + lane % Lanes] <- summed[lane]
 
-        # The starting totals of sixteen positions of four runs, from `start`.
-        def loaded_lanes(totals: view[f32], shape: FourTotals, start: usize) -> f32[BLOCK_SIZE]:
-            for lane in 0..<BLOCK_SIZE |sums: f32[BLOCK_SIZE] = zeroed| -> sums:
-                sums[lane] <- totals[(lane / BLOCK_LANES) * shape.total_stride + start + lane % BLOCK_LANES]
+        # The starting totals of `Lanes` positions of four runs, from `start`.
+        def loaded_lanes[Lanes: usize, Size: usize](totals: view[f32], shape: FourTotals, start: usize) -> f32[Size]:
+            for lane in 0..<Size |sums: f32[Size] = zeroed| -> sums:
+                sums[lane] <- totals[(lane / Lanes) * shape.total_stride + start + lane % Lanes]
 
         # The kernel's sums: each lane's starting total with every row added in order, kept in registers throughout.
-        def sums_of_four_runs(initial: f32[BLOCK_SIZE], rows: view[f32], scales: view[f32], shape: FourTotals, start: usize) -> f32[BLOCK_SIZE]:
-            for row in 0..<shape.row_count |sums: f32[BLOCK_SIZE] = initial| -> sums:
+        def sums_of_four_runs[Lanes: usize, Size: usize](initial: f32[Size], rows: view[f32], scales: view[f32], shape: FourTotals, start: usize) -> f32[Size]:
+            for row in 0..<shape.row_count |sums: f32[Size] = initial| -> sums:
                 values: view[f32] =
                     offset: usize = row * shape.row_stride + start
-                    rows[offset:offset + BLOCK_LANES]
+                    rows[offset:offset + Lanes]
                 factors: f32[BLOCK_RUNS] =
                     scale_at: usize = row * shape.scale_step
                     [scales[scale_at], scales[shape.scale_stride + scale_at], scales[2 * shape.scale_stride + scale_at], scales[3 * shape.scale_stride + scale_at]]
-                for lane in 0..<BLOCK_LANES:
+                for lane in 0..<Lanes:
                     value: f32 = values[lane]
                     sums[lane] <- sums[lane] + value * factors[0]
-                    sums[BLOCK_LANES + lane] <- sums[BLOCK_LANES + lane] + value * factors[1]
-                    sums[2 * BLOCK_LANES + lane] <- sums[2 * BLOCK_LANES + lane] + value * factors[2]
-                    sums[3 * BLOCK_LANES + lane] <- sums[3 * BLOCK_LANES + lane] + value * factors[3]
+                    sums[Lanes + lane] <- sums[Lanes + lane] + value * factors[1]
+                    sums[2 * Lanes + lane] <- sums[2 * Lanes + lane] + value * factors[2]
+                    sums[3 * Lanes + lane] <- sums[3 * Lanes + lane] + value * factors[3]
 
         """
-        Adds every row to the first `width` positions of four runs, sixteen
-        positions at a time. When `width` is not a multiple of sixteen, the
-        last sixteen positions go first and store only the lanes no other
+        Adds every row to the first `width` positions of four runs, in the
+        widest pieces of sixteen, eight or four positions that `width` holds.
+        """
+        def add_rows_to_runs(totals: mutable view[f32], rows: view[f32], scales: view[f32], shape: FourTotals, width: usize) -> void:
+            requires NARROWEST_BLOCK <= width and width <= shape.total_stride and width <= shape.row_stride
+            if width >= BLOCK_LANES:
+                add_rows_in_pieces[16, 64](totals, rows, scales, shape, width)
+            elif width >= 8:
+                add_rows_in_pieces[8, 32](totals, rows, scales, shape, width)
+            else:
+                add_rows_in_pieces[4, 16](totals, rows, scales, shape, width)
+
+        """
+        Adds every row to the first `width` positions of four runs, `Lanes`
+        positions at a time. When `width` is not a multiple of `Lanes`, the
+        last `Lanes` positions go first and store only the lanes no other
         piece covers: they still read every starting total before any piece
         writes it, so each position adds its rows once, in order.
         """
-        def add_rows_to_runs(totals: mutable view[f32], rows: view[f32], scales: view[f32], shape: FourTotals, width: usize) -> void:
-            requires BLOCK_LANES <= width and width <= shape.total_stride and width <= shape.row_stride
-            if width % BLOCK_LANES != 0:
-                add_rows_to_four_runs(totals, rows, scales, shape, width - BLOCK_LANES, BLOCK_LANES - width % BLOCK_LANES)
-            for piece in 0..<width / BLOCK_LANES:
-                add_rows_to_four_runs(totals, rows, scales, shape, piece * BLOCK_LANES, 0)
+        def add_rows_in_pieces[Lanes: usize, Size: usize](totals: mutable view[f32], rows: view[f32], scales: view[f32], shape: FourTotals, width: usize) -> void:
+            requires Lanes <= width
+            if width % Lanes != 0:
+                add_rows_to_four_runs[Lanes, Size](totals, rows, scales, shape, width - Lanes, Lanes - width % Lanes)
+            for piece in 0..<width / Lanes:
+                add_rows_to_four_runs[Lanes, Size](totals, rows, scales, shape, piece * Lanes, 0)
 
         # How many of `count` samples or outputs go four at a time.
         def grouped_count(count: usize) -> usize:
@@ -100,7 +115,7 @@ extend DenseLayer:
 
         # Whether four samples share rows: their drives sum by input, or their errors go back through the forward weights.
         def groups_samples(work: LayerStep&) -> bool:
-            work.transposed.len != 0 or (work.feeds_back and work.model.backward.len == 0 and work.width >= BLOCK_LANES)
+            work.transposed.len != 0 or (work.feeds_back and work.model.backward.len == 0 and work.width >= NARROWEST_BLOCK)
 
         # Advances samples `sample` to `sample + 3` of a plain layer and sends their errors to its inputs.
         def forward_four_plain_samples(work: LayerStep&, sample: usize) -> void:
@@ -145,7 +160,7 @@ extend DenseLayer:
 
         # Sends the errors of samples `sample` to `sample + 3` back through the forward weights.
         def feed_back_through_weights(work: LayerStep&, sample: usize) -> void:
-            if work.width >= BLOCK_LANES:
+            if work.width >= NARROWEST_BLOCK:
                 feed_back_four_samples(work.layer.weights, work.layer.errors, work.layer.feedback, sample, work.width, work.outputs)
             else:
                 for member in sample..<sample + BLOCK_RUNS:
@@ -165,26 +180,36 @@ extend DenseLayer:
                 feedback[position] <- 0.0
             add_rows_to_runs(feedback[first:first + BLOCK_RUNS * input_count], weights, errors[sample * output_count:(sample + BLOCK_RUNS) * output_count], FourTotals{total_stride: input_count, row_stride: input_count, row_count: output_count, scale_stride: output_count, scale_step: 1}, input_count)
 
+        # Learns the weights of four outputs, in the widest pieces of sixteen, eight or four features their rows hold.
+        def learn_four_outputs(group: FourOutputs) -> void:
+            requires NARROWEST_BLOCK <= group.input_count and group.output + BLOCK_RUNS <= group.output_count
+            if group.input_count >= BLOCK_LANES:
+                learn_in_pieces[16, 64](group)
+            elif group.input_count >= 8:
+                learn_in_pieces[8, 32](group)
+            else:
+                learn_in_pieces[4, 16](group)
+
         """
-        Learns the weights of four outputs, with their gradients over the batch
-        taken sixteen features at a time. When the features are not a multiple
-        of sixteen, the last sixteen features learn only those no other piece
+        Learns the four outputs' weights `Lanes` features at a time, their
+        gradients summed over the batch. When the features are not a multiple
+        of `Lanes`, the last `Lanes` features learn only those no other piece
         covers.
         """
-        def learn_four_outputs(group: FourOutputs) -> void:
-            requires BLOCK_LANES <= group.input_count and group.output + BLOCK_RUNS <= group.output_count
-            for piece in 0..<group.input_count / BLOCK_LANES:
-                learn_four_output_lanes(group, piece * BLOCK_LANES, 0)
-            if group.input_count % BLOCK_LANES != 0:
-                learn_four_output_lanes(group, group.input_count - BLOCK_LANES, BLOCK_LANES - group.input_count % BLOCK_LANES)
+        def learn_in_pieces[Lanes: usize, Size: usize](group: FourOutputs) -> void:
+            requires Lanes <= group.input_count
+            for piece in 0..<group.input_count / Lanes:
+                learn_four_output_lanes[Lanes, Size](group, piece * Lanes, 0)
+            if group.input_count % Lanes != 0:
+                learn_four_output_lanes[Lanes, Size](group, group.input_count - Lanes, Lanes - group.input_count % Lanes)
 
-        # Learns sixteen features, from `feature`, of the four outputs, skipping the first `first_learned` of them.
-        def learn_four_output_lanes(group: FourOutputs, feature: usize, first_learned: usize) -> void:
-            requires feature + BLOCK_LANES <= group.input_count
-            gradients: f32[BLOCK_SIZE] = sums_of_four_runs(zeroed, group.inputs[feature:group.inputs.len], group.errors[group.output:group.errors.len], FourTotals{total_stride: BLOCK_LANES, row_stride: group.input_count, row_count: group.batch_size, scale_stride: 1, scale_step: group.output_count}, 0)
-            for lane in 0..<BLOCK_SIZE:
-                if lane % BLOCK_LANES >= first_learned:
-                    store_learned_weight(group.weights, group.transposed, group.output + lane / BLOCK_LANES, feature + lane % BLOCK_LANES, gradients[lane], group.learning_rate, group.keep, group.batch_size, group.input_count, group.output_count)
+        # Learns `Lanes` features, from `feature`, of the four outputs, skipping the first `first_learned` of them.
+        def learn_four_output_lanes[Lanes: usize, Size: usize](group: FourOutputs, feature: usize, first_learned: usize) -> void:
+            requires feature + Lanes <= group.input_count
+            gradients: f32[Size] = sums_of_four_runs[Lanes, Size](zeroed, group.inputs[feature:group.inputs.len], group.errors[group.output:group.errors.len], FourTotals{total_stride: Lanes, row_stride: group.input_count, row_count: group.batch_size, scale_stride: 1, scale_step: group.output_count}, 0)
+            for lane in 0..<Size:
+                if lane % Lanes >= first_learned:
+                    store_learned_weight(group.weights, group.transposed, group.output + lane / Lanes, feature + lane % Lanes, gradients[lane], group.learning_rate, group.keep, group.batch_size, group.input_count, group.output_count)
 
         # Learns one weight from its gradient and copies it into the transposed weights, when the layer keeps them.
         def store_learned_weight(weights: mutable view[f32], transposed: mutable view[f32], output: usize, feature: usize, gradient: f32, learning_rate: f32, keep: f32, batch_size: Dimension, input_count: usize, output_count: usize) -> void:

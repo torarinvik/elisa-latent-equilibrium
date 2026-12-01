@@ -102,11 +102,14 @@ module DenseLayer:
 
         """
         Whether a layer keeps a transposed copy of its weights. Summing by
-        input pays once a layer has enough outputs to fill vector lanes, and
-        reassociated sums over many inputs do not need it.
+        input pays once a layer has enough outputs to fill the kernel's
+        sixteen lanes, and reassociated sums over many inputs do not need it.
+        A narrower layer sums each drive over its own row of the weights,
+        which rounds each product before adding it, so moving it would
+        change its bits.
         """
         def keeps_transposed(input_count: usize, output_count: usize, vectorized: bool) -> bool:
-            output_count >= 16 and not (vectorized and input_count >= 64)
+            output_count >= BLOCK_LANES and not (vectorized and input_count >= 64)
 
         # Where the layer sums by input, the sample's rates hold its drives until they are rewritten here.
         def update_neurons(weights: view[f32], by_input: bool, bias: view[f32], inputs: view[f32], signals: view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], sample: usize, input_count: usize, output_count: usize, time_step: f32, membrane_time: f32, rate_time: f32, vectorized: bool) -> void:
@@ -150,7 +153,7 @@ module DenseLayer:
         """
         def learn_weights[BlockWidth: usize](weights: mutable view[f32], transposed: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, first_output: usize, stop_output: usize, learning_rate: f32, keep: f32) -> void:
             requires batch_size > 0 and stop_output <= output_count
-            grouped_stop: usize = first_output + (grouped_count(stop_output - first_output) if input_count >= BLOCK_LANES else 0)
+            grouped_stop: usize = first_output + (grouped_count(stop_output - first_output) if input_count >= NARROWEST_BLOCK else 0)
             for group in 0..<(grouped_stop - first_output) / BLOCK_RUNS:
                 learn_four_outputs(FourOutputs{weights: weights, transposed: transposed, errors: errors, inputs: inputs, batch_size: batch_size, input_count: input_count, output_count: output_count, output: first_output + BLOCK_RUNS * group, learning_rate: learning_rate, keep: keep})
             for output in grouped_stop..<stop_output:

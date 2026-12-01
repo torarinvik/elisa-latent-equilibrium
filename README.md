@@ -252,7 +252,7 @@ to sixteen. The result is the same bits on any number of threads. The
 drives, the feedback and the weight gradients each take four samples, or
 four outputs, at a time, so every weight row loaded serves four totals;
 each total still adds its rows in order, so the bits match taking them
-one by one.
+one by one. A layer as narrow as four inputs takes them this way too.
 
 Metal and CUDA run the full update
 on the GPU and reuse model state and workspace across calls. A GPU
