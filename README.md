@@ -229,6 +229,21 @@ print(accuracy(final_rates(rates, 20, len(test_samples)), test_labels))
 `python3 -m examples.classification` runs this workflow on three
 overlapping clusters and prints each class's scores.
 
+Your own data can come from a CSV file of numbers with one label column.
+`read_csv(path, label_column=-1, label_type=str, header=False,
+delimiter=",")` returns `(samples, labels)`: each row's other columns as a
+sample of floats, and its label column passed through `label_type`, so
+`int` reads class numbers and `float` regression targets.
+`label_column=None` reads features only. `encode_labels(labels, classes=None)`
+numbers text labels by their sorted classes and returns `(codes, classes)`;
+pass the training set's classes to number a test set the same way:
+
+```python
+samples, names = read_csv("iris.csv", header=True)
+labels, classes = encode_labels(names)
+targets = present(one_hot(labels, len(classes)), batch=32, steps=1)
+```
+
 ## Supported methods
 
 The layers follow Generalized Latent Equilibrium. Three related methods
@@ -379,6 +394,7 @@ each thread takes the next network nobody has taken.
 | `present`, `final_rates` | Turn samples into held frames, and read each sample's rates back |
 | `sequence_batches`, `mean_rates` | Turn sequences into frames, and average each row's rates over time |
 | `split`, `folds`, `standardize` | Hold out samples, make cross-validation folds, scale features |
+| `read_csv`, `encode_labels` | Read samples and labels from a CSV file, and number text labels by class |
 | `two_moons`, `spirals` | Small labelled point sets to try a classifier on |
 | `one_hot`, `predicted_labels`, `accuracy`, `top_k_accuracy`, `cross_entropy` | Classification targets, predictions and scores |
 | `confusion_matrix`, `class_scores` | Per-class counts, and precision, recall and F1 from them |

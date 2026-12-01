@@ -1,0 +1,72 @@
+"""Reading samples and labels from CSV files, and numbering labels by class."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from elisa_latent_equilibrium import encode_labels, one_hot, read_csv
+
+
+def written(directory, text, name="data.csv"):
+    path = Path(directory) / name
+    path.write_text(text)
+    return path
+
+
+class ReadCsvTests(unittest.TestCase):
+    def test_reads_features_and_the_last_column_as_text_labels(self):
+        with TemporaryDirectory() as directory:
+            samples, labels = read_csv(written(directory, "5.1,3.5,setosa\n6.2, 2.9 ,versicolor\n\n7.0,3.2,setosa\n"))
+        self.assertEqual(samples, [[5.1, 3.5], [6.2, 2.9], [7.0, 3.2]])
+        self.assertEqual(labels, ["setosa", "versicolor", "setosa"])
+
+    def test_skips_a_header_and_converts_labels_from_any_column(self):
+        with TemporaryDirectory() as directory:
+            path = written(directory, "label;x;y\n1;0.5;-1\n0;2;3e-1\n")
+            samples, labels = read_csv(path, label_column=0, label_type=int, header=True, delimiter=";")
+        self.assertEqual(samples, [[0.5, -1.0], [2.0, 0.3]])
+        self.assertEqual(labels, [1, 0])
+
+    def test_reads_every_column_as_a_feature_without_a_label_column(self):
+        with TemporaryDirectory() as directory:
+            self.assertEqual(read_csv(written(directory, "1,2\n3,4\n"), label_column=None),
+                             ([[1.0, 2.0], [3.0, 4.0]], None))
+            self.assertEqual(read_csv(written(directory, "x,y\n", "empty.csv"), header=True), ([], []))
+
+    def test_float_labels_become_regression_targets(self):
+        with TemporaryDirectory() as directory:
+            samples, values = read_csv(written(directory, "1,2,0.25\n3,4,-1.5\n"), label_type=float)
+        self.assertEqual([[value] for value in values], [[0.25], [-1.5]])
+        self.assertEqual(samples, [[1.0, 2.0], [3.0, 4.0]])
+
+    def test_names_the_line_of_a_bad_row(self):
+        with TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "line 2: expected 3 columns, received 2"):
+                read_csv(written(directory, "1,2,a\n3,b\n"))
+            with self.assertRaisesRegex(ValueError, "line 3: could not convert"):
+                read_csv(written(directory, "1,2,a\n\n3,x,b\n"))
+            with self.assertRaisesRegex(ValueError, "line 1: label 'a'"):
+                read_csv(written(directory, "1,2,a\n"), label_type=int)
+            with self.assertRaisesRegex(ValueError, "label_column 3 is outside rows of 3 columns"):
+                read_csv(written(directory, "1,2,a\n"), label_column=3)
+            with self.assertRaisesRegex(ValueError, "a feature column besides"):
+                read_csv(written(directory, "a\nb\n"))
+
+
+class EncodeLabelsTests(unittest.TestCase):
+    def test_numbers_labels_by_their_sorted_classes(self):
+        codes, classes = encode_labels(["versicolor", "setosa", "virginica", "setosa"])
+        self.assertEqual(classes, ["setosa", "versicolor", "virginica"])
+        self.assertEqual(codes, [1, 0, 2, 0])
+        self.assertEqual(one_hot(codes, len(classes))[0], [0.0, 1.0, 0.0])
+
+    def test_numbers_another_set_with_the_training_classes(self):
+        _, classes = encode_labels(["b", "a", "c"])
+        self.assertEqual(encode_labels(["c", "c"], classes), ([2, 2], ["a", "b", "c"]))
+        with self.assertRaisesRegex(ValueError, "label 'd' is not among the classes"):
+            encode_labels(["a", "d"], classes)
+        with self.assertRaisesRegex(ValueError, "classes must not repeat"):
+            encode_labels(["a"], ["a", "a"])
+
+
+if __name__ == "__main__":
+    unittest.main()
