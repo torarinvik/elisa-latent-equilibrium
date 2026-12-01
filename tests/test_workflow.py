@@ -11,7 +11,7 @@ import unittest
 from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, available_devices, class_scores,
                                       confusion_matrix, cosine_decay, cross_entropy, exponential_decay,
                                       final_rates, folds, one_hot, present, split, standardize, step_decay,
-                                      warmup)
+                                      top_k_accuracy, warmup)
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -345,6 +345,17 @@ class MetricTests(unittest.TestCase):
         labels = [max(range(3), key=row.__getitem__) for row in last]
         self.assertEqual(accuracy(predicted, labels), 1.)
         self.assertAlmostEqual(cross_entropy(predicted, labels), cross_entropy(last, labels))
+
+    def test_top_k_accuracy_counts_labels_among_the_largest_rates(self):
+        rates = [[.7, .2, .1], [.1, .3, .6], [.2, .5, .3], [.5, .5, 0.]]
+        labels = [1, 1, 0, 1]
+        self.assertEqual(top_k_accuracy(rates, labels, 1), accuracy(rates, labels))
+        self.assertEqual(top_k_accuracy(rates, labels, 2), 3 / 4)
+        self.assertEqual(top_k_accuracy(rates, labels, 3), 1.)
+        for wrong in (lambda: top_k_accuracy(rates, labels, 0), lambda: top_k_accuracy(rates, labels, 4),
+                      lambda: top_k_accuracy(rates, labels[:2], 1)):
+            with self.assertRaises(ValueError):
+                wrong()
 
     def test_confusion_matrix_counts_labels_against_predictions(self):
         rates = [[.7, .2, .1], [.1, .3, .6], [.2, .5, .3], [.6, .3, .1]]

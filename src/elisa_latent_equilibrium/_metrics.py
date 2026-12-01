@@ -38,6 +38,23 @@ def accuracy(rates, labels):
     return sum(guess == label for guess, label in zip(predicted, labels)) / len(rows)
 
 
+def top_k_accuracy(rates, labels, k):
+    """The fraction of rows whose label is among the row's `k` largest rates.
+
+    Takes the same shapes as `accuracy`, which is top_k_accuracy with k=1.
+    Equal rates rank in class order.
+    """
+    rows = _rows(rates, "rates")
+    k = index(k)
+    if not 1 <= k <= len(rows[0]):
+        raise ValueError(f"k must lie between 1 and the {len(rows[0])} classes")
+    labels = [index(label) for label in labels]
+    if len(labels) != len(rows):
+        raise ValueError(f"expected {len(rows)} labels, received {len(labels)}")
+    ranked = (sorted(range(len(row)), key=lambda column: -row[column])[:k] for row in rows)
+    return sum(label in best for best, label in zip(ranked, labels)) / len(rows)
+
+
 def _predicted(rows, labels):
     """Each row's class with the largest rate, beside the labels as integers."""
     labels = [index(label) for label in labels]
