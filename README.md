@@ -183,6 +183,9 @@ rates = network.predict(present(test_samples, 32, 20), dt=0.1, tau_m=0.4, tau_r=
 print(accuracy(final_rates(rates, 20, len(test_samples)), test_labels))
 ```
 
+`python3 -m examples.classification` runs this workflow on three
+overlapping clusters and prints each class's scores.
+
 ## Supported methods
 
 The layers follow Generalized Latent Equilibrium. Three related methods
