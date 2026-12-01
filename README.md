@@ -341,9 +341,12 @@ whole population, and `save(path)` and `GLEPopulation.load(path)` keep it in
 a JSON file. `fit(inputs, targets, epochs=..., **settings)` trains
 every network for several passes as `MultilayerGLE.fit()` does and returns
 each pass's losses, one per network; `verbose=True` prints each pass's
-lowest, mean and highest loss, `checkpoint=path` saves the population
-after each pass, `reduce_on_plateau` hears the mean loss over the
-networks, and `repeat=n` holds each frame for `n` steps.
+lowest, mean and highest loss, and `shuffle`, `hold`, `seed`, `repeat`,
+`validation`, `patience`, `restore_best` and `checkpoint` work as they do
+for one network. Each validation entry holds one loss per network, and
+patience, `restore_best`, checkpoints and `reduce_on_plateau` follow the
+mean over the networks. `load_state_dicts(checkpoints)` puts checkpoints
+into a population of the same shape on its own device.
 `predict(inputs, **settings)` returns each network's output rates for its
 own inputs, and `evaluate(inputs, targets, **settings)` returns each
 network's loss with learning off; both leave the population unchanged.
@@ -362,7 +365,7 @@ each thread takes the next network nobody has taken.
 | --- | --- |
 | `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
 | `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
-| `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts` |
+| `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts`, `load_state_dicts` |
 | `FitHistory` | What `fit` returns: each pass's loss, with `validation` and `best_epoch` |
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |
 | `available_devices()` | The devices that can train here, `"cpu"` first |

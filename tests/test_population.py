@@ -132,6 +132,55 @@ class PopulationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compact.fit(inputs, targets, epochs=1, eta=.05, repeat=0, **settings)
 
+    def test_fit_shuffles_as_each_network_alone_and_validates_from_rest(self):
+        inputs, targets = chunks(16, WIDTHS[0]), chunks(17, WIDTHS[-1])
+        validation = (chunks(18, WIDTHS[0]), chunks(19, WIDTHS[-1]))
+        settings = {name: OPTIONS[name] for name in ("dt", "tau_m", "tau_r")}
+        population = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        alone = [network(seed).copy(device=DEVICE) for seed in range(NETWORKS)]
+        history = population.fit(inputs, targets, epochs=2, eta=.05, shuffle=True, hold=2, seed=5,
+                                 validation=validation, **settings)
+        histories = [member.fit(inputs[position], targets[position], epochs=2, eta=.05, shuffle=True, hold=2,
+                                seed=5, **settings) for position, member in enumerate(alone)]
+        self.assertEqual(history, [tuple(losses[epoch] for losses in histories) for epoch in range(2)])
+        self.assertEqual(population.state_dicts(), [member.state_dict() for member in alone])
+        self.assertEqual(history.validation[-1], population.evaluate(*validation, from_rest=True, **settings))
+        self.assertEqual(len(history.validation), 2)
+        with self.assertRaises(ValueError):
+            population.fit(inputs, targets, epochs=1, eta=.05, shuffle=True, hold=4, **settings)
+
+    def test_fit_stops_after_patience_and_restores_the_best_mean_pass(self):
+        population = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        # The mean validation loss falls to pass 1 and then rises.
+        scripted = iter([(.5,) * NETWORKS, (.2,) * NETWORKS, (.1, .9) + (.3,) * (NETWORKS - 2), (.4,) * NETWORKS])
+        population.evaluate = lambda inputs, targets, **settings: next(scripted)
+        states = []
+        settings = {name: OPTIONS[name] for name in ("dt", "tau_m", "tau_r")}
+
+        def record(epoch, losses):
+            states.append(population.state_dicts())
+
+        history = population.fit(chunks(20, WIDTHS[0]), chunks(21, WIDTHS[-1]), epochs=6, eta=.05,
+                                 validation=(chunks(22, WIDTHS[0]), chunks(23, WIDTHS[-1])), patience=2,
+                                 restore_best=True, callback=record, **settings)
+        self.assertEqual(len(history), 4)
+        self.assertEqual(history.best_epoch, 1)
+        self.assertEqual(population.state_dicts(), states[1])
+        self.assertNotEqual(states[1], states[3])
+        with self.assertRaises(ValueError):
+            population.fit(chunks(20, WIDTHS[0]), chunks(21, WIDTHS[-1]), epochs=1, eta=.05, patience=1, **settings)
+
+    def test_load_state_dicts_takes_checkpoints_of_the_same_shape(self):
+        source = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        source.train(chunks(24, WIDTHS[0]), chunks(25, WIDTHS[-1]), **OPTIONS)
+        target = GLEPopulation((network(seed + 10) for seed in range(NETWORKS)), device=DEVICE)
+        target.load_state_dicts(source.state_dicts())
+        self.assertEqual(target.state_dicts(), source.state_dicts())
+        self.assertEqual(target.device, DEVICE)
+        for wrong in (source.state_dicts()[:-1], [network(0).with_batch(BATCH + 1).state_dict()] * NETWORKS):
+            with self.assertRaises(ValueError):
+                target.load_state_dicts(wrong)
+
     def test_fit_saves_each_pass_and_feeds_the_mean_loss_to_a_plateau_schedule(self):
         inputs, targets = chunks(9, WIDTHS[0]), chunks(10, WIDTHS[-1])
         population = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)

@@ -1,7 +1,6 @@
 """Networks of one shape trained side by side."""
 from array import array
 import json
-from math import isfinite
 from operator import index
 import os
 from pathlib import Path
@@ -10,13 +9,8 @@ from types import SimpleNamespace
 from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _alignment, _record, _weight_keep,
                _check_time_constants, _cpu_backend, _eta_scale, _finite_fp32, _layer_checkpoint, _sequence_buffer,
                _step_parameters, _thread_count)
+from ._population_fit import PopulationFitting
 from ._workflow import _chunk, _repeat
-
-
-def _spread(epoch, epochs, losses):
-    """One line with a pass's lowest, mean and highest loss across the networks."""
-    return (f"epoch {epoch + 1}/{epochs}: loss {min(losses):.6g} lowest, {sum(losses) / len(losses):.6g} mean, "
-            f"{max(losses):.6g} highest")
 
 
 def _kind(layer):
@@ -24,7 +18,7 @@ def _kind(layer):
     return (layer.activation, layer.eta_scale, *(getattr(layer, name) is None for name in _MODEL_PARTS))
 
 
-class GLEPopulation:
+class GLEPopulation(PopulationFitting):
     """Independent networks of one shape, each trained on its own data.
 
     On a GPU every network trains in the same kernel launches, so many
@@ -222,55 +216,6 @@ class GLEPopulation:
         return [_sequence_buffer(chunk, batch, width, f"{name}[{position}]")
                 for position, chunk in enumerate(chunks)]
 
-    def fit(self, inputs, targets, *, epochs, dt, tau_m, tau_r, eta, chunk_steps=None, schedule=None,
-            reset_each_epoch=True, callback=None, verbose=False, checkpoint=None, repeat=1, **settings):
-        """Train every network for `epochs` passes over its sequence and return each pass's mean losses.
-
-        The arguments work as MultilayerGLE.fit describes, with one sequence
-        per network as `train` takes them. Each entry of the returned list
-        holds one mean loss per network, and callback(epoch, losses) stops
-        training by returning False. verbose=True prints each pass's lowest,
-        mean and highest loss. A schedule with an observe(loss) method hears
-        each pass's mean loss over the networks, and checkpoint, a path, is
-        saved after each pass. With repeat=n each frame lasts n steps.
-        """
-        epochs = index(epochs)
-        if epochs < 0:
-            raise ValueError("epochs must not be negative")
-        batch, width, outputs = *self._shape[0][:2], self._shape[-1][2]
-        sources, wanted, given = self._sequences(inputs, targets)
-        if given == 0:
-            raise ValueError("targets must contain at least one frame")
-        repeat = _repeat(repeat)
-        steps = given * repeat
-        length = steps if chunk_steps is None else index(chunk_steps)
-        if length < 1:
-            raise ValueError("chunk_steps must be at least 1")
-        history = []
-        for epoch in range(epochs):
-            rate = eta if schedule is None else schedule(epoch)
-            if reset_each_epoch:
-                self.reset_state()
-            totals = [0.0] * self._count
-            for start in range(0, steps, length):
-                stop = min(start + length, steps)
-                losses = self.train([_chunk(source, start, stop, batch, width, repeat) for source in sources],
-                                    [_chunk(target, start, stop, batch, outputs, repeat) for target in wanted],
-                                    dt=dt, tau_m=tau_m, tau_r=tau_r, eta=rate, **settings)
-                totals = [total + loss * (stop - start) for total, loss in zip(totals, losses)]
-            history.append(tuple(total / steps for total in totals))
-            if not all(map(isfinite, history[-1])):
-                raise FloatingPointError(f"a loss became {history[-1]} at epoch {epoch}; lower eta")
-            if hasattr(schedule, "observe"):
-                schedule.observe(sum(history[-1]) / len(history[-1]))
-            if checkpoint is not None:
-                self.save(checkpoint)
-            if verbose:
-                print(_spread(epoch, epochs, history[-1]))
-            if callback is not None and callback(epoch, history[-1]) is False:
-                break
-        return history
-
     def set_eta_scale(self, layer, scale):
         """Multiply layer `layer`'s learning rate and weight decay by `scale` in every network from now on.
 
@@ -356,6 +301,26 @@ class GLEPopulation:
         captured = memoryview(trajectory).toreadonly()
         return [captured[network * size:(network + 1) * size].cast("B").cast("f", (steps, batch, outputs))
                 for network in range(self._count)]
+
+    def load_state_dicts(self, checkpoints):
+        """Take checkpoints of networks shaped like these, one per network, staying on this device.
+
+        Networks taken out with `network` before the call keep the replaced
+        state.
+        """
+        restored = type(self).from_state_dicts(checkpoints, device=self._device)
+        if (restored._count, restored._shape, restored._activations()) != (self._count, self._shape,
+                                                                            self._activations()):
+            raise ValueError("the checkpoints differ from this population in count, layer sizes or activations")
+        self._steps, self._members, self._gpu = restored._steps, restored._members, restored._gpu
+        if restored._gpu is not None:
+            self._layers = restored._layers
+
+    def _activations(self):
+        """Every network's layers' activations, network by network."""
+        if self._gpu is not None:
+            return [layer.activation for layer in self._layers]
+        return [layer.activation for member in self._members for layer in member.layers]
 
     def state_dicts(self):
         """Return one detached checkpoint per network, as MultilayerGLE.state_dict does."""
