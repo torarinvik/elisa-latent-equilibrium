@@ -159,6 +159,13 @@ against the class with the largest rate, by column, and
 `class_scores(matrix)` reads each class's precision, recall, F1 score and
 support from it.
 
+For real-valued targets, `mean_squared_error(predictions, targets)`,
+`mean_absolute_error(predictions, targets)` and `r2_score(predictions,
+targets)` compare every value. A `predict()` result meets a `(batch,
+outputs)` target at its last step, and a target sequence of the same
+shape frame by frame. `r2_score` averages each output's coefficient of
+determination with equal weight.
+
 A dataset of separate samples becomes frames with `present(samples,
 batch, steps)`, which holds each batch of samples for `steps` steps; a
 last, short batch is filled from the first samples again unless
@@ -329,6 +336,7 @@ each thread takes the next network nobody has taken.
 | `split`, `folds`, `standardize` | Hold out samples, make cross-validation folds, scale features |
 | `one_hot`, `accuracy`, `top_k_accuracy`, `cross_entropy` | Classification targets and scores |
 | `confusion_matrix`, `class_scores` | Per-class counts, and precision, recall and F1 from them |
+| `mean_squared_error`, `mean_absolute_error`, `r2_score` | Regression scores against real-valued targets |
 | `step_decay`, `exponential_decay`, `cosine_decay`, `warmup` | Learning-rate schedules for `fit` |
 
 ## How a training step works

@@ -10,8 +10,9 @@ import unittest
 
 from elisa_latent_equilibrium import (DenseGLE, GLEPopulation, MultilayerGLE, accuracy, available_devices,
                                       class_scores, confusion_matrix, cosine_decay, cross_entropy,
-                                      exponential_decay, final_rates, folds, mean_rates, one_hot, present,
-                                      sequence_batches, split, standardize, step_decay, top_k_accuracy, warmup)
+                                      exponential_decay, final_rates, folds, mean_absolute_error, mean_rates,
+                                      mean_squared_error, one_hot, present, r2_score, sequence_batches, split,
+                                      standardize, step_decay, top_k_accuracy, warmup)
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -415,6 +416,34 @@ class MetricTests(unittest.TestCase):
         self.assertEqual(scores[2], {"precision": 0., "recall": 0., "f1": 0., "support": 0})
         with self.assertRaises(ValueError):
             class_scores([[1, 0]])
+
+    def test_regression_scores_compare_every_value(self):
+        predicted, expected = [[1., 2.], [3., 5.]], [[1., 4.], [2., 5.]]
+        self.assertEqual(mean_squared_error(predicted, expected), (0 + 4 + 1 + 0) / 4)
+        self.assertEqual(mean_absolute_error(predicted, expected), (0 + 2 + 1 + 0) / 4)
+        self.assertEqual(r2_score(expected, expected), 1.)
+        first = 1 - 1 / ((1 - 1.5) ** 2 + (2 - 1.5) ** 2)
+        second = 1 - 4 / ((4 - 4.5) ** 2 + (5 - 4.5) ** 2)
+        self.assertAlmostEqual(r2_score(predicted, expected), (first + second) / 2)
+        self.assertEqual(r2_score([[2.], [2.]], [[2.], [2.]]), 1.)
+        self.assertEqual(r2_score([[1.], [3.]], [[2.], [2.]]), 0.)
+        self.assertEqual(mean_squared_error([1., 3.], [[1.], [1.]]), 2.)
+        for wrong in (lambda: mean_squared_error(predicted, expected[:1]),
+                      lambda: mean_absolute_error([[1., 2.]], [[1.]]), lambda: r2_score(1., 1.)):
+            with self.assertRaises(ValueError):
+                wrong()
+
+    def test_regression_scores_read_predictions_as_accuracy_does(self):
+        network = MultilayerGLE([DenseGLE.initialized(BATCH, 3, 2, seed=4)], device=DEVICE)
+        inputs, targets = frames(17, 3, 4), frames(18, 2, 4)
+        predicted = network.predict(inputs, **SETTINGS)
+        last = predicted.tolist()[-1]
+        for score in (mean_squared_error, mean_absolute_error, r2_score):
+            self.assertEqual(score(predicted, targets[-1]), score(last, targets[-1]))
+        flat = [value for frame in predicted.tolist() for row in frame for value in row]
+        expected = [value for frame in targets for row in frame for value in row]
+        self.assertAlmostEqual(mean_squared_error(predicted, targets),
+                               sum((guess - truth) ** 2 for guess, truth in zip(flat, expected)) / len(flat))
 
 
 if __name__ == "__main__":

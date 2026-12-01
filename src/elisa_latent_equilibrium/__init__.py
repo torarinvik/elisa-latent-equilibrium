@@ -9,6 +9,7 @@ import os
 from ._datasets import final_rates, folds, mean_rates, present, sequence_batches, split, standardize
 from ._initialization import InitializedLayer
 from ._metrics import accuracy, class_scores, confusion_matrix, cross_entropy, one_hot, top_k_accuracy
+from ._regression_metrics import mean_absolute_error, mean_squared_error, r2_score
 from ._schedules import cosine_decay, exponential_decay, step_decay, warmup
 from ._workflow import FitHistory, NetworkWorkflow
 
@@ -581,5 +582,6 @@ from ._two_layer import TwoLayerGLE  # noqa: E402  (imports names defined above)
 
 __all__ = ["DenseGLE", "FitHistory", "GLEPopulation", "MultilayerGLE", "TwoLayerGLE", "accuracy",
            "available_devices", "class_scores", "confusion_matrix", "cosine_decay", "cross_entropy",
-           "exponential_decay", "final_rates", "folds", "mean_rates", "one_hot", "present",
-           "sequence_batches", "split", "standardize", "step_decay", "top_k_accuracy", "warmup"]
+           "exponential_decay", "final_rates", "folds", "mean_absolute_error", "mean_rates",
+           "mean_squared_error", "one_hot", "present", "r2_score", "sequence_batches", "split", "standardize",
+           "step_decay", "top_k_accuracy", "warmup"]
