@@ -86,6 +86,26 @@ class NetworkWorkflow:
     so it behaves the same on every device.
     """
 
+    @classmethod
+    def from_widths(cls, batch, widths, *, activation="tanh", output_activation="linear", initialization="glorot",
+                    seed=0, device="cpu", **layer_options):
+        """A network whose layers join `widths` in order, each drawn by `DenseGLE.initialized`.
+
+        widths lists the inputs, then each layer's outputs, so (784, 128, 10)
+        makes two layers. The hidden layers use `activation` and the last
+        one `output_activation`. Layer `position` draws its weights from
+        seed + position, and every other keyword reaches each layer.
+        """
+        from . import DenseGLE
+        widths = [index(width) for width in widths]
+        if len(widths) < 2:
+            raise ValueError("widths must list the inputs and at least one layer's outputs")
+        last = len(widths) - 2
+        return cls([DenseGLE.initialized(batch, inputs, outputs, initialization=initialization, seed=seed + position,
+                                         activation=output_activation if position == last else activation,
+                                         **layer_options)
+                    for position, (inputs, outputs) in enumerate(zip(widths, widths[1:]))], device=device)
+
     def __repr__(self):
         widths = (self._layers[0].inputs, *(layer.outputs for layer in self._layers))
         activations = tuple(layer.activation for layer in self._layers)

@@ -85,6 +85,19 @@ class InitializationTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_from_widths_builds_each_layer_from_its_seed(self):
+        built = MultilayerGLE.from_widths(BATCH, WIDTHS, initialization="he", seed=4, device=DEVICE)
+        expected = MultilayerGLE([
+            DenseGLE.initialized(BATCH, WIDTHS[0], WIDTHS[1], activation="tanh", initialization="he", seed=4),
+            DenseGLE.initialized(BATCH, WIDTHS[1], WIDTHS[2], activation="linear", initialization="he", seed=5),
+        ], device=DEVICE)
+        self.assertEqual(built.state_dict(), expected.state_dict())
+        self.assertEqual(built.device, DEVICE)
+        softmax = MultilayerGLE.from_widths(BATCH, (3, 2), output_activation="softmax", eta_scale=.5)
+        self.assertEqual((softmax.layers[0].activation, softmax.layers[0].eta_scale), ("softmax", .5))
+        with self.assertRaises(ValueError):
+            MultilayerGLE.from_widths(BATCH, (3,))
+
     def test_save_and_load_restore_the_same_network(self):
         original = network()
         original.train(frames(1, WIDTHS[0]), frames(2, WIDTHS[-1]), eta=.05, **SETTINGS)

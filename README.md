@@ -97,6 +97,18 @@ layers), `"he"` (for rectifiers) or `"uniform"` with a `scale`.
 `backward_initialization=` draws backward weights the same way. Every
 other keyword reaches the constructor.
 
+`MultilayerGLE.from_widths(batch, widths)` builds a whole network in one
+call. `widths` lists the inputs and then each layer's outputs, the hidden
+layers use `activation="tanh"` and the last one
+`output_activation="linear"`, and layer `position` draws its weights from
+`seed + position`:
+
+```python
+network = MultilayerGLE.from_widths(32, (784, 128, 10), activation="relu",
+                                    output_activation="softmax", initialization="he",
+                                    device="metal")
+```
+
 `fit()` trains for several passes over a sequence and returns each pass's
 mean loss:
 
@@ -345,7 +357,7 @@ each thread takes the next network nobody has taken.
 | Name | What it does |
 | --- | --- |
 | `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
-| `MultilayerGLE(layers, device=...)` | A network: `run`, `train`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
+| `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
 | `GLEPopulation(networks, device=...)` | Many networks of one shape: `train`, `fit`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts` |
 | `FitHistory` | What `fit` returns: each pass's loss, with `validation` and `best_epoch` |
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |
