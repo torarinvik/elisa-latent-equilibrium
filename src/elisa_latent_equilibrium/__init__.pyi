@@ -1,5 +1,6 @@
 from array import array
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+import os
 import sys
 from typing import Literal, SupportsIndex, TypedDict, overload
 
@@ -135,6 +136,22 @@ class MultilayerGLE:
     def state_dict(self) -> _Checkpoint: ...
     @classmethod
     def from_state_dict(cls, checkpoint: _Checkpoint, *, device: _Device = "cpu") -> MultilayerGLE: ...
+    def copy(self, *, device: _Device | None = None) -> MultilayerGLE: ...
+    def save(self, path: str | os.PathLike[str]) -> None: ...
+    @classmethod
+    def load(cls, path: str | os.PathLike[str], *, device: _Device = "cpu") -> MultilayerGLE: ...
+    def predict(self, inputs: Iterable[_Matrix] | Buffer, *, dt: float, tau_m: float, tau_r: float,
+                from_rest: bool = False, threads: SupportsIndex | None = None) -> memoryview: ...
+    def evaluate(self, inputs: Iterable[_Matrix] | Buffer, targets: Iterable[_Matrix] | Buffer, *,
+                 dt: float, tau_m: float, tau_r: float, from_rest: bool = False,
+                 threads: SupportsIndex | None = None) -> float: ...
+    def fit(self, inputs: Iterable[_Matrix] | Buffer, targets: Iterable[_Matrix] | Buffer, *,
+            epochs: SupportsIndex, dt: float, tau_m: float, tau_r: float, eta: float,
+            chunk_steps: SupportsIndex | None = None, schedule: Callable[[int], float] | None = None,
+            reset_each_epoch: bool = True, callback: Callable[[int, float], bool | None] | None = None,
+            eta_backward: float = 0.0, weight_decay: float = 0.0, pal_noise: float = 0.0,
+            pal_rate: float = 0.0, pal_decay: float | None = None, pal_seed: SupportsIndex = 0,
+            vectorized: bool = False, threads: SupportsIndex | None = None) -> list[float]: ...
 
 class _PopulationMetrics(TypedDict):
     seconds: float

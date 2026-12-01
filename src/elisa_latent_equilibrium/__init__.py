@@ -7,6 +7,7 @@ from operator import index
 import os
 
 from ._initialization import InitializedLayer
+from ._workflow import NetworkWorkflow
 
 _STATE_FIELDS = ("weights", "bias", "soma", "error_state", "rates", "errors", "feedback")
 # The activations a layer can use, in the order the CPU backend numbers them.
@@ -367,7 +368,7 @@ def _host_parts(layer, state):
     return (*state, *(getattr(layer, name) for name in _MODEL_PARTS))
 
 
-class MultilayerGLE:
+class MultilayerGLE(NetworkWorkflow):
     """A chain of dense layers with staggered, one-step feedback at each connection."""
 
     def __init__(self, layers, *, device="cpu"):

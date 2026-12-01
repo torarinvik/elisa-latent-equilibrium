@@ -64,12 +64,12 @@ keeps the weights and biases.
 Use `run(inputs, signals, **settings)` when your experiment supplies
 output error signals directly. `examples.multilayer` shows that workflow.
 
-`weight_decay=` on `run()` and `train()` shrinks every forward
+`weight_decay=` on `run()`, `train()` and `fit()` shrinks every forward
 weight toward zero: each step scales it by `1 - eta * weight_decay`
 before adding its gradient, which is L2 regularisation. Biases and
 backward weights do not decay. The default, 0, leaves training as it was.
 
-### Initialise a layer from a seed
+### Initialise, fit, predict and save
 
 `DenseGLE.initialized()` draws a layer's starting weights from a seed, so
 you do not have to write them out:
@@ -85,6 +85,29 @@ network = MultilayerGLE([
 layers), `"he"` (for rectifiers) or `"uniform"` with a `scale`.
 `backward_initialization=` draws backward weights the same way. Every
 other keyword reaches the constructor.
+
+`fit()` trains for several passes over a sequence and returns each pass's
+mean loss:
+
+```python
+history = network.fit(inputs, targets, epochs=20, eta=0.05, chunk_steps=100,
+                      schedule=lambda epoch: 0.05 * 0.9 ** epoch,
+                      dt=0.1, tau_m=0.4, tau_r=0.4)
+```
+
+Each pass trains on chunks of `chunk_steps` frames and starts from rest
+unless `reset_each_epoch=False`. `schedule` maps the pass number to that
+pass's `eta`. `callback(epoch, loss)` runs after each pass and stops
+training by returning `False`. A loss that stops being finite raises
+`FloatingPointError`.
+
+`predict(inputs, **settings)` returns the output rates of a forward pass
+with no error signals, with shape `(steps, batch, outputs)`.
+`evaluate(inputs, targets, **settings)` returns the loss with learning off.
+Both run on a copy, so the network keeps its weights and traces; pass
+`from_rest=True` to start the copy from rest. `copy(device=...)` gives an
+independent network, and `save(path)` and `MultilayerGLE.load(path)` keep
+a checkpoint in a JSON file.
 
 ## Supported methods
 

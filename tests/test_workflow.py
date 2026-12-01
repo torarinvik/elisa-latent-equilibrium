@@ -1,8 +1,29 @@
-"""Starting weights drawn from a seed."""
-from math import sqrt
+"""Initialization, saving, copying, inference and epoch loops."""
+from math import isfinite, sqrt
+import os
+from pathlib import Path
+from random import Random
+import tempfile
 import unittest
 
-from elisa_latent_equilibrium import DenseGLE
+from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
+
+
+DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
+SETTINGS = dict(dt=.1, tau_m=.4, tau_r=.3)
+BATCH, WIDTHS, STEPS = 2, (3, 5, 2), 10
+
+
+def frames(seed, width, steps=STEPS):
+    random = Random(seed)
+    return [[[random.uniform(-1, 1) for _ in range(width)] for _ in range(BATCH)] for _ in range(steps)]
+
+
+def network(seed=1):
+    return MultilayerGLE([
+        DenseGLE.initialized(BATCH, WIDTHS[0], WIDTHS[1], activation="tanh", seed=seed),
+        DenseGLE.initialized(BATCH, WIDTHS[1], WIDTHS[2], initialization="he", seed=seed + 1),
+    ], device=DEVICE)
 
 
 class InitializationTests(unittest.TestCase):
@@ -28,6 +49,83 @@ class InitializationTests(unittest.TestCase):
         self.assertEqual(layer.activation, "relu")
         with self.assertRaises(ValueError):
             DenseGLE.initialized(1, 3, 2, initialization="orthogonal")
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_save_and_load_restore_the_same_network(self):
+        original = network()
+        original.train(frames(1, WIDTHS[0]), frames(2, WIDTHS[-1]), eta=.05, **SETTINGS)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "network.json"
+            original.save(path)
+            restored = MultilayerGLE.load(path, device=DEVICE)
+            self.assertFalse((Path(directory) / "network.json.partial").exists())
+        self.assertEqual(restored.state_dict(), original.state_dict())
+
+    def test_copies_are_independent(self):
+        original = network()
+        duplicate = original.copy()
+        before = original.state_dict()
+        duplicate.train(frames(3, WIDTHS[0]), frames(4, WIDTHS[-1]), eta=.05, **SETTINGS)
+        self.assertEqual(original.state_dict(), before)
+        self.assertNotEqual(duplicate.state_dict(), before)
+
+    def test_predict_and_evaluate_leave_the_network_unchanged(self):
+        trained = network()
+        inputs, targets = frames(5, WIDTHS[0]), frames(6, WIDTHS[-1])
+        before = trained.state_dict()
+        rates = trained.predict(inputs, **SETTINGS)
+        self.assertEqual(rates.shape, (STEPS, BATCH, WIDTHS[-1]))
+        loss = trained.evaluate(inputs, targets, **SETTINGS)
+        self.assertEqual(trained.state_dict(), before)
+        # Evaluation is training with learning off, run on a copy.
+        self.assertEqual(loss, trained.copy().train(inputs, targets, eta=0., **SETTINGS))
+        # Prediction is the forward pass with no error signals.
+        silence = [[[0.] * WIDTHS[-1] for _ in range(BATCH)] for _ in range(STEPS)]
+        expected = trained.copy().run(inputs, silence, eta=0., record_layer=-1, **SETTINGS)
+        self.assertEqual(rates.tolist(), expected.tolist())
+
+    def test_prediction_from_rest_ignores_the_current_traces(self):
+        trained = network()
+        trained.train(frames(7, WIDTHS[0]), frames(8, WIDTHS[-1]), eta=0., **SETTINGS)
+        rested = trained.copy()
+        rested.reset_state()
+        inputs = frames(9, WIDTHS[0], 3)
+        self.assertEqual(trained.predict(inputs, from_rest=True, **SETTINGS).tolist(),
+                         rested.predict(inputs, **SETTINGS).tolist())
+
+    def test_fit_matches_chunked_training_and_follows_the_schedule(self):
+        inputs, targets = frames(10, WIDTHS[0]), frames(11, WIDTHS[-1])
+        fitted, manual = network(), network()
+        seen = []
+        history = fitted.fit(inputs, targets, epochs=3, eta=.05, chunk_steps=4,
+                             schedule=lambda epoch: .05 / (epoch + 1),
+                             callback=lambda epoch, loss: seen.append((epoch, loss)), **SETTINGS)
+        expected = []
+        for epoch in range(3):
+            manual.reset_state()
+            total = 0.
+            for start in range(0, STEPS, 4):
+                stop = min(start + 4, STEPS)
+                total += manual.train(inputs[start:stop], targets[start:stop], eta=.05 / (epoch + 1),
+                                      **SETTINGS) * (stop - start)
+            expected.append(total / STEPS)
+        self.assertEqual(history, expected)
+        self.assertEqual(seen, list(enumerate(history)))
+        self.assertEqual(fitted.state_dict(), manual.state_dict())
+        self.assertTrue(all(map(isfinite, history)))
+
+    def test_fit_stops_when_the_callback_says_so(self):
+        history = network().fit(frames(12, WIDTHS[0]), frames(13, WIDTHS[-1]), epochs=5, eta=.01,
+                                callback=lambda epoch, loss: epoch < 1, **SETTINGS)
+        self.assertEqual(len(history), 2)
+
+    def test_fit_learns_a_fixed_mapping(self):
+        random = Random(14)
+        inputs = [[[random.uniform(-1, 1) for _ in range(WIDTHS[0])] for _ in range(BATCH)] for _ in range(40)]
+        targets = [[[.5 * row[0] - .3 * row[1], .2 * row[2]] for row in frame] for frame in inputs]
+        history = network(15).fit(inputs, targets, epochs=15, eta=.05, dt=.1, tau_m=.1, tau_r=.1)
+        self.assertLess(history[-1], history[0] * .5)
 
 
 if __name__ == "__main__":
