@@ -9,6 +9,7 @@ include "./dense_activation.elisa"
 include "./dense_general.elisa"
 include "./dense_alignment.elisa"
 include "./dense_blocked.elisa"
+include "./dense_bands.elisa"
 
 module DenseLayer:
     private:
@@ -252,57 +253,6 @@ module DenseLayer:
                     learn_weights[32](work.layer.weights, work.transposed, work.layer.errors, work.inputs, work.batch, work.width, work.outputs, first, stop, work.rule.eta, work.rule.weight_keep)
                 learn_bias(work.layer.bias, work.layer.errors, work.batch, work.outputs, first, stop, work.rule.eta)
 
-        def forward_band(band: Band) -> i64 can[Unsafe.PointerCast]:
-            region band_scope:
-                work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
-                forward_samples(work, band.first, band.stop)
-            0
-
-        def learn_band(band: Band) -> i64 can[Unsafe.PointerCast]:
-            region band_scope:
-                work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
-                learn_outputs(work, band.first, band.stop)
-            0
-
-        def address_of_step(work: LayerStep&) -> uintptr can[Unsafe.PointerCast]:
-            work.cast[uintptr]
-
-        # Where the `worker`-th of `count` equal runs that together cover `total` items starts.
-        def band_start(total: usize, worker: usize, count: Dimension) -> usize:
-            total * worker / count
-
-        """
-        Runs one layer's step on the pool. Samples are independent while the
-        neurons advance, and outputs are independent while they learn, so
-        each phase splits into bands that no two workers share.
-        """
-        def step_in_bands(work: LayerStep&, pool: mutable ThreadPool&, count: Dimension) -> void can[Unsafe.PointerCast]:
-            address: uintptr = address_of_step(work)
-            samples: usize = sample_count(work)
-            outputs: usize = output_count(work)
-            inputs: usize = input_count(work)
-            backward_learns: bool = learns_backward(work) or learns_aligned(work)
-            can Parallel:
-                nursery on(pool):
-                    for worker in 0..<count:
-                        submit forward_band(Band{step: address, first: band_start(samples, worker, count), stop: band_start(samples, worker + 1, count)})
-                nursery on(pool):
-                    for worker in 0..<count:
-                        submit learn_band(Band{step: address, first: band_start(outputs, worker, count), stop: band_start(outputs, worker + 1, count)})
-                if backward_learns:
-                    nursery on(pool):
-                        for worker in 0..<count:
-                            submit learn_backward_band(Band{step: address, first: band_start(inputs, worker, count), stop: band_start(inputs, worker + 1, count)})
-
-        def sample_count(work: LayerStep&) -> usize:
-            work.batch
-
-        def output_count(work: LayerStep&) -> usize:
-            work.outputs
-
-        def input_count(work: LayerStep&) -> usize:
-            work.width
-
         def threads_for_step(work: LayerStep&, workers: Workers) -> usize:
             threads_for(work.batch * work.width * work.outputs, workers.count)
 
@@ -492,12 +442,6 @@ module DenseLayer:
                     sequence(layers, share_of[LayerModel](every_model, network, run.layer_count), run.inputs[network * input_stride:(network + 1) * input_stride], run.targets[network * target_stride:(network + 1) * target_stride], layers[0].feedback[0:0], layers.count, run.batch, run.steps, run.rule, 1)
                 store(run.losses, network, loss)
 
-        def train_network_band(band: NetworkBand) -> i64 can[Unsafe.PointerCast]:
-            region band_scope:
-                run: PopulationRun& = band.run.cast[PopulationRun&] can Unsafe.PointerCast
-                train_networks(run, band.first, band.stop)
-            0
-
         def address_of_run(run: PopulationRun&) -> uintptr can[Unsafe.PointerCast]:
             run.cast[uintptr]
 
@@ -506,18 +450,6 @@ module DenseLayer:
 
         def address_of_models(models: darray[LayerModel]&) -> uintptr can[Unsafe.PointerCast]:
             models.cast[uintptr]
-
-        def network_total(run: PopulationRun&) -> usize:
-            run.network_count
-
-        # Networks share nothing, so each worker trains its own run of them.
-        def train_networks_in_bands(run: PopulationRun&, thread_count: Dimension) -> void can[Unsafe.PointerCast]:
-            address: uintptr = address_of_run(run)
-            total: usize = network_total(run)
-            can Parallel:
-                nursery workers(thread_count):
-                    for worker in 0..<thread_count:
-                        submit train_network_band(NetworkBand{run: address, first: band_start(total, worker, thread_count), stop: band_start(total, worker + 1, thread_count)})
 
     public:
         def advance(weights: mutable view[f32], bias: mutable view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], feedback: mutable view[f32], inputs: view[f32], signals: view[f32], batch: usize, width: usize, outputs: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> bool can[Unsafe.PointerCast]:

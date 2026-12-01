@@ -228,7 +228,7 @@ whole population.
 On a GPU every network trains in the same kernel launches, so a network
 too small to fill the GPU alone costs little more as part of a population.
 An FP32 buffer backed by `bytes` is uploaded without copying. On the CPU
-the networks are shared out among threads.
+each thread takes the next network nobody has taken.
 
 ## How a training step works
 
@@ -244,7 +244,9 @@ the networks are shared out among threads.
 
 The CPU backend runs a chunk in Elisa. A layer with enough work spreads
 over threads: samples are independent while the neurons advance, and
-outputs are independent while they learn. `threads=` on `run()` and
+outputs are independent while they learn. Each phase splits into runs of
+four samples or four outputs, and every thread takes the next run nobody
+has taken, so a faster core takes more runs. `threads=` on `run()` and
 `train()` caps how many are used, and defaults to the available cores up
 to sixteen. The result is the same bits on any number of threads. The
 drives, the feedback and the weight gradients each take four samples, or

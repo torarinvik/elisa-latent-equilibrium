@@ -119,11 +119,19 @@ struct LayerStep:
     feeds_back: bool
     alignment: AlignmentStep
 
-# A run of samples or outputs of the LayerStep at address `step`.
+"""
+The items `0` up to `stop` of one phase, in runs of `length`. `taken` is
+the address of the count of runs workers have taken so far.
+"""
+struct Runs:
+    taken: uintptr
+    length: usize
+    stop: usize
+
+# The samples, outputs or inputs of the LayerStep at address `step`, as runs for workers to take.
 struct Band:
     step: uintptr
-    first: usize
-    stop: usize
+    runs: Runs
 
 """
 Networks of one shape, each with its own chunk. `layers` and `models` are
@@ -141,8 +149,7 @@ struct PopulationRun:
     steps: usize
     rule: Rule
 
-# A run of networks of the PopulationRun at address `run`.
+# The networks of the PopulationRun at address `run`, as runs for workers to take.
 struct NetworkBand:
     run: uintptr
-    first: usize
-    stop: usize
+    runs: Runs
