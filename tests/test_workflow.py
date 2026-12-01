@@ -8,10 +8,10 @@ from random import Random
 import tempfile
 import unittest
 
-from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, available_devices, class_scores,
-                                      confusion_matrix, cosine_decay, cross_entropy, exponential_decay,
-                                      final_rates, folds, one_hot, present, split, standardize, step_decay,
-                                      top_k_accuracy, warmup)
+from elisa_latent_equilibrium import (DenseGLE, GLEPopulation, MultilayerGLE, accuracy, available_devices,
+                                      class_scores, confusion_matrix, cosine_decay, cross_entropy,
+                                      exponential_decay, final_rates, folds, one_hot, present, split, standardize,
+                                      step_decay, top_k_accuracy, warmup)
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -38,6 +38,16 @@ class DeviceTests(unittest.TestCase):
         self.assertIn(DEVICE, devices)
         self.assertTrue(set(devices) <= {"cpu", "metal", "cuda"})
         self.assertIs(available_devices(), devices)
+
+
+class DescriptionTests(unittest.TestCase):
+    def test_repr_names_the_shape_and_device(self):
+        self.assertEqual(repr(DenseGLE.initialized(BATCH, 3, 5, activation="tanh", seed=0)),
+                         "DenseGLE(batch=2, inputs=3, outputs=5, activation='tanh')")
+        self.assertEqual(repr(network()), f"MultilayerGLE(batch=2, widths=(3, 5, 2), "
+                                          f"activations=('tanh', 'linear'), device={DEVICE!r})")
+        population = GLEPopulation([network(seed).copy(device="cpu") for seed in (1, 2)], device=DEVICE)
+        self.assertEqual(repr(population), f"GLEPopulation(networks=2, batch=2, widths=(3, 5, 2), device={DEVICE!r})")
 
 
 class InitializationTests(unittest.TestCase):

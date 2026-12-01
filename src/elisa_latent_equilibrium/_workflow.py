@@ -69,6 +69,12 @@ class NetworkWorkflow:
     so it behaves the same on every device.
     """
 
+    def __repr__(self):
+        widths = (self._layers[0].inputs, *(layer.outputs for layer in self._layers))
+        activations = tuple(layer.activation for layer in self._layers)
+        return (f"MultilayerGLE(batch={self._layers[0].batch}, widths={widths}, activations={activations}, "
+                f"device={self.device!r})")
+
     def copy(self, *, device=None):
         """An independent network with the same parameters and state, on `device` or this one's."""
         return type(self).from_state_dict(self.state_dict(), device=self.device if device is None else device)

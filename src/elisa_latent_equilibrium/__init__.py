@@ -240,6 +240,10 @@ class DenseGLE(InitializedLayer):
         self.errors = zeros * (batch * outputs)
         self.feedback = zeros * (batch * inputs)
 
+    def __repr__(self):
+        return (f"DenseGLE(batch={self.batch}, inputs={self.inputs}, outputs={self.outputs}, "
+                f"activation={self.activation!r})")
+
     @property
     def is_plain(self):
         """Whether the layer is linear, shares the call's time constants, and has no backward weights."""

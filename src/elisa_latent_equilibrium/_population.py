@@ -74,6 +74,11 @@ class GLEPopulation:
     def __len__(self):
         return self._count
 
+    def __repr__(self):
+        widths = (self._shape[0][1], *(outputs for _, _, outputs in self._shape))
+        return (f"GLEPopulation(networks={self._count}, batch={self._shape[0][0]}, widths={widths}, "
+                f"device={self._device!r})")
+
     @property
     def device(self):
         return self._device
