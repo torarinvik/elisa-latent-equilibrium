@@ -139,6 +139,29 @@ class PopulationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not hold a population"):
                 GLEPopulation.load(path)
 
+    def test_set_eta_scale_freezes_a_layer_in_every_network(self):
+        inputs, targets = chunks(11, WIDTHS[0]), chunks(12, WIDTHS[-1])
+        originals = [network(seed) for seed in range(NETWORKS)]
+        untouched = [member.state_dict() for member in originals]
+        population = GLEPopulation(originals, device=DEVICE)
+        alone = [network(seed) for seed in range(NETWORKS)]
+        first_layer = -(len(WIDTHS) - 1)
+        for scale in (0., 1.):
+            population.set_eta_scale(first_layer, scale)
+            for member in alone:
+                member.set_eta_scale(0, scale)
+            before = population.state_dicts()
+            together = population.train(inputs, targets, **OPTIONS)
+            apart = [member.train(chunk, target, **OPTIONS) for member, chunk, target in zip(alone, inputs, targets)]
+            for actual, expected in zip(together, apart):
+                self.assertTrue(isclose(actual, expected, rel_tol=1e-5, abs_tol=1e-7), (scale, actual, expected))
+            for old, new in zip(before, population.state_dicts()):
+                frozen = new["layers"][0]["weights"] == old["layers"][0]["weights"]
+                self.assertEqual(frozen, scale == 0., scale)
+                self.assertEqual(new["layers"][0].get("eta_scale", 1.), scale)
+        if DEVICE != "cpu":
+            self.assertEqual([member.state_dict() for member in originals], untouched)
+
     def test_rejects_mismatched_networks_and_chunks(self):
         other = MultilayerGLE([DenseGLE(BATCH, 3, 2, [0.] * 6)])
         with self.assertRaisesRegex(ValueError, "share one shape"):

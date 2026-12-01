@@ -305,6 +305,7 @@ every network for several passes as `MultilayerGLE.fit()` does and returns
 each pass's losses, one per network; `verbose=True` prints each pass's
 lowest, mean and highest loss. `evaluate(inputs, targets, **settings)` returns each
 network's loss with learning off and leaves the population unchanged,
+`set_eta_scale(layer, scale)` freezes or scales a layer in every network,
 `copy()` makes an independent population, and `network(position)` takes one
 network out as a `MultilayerGLE`, for example the best one of a sweep.
 

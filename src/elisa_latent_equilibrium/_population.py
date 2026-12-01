@@ -5,9 +5,10 @@ from math import isfinite
 from operator import index
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _alignment, _record, _weight_keep,
-               _check_time_constants, _cpu_backend, _finite_fp32, _layer_checkpoint, _sequence_buffer,
+               _check_time_constants, _cpu_backend, _eta_scale, _finite_fp32, _layer_checkpoint, _sequence_buffer,
                _step_parameters, _thread_count)
 
 
@@ -66,8 +67,12 @@ class GLEPopulation:
             self._gpu = GPUTraining(device, members[0].layers, states,
                                     [_ACTIVATIONS.index(layer.activation) for layer in members[0].layers],
                                     networks=self._count)
-            # Every network's layers, for what a checkpoint needs beyond the device state.
-            self._layers = [layer for member in members for layer in member.layers]
+            # What a checkpoint needs beyond the device state, for every network's layers. Copies,
+            # so the caller's networks neither change nor keep their buffers alive through this one.
+            self._layers = [SimpleNamespace(batch=layer.batch, inputs=layer.inputs, outputs=layer.outputs,
+                                            activation=layer.activation, tau_m=layer.tau_m, tau_r=layer.tau_r,
+                                            eta_scale=layer.eta_scale)
+                            for member in members for layer in member.layers]
         else:
             self._members = members
 
@@ -242,6 +247,22 @@ class GLEPopulation:
             if callback is not None and callback(epoch, history[-1]) is False:
                 break
         return history
+
+    def set_eta_scale(self, layer, scale):
+        """Multiply layer `layer`'s learning rate and weight decay by `scale` in every network from now on.
+
+        0 freezes the layer, as MultilayerGLE.set_eta_scale describes.
+        """
+        depth = len(self._shape)
+        position = range(depth)[index(layer)]
+        scale = _eta_scale(scale)
+        if self._gpu is None:
+            for member in self._members:
+                member.set_eta_scale(position, scale)
+            return
+        for network in range(self._count):
+            self._layers[network * depth + position].eta_scale = scale
+        self._gpu.set_eta_scale(position, scale)
 
     def copy(self, *, device=None):
         """An independent population with the same parameters and state, on `device` or this one's."""
