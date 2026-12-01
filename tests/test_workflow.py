@@ -1,12 +1,12 @@
 """Initialization, saving, copying, inference and epoch loops."""
-from math import isfinite, sqrt
+from math import isfinite, log, sqrt
 import os
 from pathlib import Path
 from random import Random
 import tempfile
 import unittest
 
-from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
+from elisa_latent_equilibrium import DenseGLE, MultilayerGLE, accuracy, cross_entropy, one_hot
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -126,6 +126,24 @@ class WorkflowTests(unittest.TestCase):
         targets = [[[.5 * row[0] - .3 * row[1], .2 * row[2]] for row in frame] for frame in inputs]
         history = network(15).fit(inputs, targets, epochs=15, eta=.05, dt=.1, tau_m=.1, tau_r=.1)
         self.assertLess(history[-1], history[0] * .5)
+
+
+class MetricTests(unittest.TestCase):
+    def test_one_hot_marks_each_label(self):
+        self.assertEqual(one_hot([2, 0], 3), [[0., 0., 1.], [1., 0., 0.]])
+        with self.assertRaises(ValueError):
+            one_hot([3], 3)
+
+    def test_accuracy_and_cross_entropy_read_the_last_step(self):
+        rates = [[.7, .2, .1], [.1, .3, .6]]
+        self.assertEqual(accuracy(rates, [0, 1]), .5)
+        self.assertAlmostEqual(cross_entropy(rates, [0, 2]), -(log(.7) + log(.6)) / 2)
+        network = MultilayerGLE([DenseGLE.initialized(2, 3, 3, activation="softmax", seed=3)], device=DEVICE)
+        predicted = network.predict(frames(16, 3, 4), **SETTINGS)
+        last = predicted.tolist()[-1]
+        labels = [max(range(3), key=row.__getitem__) for row in last]
+        self.assertEqual(accuracy(predicted, labels), 1.)
+        self.assertAlmostEqual(cross_entropy(predicted, labels), cross_entropy(last, labels))
 
 
 if __name__ == "__main__":

@@ -109,6 +109,11 @@ Both run on a copy, so the network keeps its weights and traces; pass
 independent network, and `save(path)` and `MultilayerGLE.load(path)` keep
 a checkpoint in a JSON file.
 
+For classification, `one_hot(labels, classes)` builds target rows, and
+`accuracy(rates, labels)` and `cross_entropy(rates, labels)` score a
+`(batch, classes)` matrix of rates, or the last step of what `predict()`
+returns.
+
 ## Supported methods
 
 The layers follow Generalized Latent Equilibrium. Three related methods

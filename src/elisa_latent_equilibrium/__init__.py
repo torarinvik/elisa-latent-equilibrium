@@ -7,6 +7,7 @@ from operator import index
 import os
 
 from ._initialization import InitializedLayer
+from ._metrics import accuracy, cross_entropy, one_hot
 from ._workflow import NetworkWorkflow
 
 _STATE_FIELDS = ("weights", "bias", "soma", "error_state", "rates", "errors", "feedback")
