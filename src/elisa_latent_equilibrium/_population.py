@@ -300,6 +300,49 @@ class GLEPopulation:
             trial.reset_state()
         return trial.train(inputs, targets, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=0.0, threads=threads)
 
+    def predict(self, inputs, *, dt, tau_m, tau_r, from_rest=False, threads=None, repeat=1):
+        """Each network's output rates for its own inputs, one (steps, batch, outputs) view per network.
+
+        inputs hold one sequence per network, as `train` takes them. The
+        networks run forward on a copy with no error signals and no
+        learning, as MultilayerGLE.predict runs one network, so this
+        population stays as it is; from_rest=True starts the copy from rest.
+        Each frame lasts `repeat` steps.
+        """
+        repeat = _repeat(repeat)
+        batch, width = self._shape[0][:2]
+        sources = self._chunks(inputs, width, "inputs")
+        given = len(sources[0]) // (batch * width)
+        if any(len(source) != given * batch * width for source in sources):
+            raise ValueError("every network's inputs must hold the same number of frames")
+        sequences = [_chunk(source, 0, given * repeat, batch, width, repeat) for source in sources]
+        trial = self.copy()
+        if from_rest:
+            trial.reset_state()
+        if trial._gpu is None:
+            return [member.predict(sequence, dt=dt, tau_m=tau_m, tau_r=tau_r, threads=threads)
+                    for member, sequence in zip(trial._members, sequences)]
+        return trial._predict_on_gpu(sequences, given * repeat, dt, tau_m, tau_r)
+
+    def _predict_on_gpu(self, sequences, steps, dt, tau_m, tau_r):
+        """Every network's output rates from one forward run without learning, which changes this population."""
+        batch, outputs = self._shape[0][0], self._shape[-1][2]
+        _, *integration = _step_parameters(1, dt, tau_m, tau_r, 0.0)
+        for layer in self._layers:
+            _check_time_constants(layer, integration[0])
+        frames = array("f")
+        for sequence in sequences:
+            frames.frombytes(memoryview(sequence).cast("B"))
+        size = steps * batch * outputs
+        silence, trajectory = array("f", [0]) * (self._count * size), array("f", [0]) * (self._count * size)
+        parameters = (*integration, 0.0, _weight_keep(integration[3], 0.0))
+        self._gpu.run(frames, silence, trajectory, len(self._shape) - 1, batch, steps, False, parameters,
+                      _alignment(0.0, 0.0, None, 0, self._steps))
+        self._steps += steps
+        captured = memoryview(trajectory).toreadonly()
+        return [captured[network * size:(network + 1) * size].cast("B").cast("f", (steps, batch, outputs))
+                for network in range(self._count)]
+
     def state_dicts(self):
         """Return one detached checkpoint per network, as MultilayerGLE.state_dict does."""
         if self._gpu is None:

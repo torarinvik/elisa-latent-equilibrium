@@ -341,8 +341,10 @@ every network for several passes as `MultilayerGLE.fit()` does and returns
 each pass's losses, one per network; `verbose=True` prints each pass's
 lowest, mean and highest loss, `checkpoint=path` saves the population
 after each pass, `reduce_on_plateau` hears the mean loss over the
-networks, and `repeat=n` holds each frame for `n` steps. `evaluate(inputs, targets, **settings)` returns each
-network's loss with learning off and leaves the population unchanged,
+networks, and `repeat=n` holds each frame for `n` steps.
+`predict(inputs, **settings)` returns each network's output rates for its
+own inputs, and `evaluate(inputs, targets, **settings)` returns each
+network's loss with learning off; both leave the population unchanged.
 `set_eta_scale(layer, scale)` freezes or scales a layer in every network,
 `copy()` makes an independent population, and `network(position)` takes one
 network out as a `MultilayerGLE`, for example the best one of a sweep.
@@ -358,7 +360,7 @@ each thread takes the next network nobody has taken.
 | --- | --- |
 | `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
 | `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
-| `GLEPopulation(networks, device=...)` | Many networks of one shape: `train`, `fit`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts` |
+| `GLEPopulation(networks, device=...)` | Many networks of one shape: `train`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts` |
 | `FitHistory` | What `fit` returns: each pass's loss, with `validation` and `best_epoch` |
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |
 | `available_devices()` | The devices that can train here, `"cpu"` first |

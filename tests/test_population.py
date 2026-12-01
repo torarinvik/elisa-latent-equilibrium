@@ -89,6 +89,23 @@ class PopulationTests(unittest.TestCase):
         with self.assertRaises(IndexError):
             population.network(NETWORKS)
 
+    def test_predict_matches_each_network_alone_and_leaves_the_population(self):
+        population = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        settings = {name: OPTIONS[name] for name in ("dt", "tau_m", "tau_r")}
+        population.train(chunks(13, WIDTHS[0]), chunks(14, WIDTHS[-1]), eta=.05, **settings)
+        before = population.state_dicts()
+        inputs = chunks(15, WIDTHS[0])
+        for options in (dict(), dict(from_rest=True), dict(repeat=2)):
+            with self.subTest(options=options):
+                predicted = population.predict(inputs, **options, **settings)
+                self.assertEqual(len(predicted), NETWORKS)
+                for position, rates in enumerate(predicted):
+                    alone = population.network(position, device=DEVICE).predict(inputs[position], **options,
+                                                                               **settings)
+                    self.assertEqual(rates.shape, (STEPS * options.get("repeat", 1), BATCH, WIDTHS[-1]))
+                    self.assertEqual(rates.tolist(), alone.tolist())
+        self.assertEqual(population.state_dicts(), before)
+
     def test_repeat_fits_and_evaluates_as_the_expanded_frames_do(self):
         inputs, targets = chunks(11, WIDTHS[0]), chunks(12, WIDTHS[-1])
         expanded_inputs, expanded_targets = ([[frame for frame in sequence for _ in range(3)] for sequence in values]

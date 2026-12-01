@@ -205,6 +205,9 @@ class GLEPopulation:
                  targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, dt: float, tau_m: float,
                  tau_r: float, from_rest: bool = False, threads: SupportsIndex | None = None,
                  repeat: SupportsIndex = 1) -> tuple[float, ...]: ...
+    def predict(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, dt: float, tau_m: float,
+                tau_r: float, from_rest: bool = False, threads: SupportsIndex | None = None,
+                repeat: SupportsIndex = 1) -> list[memoryview]: ...
     def state_dicts(self) -> list[_Checkpoint]: ...
     @classmethod
     def from_state_dicts(cls, checkpoints: Iterable[_Checkpoint], *,
