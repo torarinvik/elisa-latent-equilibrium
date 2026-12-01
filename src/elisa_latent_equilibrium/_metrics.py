@@ -27,6 +27,14 @@ def one_hot(labels, classes):
     return rows
 
 
+def predicted_labels(rates):
+    """Each row's class: the column with the largest rate, the first of equal ones.
+
+    Takes the same shapes as `accuracy`.
+    """
+    return [max(range(len(row)), key=row.__getitem__) for row in _rows(rates, "rates")]
+
+
 def accuracy(rates, labels):
     """The fraction of rows whose largest rate is at the row's label.
 

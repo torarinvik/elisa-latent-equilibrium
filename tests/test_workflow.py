@@ -11,8 +11,9 @@ import unittest
 from elisa_latent_equilibrium import (DenseGLE, GLEPopulation, MultilayerGLE, accuracy, available_devices,
                                       class_scores, confusion_matrix, cosine_decay, cross_entropy,
                                       exponential_decay, final_rates, folds, mean_absolute_error, mean_rates,
-                                      mean_squared_error, one_hot, present, r2_score, reduce_on_plateau,
-                                      sequence_batches, split, standardize, step_decay, top_k_accuracy, warmup)
+                                      mean_squared_error, one_hot, predicted_labels, present, r2_score,
+                                      reduce_on_plateau, sequence_batches, spirals, split, standardize, step_decay,
+                                      top_k_accuracy, two_moons, warmup)
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -435,11 +436,36 @@ class DatasetTests(unittest.TestCase):
         self.assertTrue(0. <= accuracy(rows, labels) <= 1.)
 
 
+    def test_toy_point_sets_take_turns_and_repeat_for_a_seed(self):
+        samples, labels = two_moons(7, noise=0., seed=1)
+        self.assertEqual(labels, [0, 1, 0, 1, 0, 1, 0])
+        for (x, y), label in zip(samples, labels):
+            # Without noise each point lies on its half circle.
+            centre = (0., 0.) if label == 0 else (1., .5)
+            self.assertAlmostEqual((x - centre[0]) ** 2 + (y - centre[1]) ** 2, 1.)
+            self.assertTrue(y >= 0. if label == 0 else y <= .5)
+        self.assertEqual(two_moons(5, seed=2), two_moons(5, seed=2))
+        self.assertNotEqual(two_moons(5, seed=2), two_moons(5, seed=3))
+        arms, arm_labels = spirals(8, 4, noise=0., seed=1)
+        self.assertEqual(arm_labels, [0, 1, 2, 3, 0, 1, 2, 3])
+        self.assertTrue(all(x * x + y * y <= 1. + 1e-12 for x, y in arms))
+        self.assertEqual(spirals(6, seed=4), spirals(6, seed=4))
+        for wrong in (lambda: two_moons(0), lambda: two_moons(3, noise=-1.), lambda: spirals(3, 1),
+                      lambda: spirals(3, turns=0.)):
+            with self.assertRaises(ValueError):
+                wrong()
+
+
 class MetricTests(unittest.TestCase):
     def test_one_hot_marks_each_label(self):
         self.assertEqual(one_hot([2, 0], 3), [[0., 0., 1.], [1., 0., 0.]])
         with self.assertRaises(ValueError):
             one_hot([3], 3)
+
+    def test_predicted_labels_take_each_rows_largest_rate(self):
+        rates = [[.7, .2, .1], [.1, .3, .6], [.4, .4, .2]]
+        self.assertEqual(predicted_labels(rates), [0, 2, 0])
+        self.assertEqual(predicted_labels([[[0., 1.]], [[1., 0.]]]), [0])
 
     def test_accuracy_and_cross_entropy_read_the_last_step(self):
         rates = [[.7, .2, .1], [.1, .3, .6]]

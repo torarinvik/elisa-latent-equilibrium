@@ -164,7 +164,8 @@ Both run on a copy, so the network keeps its weights and traces; pass
 independent network, and `save(path)` and `MultilayerGLE.load(path)` keep
 a checkpoint in a JSON file.
 
-For classification, `one_hot(labels, classes)` builds target rows, and
+For classification, `one_hot(labels, classes)` builds target rows,
+`predicted_labels(rates)` reads each row's class, and
 `accuracy(rates, labels)`, `top_k_accuracy(rates, labels, k)` and
 `cross_entropy(rates, labels)` score a `(batch, classes)` matrix of rates,
 or the last step of what `predict()` returns. `confusion_matrix(rates, labels)` counts each label, by row,
@@ -194,16 +195,19 @@ held_samples, held_labels)`, and `folds(samples, labels, count, seed=0)`
 returns `count` such splits that hold out every sample once, for
 cross-validation. `standardize(samples, reference)` shifts and
 scales each feature by its mean and standard deviation over `reference`,
-the samples themselves by default:
+the samples themselves by default. `two_moons(count, noise=0.1)` and
+`spirals(count, classes=3)` return small `(samples, labels)` point sets
+that no straight line separates, for trying a classifier:
 
 ```python
+samples, labels = two_moons(1000)
 train_samples, train_labels, test_samples, test_labels = split(samples, labels, 0.2)
 train_samples, test_samples = standardize(train_samples), standardize(test_samples, train_samples)
-held_inputs = present(train_samples, batch=32, steps=20)
-held_targets = present(one_hot(train_labels, 10), batch=32, steps=20)
-network.fit(held_inputs, held_targets, epochs=10, eta=0.05, shuffle=True, hold=20,
+inputs = present(train_samples, batch=32, steps=1)
+targets = present(one_hot(train_labels, 2), batch=32, steps=1)
+network.fit(inputs, targets, epochs=10, eta=0.05, shuffle=True, repeat=20,
             dt=0.1, tau_m=0.4, tau_r=0.4)
-rates = network.predict(present(test_samples, 32, 20), dt=0.1, tau_m=0.4, tau_r=0.4)
+rates = network.predict(present(test_samples, 32, 1), repeat=20, dt=0.1, tau_m=0.4, tau_r=0.4)
 print(accuracy(final_rates(rates, 20, len(test_samples)), test_labels))
 ```
 
@@ -349,7 +353,8 @@ each thread takes the next network nobody has taken.
 | `present`, `final_rates` | Turn samples into held frames, and read each sample's rates back |
 | `sequence_batches`, `mean_rates` | Turn sequences into frames, and average each row's rates over time |
 | `split`, `folds`, `standardize` | Hold out samples, make cross-validation folds, scale features |
-| `one_hot`, `accuracy`, `top_k_accuracy`, `cross_entropy` | Classification targets and scores |
+| `two_moons`, `spirals` | Small labelled point sets to try a classifier on |
+| `one_hot`, `predicted_labels`, `accuracy`, `top_k_accuracy`, `cross_entropy` | Classification targets, predictions and scores |
 | `confusion_matrix`, `class_scores` | Per-class counts, and precision, recall and F1 from them |
 | `mean_squared_error`, `mean_absolute_error`, `r2_score` | Regression scores against real-valued targets |
 | `step_decay`, `exponential_decay`, `cosine_decay`, `warmup`, `reduce_on_plateau` | Learning-rate schedules for `fit` |
