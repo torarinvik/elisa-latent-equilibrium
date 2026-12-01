@@ -8,6 +8,8 @@ from pathlib import Path
 from random import Random
 from time import perf_counter
 
+from ._arguments import _eta_scale
+
 
 def _frames(values, batch, width, name):
     """A sequence of frames as one flat FP32 buffer and its step count."""
@@ -162,7 +164,6 @@ class NetworkWorkflow:
 
     def set_eta_scale(self, layer, scale):
         """Multiply layer `layer`'s learning rate and weight decay by `scale` from now on; 0 freezes it."""
-        from . import _eta_scale
         position = range(len(self._layers))[index(layer)]
         scale = _eta_scale(scale)
         self._layers[position].eta_scale = scale

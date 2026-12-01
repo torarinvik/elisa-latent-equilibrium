@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _alignment, _record, _weight_keep, _check_time_constants,
-               _cpu_backend, _eta_scale, _finite_fp32, _borrowed, _layer_checkpoint, _sequence_buffer,
-               _step_parameters, _thread_count)
+from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _borrowed, _cpu_backend, _layer_checkpoint, _record,
+               _sequence_buffer)
+from ._arguments import (_alignment, _check_time_constants, _eta_scale, _finite_fp32, _step_parameters,
+                         _thread_count, _weight_keep)
 from ._population_fit import PopulationFitting
 from ._workflow import _chunk, _repeat
 

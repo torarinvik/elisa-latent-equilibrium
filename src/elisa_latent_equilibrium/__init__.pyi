@@ -129,7 +129,8 @@ class MultilayerGLE:
     def run(self, inputs: Iterable[_Matrix], signals: Iterable[_Matrix], *,
             dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0, weight_decay: float = 0.0,
             pal_noise: float = 0.0, pal_rate: float = 0.0, pal_decay: float | None = None,
-            pal_seed: SupportsIndex = 0, record_layer: SupportsIndex, threads: SupportsIndex | None = None) -> memoryview: ...
+            pal_seed: SupportsIndex = 0, record_layer: SupportsIndex,
+            threads: SupportsIndex | None = None) -> memoryview: ...
     @overload
     def train(self, inputs: Iterable[_Matrix] | Buffer, targets: Iterable[_Matrix] | Buffer, *,
               dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0, weight_decay: float = 0.0,
@@ -286,3 +287,4 @@ def split(samples: Iterable[object], labels: Iterable[object], fraction: float, 
           seed: int = 0) -> tuple[list[object], list[object], list[object], list[object]]: ...
 def folds(samples: Iterable[object], labels: Iterable[object], count: SupportsIndex, *,
           seed: int = 0) -> list[tuple[list[object], list[object], list[object], list[object]]]: ...
+

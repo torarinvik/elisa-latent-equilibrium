@@ -1,0 +1,174 @@
+"""Checks that turn the numbers and buffers callers pass into what every backend takes."""
+from array import array
+from collections.abc import Sequence
+from math import isfinite
+from operator import index
+import os
+
+# Past this many threads the wide layers gain little, so more must be asked for.
+_DEFAULT_THREAD_LIMIT = 16
+# Noise seeds and step counts are 32-bit on every backend.
+_COUNTER_RANGE = 2**32
+
+
+def _buffer(values, size, name):
+    try:
+        # bytes and bytearray are numeric sequences here. Passing either
+        # directly to array() would reinterpret groups of four bytes as FP32.
+        result = array("f", iter(values) if isinstance(values, (bytes, bytearray)) else values)
+    except TypeError as error:
+        raise TypeError(f"{name} expects numeric FP32 input of length {size}") from error
+    if len(result) != size:
+        raise ValueError(f"{name} expects {size} values, received {len(result)}")
+    return result
+
+
+def _matrix(values, rows, columns, name, *, state=(), borrow=False):
+    """Normalize flat iterables and row-major FP32 matrices for the native view."""
+    # Copy an already flat FP32 array directly, preserving snapshot semantics.
+    if type(values) is array and not borrow and values.typecode == "f" and len(values) == rows * columns:
+        return values[:]
+    try:
+        view = memoryview(values)
+    except TypeError:
+        if (isinstance(values, Sequence) and not isinstance(values, str) and len(values)
+                and isinstance(values[0], (Sequence, array))):
+            if len(values) != rows:
+                raise ValueError(f"{name} expects {rows} rows, received {len(values)}")
+            result = array("f")
+            for position, row in enumerate(values):
+                if not isinstance(row, (Sequence, array)) or len(row) != columns:
+                    raise ValueError(f"{name} row {position} expects {columns} values")
+                try:
+                    result.extend(iter(row))
+                except TypeError as error:
+                    raise TypeError(
+                        f"{name} row {position} expects numeric FP32 input of length {columns}"
+                    ) from error
+            return result
+        return _buffer(values, rows * columns, name)
+
+    if view.ndim == 1 and view.format != "f":
+        return _buffer(values, rows * columns, name)
+    if view.shape not in ((rows * columns,), (rows, columns)):
+        raise ValueError(f"{name} expects {rows} by {columns} or {rows * columns} flat values, received {view.shape}")
+    if view.format != "f":
+        raise TypeError(f"{name} expects a native FP32 matrix, received format {view.format!r}")
+
+    # An array owns its allocation. Other exporters can hide a shared base
+    # (for example through frombuffer), so snapshot those before state updates.
+    if borrow and view.c_contiguous and type(view.obj) in (array, bytes) and all(
+        view.obj is not field for field in state
+    ):
+        return view if view.ndim == 1 else view.cast("B").cast("f")
+    result = array("f")
+    result.frombytes(view.cast("B") if view.c_contiguous else view.tobytes())
+    return result
+
+
+def _thread_count(threads):
+    """The number of CPU threads to offer the backend: the caller's, or one per available core."""
+    if threads is None:
+        try:
+            return min(len(os.sched_getaffinity(0)), _DEFAULT_THREAD_LIMIT)
+        except AttributeError:
+            return min(os.cpu_count() or 1, _DEFAULT_THREAD_LIMIT)
+    count = index(threads)
+    if count < 1:
+        raise ValueError("threads must be at least 1")
+    return count
+
+
+def _time_constants(values, count, name):
+    """One positive, finite FP32 time constant per neuron."""
+    constants = _buffer(values, count, name)
+    if not all(isfinite(value) and value > 0 for value in constants):
+        raise ValueError(f"{name} expects positive, finite time constants")
+    return constants
+
+
+def _finite_fp32(value, name):
+    """A finite FP32 number."""
+    try:
+        rate = array("f", [value])[0]
+    except (TypeError, OverflowError) as error:
+        raise type(error)(f"{name} expects a finite FP32 number") from error
+    if not isfinite(rate):
+        raise ValueError(f"{name} expects a finite FP32 number")
+    return rate
+
+
+def _eta_scale(value):
+    """A layer's learning-rate scale: a finite FP32 number, at least zero."""
+    scale = _finite_fp32(value, "eta_scale")
+    if scale < 0:
+        raise ValueError("eta_scale must not be negative")
+    return scale
+
+
+def _weight_keep(eta, weight_decay):
+    """What each step multiplies the forward weights by: one less eta times the weight decay.
+
+    Worked out once in FP32 so every backend scales by the same number.
+    """
+    decay = _finite_fp32(weight_decay, "weight_decay")
+    if decay < 0:
+        raise ValueError("weight_decay must not be negative")
+    keep = array("f", [1.0 - array("f", [eta * decay])[0]])[0]
+    if not keep > 0:
+        raise ValueError("eta times weight_decay must be less than one")
+    return keep
+
+
+def _check_time_constants(layer, dt):
+    """Refuse a layer whose own time constants are shorter than the step."""
+    for name in ("tau_m", "tau_r"):
+        if getattr(layer, name) is not None and min(getattr(layer, name)) < dt:
+            raise ValueError(f"every {name} must be at least dt")
+
+
+def _alignment(pal_noise, pal_rate, pal_decay, pal_seed, step):
+    """Phaseless Alignment Learning settings, as every backend takes them."""
+    deviation = _finite_fp32(pal_noise, "pal_noise")
+    decay = (array("f", [deviation * deviation])[0] if pal_decay is None
+             else _finite_fp32(pal_decay, "pal_decay"))
+    if deviation < 0 or decay < 0:
+        raise ValueError("pal_noise and pal_decay must not be negative")
+    try:
+        seed = index(pal_seed)
+    except TypeError as error:
+        raise TypeError("pal_seed expects an integer") from error
+    if not 0 <= seed < _COUNTER_RANGE:
+        raise ValueError("pal_seed must be a nonnegative 32-bit integer")
+    return {"deviation": deviation, "rate": _finite_fp32(pal_rate, "pal_rate"), "decay": decay,
+            "seed": seed, "first_step": step % _COUNTER_RANGE}
+
+
+def _step_parameters(steps, dt, tau_m, tau_r, eta):
+    try:
+        steps = index(steps)
+    except TypeError as error:
+        raise TypeError("steps expects a nonnegative integer") from error
+    if steps < 0:
+        raise ValueError("steps expects a nonnegative integer")
+
+    parameters = array("f")
+    for name, value in zip(("dt", "tau_m", "tau_r", "eta"), (dt, tau_m, tau_r, eta)):
+        try:
+            parameters.append(value)
+        except TypeError as error:
+            raise TypeError(f"{name} expects a finite FP32 number") from error
+        except OverflowError as error:
+            raise OverflowError(f"{name} expects a finite FP32 number") from error
+        except ValueError as error:
+            raise ValueError(f"{name} expects a finite FP32 number") from error
+        if not isfinite(parameters[-1]):
+            raise ValueError(f"{name} expects a finite FP32 number")
+    dt, tau_m, tau_r, eta = parameters
+    if dt <= 0:
+        raise ValueError("dt must be positive after FP32 conversion")
+    if tau_m < dt:
+        raise ValueError("tau_m must be at least dt")
+    if tau_r < dt:
+        raise ValueError("tau_r must be at least dt")
+    return steps, dt, tau_m, tau_r, eta

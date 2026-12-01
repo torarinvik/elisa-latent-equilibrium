@@ -1,5 +1,6 @@
 """Two dense layers stepped together with fixed inputs and error signals."""
-from . import DenseGLE, _cpu_backend, _matrix, _record, _step_parameters
+from . import DenseGLE, _cpu_backend, _record
+from ._arguments import _matrix, _step_parameters
 
 
 class TwoLayerGLE:
