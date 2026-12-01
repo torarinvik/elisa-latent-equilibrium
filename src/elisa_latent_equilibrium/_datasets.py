@@ -1,5 +1,6 @@
 """Turning a dataset of separate samples into the frames a network trains on, and reading results back."""
 from array import array
+from math import fsum, sqrt
 from operator import index
 from random import Random
 
@@ -54,6 +55,25 @@ def final_rates(rates, steps, count=None):
         raise ValueError("rates must hold a whole number of held batches")
     rows = [row for last in range(steps - 1, len(frames), steps) for row in frames[last]]
     return rows if count is None else rows[:index(count)]
+
+
+def standardize(samples, reference=None):
+    """Each feature of the samples less its mean and divided by its standard deviation over `reference`.
+
+    reference defaults to the samples themselves. Pass the training samples
+    to scale held-out samples as the training samples were. A feature that
+    does not vary across reference is only shifted.
+    """
+    rows = _rows(samples, "samples")
+    basis = rows if reference is None else _rows(reference, "reference")
+    if len(basis[0]) != len(rows[0]):
+        raise ValueError(f"reference has {len(basis[0])} features, samples have {len(rows[0])}")
+    columns = list(zip(*basis))
+    means = [fsum(column) / len(basis) for column in columns]
+    deviations = [sqrt(fsum((value - mean) ** 2 for value in column) / len(basis))
+                  for column, mean in zip(columns, means)]
+    scales = [deviation if deviation > 0 else 1.0 for deviation in deviations]
+    return [[(value - mean) / scale for value, mean, scale in zip(row, means, scales)] for row in rows]
 
 
 def split(samples, labels, fraction, *, seed=0):

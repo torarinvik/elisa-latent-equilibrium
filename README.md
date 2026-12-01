@@ -160,10 +160,13 @@ last, short batch is filled from the first samples again unless
 rates at the last step it was held, in the same order.
 `split(samples, labels, fraction, seed=0)` shuffles the samples and holds
 out `fraction` of them, returning `(train_samples, train_labels,
-held_samples, held_labels)`:
+held_samples, held_labels)`. `standardize(samples, reference)` shifts and
+scales each feature by its mean and standard deviation over `reference`,
+the samples themselves by default:
 
 ```python
 train_samples, train_labels, test_samples, test_labels = split(samples, labels, 0.2)
+train_samples, test_samples = standardize(train_samples), standardize(test_samples, train_samples)
 held_inputs = present(train_samples, batch=32, steps=20)
 held_targets = present(one_hot(train_labels, 10), batch=32, steps=20)
 network.fit(held_inputs, held_targets, epochs=10, eta=0.05, shuffle=True, hold=20,

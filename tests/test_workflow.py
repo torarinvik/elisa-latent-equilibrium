@@ -10,7 +10,7 @@ import unittest
 
 from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, confusion_matrix, cosine_decay,
                                       cross_entropy, exponential_decay, final_rates, one_hot, present, split,
-                                      step_decay, warmup)
+                                      standardize, step_decay, warmup)
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -274,6 +274,23 @@ class DatasetTests(unittest.TestCase):
                       lambda: split(samples[:1], labels[:1], .5)):
             with self.assertRaises(ValueError):
                 wrong()
+
+    def test_standardize_scales_each_feature_by_the_reference(self):
+        samples = [[1., 5., 2.], [3., 5., 4.], [5., 5., 9.]]
+        scaled = standardize(samples)
+        for column in zip(*scaled):
+            self.assertAlmostEqual(sum(column), 0.)
+        for column in (0, 2):
+            self.assertAlmostEqual(sum(row[column] ** 2 for row in scaled) / 3, 1.)
+        self.assertEqual([row[1] for row in scaled], [0., 0., 0.])
+        held = standardize([[3., 7., 8.]], reference=samples)
+        self.assertEqual(held[0][0], 0.)
+        self.assertEqual(held[0][1], 2.)
+        self.assertAlmostEqual(held[0][2], (8. - 5.) / (26 / 3) ** .5)
+        with self.assertRaises(ValueError):
+            standardize([[1., 2.]], reference=samples)
+        with self.assertRaises(ValueError):
+            standardize([])
 
     def test_a_held_dataset_trains_and_scores(self):
         random = Random(29)
