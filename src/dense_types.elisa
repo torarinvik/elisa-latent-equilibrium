@@ -13,6 +13,8 @@ struct LayerBuffers:
     rates: mutable view[f32]
     errors: mutable view[f32]
     feedback: mutable view[f32]
+    # What the layer multiplies the network's learning rate and weight decay by; one leaves them as they are, zero freezes the layer.
+    eta_scale: f32
 
 """
 What sets a layer apart from the plain one: linear neurons, the same time

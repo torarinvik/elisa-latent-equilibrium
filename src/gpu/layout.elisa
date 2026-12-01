@@ -60,6 +60,8 @@ struct LayerLayout:
     corrected_r: u32
     pull: u32
     alignment: AlignmentLayout
+    # What the layer multiplies the chunk's learning rate and weight decay by; one leaves them as they are.
+    eta_scale: f32
 
 """
 How a chunk runs Phaseless Alignment Learning. Neurons below a layer with
@@ -173,11 +175,19 @@ module Layout:
                 dt: plan.dt,
                 tau_m: plan.tau_m,
                 tau_r: plan.tau_r,
-                eta: plan.eta,
+                eta: scaled_eta(plan.eta, layers[index].eta_scale),
                 eta_backward: plan.eta_backward,
-                weight_keep: plan.weight_keep,
+                weight_keep: scaled_keep(plan.weight_keep, layers[index].eta_scale),
                 alignment: alignment_for(layers, plan.layer_count, plan.alignment, index, step)
             }
+
+        # A layer's learning rate: the chunk's `eta` times the layer's `scale`.
+        def scaled_eta(eta: f32, scale: f32) -> f32:
+            eta if scale == 1.0 else eta * scale
+
+        # What a layer's update multiplies its weights by: weight decay scales with the learning rate.
+        def scaled_keep(weight_keep: f32, scale: f32) -> f32:
+            weight_keep if scale == 1.0 else 1.0 - (1.0 - weight_keep) * scale
 
         """
         What Phaseless Alignment Learning gives layer `index` at step `step`
@@ -255,7 +265,8 @@ module Layout:
                 corrected_m: moved(layer.corrected_m, offset),
                 corrected_r: moved(layer.corrected_r, offset),
                 pull: moved(layer.pull, offset),
-                alignment: AlignmentLayout{aligned: moved(layer.alignment.aligned, offset), rate_change: moved(layer.alignment.rate_change, offset), input_noise: moved(layer.alignment.input_noise, offset)}
+                alignment: AlignmentLayout{aligned: moved(layer.alignment.aligned, offset), rate_change: moved(layer.alignment.rate_change, offset), input_noise: moved(layer.alignment.input_noise, offset)},
+                eta_scale: layer.eta_scale
             }
 
         # A part's offset `offset` values on, or ABSENT where the layer has no such part.

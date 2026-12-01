@@ -79,6 +79,15 @@ class NetworkWorkflow:
             raise ValueError("the checkpoint's layers differ from this network's in size or activation")
         self._layers, self._gpu, self._steps = restored._layers, restored._gpu, restored._steps
 
+    def set_eta_scale(self, layer, scale):
+        """Multiply layer `layer`'s learning rate and weight decay by `scale` from now on; 0 freezes it."""
+        from . import _eta_scale
+        position = range(len(self._layers))[index(layer)]
+        scale = _eta_scale(scale)
+        self._layers[position].eta_scale = scale
+        if self._gpu is not None:
+            self._gpu.set_eta_scale(position, scale)
+
     def summary(self):
         """A table of the layers: widths, activation and trained parameters, with their total."""
         lines = [f"{'layer':>5}  {'inputs':>6}  {'outputs':>7}  {'activation':<10}  {'parameters':>10}"]

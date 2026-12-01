@@ -289,8 +289,17 @@ module DenseLayer:
                 layer: LayerBuffers = layers[position]
                 upstream: view[f32] = inputs if position == 0 else layers[position - 1].rates
                 downstream: view[f32] = signals if position + 1 == layers.count else layers[position + 1].feedback
-                work: LayerStep = LayerStep{layer: layer, model: model_of(models, layers, position), scratch: backward_scratch, transposed: transposed_of(scratch, layers, position, rule.vectorized), inputs: upstream, signals: downstream, squared_errors: squared_errors, batch: batch, width: upstream.len / batch, outputs: layer.bias.len, rule: rule, supervised: rule.supervised and position + 1 == layers.count, feeds_back: position != 0 or final_step, alignment: alignment_step(models, rule.alignment, position, step)}
+                work: LayerStep = LayerStep{layer: layer, model: model_of(models, layers, position), scratch: backward_scratch, transposed: transposed_of(scratch, layers, position, rule.vectorized), inputs: upstream, signals: downstream, squared_errors: squared_errors, batch: batch, width: upstream.len / batch, outputs: layer.bias.len, rule: scaled_rule(rule, layer.eta_scale), supervised: rule.supervised and position + 1 == layers.count, feeds_back: position != 0 or final_step, alignment: alignment_step(models, rule.alignment, position, step)}
                 sum <- step_layer(work, workers, sum)
+
+        """
+        The rule of a layer that multiplies the network's learning rate by
+        `scale`. Weight decay shrinks the weights by eta times the decay each
+        step, so it scales with the rate. A scale of one keeps the rule as it is.
+        """
+        def scaled_rule(rule: Rule, scale: f32) -> Rule:
+            return rule if scale == 1.0
+            Rule{dt: rule.dt, tau_m: rule.tau_m, tau_r: rule.tau_r, eta: rule.eta * scale, eta_backward: rule.eta_backward, weight_keep: 1.0 - (1.0 - rule.weight_keep) * scale, vectorized: rule.vectorized, supervised: rule.supervised, alignment: rule.alignment}
 
         # The part of the scratch memory that holds one layer's transposed weights.
         def transposed_of(scratch: mutable view[f32], layers: darray[LayerBuffers], position: usize, vectorized: bool) -> mutable view[f32]:
@@ -457,7 +466,7 @@ module DenseLayer:
     public:
         def advance(weights: mutable view[f32], bias: mutable view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], feedback: mutable view[f32], inputs: view[f32], signals: view[f32], batch: usize, width: usize, outputs: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> bool can[Unsafe.PointerCast]:
             region layer_scope:
-                layer: LayerBuffers = LayerBuffers{weights: weights, bias: bias, soma: soma, error_state: error_state, rates: rates, errors: errors, feedback: feedback}
+                layer: LayerBuffers = LayerBuffers{weights: weights, bias: bias, soma: soma, error_state: error_state, rates: rates, errors: errors, feedback: feedback, eta_scale: 1.0}
                 return false if batch == 0 or not shape_valid(layer, inputs, signals, batch, width, outputs)
                 for iteration in 0..<steps:
                     single_step(layer, inputs, signals, batch, width, outputs, dt, tau_m, tau_r, eta)
@@ -469,8 +478,8 @@ module DenseLayer:
                 not shape_valid(hidden, inputs, output.feedback, batch, width, hidden_count)
                 not shape_valid(output, hidden.rates, signals, batch, hidden_count, outputs)
             for iteration in 0..<steps:
-                single_step(hidden, inputs, output.feedback, batch, width, hidden_count, dt, tau_m, tau_r, eta)
-                single_step(output, hidden.rates, signals, batch, hidden_count, outputs, dt, tau_m, tau_r, eta)
+                single_step(hidden, inputs, output.feedback, batch, width, hidden_count, dt, tau_m, tau_r, eta * hidden.eta_scale)
+                single_step(output, hidden.rates, signals, batch, hidden_count, outputs, dt, tau_m, tau_r, eta * output.eta_scale)
             true
 
         def capture_rates(trajectory: mutable view[f32], rates: view[f32], offset: usize) -> void:

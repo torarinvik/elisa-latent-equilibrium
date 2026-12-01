@@ -1,14 +1,14 @@
 """Networks of one shape trained side by side."""
 from array import array
 
-from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _STATE_FIELDS, _alignment, _weight_keep,
+from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _alignment, _record, _weight_keep,
                _check_time_constants, _cpu_backend, _finite_fp32, _layer_checkpoint, _sequence_buffer,
                _step_parameters, _thread_count)
 
 
 def _kind(layer):
     """What a layer's device layout depends on beyond its shape."""
-    return (layer.activation, *(getattr(layer, name) is None for name in _MODEL_PARTS))
+    return (layer.activation, layer.eta_scale, *(getattr(layer, name) is None for name in _MODEL_PARTS))
 
 
 class GLEPopulation:
@@ -43,7 +43,7 @@ class GLEPopulation:
             kinds = [[_kind(layer) for layer in member.layers] for member in members]
             if any(kind != kinds[0] for kind in kinds):
                 raise ValueError("networks on a GPU must use the same kind of layers: activation, "
-                                 "own time constants and backward weights")
+                                 "learning-rate scale, own time constants and backward weights")
             states = [device_state(layer, state) for member in members
                       for layer, state in zip(member.layers, member._validated_state())]
             self._gpu = GPUTraining(device, members[0].layers, states,
@@ -118,8 +118,8 @@ class GLEPopulation:
             raise ValueError("inputs and targets must contain the same number of frames")
         if steps == 0:
             raise ValueError("targets must contain at least one frame")
-        records = [dict(zip(_STATE_FIELDS, state))
-                   for member in self._members for state in member._validated_state()]
+        records = [_record(layer, state) for member in self._members
+                   for layer, state in zip(member._layers, member._validated_state())]
         models = [model for member in self._members for model in member._models(integration[0])]
         if models and len(models) != len(records):
             raise ValueError("networks must all be plain or all use the same kind of layers")

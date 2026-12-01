@@ -69,6 +69,13 @@ weight toward zero: each step scales it by `1 - eta * weight_decay`
 before adding its gradient, which is L2 regularisation. Biases and
 backward weights do not decay. The default, 0, leaves training as it was.
 
+`eta_scale=` on `DenseGLE` multiplies the learning rate and the weight
+decay of that layer's forward weights and bias, and `0` freezes them.
+`network.set_eta_scale(layer, scale)` changes a scale between chunks, for
+example to train a new output layer on frozen hidden layers and then
+unfreeze them. Checkpoints keep every scale other than 1. The networks of
+a population on a GPU share one layout, so they must share their scales.
+
 ### Initialise, fit, predict and save
 
 `DenseGLE.initialized()` draws a layer's starting weights from a seed, so

@@ -33,6 +33,8 @@ struct LayerLayout {
     // second difference scaled out by each time constant, and the pull on each input.
     unsigned int error_slope, corrected_m, corrected_r, pull;
     AlignmentLayout alignment;
+    // What the layer multiplies the chunk's learning rate and weight decay by.
+    float eta_scale;
 };
 
 // What one layer's step needs of Phaseless Alignment Learning. `scale` is the noise one count of

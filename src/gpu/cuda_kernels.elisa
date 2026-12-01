@@ -373,7 +373,7 @@ module Chunk:
 
         # The parameter updates of the layer `call` describes.
         def learn_stage(state: mutable f32&, chunk: mutable f32&, call: Dispatch, plan: ChunkPlan, thread: u32, threads: u32) -> void:
-            if plan.eta != 0.0:
+            if call.eta != 0.0:
                 learn_share(state, chunk, call, plan, thread, threads)
             if Layout::learns_backward_weights(call):
                 learn_backward_share(state, call, plan, thread, threads)

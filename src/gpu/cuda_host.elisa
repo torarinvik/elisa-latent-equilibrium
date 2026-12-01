@@ -286,7 +286,7 @@ module Matrices:
             # A timed step runs every phase, so that each has a time.
             status <- feedback(trainer, call) if status == 0 and (events != 0 or Layout::feeds_back(call, final_step))
             mark(trainer, events, 3)
-            if plan.eta != 0.0:
+            if call.eta != 0.0:
                 mark(trainer, events, 4)
                 status <- learn(trainer, call) if status == 0
                 mark(trainer, events, 5)

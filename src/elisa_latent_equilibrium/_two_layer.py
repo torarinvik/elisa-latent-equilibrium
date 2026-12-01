@@ -1,5 +1,5 @@
 """Two dense layers stepped together with fixed inputs and error signals."""
-from . import _STATE_FIELDS, DenseGLE, _cpu_backend, _matrix, _step_parameters
+from . import DenseGLE, _cpu_backend, _matrix, _record, _step_parameters
 
 
 class TwoLayerGLE:
@@ -26,7 +26,7 @@ class TwoLayerGLE:
             raise ValueError("hidden and output state buffers must be independent")
         if hidden.batch != output.batch or hidden.outputs != output.inputs:
             raise ValueError("hidden and output dimensions must agree at the connection")
-        if not _cpu_backend().advance_pair(dict(zip(_STATE_FIELDS, first)), dict(zip(_STATE_FIELDS, second)),
+        if not _cpu_backend().advance_pair(_record(hidden, first), _record(output, second),
                                  batch, incoming, hidden.batch, hidden.inputs,
                                  hidden.outputs, output.outputs, steps, dt, tau_m, tau_r, eta):
             raise ValueError("state buffers must match the layer dimensions")

@@ -115,6 +115,14 @@ def _finite_fp32(value, name):
     return rate
 
 
+def _eta_scale(value):
+    """A layer's learning-rate scale: a finite FP32 number, at least zero."""
+    scale = _finite_fp32(value, "eta_scale")
+    if scale < 0:
+        raise ValueError("eta_scale must not be negative")
+    return scale
+
+
 def _weight_keep(eta, weight_decay):
     """What each step multiplies the forward weights by: one less eta times the weight decay.
 
@@ -198,11 +206,13 @@ class DenseGLE(InitializedLayer):
     weights, and learn to follow them when a call sets eta_backward.
     aligned_weights, of the same shape, are what Phaseless Alignment
     Learning aligns to the forward weights; they start as a copy of the
-    backward weights unless given.
+    backward weights unless given. eta_scale multiplies the learning rate
+    and the weight decay of the layer's forward weights and bias; 0 freezes
+    them.
     """
 
     def __init__(self, batch, inputs, outputs, weights, *, bias=None, activation="linear",
-                 tau_m=None, tau_r=None, backward_weights=None, aligned_weights=None):
+                 tau_m=None, tau_r=None, backward_weights=None, aligned_weights=None, eta_scale=1.0):
         self.batch, self.inputs, self.outputs = map(index, (batch, inputs, outputs))
         if min(self.batch, self.inputs, self.outputs) < 1:
             raise ValueError("layer dimensions must be positive")
@@ -211,6 +221,7 @@ class DenseGLE(InitializedLayer):
         batch, inputs, outputs = self.batch, self.inputs, self.outputs
         self.weights = _matrix(weights, outputs, inputs, "weights")
         self.activation = activation
+        self.eta_scale = _eta_scale(eta_scale)
         self.tau_m = None if tau_m is None else _time_constants(tau_m, outputs, "tau_m")
         self.tau_r = None if tau_r is None else _time_constants(tau_r, outputs, "tau_r")
         self.backward_weights = (None if backward_weights is None
@@ -281,7 +292,8 @@ class DenseGLE(InitializedLayer):
         Contiguous FP32 views backed by independent Python arrays can be borrowed
         for this call. Inputs sharing layer state are snapshotted before stepping.
         """
-        parameters = _step_parameters(steps, dt, tau_m, tau_r, eta)
+        *timing, eta = _step_parameters(steps, dt, tau_m, tau_r, eta)
+        parameters = (*timing, eta * self.eta_scale)
         b, i, o = self.batch, self.inputs, self.outputs
         state = self._state_buffers()
         input_values = _matrix(inputs, b, i, "inputs", state=state, borrow=True)
@@ -319,7 +331,7 @@ def _sequence_buffer(values, rows, columns, name):
     return packed
 
 
-_MODEL_FIELDS = ("activation", "tau_m", "tau_r", "backward_weights", "aligned_weights")
+_MODEL_FIELDS = ("activation", "tau_m", "tau_r", "backward_weights", "aligned_weights", "eta_scale")
 # The parts of a layer's state that only some layers have, in the order checkpoints list them.
 _MODEL_PARTS = ("tau_m", "tau_r", "backward_weights", "error_slope", "aligned_weights")
 
@@ -333,7 +345,14 @@ def _layer_checkpoint(layer, parts):
     if layer.activation != "linear" or any(part is not None for part in model.values()):
         entry["activation"] = layer.activation
         entry.update((name, list(part)) for name, part in model.items() if part is not None)
+    if layer.eta_scale != 1.0:
+        entry["eta_scale"] = layer.eta_scale
     return entry
+
+
+def _record(layer, state):
+    """A CPU layer's buffers and learning-rate scale, as the CPU backend takes them."""
+    return {**dict(zip(_STATE_FIELDS, state)), "eta_scale": layer.eta_scale}
 
 
 def _host_parts(layer, state):
@@ -366,7 +385,7 @@ class MultilayerGLE(NetworkWorkflow):
             from types import SimpleNamespace
             self._layers = tuple(SimpleNamespace(batch=layer.batch, inputs=layer.inputs,
                                                  outputs=layer.outputs, activation=layer.activation,
-                                                 tau_m=layer.tau_m, tau_r=layer.tau_r)
+                                                 tau_m=layer.tau_m, tau_r=layer.tau_r, eta_scale=layer.eta_scale)
                                  for layer in self._layers)
 
     @property
@@ -506,7 +525,7 @@ class MultilayerGLE(NetworkWorkflow):
                                  supervised, integration, alignment)
         else:
             _cpu = _cpu_backend()
-            records = [dict(zip(_STATE_FIELDS, state)) for state in states]
+            records = [_record(layer, state) for layer, state in zip(self._layers, states)]
             arguments = (records, self._models(integration[0]), frames, incoming, trajectory, recorded_index,
                          batch, steps, *integration, alignment)
             if supervised:

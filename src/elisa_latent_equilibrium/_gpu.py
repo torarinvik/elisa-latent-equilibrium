@@ -35,6 +35,11 @@ def device_state(layer, state):
             zeros(neurons), zeros(neurons), zeros(inputs), layer.aligned_weights, zeros(neurons), zeros(inputs))
 
 
+def _float_bits(value):
+    """The 32 bits of an FP32 number, as a layout field holds them."""
+    return array("I", array("f", [value]).tobytes())[0]
+
+
 def _pointer(values):
     if not len(values):
         return None
@@ -108,6 +113,8 @@ class GPUTraining:
                     if slot in _DYNAMIC_PARTS:
                         dynamic.extend((len(initial), len(part)))
                     initial.extend(part)
+            if described:
+                offsets.append(_float_bits(layers[position].eta_scale))
         self._count = len(initial)
         if self._count > _UINT_MAX:
             raise ValueError("model state exceeds the GPU backend's 32-bit indexing limit")
@@ -128,6 +135,11 @@ class GPUTraining:
         self.seconds = 0.
         self.memory_bytes = 0
         self.phase_seconds = None
+
+    def set_eta_scale(self, position, scale):
+        """Give layer `position` a new learning-rate scale for the chunks that follow."""
+        width = len(self._layout) // self._layer_count
+        self._layout[(position + 1) * width - 1] = _float_bits(scale)
 
     def __del__(self):
         if self._handle:
