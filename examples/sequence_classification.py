@@ -14,12 +14,11 @@ sample a shifted, scaled and noisy copy. --data reads MNIST-1D instead,
 from the pickle its authors publish, and needs NumPy to do so.
 """
 import argparse
-from array import array
 from math import cos, pi, sqrt
 import pickle
 from random import Random
 
-from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
+from elisa_latent_equilibrium import DenseGLE, MultilayerGLE, accuracy, mean_rates, one_hot, sequence_batches
 
 
 CLASSES = 10
@@ -85,26 +84,20 @@ def build(random, batch, hidden, depth, dt, membrane_times, prospective_times, g
 def batches(samples, labels, batch, points):
     """Per batch: the inputs and one-hot targets as (steps, batch, width) buffers, and the labels."""
     for first in range(0, len(samples) - batch + 1, batch):
-        rows = [stretched(sample, points) for sample in samples[first:first + batch]]
         chosen = labels[first:first + batch]
-        inputs = array("f", (rows[row][step] for step in range(points) for row in range(batch)))
-        targets = array("f", (1. if column == chosen[row] else 0.
-                              for _ in range(points) for row in range(batch) for column in range(CLASSES)))
-        yield (memoryview(inputs).cast("B").cast("f", (points, batch, 1)),
-               memoryview(targets).cast("B").cast("f", (points, batch, CLASSES)), chosen)
+        inputs, = sequence_batches([stretched(sample, points) for sample in samples[first:first + batch]], batch)
+        targets, = sequence_batches([[row] * points for row in one_hot(chosen, CLASSES)], batch)
+        yield inputs, targets, chosen
 
 
-def accuracy(model, samples, labels, batch, points, settings):
+def held_out_accuracy(model, samples, labels, batch, points, settings):
     """The share of samples whose strongest output, averaged over the whole sequence, is their class."""
     correct = total = 0
     for inputs, targets, chosen in batches(samples, labels, batch, points):
         model.reset_state()
         _, rates = model.train(inputs, targets, eta=0., record_layer=-1, **settings)
-        for row, label in enumerate(chosen):
-            votes = [sum(rates[step, row, column] for step in range(points))
-                     for column in range(CLASSES)]
-            correct += votes.index(max(votes)) == label
-            total += 1
+        correct += round(accuracy(mean_rates(rates), chosen) * len(chosen))
+        total += len(chosen)
     return correct / total
 
 
@@ -154,7 +147,7 @@ def main(arguments):
             losses.append(model.train(inputs, targets, eta=arguments.eta * share,
                                       eta_backward=arguments.eta_backward * share
                                       if arguments.learned_feedback else 0., **settings))
-        result = accuracy(model, held_out, held_out_labels, arguments.batch, arguments.points, settings)
+        result = held_out_accuracy(model, held_out, held_out_labels, arguments.batch, arguments.points, settings)
         print(f"epoch {epoch + 1:3d}: loss {sum(losses) / len(losses):.5f}, held-out accuracy {result:.3f}",
               flush=True)
     return result
