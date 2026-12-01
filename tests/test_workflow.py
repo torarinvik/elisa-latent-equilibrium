@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, cosine_decay, cross_entropy,
-                                      exponential_decay, one_hot, step_decay, warmup)
+                                      exponential_decay, final_rates, one_hot, present, step_decay, warmup)
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -186,6 +186,36 @@ class ScheduleTests(unittest.TestCase):
         for wrong in (lambda: step_decay(1., .5, 0), lambda: cosine_decay(1., 0), lambda: warmup(lambda e: 1., 0)):
             with self.assertRaises(ValueError):
                 wrong()
+
+
+class DatasetTests(unittest.TestCase):
+    def test_present_holds_each_batch_and_fills_the_last(self):
+        held = present([[1., 2.], [3., 4.], [5., 6.]], batch=2, steps=3)
+        self.assertEqual(held.shape, (6, 2, 2))
+        self.assertEqual(held.tolist(), [[[1., 2.], [3., 4.]]] * 3 + [[[5., 6.], [1., 2.]]] * 3)
+        self.assertEqual(present([[1.], [2.], [3.]], 2, 1, drop_last=True).tolist(), [[[1.], [2.]]])
+        for wrong in (lambda: present([], 2, 1), lambda: present([[1.], [2., 3.]], 2, 1),
+                      lambda: present([[1.]], 2, 1, drop_last=True), lambda: present([[1.]], 1, 0)):
+            with self.assertRaises(ValueError):
+                wrong()
+
+    def test_final_rates_read_each_sample_at_its_last_held_step(self):
+        rates = [[[step, row] for row in range(2)] for step in range(6)]
+        self.assertEqual(final_rates(rates, 3), [[2, 0], [2, 1], [5, 0], [5, 1]])
+        self.assertEqual(final_rates(rates, 3, count=3), [[2, 0], [2, 1], [5, 0]])
+        with self.assertRaises(ValueError):
+            final_rates(rates, 4)
+
+    def test_a_held_dataset_trains_and_scores(self):
+        random = Random(29)
+        samples = [[random.uniform(-1, 1) for _ in range(3)] for _ in range(5)]
+        labels = [int(sample[0] > 0) for sample in samples]
+        classifier = MultilayerGLE([DenseGLE.initialized(BATCH, 3, 2, activation="softmax", seed=4)], device=DEVICE)
+        classifier.fit(present(samples, BATCH, 4), present(one_hot(labels, 2), BATCH, 4), epochs=2, eta=.1,
+                       **SETTINGS)
+        rows = final_rates(classifier.predict(present(samples, BATCH, 4), **SETTINGS), 4, count=len(samples))
+        self.assertEqual(len(rows), len(samples))
+        self.assertTrue(0. <= accuracy(rows, labels) <= 1.)
 
 
 class MetricTests(unittest.TestCase):

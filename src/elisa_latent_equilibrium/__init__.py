@@ -6,6 +6,7 @@ from math import isfinite
 from operator import index
 import os
 
+from ._datasets import final_rates, present
 from ._initialization import InitializedLayer
 from ._metrics import accuracy, cross_entropy, one_hot
 from ._schedules import cosine_decay, exponential_decay, step_decay, warmup
