@@ -578,3 +578,8 @@ class MultilayerGLE(NetworkWorkflow):
 from ._devices import available_devices  # noqa: E402  (imports names defined above)
 from ._population import GLEPopulation  # noqa: E402  (imports names defined above)
 from ._two_layer import TwoLayerGLE  # noqa: E402  (imports names defined above)
+
+__all__ = ["DenseGLE", "FitHistory", "GLEPopulation", "MultilayerGLE", "TwoLayerGLE", "accuracy",
+           "available_devices", "class_scores", "confusion_matrix", "cosine_decay", "cross_entropy",
+           "exponential_decay", "final_rates", "folds", "one_hot", "present", "split", "standardize",
+           "step_decay", "top_k_accuracy", "warmup"]

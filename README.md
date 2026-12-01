@@ -309,6 +309,22 @@ too small to fill the GPU alone costs little more as part of a population.
 An FP32 buffer backed by `bytes` is uploaded without copying. On the CPU
 each thread takes the next network nobody has taken.
 
+## API at a glance
+
+| Name | What it does |
+| --- | --- |
+| `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
+| `MultilayerGLE(layers, device=...)` | A network: `run`, `train`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
+| `GLEPopulation(networks, device=...)` | Many networks of one shape: `train`, `fit`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts` |
+| `FitHistory` | What `fit` returns: each pass's loss, with `validation` and `best_epoch` |
+| `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |
+| `available_devices()` | The devices that can train here, `"cpu"` first |
+| `present`, `final_rates` | Turn samples into held frames, and read each sample's rates back |
+| `split`, `folds`, `standardize` | Hold out samples, make cross-validation folds, scale features |
+| `one_hot`, `accuracy`, `top_k_accuracy`, `cross_entropy` | Classification targets and scores |
+| `confusion_matrix`, `class_scores` | Per-class counts, and precision, recall and F1 from them |
+| `step_decay`, `exponential_decay`, `cosine_decay`, `warmup` | Learning-rate schedules for `fit` |
+
 ## How a training step works
 
 1. The network visits its layers in input-to-output order. Each hidden

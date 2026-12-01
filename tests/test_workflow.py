@@ -41,6 +41,13 @@ class DeviceTests(unittest.TestCase):
 
 
 class DescriptionTests(unittest.TestCase):
+    def test_the_public_names_are_exported_and_typed(self):
+        import elisa_latent_equilibrium as package
+        stub = (Path(package.__file__).with_name("__init__.pyi")).read_text()
+        for name in package.__all__:
+            self.assertTrue(hasattr(package, name), name)
+            self.assertRegex(stub, rf"(?m)^(class|def) {name}\b", name)
+
     def test_repr_names_the_shape_and_device(self):
         self.assertEqual(repr(DenseGLE.initialized(BATCH, 3, 5, activation="tanh", seed=0)),
                          "DenseGLE(batch=2, inputs=3, outputs=5, activation='tanh')")
