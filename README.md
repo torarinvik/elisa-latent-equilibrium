@@ -164,6 +164,10 @@ batch, steps)`, which holds each batch of samples for `steps` steps; a
 last, short batch is filled from the first samples again unless
 `drop_last=True`. `final_rates(rates, steps, count)` reads each sample's
 rates at the last step it was held, in the same order.
+For data that changes over time, `sequence_batches(sequences, batch)`
+turns equal-length sequences into one `(steps, batch, width)` buffer per
+batch, each row carrying one sequence, and `mean_rates(rates)` averages each
+row's rates over the steps for scoring.
 `split(samples, labels, fraction, seed=0)` shuffles the samples and holds
 out `fraction` of them, returning `(train_samples, train_labels,
 held_samples, held_labels)`, and `folds(samples, labels, count, seed=0)`
@@ -320,6 +324,7 @@ each thread takes the next network nobody has taken.
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |
 | `available_devices()` | The devices that can train here, `"cpu"` first |
 | `present`, `final_rates` | Turn samples into held frames, and read each sample's rates back |
+| `sequence_batches`, `mean_rates` | Turn sequences into frames, and average each row's rates over time |
 | `split`, `folds`, `standardize` | Hold out samples, make cross-validation folds, scale features |
 | `one_hot`, `accuracy`, `top_k_accuracy`, `cross_entropy` | Classification targets and scores |
 | `confusion_matrix`, `class_scores` | Per-class counts, and precision, recall and F1 from them |

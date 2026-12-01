@@ -43,6 +43,42 @@ def present(samples, batch, steps, *, drop_last=False):
     return memoryview(values).cast("B").cast("f", (rounds * steps, batch, width))
 
 
+def sequence_batches(sequences, batch, *, drop_last=False):
+    """Sequences of equal length as frames, one (steps, batch, width) buffer per batch.
+
+    Each sequence is a list of steps, and each step a number or a list of
+    numbers. Row r of a batch carries sequence r of that batch through every
+    step. A last batch with fewer sequences than rows is filled from the
+    first sequences again, or left out with drop_last=True.
+    """
+    tracks = [[[float(value)] if not hasattr(value, "__iter__") else [float(item) for item in value]
+               for value in sequence] for sequence in sequences]
+    if not tracks or not tracks[0] or not tracks[0][0]:
+        raise ValueError("sequences must hold at least one sequence of at least one non-empty step")
+    steps, width = len(tracks[0]), len(tracks[0][0])
+    if any(len(track) != steps or any(len(step) != width for step in track) for track in tracks):
+        raise ValueError("every sequence must have the same number of steps and the same width")
+    batch = _positive(batch, "batch")
+    rounds = len(tracks) // batch if drop_last else -(-len(tracks) // batch)
+    if rounds == 0:
+        raise ValueError("drop_last leaves no batch: there are fewer sequences than rows in a batch")
+    batches = []
+    for round_number in range(rounds):
+        rows = [tracks[(round_number * batch + row) % len(tracks)] for row in range(batch)]
+        values = array("f", (value for step in range(steps) for row in rows for value in row[step]))
+        batches.append(memoryview(values).cast("B").cast("f", (steps, batch, width)))
+    return batches
+
+
+def mean_rates(rates):
+    """Each row's rates averaged over every step of a (steps, batch, width) result such as `predict` returns."""
+    frames = rates.tolist() if isinstance(rates, memoryview) else [[list(row) for row in frame] for frame in rates]
+    if not frames or not frames[0]:
+        raise ValueError("rates must hold at least one step of at least one row")
+    return [[fsum(frame[row][column] for frame in frames) / len(frames) for column in range(len(frames[0][row]))]
+            for row in range(len(frames[0]))]
+
+
 def final_rates(rates, steps, count=None):
     """Each sample's rates at the last step it was held, in the order `present` took the samples.
 

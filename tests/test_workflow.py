@@ -10,8 +10,8 @@ import unittest
 
 from elisa_latent_equilibrium import (DenseGLE, GLEPopulation, MultilayerGLE, accuracy, available_devices,
                                       class_scores, confusion_matrix, cosine_decay, cross_entropy,
-                                      exponential_decay, final_rates, folds, one_hot, present, split, standardize,
-                                      step_decay, top_k_accuracy, warmup)
+                                      exponential_decay, final_rates, folds, mean_rates, one_hot, present,
+                                      sequence_batches, split, standardize, step_decay, top_k_accuracy, warmup)
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -286,6 +286,28 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(final_rates(rates, 3, count=3), [[2, 0], [2, 1], [5, 0]])
         with self.assertRaises(ValueError):
             final_rates(rates, 4)
+
+    def test_sequence_batches_carry_each_sequence_through_every_step(self):
+        sequences = [[1., 2., 3.], [4., 5., 6.], [7., 8., 9.]]
+        batches = sequence_batches(sequences, 2)
+        self.assertEqual([view.shape for view in batches], [(3, 2, 1), (3, 2, 1)])
+        self.assertEqual(batches[0].tolist(), [[[1.], [4.]], [[2.], [5.]], [[3.], [6.]]])
+        self.assertEqual(batches[1].tolist(), [[[7.], [1.]], [[8.], [2.]], [[9.], [3.]]])
+        self.assertEqual(len(sequence_batches(sequences, 2, drop_last=True)), 1)
+        wide = sequence_batches([[[1., 2.], [3., 4.]]], 1)
+        self.assertEqual(wide[0].tolist(), [[[1., 2.]], [[3., 4.]]])
+        for wrong in (lambda: sequence_batches([], 1), lambda: sequence_batches([[1.], [1., 2.]], 1),
+                      lambda: sequence_batches([[1.]], 2, drop_last=True), lambda: sequence_batches([[1.]], 0)):
+            with self.assertRaises(ValueError):
+                wrong()
+
+    def test_mean_rates_average_each_row_over_the_steps(self):
+        rates = [[[1., 0.], [0., 2.]], [[3., 0.], [0., 4.]]]
+        self.assertEqual(mean_rates(rates), [[2., 0.], [0., 3.]])
+        network_rates = network().predict(frames(17, WIDTHS[0], 4), **SETTINGS)
+        self.assertEqual(len(mean_rates(network_rates)), BATCH)
+        with self.assertRaises(ValueError):
+            mean_rates([])
 
     def test_split_holds_out_a_seeded_fraction(self):
         samples, labels = [[float(value)] for value in range(10)], list(range(10))
