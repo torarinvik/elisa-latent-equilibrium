@@ -10,12 +10,7 @@ from types import SimpleNamespace
 from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _alignment, _record, _weight_keep,
                _check_time_constants, _cpu_backend, _eta_scale, _finite_fp32, _layer_checkpoint, _sequence_buffer,
                _step_parameters, _thread_count)
-
-
-def _framed(packed, start, stop, batch, width):
-    """Frames start to stop of one network's flat sequence, shaped as `train` takes them."""
-    frame = batch * width * array("f").itemsize
-    return memoryview(packed).cast("B")[start * frame:stop * frame].cast("f", (stop - start, batch, width))
+from ._workflow import _chunk, _repeat
 
 
 def _spread(epoch, epochs, losses):
@@ -190,6 +185,16 @@ class GLEPopulation:
                              f"received {view.shape}")
         return view.cast("B").cast("f") if view.c_contiguous else memoryview(view.tobytes()).cast("f")
 
+    def _sequences(self, inputs, targets):
+        """Each network's packed inputs and targets, and the number of frames they all hold."""
+        batch, width, outputs = *self._shape[0][:2], self._shape[-1][2]
+        sources, wanted = self._chunks(inputs, width, "inputs"), self._chunks(targets, outputs, "targets")
+        steps = len(sources[0]) // (batch * width)
+        if any(len(source) != steps * batch * width for source in sources) or any(
+                len(target) != steps * batch * outputs for target in wanted):
+            raise ValueError("every network's inputs and targets must hold the same number of frames")
+        return sources, wanted, steps
+
     def _chunks(self, values, width, name):
         """One packed FP32 sequence per network."""
         batch = self._shape[0][0]
@@ -204,7 +209,7 @@ class GLEPopulation:
                 for position, chunk in enumerate(chunks)]
 
     def fit(self, inputs, targets, *, epochs, dt, tau_m, tau_r, eta, chunk_steps=None, schedule=None,
-            reset_each_epoch=True, callback=None, verbose=False, checkpoint=None, **settings):
+            reset_each_epoch=True, callback=None, verbose=False, checkpoint=None, repeat=1, **settings):
         """Train every network for `epochs` passes over its sequence and return each pass's mean losses.
 
         The arguments work as MultilayerGLE.fit describes, with one sequence
@@ -213,19 +218,17 @@ class GLEPopulation:
         training by returning False. verbose=True prints each pass's lowest,
         mean and highest loss. A schedule with an observe(loss) method hears
         each pass's mean loss over the networks, and checkpoint, a path, is
-        saved after each pass.
+        saved after each pass. With repeat=n each frame lasts n steps.
         """
         epochs = index(epochs)
         if epochs < 0:
             raise ValueError("epochs must not be negative")
         batch, width, outputs = *self._shape[0][:2], self._shape[-1][2]
-        sources, wanted = self._chunks(inputs, width, "inputs"), self._chunks(targets, outputs, "targets")
-        steps = len(sources[0]) // (batch * width)
-        if any(len(source) != steps * batch * width for source in sources) or any(
-                len(target) != steps * batch * outputs for target in wanted):
-            raise ValueError("every network's inputs and targets must hold the same number of frames")
-        if steps == 0:
+        sources, wanted, given = self._sequences(inputs, targets)
+        if given == 0:
             raise ValueError("targets must contain at least one frame")
+        repeat = _repeat(repeat)
+        steps = given * repeat
         length = steps if chunk_steps is None else index(chunk_steps)
         if length < 1:
             raise ValueError("chunk_steps must be at least 1")
@@ -237,8 +240,8 @@ class GLEPopulation:
             totals = [0.0] * self._count
             for start in range(0, steps, length):
                 stop = min(start + length, steps)
-                losses = self.train([_framed(source, start, stop, batch, width) for source in sources],
-                                    [_framed(target, start, stop, batch, outputs) for target in wanted],
+                losses = self.train([_chunk(source, start, stop, batch, width, repeat) for source in sources],
+                                    [_chunk(target, start, stop, batch, outputs, repeat) for target in wanted],
                                     dt=dt, tau_m=tau_m, tau_r=tau_r, eta=rate, **settings)
                 totals = [total + loss * (stop - start) for total, loss in zip(totals, losses)]
             history.append(tuple(total / steps for total in totals))
@@ -279,13 +282,19 @@ class GLEPopulation:
         checkpoints = self.state_dicts()
         return MultilayerGLE.from_state_dict(checkpoints[range(len(checkpoints))[position]], device=device)
 
-    def evaluate(self, inputs, targets, *, dt, tau_m, tau_r, from_rest=False, threads=None):
+    def evaluate(self, inputs, targets, *, dt, tau_m, tau_r, from_rest=False, threads=None, repeat=1):
         """Each network's mean squared error on its own targets with learning off.
 
         This is the loss `train` would report with eta=0. It runs on a copy,
         which starts from rest with from_rest=True, so this population's
-        weights and traces stay as they are.
+        weights and traces stay as they are. Each frame lasts `repeat` steps.
         """
+        repeat = _repeat(repeat)
+        if repeat > 1:
+            batch, width, outputs = *self._shape[0][:2], self._shape[-1][2]
+            sources, wanted, given = self._sequences(inputs, targets)
+            inputs = [_chunk(source, 0, given * repeat, batch, width, repeat) for source in sources]
+            targets = [_chunk(target, 0, given * repeat, batch, outputs, repeat) for target in wanted]
         trial = self.copy()
         if from_rest:
             trial.reset_state()

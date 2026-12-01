@@ -324,8 +324,8 @@ a JSON file. `fit(inputs, targets, epochs=..., **settings)` trains
 every network for several passes as `MultilayerGLE.fit()` does and returns
 each pass's losses, one per network; `verbose=True` prints each pass's
 lowest, mean and highest loss, `checkpoint=path` saves the population
-after each pass, and `reduce_on_plateau` hears the mean loss over the
-networks. `evaluate(inputs, targets, **settings)` returns each
+after each pass, `reduce_on_plateau` hears the mean loss over the
+networks, and `repeat=n` holds each frame for `n` steps. `evaluate(inputs, targets, **settings)` returns each
 network's loss with learning off and leaves the population unchanged,
 `set_eta_scale(layer, scale)` freezes or scales a layer in every network,
 `copy()` makes an independent population, and `network(position)` takes one

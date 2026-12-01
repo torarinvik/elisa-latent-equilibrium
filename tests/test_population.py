@@ -89,6 +89,22 @@ class PopulationTests(unittest.TestCase):
         with self.assertRaises(IndexError):
             population.network(NETWORKS)
 
+    def test_repeat_fits_and_evaluates_as_the_expanded_frames_do(self):
+        inputs, targets = chunks(11, WIDTHS[0]), chunks(12, WIDTHS[-1])
+        expanded_inputs, expanded_targets = ([[frame for frame in sequence for _ in range(3)] for sequence in values]
+                                             for values in (inputs, targets))
+        settings = {name: OPTIONS[name] for name in ("dt", "tau_m", "tau_r")}
+        compact = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        expanded = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        # Chunks of four steps split a held frame between two calls.
+        self.assertEqual(compact.fit(inputs, targets, epochs=2, eta=.05, chunk_steps=4, repeat=3, **settings),
+                         expanded.fit(expanded_inputs, expanded_targets, epochs=2, eta=.05, chunk_steps=4, **settings))
+        self.assertEqual(compact.state_dicts(), expanded.state_dicts())
+        self.assertEqual(compact.evaluate(inputs, targets, repeat=3, **settings),
+                         expanded.evaluate(expanded_inputs, expanded_targets, **settings))
+        with self.assertRaises(ValueError):
+            compact.fit(inputs, targets, epochs=1, eta=.05, repeat=0, **settings)
+
     def test_fit_saves_each_pass_and_feeds_the_mean_loss_to_a_plateau_schedule(self):
         inputs, targets = chunks(9, WIDTHS[0]), chunks(10, WIDTHS[-1])
         population = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)

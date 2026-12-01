@@ -190,7 +190,8 @@ class GLEPopulation:
             tau_m: float, tau_r: float, eta: float, chunk_steps: SupportsIndex | None = None,
             schedule: Callable[[int], float] | None = None, reset_each_epoch: bool = True,
             callback: Callable[[int, tuple[float, ...]], bool | None] | None = None, verbose: bool = False,
-            checkpoint: str | os.PathLike[str] | None = None, eta_backward: float = 0.0, weight_decay: float = 0.0, pal_noise: float = 0.0,
+            checkpoint: str | os.PathLike[str] | None = None, repeat: SupportsIndex = 1,
+            eta_backward: float = 0.0, weight_decay: float = 0.0, pal_noise: float = 0.0,
             pal_rate: float = 0.0, pal_decay: float | None = None, pal_seed: SupportsIndex = 0,
             threads: SupportsIndex | None = None) -> list[tuple[float, ...]]: ...
     def set_eta_scale(self, layer: SupportsIndex, scale: float) -> None: ...
@@ -198,8 +199,8 @@ class GLEPopulation:
     def network(self, position: SupportsIndex, *, device: _Device = "cpu") -> MultilayerGLE: ...
     def evaluate(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
                  targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, dt: float, tau_m: float,
-                 tau_r: float, from_rest: bool = False,
-                 threads: SupportsIndex | None = None) -> tuple[float, ...]: ...
+                 tau_r: float, from_rest: bool = False, threads: SupportsIndex | None = None,
+                 repeat: SupportsIndex = 1) -> tuple[float, ...]: ...
     def state_dicts(self) -> list[_Checkpoint]: ...
     @classmethod
     def from_state_dicts(cls, checkpoints: Iterable[_Checkpoint], *,
