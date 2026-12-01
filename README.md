@@ -246,7 +246,11 @@ The CPU backend runs a chunk in Elisa. A layer with enough work spreads
 over threads: samples are independent while the neurons advance, and
 outputs are independent while they learn. `threads=` on `run()` and
 `train()` caps how many are used, and defaults to the available cores up
-to sixteen. The result is the same bits on any number of threads.
+to sixteen. The result is the same bits on any number of threads. The
+drives, the feedback and the weight gradients each take four samples, or
+four outputs, at a time, so every weight row loaded serves four totals;
+each total still adds its rows in order, so the bits match taking them
+one by one.
 
 Metal and CUDA run the full update
 on the GPU and reuse model state and workspace across calls. A GPU

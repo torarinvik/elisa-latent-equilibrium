@@ -1,7 +1,7 @@
 ELISAC ?= elisac-stage1
 PYTHON ?= python3
 
-CPU_SOURCES := src/dense.elisa src/noise.elisa src/dense_types.elisa src/dense_activation.elisa src/dense_general.elisa src/dense_alignment.elisa
+CPU_SOURCES := src/dense.elisa src/noise.elisa src/dense_types.elisa src/dense_activation.elisa src/dense_general.elisa src/dense_alignment.elisa src/dense_blocked.elisa
 
 src/elisa_latent_equilibrium/_cpu.so: $(CPU_SOURCES)
 	PYTHON_BIN="$(PYTHON)" "$(ELISAC)" -Wnever-leak=strict -O2 -emit pymodule-so -o "$@" "$<"

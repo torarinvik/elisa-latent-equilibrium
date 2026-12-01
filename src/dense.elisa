@@ -8,6 +8,7 @@ include "./dense_types.elisa"
 include "./dense_activation.elisa"
 include "./dense_general.elisa"
 include "./dense_alignment.elisa"
+include "./dense_blocked.elisa"
 
 module DenseLayer:
     private:
@@ -106,11 +107,8 @@ module DenseLayer:
         def keeps_transposed(input_count: usize, output_count: usize, vectorized: bool) -> bool:
             output_count >= 16 and not (vectorized and input_count >= 64)
 
-        def update_neurons(weights: view[f32], transposed: view[f32], bias: view[f32], inputs: view[f32], signals: view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], sample: usize, input_count: usize, output_count: usize, time_step: f32, membrane_time: f32, rate_time: f32, vectorized: bool) -> void:
-            by_input: bool = transposed.len != 0
-            # The rates are rewritten below, so they hold the drives until then.
-            if by_input:
-                project_all(transposed, bias, inputs, rates, sample, input_count, output_count)
+        # Where the layer sums by input, the sample's rates hold its drives until they are rewritten here.
+        def update_neurons(weights: view[f32], by_input: bool, bias: view[f32], inputs: view[f32], signals: view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], sample: usize, input_count: usize, output_count: usize, time_step: f32, membrane_time: f32, rate_time: f32, vectorized: bool) -> void:
             for output in 0..<output_count:
                 position: usize = sample * output_count + output
                 advance_trace(error_state, errors, position, signals[position], time_step, rate_time, membrane_time)
@@ -137,12 +135,24 @@ module DenseLayer:
             add_scaled_rows(gradients[0:count], inputs[first_feature:inputs.len], errors[output:errors.len], input_count, output_count, batch_size)
             for lane in 0..<count:
                 position: usize = output * input_count + first_feature + lane
-                weights[position] <- weights[position] * keep + learning_rate * gradients[lane] / batch_size.f32()
+                weights[position] <- learned_weight(weights[position], gradients[lane], learning_rate, keep, batch_size)
 
-        # Learns the weights of outputs `first_output` up to `stop_output`, in the original batch order.
+        # A weight after one update: scaled by `keep`, which is one without weight decay, plus its step along the gradient.
+        def learned_weight(weight: f32, gradient: f32, learning_rate: f32, keep: f32, batch_size: Dimension) -> f32:
+            requires batch_size > 0
+            weight * keep + learning_rate * gradient / batch_size.f32()
+
+        """
+        Learns the weights of outputs `first_output` up to `stop_output`, in the
+        original batch order: four outputs at a time while their rows are long
+        enough to share, then one at a time.
+        """
         def learn_weights[BlockWidth: usize](weights: mutable view[f32], transposed: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, first_output: usize, stop_output: usize, learning_rate: f32, keep: f32) -> void:
             requires batch_size > 0 and stop_output <= output_count
-            for output in first_output..<stop_output:
+            grouped_stop: usize = first_output + (grouped_count(stop_output - first_output) if input_count >= BLOCK_LANES else 0)
+            for group in 0..<(grouped_stop - first_output) / BLOCK_RUNS:
+                learn_four_outputs(FourOutputs{weights: weights, transposed: transposed, errors: errors, inputs: inputs, batch_size: batch_size, input_count: input_count, output_count: output_count, output: first_output + BLOCK_RUNS * group, learning_rate: learning_rate, keep: keep})
+            for output in grouped_stop..<stop_output:
                 # Reduce independent features together.
                 while first_feature < input_count |first_feature: usize = 0|:
                     count: usize =
@@ -184,10 +194,7 @@ module DenseLayer:
             advance_trace(layer.soma, layer.rates, position, drive_of(layer, by_input, inputs, sample, output, width, outputs, vectorized), dt, tau_m, tau_r)
             integrate_error(layer, position, targets[position] - layer.rates[position], dt, tau_m, tau_r)
 
-        def target_neurons(layer: LayerBuffers, transposed: view[f32], inputs: view[f32], targets: view[f32], sample: usize, width: usize, outputs: usize, dt: f32, tau_m: f32, tau_r: f32, vectorized: bool) -> f64:
-            by_input: bool = transposed.len != 0
-            if by_input:
-                project_all(transposed, layer.bias, inputs, layer.rates, sample, width, outputs)
+        def target_neurons(layer: LayerBuffers, by_input: bool, inputs: view[f32], targets: view[f32], sample: usize, width: usize, outputs: usize, dt: f32, tau_m: f32, tau_r: f32, vectorized: bool) -> f64:
             for output in 0..<outputs |squared_error: f64 = 0.0| -> squared_error:
                 residual: f64 = target_neuron(layer, by_input, inputs, targets, sample, output, width, outputs, dt, tau_m, tau_r, vectorized)
                 squared_error <- squared_error + residual * residual
@@ -206,17 +213,29 @@ module DenseLayer:
         # Kept out of line, as is the general path, so that each is optimised on its own.
         @inline(never)
         def forward_plain_samples(work: LayerStep&, first: usize, stop: usize) -> void:
-            for sample in first..<stop:
-                if work.supervised:
-                    store(work.squared_errors, sample, target_neurons(work.layer, work.transposed, work.inputs, work.signals, sample, work.width, work.outputs, work.rule.dt, work.rule.tau_m, work.rule.tau_r, work.rule.vectorized))
-                else:
-                    update_neurons(work.layer.weights, work.transposed, work.layer.bias, work.inputs, work.signals, work.layer.soma, work.layer.error_state, work.layer.rates, work.layer.errors, sample, work.width, work.outputs, work.rule.dt, work.rule.tau_m, work.rule.tau_r, work.rule.vectorized)
+            grouped_stop: usize = first + (grouped_count(stop - first) if groups_samples(work) else 0)
+            for group in 0..<(grouped_stop - first) / BLOCK_RUNS:
+                forward_four_plain_samples(work, first + BLOCK_RUNS * group)
+            for sample in grouped_stop..<stop:
+                if work.transposed.len != 0:
+                    project_all(work.transposed, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs)
+                advance_plain_neurons(work, sample)
                 if work.feeds_back:
                     propagate_feedback(work.layer.weights, work.layer.errors, work.layer.feedback, sample, work.width, work.outputs)
 
+        # Advances one sample of a plain layer, whose rates hold its drives when the layer sums by input.
+        def advance_plain_neurons(work: LayerStep&, sample: usize) -> void:
+            if work.supervised:
+                store(work.squared_errors, sample, target_neurons(work.layer, work.transposed.len != 0, work.inputs, work.signals, sample, work.width, work.outputs, work.rule.dt, work.rule.tau_m, work.rule.tau_r, work.rule.vectorized))
+            else:
+                update_neurons(work.layer.weights, work.transposed.len != 0, work.layer.bias, work.inputs, work.signals, work.layer.soma, work.layer.error_state, work.layer.rates, work.layer.errors, sample, work.width, work.outputs, work.rule.dt, work.rule.tau_m, work.rule.tau_r, work.rule.vectorized)
+
         @inline(never)
         def forward_general_samples(work: LayerStep&, first: usize, stop: usize) -> void:
-            for sample in first..<stop:
+            grouped_stop: usize = first + (grouped_count(stop - first) if groups_samples(work) else 0)
+            for group in 0..<(grouped_stop - first) / BLOCK_RUNS:
+                forward_four_general_samples(work, first + BLOCK_RUNS * group)
+            for sample in grouped_stop..<stop:
                 if work.supervised:
                     store(work.squared_errors, sample, target_neurons_general(work, sample))
                 else:

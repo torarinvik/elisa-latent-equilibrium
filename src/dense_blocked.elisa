@@ -1,0 +1,195 @@
+"""
+Four samples, or four outputs, at a time. A step's three matrix products,
+the drives, the feedback and the weight gradients, each add the same rows
+into the totals of several samples or outputs. Taking four of them per
+pass loads every row once for four totals and keeps those totals in
+registers until the last row is in. Each total still adds its rows one by
+one in order, so the bits match the one-at-a-time path.
+"""
+
+# Where four runs of totals, the rows added to them and the rows' factors sit.
+struct FourTotals:
+    # From the start of one run of totals to the next.
+    total_stride: usize
+    # From the start of one row to the next.
+    row_stride: usize
+    row_count: usize
+    # From the first factor of one run to the first factor of the next.
+    scale_stride: usize
+    # From one row's factor to the next row's, within a run.
+    scale_step: usize
+
+# Four neighbouring outputs whose weights learn together, and what they learn from.
+struct FourOutputs:
+    weights: mutable view[f32]
+    # Empty where the layer keeps no transposed copy of its weights.
+    transposed: mutable view[f32]
+    errors: view[f32]
+    inputs: view[f32]
+    batch_size: Dimension
+    input_count: usize
+    output_count: usize
+    # The first of the four.
+    output: usize
+    learning_rate: f32
+    # What each weight is scaled by before its step, which is one without weight decay.
+    keep: f32
+
+extend DenseLayer:
+    private:
+        # How many positions of each run the kernel keeps in registers.
+        const BLOCK_LANES: usize = 16
+        # How many runs share each row.
+        const BLOCK_RUNS: usize = 4
+        # The registers the kernel keeps: every lane of every run.
+        const BLOCK_SIZE: usize = 64
+
+        """
+        Adds every row to sixteen positions of four runs, from `start`, and
+        stores the sums of lanes `first_stored` onward. Run `k` starts at
+        `totals[k * total_stride]` and adds row `r`, which starts at
+        `rows[r * row_stride]`, scaled by `scales[k * scale_stride + r * scale_step]`.
+        """
+        def add_rows_to_four_runs(totals: mutable view[f32], rows: view[f32], scales: view[f32], shape: FourTotals, start: usize, first_stored: usize) -> void:
+            requires 3 * shape.total_stride + start + BLOCK_LANES <= totals.len
+            requires shape.row_count == 0 or (shape.row_count - 1) * shape.row_stride + start + BLOCK_LANES <= rows.len
+            requires shape.row_count == 0 or 3 * shape.scale_stride + (shape.row_count - 1) * shape.scale_step < scales.len
+            summed: f32[BLOCK_SIZE] = sums_of_four_runs(loaded_lanes(totals, shape, start), rows, scales, shape, start)
+            for lane in 0..<BLOCK_SIZE:
+                if lane % BLOCK_LANES >= first_stored:
+                    totals[(lane / BLOCK_LANES) * shape.total_stride + start + lane % BLOCK_LANES] <- summed[lane]
+
+        # The starting totals of sixteen positions of four runs, from `start`.
+        def loaded_lanes(totals: view[f32], shape: FourTotals, start: usize) -> f32[BLOCK_SIZE]:
+            for lane in 0..<BLOCK_SIZE |sums: f32[BLOCK_SIZE] = zeroed| -> sums:
+                sums[lane] <- totals[(lane / BLOCK_LANES) * shape.total_stride + start + lane % BLOCK_LANES]
+
+        # The kernel's sums: each lane's starting total with every row added in order, kept in registers throughout.
+        def sums_of_four_runs(initial: f32[BLOCK_SIZE], rows: view[f32], scales: view[f32], shape: FourTotals, start: usize) -> f32[BLOCK_SIZE]:
+            for row in 0..<shape.row_count |sums: f32[BLOCK_SIZE] = initial| -> sums:
+                values: view[f32] =
+                    offset: usize = row * shape.row_stride + start
+                    rows[offset:offset + BLOCK_LANES]
+                factors: f32[BLOCK_RUNS] =
+                    scale_at: usize = row * shape.scale_step
+                    [scales[scale_at], scales[shape.scale_stride + scale_at], scales[2 * shape.scale_stride + scale_at], scales[3 * shape.scale_stride + scale_at]]
+                for lane in 0..<BLOCK_LANES:
+                    value: f32 = values[lane]
+                    sums[lane] <- sums[lane] + value * factors[0]
+                    sums[BLOCK_LANES + lane] <- sums[BLOCK_LANES + lane] + value * factors[1]
+                    sums[2 * BLOCK_LANES + lane] <- sums[2 * BLOCK_LANES + lane] + value * factors[2]
+                    sums[3 * BLOCK_LANES + lane] <- sums[3 * BLOCK_LANES + lane] + value * factors[3]
+
+        """
+        Adds every row to the first `width` positions of four runs, sixteen
+        positions at a time. When `width` is not a multiple of sixteen, the
+        last sixteen positions go first and store only the lanes no other
+        piece covers: they still read every starting total before any piece
+        writes it, so each position adds its rows once, in order.
+        """
+        def add_rows_to_runs(totals: mutable view[f32], rows: view[f32], scales: view[f32], shape: FourTotals, width: usize) -> void:
+            requires BLOCK_LANES <= width and width <= shape.total_stride and width <= shape.row_stride
+            if width % BLOCK_LANES != 0:
+                add_rows_to_four_runs(totals, rows, scales, shape, width - BLOCK_LANES, BLOCK_LANES - width % BLOCK_LANES)
+            for piece in 0..<width / BLOCK_LANES:
+                add_rows_to_four_runs(totals, rows, scales, shape, piece * BLOCK_LANES, 0)
+
+        # How many of `count` samples or outputs go four at a time.
+        def grouped_count(count: usize) -> usize:
+            count / BLOCK_RUNS * BLOCK_RUNS
+
+        # Whether four samples share rows: their drives sum by input, or their errors go back through the forward weights.
+        def groups_samples(work: LayerStep&) -> bool:
+            work.transposed.len != 0 or (work.feeds_back and work.model.backward.len == 0 and work.width >= BLOCK_LANES)
+
+        # Advances samples `sample` to `sample + 3` of a plain layer and sends their errors to its inputs.
+        def forward_four_plain_samples(work: LayerStep&, sample: usize) -> void:
+            if work.transposed.len != 0:
+                project_four_samples(work.transposed, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs)
+            for member in sample..<sample + BLOCK_RUNS:
+                advance_plain_neurons(work, member)
+            if work.feeds_back:
+                feed_back_through_weights(work, sample)
+
+        """
+        Advances samples `sample` to `sample + 3` of a layer with an activation
+        or time constants of its own. Each sample's errors move and its rates
+        are kept before any of the four projections overwrite them.
+        """
+        def forward_four_general_samples(work: LayerStep&, sample: usize) -> void:
+            for member in sample..<sample + BLOCK_RUNS:
+                if not work.supervised:
+                    move_errors(work, member)
+                keep_rates(work, member)
+            if work.transposed.len != 0:
+                project_four_samples(work.transposed, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs)
+            else:
+                for member in sample..<sample + BLOCK_RUNS:
+                    project_sample(work, member)
+            for member in sample..<sample + BLOCK_RUNS:
+                settle_potentials(work, member)
+                if work.supervised:
+                    store(work.squared_errors, member, target_squared_error(work, member))
+            feed_back_general_samples(work, sample)
+
+        # The general path's feedback for four samples: through the forward weights four at a time where it can.
+        def feed_back_general_samples(work: LayerStep&, sample: usize) -> void:
+            if work.model.backward.len == 0:
+                if work.feeds_back:
+                    feed_back_through_weights(work, sample)
+                for member in sample..<sample + BLOCK_RUNS:
+                    note_input_noise(work, member)
+            else:
+                for member in sample..<sample + BLOCK_RUNS:
+                    propagate_feedback_general(work, member)
+
+        # Sends the errors of samples `sample` to `sample + 3` back through the forward weights.
+        def feed_back_through_weights(work: LayerStep&, sample: usize) -> void:
+            if work.width >= BLOCK_LANES:
+                feed_back_four_samples(work.layer.weights, work.layer.errors, work.layer.feedback, sample, work.width, work.outputs)
+            else:
+                for member in sample..<sample + BLOCK_RUNS:
+                    propagate_feedback(work.layer.weights, work.layer.errors, work.layer.feedback, member, work.width, work.outputs)
+
+        # Writes the drives of samples `sample` to `sample + 3` into `drives`, summing by input.
+        def project_four_samples(transposed: view[f32], bias: view[f32], inputs: view[f32], drives: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
+            first: usize = sample * output_count
+            for position in 0..<BLOCK_RUNS * output_count:
+                drives[first + position] <- bias[position % output_count]
+            add_rows_to_runs(drives[first:first + BLOCK_RUNS * output_count], transposed, inputs[sample * input_count:(sample + BLOCK_RUNS) * input_count], FourTotals{total_stride: output_count, row_stride: output_count, row_count: input_count, scale_stride: input_count, scale_step: 1}, output_count)
+
+        # Sends the errors of samples `sample` to `sample + 3` to their inputs through the forward weights.
+        def feed_back_four_samples(weights: view[f32], errors: view[f32], feedback: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
+            first: usize = sample * input_count
+            for position in first..<first + BLOCK_RUNS * input_count:
+                feedback[position] <- 0.0
+            add_rows_to_runs(feedback[first:first + BLOCK_RUNS * input_count], weights, errors[sample * output_count:(sample + BLOCK_RUNS) * output_count], FourTotals{total_stride: input_count, row_stride: input_count, row_count: output_count, scale_stride: output_count, scale_step: 1}, input_count)
+
+        """
+        Learns the weights of four outputs, with their gradients over the batch
+        taken sixteen features at a time. When the features are not a multiple
+        of sixteen, the last sixteen features learn only those no other piece
+        covers.
+        """
+        def learn_four_outputs(group: FourOutputs) -> void:
+            requires BLOCK_LANES <= group.input_count and group.output + BLOCK_RUNS <= group.output_count
+            for piece in 0..<group.input_count / BLOCK_LANES:
+                learn_four_output_lanes(group, piece * BLOCK_LANES, 0)
+            if group.input_count % BLOCK_LANES != 0:
+                learn_four_output_lanes(group, group.input_count - BLOCK_LANES, BLOCK_LANES - group.input_count % BLOCK_LANES)
+
+        # Learns sixteen features, from `feature`, of the four outputs, skipping the first `first_learned` of them.
+        def learn_four_output_lanes(group: FourOutputs, feature: usize, first_learned: usize) -> void:
+            requires feature + BLOCK_LANES <= group.input_count
+            gradients: f32[BLOCK_SIZE] = sums_of_four_runs(zeroed, group.inputs[feature:group.inputs.len], group.errors[group.output:group.errors.len], FourTotals{total_stride: BLOCK_LANES, row_stride: group.input_count, row_count: group.batch_size, scale_stride: 1, scale_step: group.output_count}, 0)
+            for lane in 0..<BLOCK_SIZE:
+                if lane % BLOCK_LANES >= first_learned:
+                    store_learned_weight(group.weights, group.transposed, group.output + lane / BLOCK_LANES, feature + lane % BLOCK_LANES, gradients[lane], group.learning_rate, group.keep, group.batch_size, group.input_count, group.output_count)
+
+        # Learns one weight from its gradient and copies it into the transposed weights, when the layer keeps them.
+        def store_learned_weight(weights: mutable view[f32], transposed: mutable view[f32], output: usize, feature: usize, gradient: f32, learning_rate: f32, keep: f32, batch_size: Dimension, input_count: usize, output_count: usize) -> void:
+            requires batch_size > 0
+            position: usize = output * input_count + feature
+            weights[position] <- learned_weight(weights[position], gradient, learning_rate, keep, batch_size)
+            if transposed.len != 0:
+                transposed[feature * output_count + output] <- weights[position]

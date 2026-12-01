@@ -1,0 +1,95 @@
+"""The CPU takes four samples, or four outputs, at a time; the bits match taking them one by one."""
+from random import Random
+import unittest
+
+from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
+
+
+SETTINGS = dict(dt=.1, tau_m=.4, tau_r=.3)
+# Wide enough for one sixteen-lane chunk and a remainder, at every layer.
+WIDTHS = (20, 37, 18, 5)
+ACTIVATIONS = ("tanh", "linear", "linear")
+# Four samples go together, and two go alone.
+BATCH, STEPS = 6, 4
+FIELDS = ("soma", "error_state", "rates", "errors", "feedback")
+
+
+def matrix(random, rows, columns):
+    return [random.uniform(-.4, .4) for _ in range(rows * columns)]
+
+
+def frames(random, batch, width, steps=STEPS):
+    return [[[random.uniform(-1, 1) for _ in range(width)] for _ in range(batch)] for _ in range(steps)]
+
+
+def network(parameters, batch, activations=ACTIVATIONS):
+    return MultilayerGLE([DenseGLE(batch, inputs, outputs, weights, bias=bias, activation=activation)
+                          for (inputs, outputs, weights, bias), activation in zip(parameters, activations)])
+
+
+def parameters(random, widths=WIDTHS):
+    return [(inputs, outputs, matrix(random, outputs, inputs), matrix(random, 1, outputs))
+            for inputs, outputs in zip(widths, widths[1:])]
+
+
+def sample_rows(values, sample, width):
+    return list(values[sample * width:(sample + 1) * width])
+
+
+class BlockedSampleTests(unittest.TestCase):
+    def check_each_sample_runs_as_it_would_alone(self, supervised, activations):
+        random = Random(3 + supervised)
+        shared = parameters(random)
+        inputs, signals = frames(random, BATCH, WIDTHS[0]), frames(random, BATCH, WIDTHS[-1])
+        together = network(shared, BATCH, activations)
+        call = together.train if supervised else together.run
+        call(inputs, signals, eta=0., **SETTINGS)
+        for sample in range(BATCH):
+            alone = network(shared, 1, activations)
+            (alone.train if supervised else alone.run)([[frame[sample]] for frame in inputs],
+                                                       [[frame[sample]] for frame in signals], eta=0., **SETTINGS)
+            for position, (grouped, single) in enumerate(zip(together.layers, alone.layers)):
+                for field in FIELDS:
+                    width = single.inputs if field == "feedback" else single.outputs
+                    with self.subTest(sample=sample, layer=position, field=field):
+                        self.assertEqual(sample_rows(getattr(grouped, field), sample, width),
+                                         list(getattr(single, field)))
+
+    def test_driven_samples_match_one_by_one(self):
+        self.check_each_sample_runs_as_it_would_alone(False, ACTIVATIONS)
+
+    def test_trained_samples_match_one_by_one(self):
+        self.check_each_sample_runs_as_it_would_alone(True, ACTIVATIONS)
+        self.check_each_sample_runs_as_it_would_alone(True, ("relu", "linear", "softmax"))
+
+
+class BlockedOutputTests(unittest.TestCase):
+    def test_an_output_learns_the_same_bits_in_any_position(self):
+        """Moving the last output first moves it between a group of four and the one-at-a-time remainder."""
+        random = Random(9)
+        inputs, outputs = 20, 5
+        weights, bias = matrix(random, outputs, inputs), matrix(random, 1, outputs)
+        data, targets = frames(random, BATCH, inputs), frames(random, BATCH, outputs)
+        order = [outputs - 1] + list(range(outputs - 1))
+
+        def rows(values):
+            return [values[output * inputs:(output + 1) * inputs] for output in range(outputs)]
+
+        def moved(rows_of_values):
+            return [rows_of_values[output] for output in order]
+
+        for activation in ("linear", "tanh"):
+            with self.subTest(activation=activation):
+                original = MultilayerGLE([DenseGLE(BATCH, inputs, outputs, weights, bias=bias, activation=activation)])
+                shuffled = MultilayerGLE([DenseGLE(BATCH, inputs, outputs, sum(moved(rows(weights)), []),
+                                                   bias=moved(bias), activation=activation)])
+                original.train(data, targets, eta=.2, weight_decay=.1, **SETTINGS)
+                shuffled.train(data, [[moved(row) for row in frame] for frame in targets], eta=.2, weight_decay=.1,
+                               **SETTINGS)
+                learned = original.layers[0]
+                self.assertEqual(moved(rows(list(learned.weights))), rows(list(shuffled.layers[0].weights)))
+                self.assertEqual(moved(list(learned.bias)), list(shuffled.layers[0].bias))
+
+
+if __name__ == "__main__":
+    unittest.main()

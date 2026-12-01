@@ -79,10 +79,18 @@ extend DenseLayer:
         """
         def advance_potentials(work: LayerStep&, sample: usize) -> void:
             keep_rates(work, sample)
+            project_sample(work, sample)
+            settle_potentials(work, sample)
+
+        # Writes one sample's drives into its rates, summed by input when the layer keeps transposed weights.
+        def project_sample(work: LayerStep&, sample: usize) -> void:
             if work.transposed.len != 0:
                 project_all(work.transposed, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs)
             else:
                 project_each(work.layer.weights, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs, work.rule.vectorized)
+
+        # Turns the drives one sample's rates hold into its rates: noise, traces, then the activation.
+        def settle_potentials(work: LayerStep&, sample: usize) -> void:
             add_noise(work, sample)
             for output in 0..<work.outputs:
                 position: usize = sample * work.outputs + output
@@ -98,10 +106,14 @@ extend DenseLayer:
         of the previous step.
         """
         def update_neurons_general(work: LayerStep&, sample: usize) -> void:
+            move_errors(work, sample)
+            advance_potentials(work, sample)
+
+        # Moves one sample's errors toward the incoming signals, through the slopes of its current rates.
+        def move_errors(work: LayerStep&, sample: usize) -> void:
             for output in 0..<work.outputs:
                 position: usize = sample * work.outputs + output
                 advance_error(work, position, output, Activation::slope(work.model.activation, work.layer.rates[position]) * work.signals[position])
-            advance_potentials(work, sample)
 
         # Moves one output neuron's error toward its target and returns how far its rate was from it.
         def target_error(work: LayerStep&, position: usize, output: usize) -> f64:
@@ -112,6 +124,10 @@ extend DenseLayer:
         # One sample of a layer trained on targets; returns the squared distance of its rates from them.
         def target_neurons_general(work: LayerStep&, sample: usize) -> f64:
             advance_potentials(work, sample)
+            target_squared_error(work, sample)
+
+        # Moves one sample's errors toward its targets and returns the squared distance of its rates from them.
+        def target_squared_error(work: LayerStep&, sample: usize) -> f64:
             for output in 0..<work.outputs |squared_error: f64 = 0.0| -> squared_error:
                 difference: f64 = target_error(work, sample * work.outputs + output, output)
                 squared_error <- squared_error + difference * difference
