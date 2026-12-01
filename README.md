@@ -101,6 +101,30 @@ pass's `eta`. `callback(epoch, loss)` runs after each pass and stops
 training by returning `False`. A loss that stops being finite raises
 `FloatingPointError`.
 
+`step_decay(eta, factor, every)`, `exponential_decay(eta, factor)`,
+`cosine_decay(eta, epochs, floor=0.0)` and `warmup(schedule, epochs)`
+build common schedules.
+
+`validation=(inputs, targets)` evaluates the network from rest after each
+pass. `patience=` stops training once the validation loss has not improved
+for that many passes, and `restore_best=True` ends with the weights and
+state of the pass whose validation loss was lowest:
+
+```python
+history = network.fit(inputs, targets, epochs=100, eta=0.05,
+                      schedule=cosine_decay(0.05, 100),
+                      validation=(held_out_inputs, held_out_targets),
+                      patience=5, restore_best=True,
+                      dt=0.1, tau_m=0.4, tau_r=0.4)
+print(history.validation, history.best_epoch)
+```
+
+The returned list holds the training losses; its `validation` and
+`best_epoch` attributes hold the validation losses and the best pass.
+`load_state_dict(checkpoint)` puts a checkpoint's parameters and state into
+a network of the same shape on its own device, and `summary()` returns a
+table of the layers and their parameter counts.
+
 `predict(inputs, **settings)` returns the output rates of a forward pass
 with no error signals, with shape `(steps, batch, outputs)`.
 `evaluate(inputs, targets, **settings)` returns the loss with learning off.

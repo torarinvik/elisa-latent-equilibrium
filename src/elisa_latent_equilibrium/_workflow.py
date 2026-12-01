@@ -1,7 +1,7 @@
 """Saving, copying, inference and epoch loops for a network, on any device."""
 from array import array
 import json
-from math import isfinite
+from math import inf, isfinite
 from operator import index
 import os
 from pathlib import Path
@@ -26,6 +26,25 @@ def _edges(network):
     return first.batch, first.inputs, last.outputs
 
 
+def _shape(network):
+    """Each layer's batch, widths and activation."""
+    return [(layer.batch, layer.inputs, layer.outputs, layer.activation) for layer in network._layers]
+
+
+class FitHistory(list):
+    """Each pass's mean training loss, in order, as `fit` returns it.
+
+    `validation` holds each pass's validation loss when `fit` had
+    validation data, and `best_epoch` the pass whose validation loss was
+    lowest, or None.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.validation = []
+        self.best_epoch = None
+
+
 class NetworkWorkflow:
     """Adds whole-network conveniences to `MultilayerGLE`.
 
@@ -48,6 +67,28 @@ class NetworkWorkflow:
     def load(cls, path, *, device="cpu"):
         """A network restored from a checkpoint that `save` wrote."""
         return cls.from_state_dict(json.loads(Path(path).read_text()), device=device)
+
+    def load_state_dict(self, checkpoint):
+        """Take the parameters and state of a checkpoint of a network shaped like this one.
+
+        The network stays on its device. Layers read from `layers` before
+        the call belong to the replaced state.
+        """
+        restored = type(self).from_state_dict(checkpoint, device=self.device)
+        if _shape(restored) != _shape(self):
+            raise ValueError("the checkpoint's layers differ from this network's in size or activation")
+        self._layers, self._gpu, self._steps = restored._layers, restored._gpu, restored._steps
+
+    def summary(self):
+        """A table of the layers: widths, activation and trained parameters, with their total."""
+        lines = [f"{'layer':>5}  {'inputs':>6}  {'outputs':>7}  {'activation':<10}  {'parameters':>10}"]
+        total = 0
+        for position, layer in enumerate(self.state_dict()["layers"]):
+            count = len(layer["weights"]) + len(layer["bias"]) + len(layer.get("backward_weights") or ())
+            total += count
+            lines.append(f"{position:>5}  {layer['inputs']:>6}  {layer['outputs']:>7}  {layer.get('activation', 'linear'):<10}  {count:>10}")
+        lines.append(f"{'':>5}  {'':>6}  {'':>7}  {'total':<10}  {total:>10}")
+        return "\n".join(lines)
 
     def predict(self, inputs, *, dt, tau_m, tau_r, from_rest=False, threads=None):
         """The output layer's rates for `inputs`, of shape (steps, batch, outputs).
@@ -80,7 +121,8 @@ class NetworkWorkflow:
         return trial.train(inputs, targets, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=0.0, threads=threads)
 
     def fit(self, inputs, targets, *, epochs, dt, tau_m, tau_r, eta, chunk_steps=None, schedule=None,
-            reset_each_epoch=True, callback=None, **settings):
+            reset_each_epoch=True, callback=None, validation=None, patience=None, restore_best=False,
+            **settings):
         """Train for `epochs` passes over a sequence and return each pass's mean loss.
 
         Each pass trains on chunks of chunk_steps frames, all of them by
@@ -89,10 +131,20 @@ class NetworkWorkflow:
         With reset_each_epoch the traces start from rest at every pass and
         the weights carry over. callback(epoch, loss) runs after each pass
         and stops training by returning False. Other keywords reach `train`.
+
+        validation, an (inputs, targets) pair, is evaluated from rest after
+        each pass. Training stops once the validation loss has not improved
+        for `patience` passes, and restore_best=True ends with the weights
+        and state of the pass whose validation loss was lowest. The returned
+        list is a FitHistory, which also keeps the validation losses.
         """
         epochs = index(epochs)
         if epochs < 0:
             raise ValueError("epochs must not be negative")
+        if validation is None and (patience is not None or restore_best):
+            raise ValueError("patience and restore_best need validation data")
+        if patience is not None and index(patience) < 1:
+            raise ValueError("patience must be at least 1")
         batch, input_width, output_width = _edges(self)
         packed_inputs, steps = _frames(inputs, batch, input_width, "inputs")
         packed_targets, target_steps = _frames(targets, batch, output_width, "targets")
@@ -103,7 +155,8 @@ class NetworkWorkflow:
         length = steps if chunk_steps is None else index(chunk_steps)
         if length < 1:
             raise ValueError("chunk_steps must be at least 1")
-        history = []
+        history = FitHistory()
+        best_state, waited = None, 0
         for epoch in range(epochs):
             rate = eta if schedule is None else schedule(epoch)
             if reset_each_epoch:
@@ -118,6 +171,18 @@ class NetworkWorkflow:
             history.append(total / steps)
             if not isfinite(history[-1]):
                 raise FloatingPointError(f"the loss became {history[-1]} at epoch {epoch}; lower eta")
+            if validation is not None:
+                history.validation.append(self.evaluate(*validation, dt=dt, tau_m=tau_m, tau_r=tau_r, from_rest=True,
+                                                        threads=settings.get("threads")))
+                if history.validation[-1] < min(history.validation[:-1], default=inf):
+                    history.best_epoch, waited = epoch, 0
+                    best_state = self.state_dict() if restore_best else None
+                else:
+                    waited += 1
             if callback is not None and callback(epoch, history[-1]) is False:
                 break
+            if patience is not None and waited >= patience:
+                break
+        if best_state is not None:
+            self.load_state_dict(best_state)
         return history

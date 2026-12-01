@@ -8,7 +8,8 @@ import os
 
 from ._initialization import InitializedLayer
 from ._metrics import accuracy, cross_entropy, one_hot
-from ._workflow import NetworkWorkflow
+from ._schedules import cosine_decay, exponential_decay, step_decay, warmup
+from ._workflow import FitHistory, NetworkWorkflow
 
 _STATE_FIELDS = ("weights", "bias", "soma", "error_state", "rates", "errors", "feedback")
 # The activations a layer can use, in the order the CPU backend numbers them.

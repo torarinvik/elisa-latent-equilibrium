@@ -6,7 +6,8 @@ from random import Random
 import tempfile
 import unittest
 
-from elisa_latent_equilibrium import DenseGLE, MultilayerGLE, accuracy, cross_entropy, one_hot
+from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, cosine_decay, cross_entropy,
+                                      exponential_decay, one_hot, step_decay, warmup)
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -126,6 +127,65 @@ class WorkflowTests(unittest.TestCase):
         targets = [[[.5 * row[0] - .3 * row[1], .2 * row[2]] for row in frame] for frame in inputs]
         history = network(15).fit(inputs, targets, epochs=15, eta=.05, dt=.1, tau_m=.1, tau_r=.1)
         self.assertLess(history[-1], history[0] * .5)
+
+
+    def test_fit_stops_after_patience_and_restores_the_best_pass(self):
+        trained = network()
+        # The validation losses fall to pass 1 and then rise.
+        scripted = iter([.5, .2, .3, .4, .1])
+        trained.evaluate = lambda inputs, targets, **settings: next(scripted)
+        states = []
+        history = trained.fit(frames(17, WIDTHS[0]), frames(18, WIDTHS[-1]), epochs=5, eta=.05,
+                              validation=(frames(19, WIDTHS[0]), frames(20, WIDTHS[-1])), patience=2,
+                              restore_best=True, callback=lambda epoch, loss: states.append(trained.state_dict()),
+                              **SETTINGS)
+        self.assertEqual(len(history), 4)
+        self.assertEqual(history.validation, [.5, .2, .3, .4])
+        self.assertEqual(history.best_epoch, 1)
+        self.assertEqual(trained.state_dict(), states[1])
+        self.assertNotEqual(states[1], states[3])
+
+    def test_fit_reports_validation_from_rest_and_needs_it_for_patience(self):
+        trained, reference = network(), network()
+        validation = (frames(21, WIDTHS[0]), frames(22, WIDTHS[-1]))
+        history = trained.fit(frames(23, WIDTHS[0]), frames(24, WIDTHS[-1]), epochs=1, eta=.05,
+                              validation=validation, **SETTINGS)
+        reference.fit(frames(23, WIDTHS[0]), frames(24, WIDTHS[-1]), epochs=1, eta=.05, **SETTINGS)
+        self.assertEqual(history.validation, [reference.evaluate(*validation, from_rest=True, **SETTINGS)])
+        self.assertEqual(history.best_epoch, 0)
+        for wrong in (dict(patience=2), dict(restore_best=True)):
+            with self.assertRaises(ValueError):
+                network().fit(frames(23, WIDTHS[0]), frames(24, WIDTHS[-1]), epochs=1, eta=.05, **wrong, **SETTINGS)
+
+    def test_load_state_dict_takes_a_checkpoint_of_the_same_shape(self):
+        source, target = network(25), network(26)
+        source.train(frames(27, WIDTHS[0]), frames(28, WIDTHS[-1]), eta=.05, **SETTINGS)
+        target.load_state_dict(source.state_dict())
+        self.assertEqual(target.state_dict(), source.state_dict())
+        self.assertEqual(target.device, DEVICE)
+        other = MultilayerGLE([DenseGLE.initialized(BATCH, WIDTHS[0], WIDTHS[-1], seed=0)], device=DEVICE)
+        with self.assertRaises(ValueError):
+            target.load_state_dict(other.state_dict())
+
+    def test_summary_counts_each_layers_parameters(self):
+        lines = network().summary().splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(lines[1].split() == ["0", "3", "5", "tanh", "20"])
+        self.assertTrue(lines[-1].split() == ["total", str(3 * 5 + 5 + 5 * 2 + 2)])
+
+
+class ScheduleTests(unittest.TestCase):
+    def test_schedules_give_each_pass_its_rate(self):
+        self.assertEqual([step_decay(1., .5, 2)(epoch) for epoch in range(5)], [1., 1., .5, .5, .25])
+        self.assertEqual([exponential_decay(2., .5)(epoch) for epoch in range(3)], [2., 1., .5])
+        cosine = cosine_decay(1., 4, floor=.2)
+        self.assertEqual(cosine(0), 1.)
+        self.assertAlmostEqual(cosine(2), .6)
+        self.assertEqual([cosine(4), cosine(9)], [.2, .2])
+        self.assertEqual([warmup(lambda epoch: 3., 3)(epoch) for epoch in range(4)], [1., 2., 3., 3.])
+        for wrong in (lambda: step_decay(1., .5, 0), lambda: cosine_decay(1., 0), lambda: warmup(lambda e: 1., 0)):
+            with self.assertRaises(ValueError):
+                wrong()
 
 
 class MetricTests(unittest.TestCase):
