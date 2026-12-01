@@ -156,19 +156,58 @@ static inline float advance_neuron(device float *state, device float *chunk,
     return advance_signal(state, chunk, call, index, rate, call.supervised ? rate : earlier_rate);
 }
 
-// Element `index` is one (sample, output) pair of the layer.
-static inline float forward_element(device float *state, device float *chunk,
-                              Dispatch call, unsigned int index) {
+// The size of the groups a segment's threads take, where each of its `networks` networks has
+// `items` to group and `others` for each of them.
+static inline unsigned int group_size(unsigned int networks, unsigned int items, unsigned int others) {
+    const ulong elements = ulong(networks) * items * others;
+    unsigned int size = LARGEST_GROUP;
+    while (size > 1u && elements < ulong(size) * THREADS_TO_KEEP) size /= 2u;
+    return size < 4u ? 1u : size;
+}
+
+// How many groups of `size` cover `count` items, the last group perhaps short.
+static inline unsigned int groups_of(unsigned int count, unsigned int size) {
+    return (count + size - 1) / size;
+}
+
+// How many of a group of `size` items starting at `first` lie below `count`.
+static inline unsigned int group_length(unsigned int first, unsigned int size, unsigned int count) {
+    return min(size, count - first);
+}
+
+// Item `item` of a group of `length`, where an item past the end stands in for the first. A
+// stand-in's sum is never stored.
+static inline unsigned int within_group(unsigned int first, unsigned int item, unsigned int length) {
+    return first + (item < length ? item : 0);
+}
+
+// Element `index` is one output of the layer for one group of samples. Each drive adds its
+// products in input order, as it would alone.
+template <unsigned int Size>
+static inline void forward_samples(device float *state, device float *chunk,
+                                   Dispatch call, unsigned int index) {
     const LayerLayout layer = call.layer;
-    const unsigned int sample = index / layer.outputs;
     const unsigned int output = index % layer.outputs;
+    const unsigned int first = index / layer.outputs * Size;
+    const unsigned int length = group_length(first, Size, call.batch);
     const device float *inputs = call.external_input ? chunk : state;
-    const unsigned int row = call.input + sample * layer.inputs;
     const unsigned int weights = layer.weights + output * layer.inputs;
-    float drive = state[layer.bias + output];
-    for (unsigned int feature = 0; feature < layer.inputs; ++feature)
-        drive += state[weights + feature] * inputs[row + feature];
-    return advance_neuron(state, chunk, call, index, drive);
+    float drives[Size];
+    unsigned int rows[Size];
+    for (unsigned int item = 0; item < Size; ++item) {
+        drives[item] = state[layer.bias + output];
+        rows[item] = call.input + within_group(first, item, length) * layer.inputs;
+    }
+    for (unsigned int feature = 0; feature < layer.inputs; ++feature) {
+        const float weight = state[weights + feature];
+        for (unsigned int item = 0; item < Size; ++item)
+            drives[item] += weight * inputs[rows[item] + feature];
+    }
+    for (unsigned int item = 0; item < length; ++item) {
+        const unsigned int element = (first + item) * layer.outputs + output;
+        const float square = advance_neuron(state, chunk, call, element, drives[item]);
+        if (call.supervised && layer.activation != SOFTMAX) chunk[call.squares + element] = square;
+    }
 }
 
 // Turns one sample's potentials into rates that sum to one, then moves its errors.
@@ -199,22 +238,13 @@ static inline void settle_sample(device float *state, device float *chunk, Dispa
     }
 }
 
-// Element `index` is one (sample, input) pair of the layer.
-static inline void feedback_element(device float *state, Dispatch call, unsigned int index) {
+// Stores the error one (sample, input) pair carries back, and what learning the backward
+// weights needs of it.
+static inline void settle_feedback(device float *state, Dispatch call, unsigned int index, float total) {
     const LayerLayout layer = call.layer;
     const unsigned int sample = index / layer.inputs;
     const unsigned int feature = index % layer.inputs;
     const unsigned int row = sample * layer.outputs;
-    float total = 0;
-    if (layer.backward != ABSENT) {
-        for (unsigned int output = 0; output < layer.outputs; ++output)
-            total += state[layer.backward + feature * layer.outputs + output]
-                     * state[layer.errors + row + output];
-    } else {
-        for (unsigned int output = 0; output < layer.outputs; ++output)
-            total += state[layer.weights + output * layer.inputs + feature]
-                     * state[layer.errors + row + output];
-    }
     state[layer.feedback + index] = total;
     if (learns_aligned(call))
         state[layer.alignment.input_noise + index] =
@@ -239,26 +269,68 @@ static inline void feedback_element(device float *state, Dispatch call, unsigned
     state[layer.pull + index] = implied - carried;
 }
 
-// Elements below `inputs * outputs` are weights. The rest are biases.
-static inline void learn_element(device float *state, device float *chunk,
-                           Dispatch call, unsigned int index) {
+// Element `index` is one input of the layer for one group of samples. Each total adds its
+// products in output order, as it would alone.
+template <unsigned int Size>
+static inline void feedback_samples(device float *state, Dispatch call, unsigned int index) {
     const LayerLayout layer = call.layer;
-    const unsigned int weight_count = layer.inputs * layer.outputs;
-    const device float *inputs = call.external_input ? chunk : state;
-    float gradient = 0;
-    if (index < weight_count) {
-        const unsigned int output = index / layer.inputs;
-        const unsigned int feature = index % layer.inputs;
-        for (unsigned int sample = 0; sample < call.batch; ++sample)
-            gradient += state[layer.errors + sample * layer.outputs + output]
-                        * inputs[call.input + sample * layer.inputs + feature];
-        state[layer.weights + index] = state[layer.weights + index] * call.weight_keep
-                                       + call.eta * gradient / float(call.batch);
-    } else {
-        const unsigned int output = index - weight_count;
+    const unsigned int feature = index % layer.inputs;
+    const unsigned int first = index / layer.inputs * Size;
+    const unsigned int length = group_length(first, Size, call.batch);
+    // The weight from output `output` to this input lies at `start + output * stride`.
+    const bool backward = layer.backward != ABSENT;
+    const unsigned int start = backward ? layer.backward + feature * layer.outputs : layer.weights + feature;
+    const unsigned int stride = backward ? 1u : layer.inputs;
+    float totals[Size];
+    unsigned int rows[Size];
+    for (unsigned int item = 0; item < Size; ++item) {
+        totals[item] = 0;
+        rows[item] = layer.errors + within_group(first, item, length) * layer.outputs;
+    }
+    for (unsigned int output = 0; output < layer.outputs; ++output) {
+        const float weight = state[start + output * stride];
+        for (unsigned int item = 0; item < Size; ++item)
+            totals[item] += weight * state[rows[item] + output];
+    }
+    for (unsigned int item = 0; item < length; ++item)
+        settle_feedback(state, call, (first + item) * layer.inputs + feature, totals[item]);
+}
+
+
+// Elements below the weight threads take one input for a group of outputs. The rest are biases.
+// Each gradient adds its samples in order, as it would alone.
+template <unsigned int Size>
+static inline void learn_outputs(device float *state, device float *chunk,
+                                 Dispatch call, unsigned int index) {
+    const LayerLayout layer = call.layer;
+    const unsigned int weight_threads = groups_of(layer.outputs, Size) * layer.inputs;
+    if (index >= weight_threads) {
+        const unsigned int output = index - weight_threads;
+        float gradient = 0;
         for (unsigned int sample = 0; sample < call.batch; ++sample)
             gradient += state[layer.errors + sample * layer.outputs + output];
         state[layer.bias + output] += call.eta * gradient / float(call.batch);
+        return;
+    }
+    const device float *inputs = call.external_input ? chunk : state;
+    const unsigned int feature = index % layer.inputs;
+    const unsigned int first = index / layer.inputs * Size;
+    const unsigned int length = group_length(first, Size, layer.outputs);
+    float gradients[Size];
+    unsigned int columns[Size];
+    for (unsigned int item = 0; item < Size; ++item) {
+        gradients[item] = 0;
+        columns[item] = within_group(first, item, length);
+    }
+    for (unsigned int sample = 0; sample < call.batch; ++sample) {
+        const float input = inputs[call.input + sample * layer.inputs + feature];
+        const unsigned int row = layer.errors + sample * layer.outputs;
+        for (unsigned int item = 0; item < Size; ++item)
+            gradients[item] += state[row + columns[item]] * input;
+    }
+    for (unsigned int item = 0; item < length; ++item) {
+        const unsigned int weight = layer.weights + (first + item) * layer.inputs + feature;
+        state[weight] = state[weight] * call.weight_keep + call.eta * gradients[item] / float(call.batch);
     }
 }
 
@@ -291,12 +363,36 @@ static inline void learn_backward_element(device float *state, Dispatch call, un
 // population: a thread's index counts through the first network's elements, then the
 // second's, and so on.
 
+// A forward segment's threads per network: one per output for each group of samples.
+static inline unsigned int forward_threads(PopulationDispatch every) {
+    const unsigned int size = group_size(every.strides.count, every.call.batch, every.call.layer.outputs);
+    return groups_of(every.call.batch, size) * every.call.layer.outputs;
+}
+
+// A feedback segment's threads per network: one per input for each group of samples.
+static inline unsigned int feedback_threads(PopulationDispatch every) {
+    const unsigned int size = group_size(every.strides.count, every.call.batch, every.call.layer.inputs);
+    return groups_of(every.call.batch, size) * every.call.layer.inputs;
+}
+
+// A learning segment's threads per network: one per input for each group of outputs, then one
+// per bias.
+static inline unsigned int learning_threads(PopulationDispatch every) {
+    const LayerLayout layer = every.call.layer;
+    return groups_of(layer.outputs, group_size(every.strides.count, layer.outputs, layer.inputs)) * layer.inputs
+           + layer.outputs;
+}
+
 static inline void forward_thread(device float *state, device float *chunk,
                                   PopulationDispatch every, unsigned int index) {
-    const unsigned int count = every.call.batch * every.call.layer.outputs;
+    const unsigned int count = forward_threads(every);
     const Dispatch call = for_network(every, index / count);
-    const float square = forward_element(state, chunk, call, index % count);
-    if (call.supervised && call.layer.activation != SOFTMAX) chunk[call.squares + index % count] = square;
+    switch (group_size(every.strides.count, call.batch, call.layer.outputs)) {
+    case 16u: forward_samples<16u>(state, chunk, call, index % count); break;
+    case 8u: forward_samples<8u>(state, chunk, call, index % count); break;
+    case 4u: forward_samples<4u>(state, chunk, call, index % count); break;
+    default: forward_samples<1u>(state, chunk, call, index % count);
+    }
 }
 
 static inline void settle_thread(device float *state, device float *chunk,
@@ -306,14 +402,26 @@ static inline void settle_thread(device float *state, device float *chunk,
 }
 
 static inline void feedback_thread(device float *state, PopulationDispatch every, unsigned int index) {
-    const unsigned int count = every.call.batch * every.call.layer.inputs;
-    feedback_element(state, for_network(every, index / count), index % count);
+    const unsigned int count = feedback_threads(every);
+    const Dispatch call = for_network(every, index / count);
+    switch (group_size(every.strides.count, call.batch, call.layer.inputs)) {
+    case 16u: feedback_samples<16u>(state, call, index % count); break;
+    case 8u: feedback_samples<8u>(state, call, index % count); break;
+    case 4u: feedback_samples<4u>(state, call, index % count); break;
+    default: feedback_samples<1u>(state, call, index % count);
+    }
 }
 
 static inline void learn_thread(device float *state, device float *chunk,
                                 PopulationDispatch every, unsigned int index) {
-    const unsigned int count = every.call.layer.outputs * (every.call.layer.inputs + 1);
-    learn_element(state, chunk, for_network(every, index / count), index % count);
+    const unsigned int count = learning_threads(every);
+    const Dispatch call = for_network(every, index / count);
+    switch (group_size(every.strides.count, call.layer.outputs, call.layer.inputs)) {
+    case 16u: learn_outputs<16u>(state, chunk, call, index % count); break;
+    case 8u: learn_outputs<8u>(state, chunk, call, index % count); break;
+    case 4u: learn_outputs<4u>(state, chunk, call, index % count); break;
+    default: learn_outputs<1u>(state, chunk, call, index % count);
+    }
 }
 
 static inline void learn_backward_thread(device float *state, PopulationDispatch every,
@@ -367,12 +475,9 @@ kernel void mixed(device float *state [[buffer(0)]], device float *chunk [[buffe
         if (index < every.strides.count * (threads)) work;                                       \
     }
 
-SINGLE_SEGMENT_KERNEL(forward, every.call.batch * every.call.layer.outputs,
-                      forward_thread(state, chunk, every, index))
-SINGLE_SEGMENT_KERNEL(feedback, every.call.batch * every.call.layer.inputs,
-                      feedback_thread(state, every, index))
-SINGLE_SEGMENT_KERNEL(learn, every.call.layer.outputs * (every.call.layer.inputs + 1),
-                      learn_thread(state, chunk, every, index))
+SINGLE_SEGMENT_KERNEL(forward, forward_threads(every), forward_thread(state, chunk, every, index))
+SINGLE_SEGMENT_KERNEL(feedback, feedback_threads(every), feedback_thread(state, every, index))
+SINGLE_SEGMENT_KERNEL(learn, learning_threads(every), learn_thread(state, chunk, every, index))
 SINGLE_SEGMENT_KERNEL(settle, every.call.batch, settle_thread(state, chunk, every, index))
 SINGLE_SEGMENT_KERNEL(learn_backward, every.call.layer.inputs * every.call.layer.outputs,
                       learn_backward_thread(state, every, index))

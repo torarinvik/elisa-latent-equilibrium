@@ -79,6 +79,14 @@ struct LossReduction {
 #define LEARN_BACKWARD_WORK 4u
 #define REDUCE_WORK 5u
 
+// A thread of a forward or feedback segment takes a group of samples, and one of a learning
+// segment a group of outputs, so every weight or input it loads serves each item of its group.
+// A segment takes the largest groups, of sixteen, eight or four items, that leave it at least
+// THREADS_TO_KEEP threads in all its networks, so it keeps threads enough to hide the latency
+// of its loads. A smaller segment takes one item per thread.
+#define LARGEST_GROUP 16u
+#define THREADS_TO_KEEP 1024u
+
 // One piece of work for `threads` threads. A reducing segment reads `reduction` and the
 // others read `every`. `timed_slot` is the host's.
 struct Segment {

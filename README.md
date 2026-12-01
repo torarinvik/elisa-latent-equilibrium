@@ -276,6 +276,13 @@ is the same as running them in order. A chunk with a layer large enough to
 fill the GPU alone gains nothing from sharing, so each of its segments gets a
 dispatch of its own, as does every segment under phase timing.
 
+In a large segment each Metal thread takes a group of up to sixteen
+samples, or of up to sixteen outputs while the weights learn, so every
+weight or input it loads serves the whole group. A segment takes the
+largest groups that still leave it enough threads to keep the GPU busy, and
+a small one takes one item per thread. Each sum still adds its terms in
+order, so the bits match taking the items one at a time.
+
 The CUDA backend is written in Elisa. The host
 ([`src/gpu/cuda.elisa`](src/gpu/cuda.elisa)) calls the CUDA driver API and
 cuBLAS directly. The kernels
