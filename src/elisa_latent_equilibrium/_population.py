@@ -1,9 +1,17 @@
 """Networks of one shape trained side by side."""
 from array import array
+from math import isfinite
+from operator import index
 
 from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _alignment, _record, _weight_keep,
                _check_time_constants, _cpu_backend, _finite_fp32, _layer_checkpoint, _sequence_buffer,
                _step_parameters, _thread_count)
+
+
+def _framed(packed, start, stop, batch, width):
+    """Frames start to stop of one network's flat sequence, shaped as `train` takes them."""
+    frame = batch * width * array("f").itemsize
+    return memoryview(packed).cast("B")[start * frame:stop * frame].cast("f", (stop - start, batch, width))
 
 
 def _kind(layer):
@@ -175,6 +183,48 @@ class GLEPopulation:
             raise ValueError(f"{name} expects {self._count} networks, received {len(chunks)}")
         return [_sequence_buffer(chunk, batch, width, f"{name}[{position}]")
                 for position, chunk in enumerate(chunks)]
+
+    def fit(self, inputs, targets, *, epochs, dt, tau_m, tau_r, eta, chunk_steps=None, schedule=None,
+            reset_each_epoch=True, callback=None, **settings):
+        """Train every network for `epochs` passes over its sequence and return each pass's mean losses.
+
+        The arguments work as MultilayerGLE.fit describes, with one sequence
+        per network as `train` takes them. Each entry of the returned list
+        holds one mean loss per network, and callback(epoch, losses) stops
+        training by returning False.
+        """
+        epochs = index(epochs)
+        if epochs < 0:
+            raise ValueError("epochs must not be negative")
+        batch, width, outputs = *self._shape[0][:2], self._shape[-1][2]
+        sources, wanted = self._chunks(inputs, width, "inputs"), self._chunks(targets, outputs, "targets")
+        steps = len(sources[0]) // (batch * width)
+        if any(len(source) != steps * batch * width for source in sources) or any(
+                len(target) != steps * batch * outputs for target in wanted):
+            raise ValueError("every network's inputs and targets must hold the same number of frames")
+        if steps == 0:
+            raise ValueError("targets must contain at least one frame")
+        length = steps if chunk_steps is None else index(chunk_steps)
+        if length < 1:
+            raise ValueError("chunk_steps must be at least 1")
+        history = []
+        for epoch in range(epochs):
+            rate = eta if schedule is None else schedule(epoch)
+            if reset_each_epoch:
+                self.reset_state()
+            totals = [0.0] * self._count
+            for start in range(0, steps, length):
+                stop = min(start + length, steps)
+                losses = self.train([_framed(source, start, stop, batch, width) for source in sources],
+                                    [_framed(target, start, stop, batch, outputs) for target in wanted],
+                                    dt=dt, tau_m=tau_m, tau_r=tau_r, eta=rate, **settings)
+                totals = [total + loss * (stop - start) for total, loss in zip(totals, losses)]
+            history.append(tuple(total / steps for total in totals))
+            if not all(map(isfinite, history[-1])):
+                raise FloatingPointError(f"a loss became {history[-1]} at epoch {epoch}; lower eta")
+            if callback is not None and callback(epoch, history[-1]) is False:
+                break
+        return history
 
     def copy(self, *, device=None):
         """An independent population with the same parameters and state, on `device` or this one's."""

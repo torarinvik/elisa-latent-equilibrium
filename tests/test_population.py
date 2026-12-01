@@ -85,6 +85,32 @@ class PopulationTests(unittest.TestCase):
         with self.assertRaises(IndexError):
             population.network(NETWORKS)
 
+    def test_fit_matches_chunked_training_and_follows_the_schedule(self):
+        inputs, targets = chunks(7, WIDTHS[0]), chunks(8, WIDTHS[-1])
+        fitted = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        manual = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        settings = {name: OPTIONS[name] for name in ("dt", "tau_m", "tau_r")}
+        seen = []
+        history = fitted.fit(inputs, targets, epochs=2, eta=.05, chunk_steps=4,
+                             schedule=lambda epoch: .05 / (epoch + 1),
+                             callback=lambda epoch, losses: seen.append(epoch), **settings)
+        expected = []
+        for epoch in range(2):
+            manual.reset_state()
+            totals = [0.] * NETWORKS
+            for start in range(0, STEPS, 4):
+                stop = min(start + 4, STEPS)
+                losses = manual.train([chunk[start:stop] for chunk in inputs], [chunk[start:stop] for chunk in targets],
+                                      eta=.05 / (epoch + 1), **settings)
+                totals = [total + loss * (stop - start) for total, loss in zip(totals, losses)]
+            expected.append(tuple(total / STEPS for total in totals))
+        self.assertEqual(history, expected)
+        self.assertEqual(seen, [0, 1])
+        self.assertEqual(fitted.state_dicts(), manual.state_dicts())
+        stopped = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        self.assertEqual(len(stopped.fit(inputs, targets, epochs=3, eta=.05, callback=lambda epoch, losses: False,
+                                         **settings)), 1)
+
     def test_rejects_mismatched_networks_and_chunks(self):
         other = MultilayerGLE([DenseGLE(BATCH, 3, 2, [0.] * 6)])
         with self.assertRaisesRegex(ValueError, "share one shape"):

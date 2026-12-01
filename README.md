@@ -280,7 +280,9 @@ options are set. Inputs and targets hold one chunk per network: an FP32 buffer o
 shape `(networks, steps, batch, width)`, or a sequence of the chunks
 `MultilayerGLE.train()` accepts. `train()` returns one loss per network.
 `state_dicts()` and `GLEPopulation.from_state_dicts()` save and restore the
-whole population. `evaluate(inputs, targets, **settings)` returns each
+whole population. `fit(inputs, targets, epochs=..., **settings)` trains
+every network for several passes as `MultilayerGLE.fit()` does and returns
+each pass's losses, one per network. `evaluate(inputs, targets, **settings)` returns each
 network's loss with learning off and leaves the population unchanged,
 `copy()` makes an independent population, and `network(position)` takes one
 network out as a `MultilayerGLE`, for example the best one of a sweep.
