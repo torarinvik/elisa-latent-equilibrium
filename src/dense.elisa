@@ -80,15 +80,26 @@ module DenseLayer:
                 for position in 0..<totals.len:
                     totals[position] <- totals[position] + rows[offset + position] * scale
 
+        # The side of the square tiles a transpose copies at a time, so its reads and its writes each stay within a few cache lines.
+        const TRANSPOSE_TILE: usize = 16
+
         """
         Copies the weights with inputs as rows, so that the drive of every
-        output of a layer can be summed one input at a time.
+        output of a layer can be summed one input at a time. The copy goes a
+        tile at a time: copying whole rows would send each write a whole row
+        of the copy away from the one before.
         """
         def transpose_weights(weights: view[f32], transposed: mutable view[f32], input_count: usize, output_count: usize) -> void:
             requires weights.len == input_count * output_count and transposed.len == weights.len
-            for output in 0..<output_count:
-                for feature in 0..<input_count:
-                    transposed[feature * output_count + output] <- weights[output * input_count + feature]
+            for output_tile in 0..<(output_count + TRANSPOSE_TILE - 1) / TRANSPOSE_TILE:
+                first_output: usize = output_tile * TRANSPOSE_TILE
+                last_output: usize = first_output + TRANSPOSE_TILE if first_output + TRANSPOSE_TILE < output_count else output_count
+                for feature_tile in 0..<(input_count + TRANSPOSE_TILE - 1) / TRANSPOSE_TILE:
+                    first_feature: usize = feature_tile * TRANSPOSE_TILE
+                    last_feature: usize = first_feature + TRANSPOSE_TILE if first_feature + TRANSPOSE_TILE < input_count else input_count
+                    for feature in first_feature..<last_feature:
+                        for output in first_output..<last_output:
+                            transposed[feature * output_count + output] <- weights[output * input_count + feature]
 
         """
         Writes one sample's drives into `drives`, adding the inputs in the same
