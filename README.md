@@ -151,7 +151,9 @@ For classification, `one_hot(labels, classes)` builds target rows, and
 `accuracy(rates, labels)` and `cross_entropy(rates, labels)` score a
 `(batch, classes)` matrix of rates, or the last step of what `predict()`
 returns. `confusion_matrix(rates, labels)` counts each label, by row,
-against the class with the largest rate, by column.
+against the class with the largest rate, by column, and
+`class_scores(matrix)` reads each class's precision, recall, F1 score and
+support from it.
 
 A dataset of separate samples becomes frames with `present(samples,
 batch, steps)`, which holds each batch of samples for `steps` steps; a

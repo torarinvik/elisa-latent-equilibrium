@@ -8,7 +8,7 @@ import os
 
 from ._datasets import final_rates, present, split, standardize
 from ._initialization import InitializedLayer
-from ._metrics import accuracy, confusion_matrix, cross_entropy, one_hot
+from ._metrics import accuracy, class_scores, confusion_matrix, cross_entropy, one_hot
 from ._schedules import cosine_decay, exponential_decay, step_decay, warmup
 from ._workflow import FitHistory, NetworkWorkflow
 

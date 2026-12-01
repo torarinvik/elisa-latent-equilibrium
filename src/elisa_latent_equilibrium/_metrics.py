@@ -63,6 +63,27 @@ def confusion_matrix(rates, labels):
     return counts
 
 
+def class_scores(matrix):
+    """Each class's precision, recall, F1 score and support from a `confusion_matrix`.
+
+    Precision is the share of predictions of the class that were right,
+    recall the share of the class's samples predicted as it, and support
+    how many samples carry the class. A share of nothing counts as 0.
+    """
+    rows = [[index(count) for count in row] for row in matrix]
+    if not rows or any(len(row) != len(rows) for row in rows):
+        raise ValueError("matrix must be a square confusion matrix with at least one class")
+    scores = []
+    for label, row in enumerate(rows):
+        hits, predicted, support = row[label], sum(other[label] for other in rows), sum(row)
+        precision = hits / predicted if predicted else 0.0
+        recall = hits / support if support else 0.0
+        both = precision + recall
+        scores.append({"precision": precision, "recall": recall,
+                       "f1": 2 * precision * recall / both if both else 0.0, "support": support})
+    return scores
+
+
 def cross_entropy(rates, labels, *, floor=1e-12):
     """The mean negative log of the rate each row gives its label, for softmax outputs.
 

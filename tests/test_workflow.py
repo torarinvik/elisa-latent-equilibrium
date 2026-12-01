@@ -8,7 +8,8 @@ from random import Random
 import tempfile
 import unittest
 
-from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, confusion_matrix, cosine_decay,
+from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, class_scores, confusion_matrix,
+                                      cosine_decay,
                                       cross_entropy, exponential_decay, final_rates, one_hot, present, split,
                                       standardize, step_decay, warmup)
 
@@ -330,6 +331,17 @@ class MetricTests(unittest.TestCase):
             confusion_matrix(rates, [0, 1, 3, 0])
         with self.assertRaises(ValueError):
             confusion_matrix(rates, [0, 1])
+
+    def test_class_scores_read_precision_recall_and_f1(self):
+        scores = class_scores([[3, 1, 0], [2, 2, 0], [0, 0, 0]])
+        self.assertEqual([score["support"] for score in scores], [4, 4, 0])
+        self.assertEqual((scores[0]["precision"], scores[0]["recall"]), (3 / 5, 3 / 4))
+        self.assertAlmostEqual(scores[0]["f1"], 2 * (3 / 5) * (3 / 4) / (3 / 5 + 3 / 4))
+        self.assertEqual((scores[1]["precision"], scores[1]["recall"]), (2 / 3, 1 / 2))
+        self.assertEqual(scores[2], {"precision": 0., "recall": 0., "f1": 0., "support": 0})
+        with self.assertRaises(ValueError):
+            class_scores([[1, 0]])
+
 
 if __name__ == "__main__":
     unittest.main()
