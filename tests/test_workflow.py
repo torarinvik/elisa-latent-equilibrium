@@ -8,10 +8,9 @@ from random import Random
 import tempfile
 import unittest
 
-from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, class_scores, confusion_matrix,
-                                      cosine_decay,
-                                      cross_entropy, exponential_decay, final_rates, one_hot, present, split,
-                                      standardize, step_decay, warmup)
+from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, available_devices, class_scores,
+                                      confusion_matrix, cosine_decay, cross_entropy, exponential_decay,
+                                      final_rates, one_hot, present, split, standardize, step_decay, warmup)
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -29,6 +28,15 @@ def network(seed=1):
         DenseGLE.initialized(BATCH, WIDTHS[0], WIDTHS[1], activation="tanh", seed=seed),
         DenseGLE.initialized(BATCH, WIDTHS[1], WIDTHS[2], initialization="he", seed=seed + 1),
     ], device=DEVICE)
+
+
+class DeviceTests(unittest.TestCase):
+    def test_available_devices_list_the_cpu_first_and_the_device_under_test(self):
+        devices = available_devices()
+        self.assertEqual(devices[0], "cpu")
+        self.assertIn(DEVICE, devices)
+        self.assertTrue(set(devices) <= {"cpu", "metal", "cuda"})
+        self.assertIs(available_devices(), devices)
 
 
 class InitializationTests(unittest.TestCase):

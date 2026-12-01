@@ -571,5 +571,6 @@ class MultilayerGLE(NetworkWorkflow):
         return network
 
 
+from ._devices import available_devices  # noqa: E402  (imports names defined above)
 from ._population import GLEPopulation  # noqa: E402  (imports names defined above)
 from ._two_layer import TwoLayerGLE  # noqa: E402  (imports names defined above)

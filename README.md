@@ -29,6 +29,10 @@ to build and import the CPU extension. For example, use
 The regression example trains a two-layer network, saves and reloads a
 checkpoint, and reports held-out loss alongside a frozen-weight control.
 
+`available_devices()` returns the devices that can train here, `"cpu"`
+first. A GPU is listed when its backend is built and it accepts a small
+network, so `available_devices()[-1]` picks a GPU when there is one.
+
 ## Train a model
 
 ```python
