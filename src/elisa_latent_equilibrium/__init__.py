@@ -109,6 +109,20 @@ def _finite_fp32(value, name):
     return rate
 
 
+def _weight_keep(eta, weight_decay):
+    """What each step multiplies the forward weights by: one less eta times the weight decay.
+
+    Worked out once in FP32 so every backend scales by the same number.
+    """
+    decay = _finite_fp32(weight_decay, "weight_decay")
+    if decay < 0:
+        raise ValueError("weight_decay must not be negative")
+    keep = array("f", [1.0 - array("f", [eta * decay])[0]])[0]
+    if not keep > 0:
+        raise ValueError("eta times weight_decay must be less than one")
+    return keep
+
+
 def _check_time_constants(layer, dt):
     """Refuse a layer whose own time constants are shorter than the step."""
     for name in ("tau_m", "tau_r"):
@@ -426,8 +440,8 @@ class MultilayerGLE:
             width = layer.outputs
         return states
 
-    def run(self, inputs, signals, *, dt, tau_m, tau_r, eta, eta_backward=0.0, pal_noise=0.0,
-            pal_rate=0.0, pal_decay=None, pal_seed=0, record_layer=None, threads=None):
+    def run(self, inputs, signals, *, dt, tau_m, tau_r, eta, eta_backward=0.0, weight_decay=0.0,
+            pal_noise=0.0, pal_rate=0.0, pal_decay=None, pal_seed=0, record_layer=None, threads=None):
         """Train on paired sequences of batch matrices, taking one step per pair.
 
         With record_layer set, return a read-only FP32 snapshot with shape
@@ -435,7 +449,9 @@ class MultilayerGLE:
         Negative indices select layers from the end of the chain. On the CPU,
         threads caps how many threads wide layers spread over; the result
         does not depend on it. eta_backward is the learning rate of the
-        layers' backward weights.
+        layers' backward weights. weight_decay shrinks every forward weight
+        by eta times its value at each step, before the gradient is added;
+        biases and backward weights do not decay.
 
         A positive pal_noise turns on Phaseless Alignment Learning: neurons
         below a layer with backward weights receive uniform noise of that
@@ -447,11 +463,12 @@ class MultilayerGLE:
         repeats.
         """
         return self._run(inputs, signals, "signals", dt, tau_m, tau_r, eta, record_layer,
-                         threads=threads, eta_backward=eta_backward,
+                         threads=threads, eta_backward=eta_backward, weight_decay=weight_decay,
                          alignment=(pal_noise, pal_rate, pal_decay, pal_seed))
 
-    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, eta_backward=0.0, pal_noise=0.0,
-              pal_rate=0.0, pal_decay=None, pal_seed=0, record_layer=None, vectorized=False, threads=None):
+    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, eta_backward=0.0, weight_decay=0.0,
+              pal_noise=0.0, pal_rate=0.0, pal_decay=None, pal_seed=0, record_layer=None, vectorized=False,
+              threads=None):
         """Train on targets and return pre-update mean squared error.
 
         With record_layer set, return (mean_loss, trajectory). An empty
@@ -460,12 +477,14 @@ class MultilayerGLE:
         arithmetic. Use it when all projection arithmetic stays finite.
         On the CPU, threads caps how many threads wide layers spread over;
         the result does not depend on it. eta_backward is the learning rate
-        of the layers' backward weights, and the pal_ settings turn on
-        Phaseless Alignment Learning as run() describes. The loss is the mean
+        of the layers' backward weights, weight_decay shrinks the forward
+        weights as run() describes, and the pal_ settings turn on Phaseless
+        Alignment Learning as run() describes. The loss is the mean
         squared distance between rates and targets for every activation.
         """
         return self._run(inputs, targets, "targets", dt, tau_m, tau_r, eta, record_layer,
                          vectorized=vectorized, threads=threads, eta_backward=eta_backward,
+                         weight_decay=weight_decay,
                          alignment=(pal_noise, pal_rate, pal_decay, pal_seed))
 
     def _models(self, dt):
@@ -473,10 +492,11 @@ class MultilayerGLE:
         return [] if all(layer.is_plain for layer in self._layers) else [layer._model(dt) for layer in self._layers]
 
     def _run(self, inputs, values, values_name, dt, tau_m, tau_r, eta, record_layer, *, vectorized=False,
-             threads=None, eta_backward=0.0, alignment=(0.0, 0.0, None, 0)):
+             threads=None, eta_backward=0.0, weight_decay=0.0, alignment=(0.0, 0.0, None, 0)):
         supervised = values_name == "targets"
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
         integration.append(_finite_fp32(eta_backward, "eta_backward"))
+        integration.append(_weight_keep(integration[3], weight_decay))
         alignment = _alignment(*alignment, self._steps)
         if self._gpu is not None:
             for layer in self._layers:

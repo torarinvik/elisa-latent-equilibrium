@@ -103,23 +103,23 @@ class MultilayerGLE:
     def reset_state(self) -> None: ...
     @overload
     def run(self, inputs: Iterable[_Matrix], signals: Iterable[_Matrix], *,
-            dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0,
+            dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0, weight_decay: float = 0.0,
             pal_noise: float = 0.0, pal_rate: float = 0.0, pal_decay: float | None = None,
             pal_seed: SupportsIndex = 0, record_layer: None = None, threads: SupportsIndex | None = None) -> None: ...
     @overload
     def run(self, inputs: Iterable[_Matrix], signals: Iterable[_Matrix], *,
-            dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0,
+            dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0, weight_decay: float = 0.0,
             pal_noise: float = 0.0, pal_rate: float = 0.0, pal_decay: float | None = None,
             pal_seed: SupportsIndex = 0, record_layer: SupportsIndex, threads: SupportsIndex | None = None) -> memoryview: ...
     @overload
     def train(self, inputs: Iterable[_Matrix] | Buffer, targets: Iterable[_Matrix] | Buffer, *,
-              dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0,
+              dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0, weight_decay: float = 0.0,
               pal_noise: float = 0.0, pal_rate: float = 0.0, pal_decay: float | None = None,
               pal_seed: SupportsIndex = 0, record_layer: None = None, vectorized: bool = False,
               threads: SupportsIndex | None = None) -> float: ...
     @overload
     def train(self, inputs: Iterable[_Matrix] | Buffer, targets: Iterable[_Matrix] | Buffer, *,
-              dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0,
+              dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0, weight_decay: float = 0.0,
               pal_noise: float = 0.0, pal_rate: float = 0.0, pal_decay: float | None = None,
               pal_seed: SupportsIndex = 0, record_layer: SupportsIndex, vectorized: bool = False,
               threads: SupportsIndex | None = None) -> tuple[float, memoryview]: ...
@@ -141,7 +141,7 @@ class GLEPopulation:
     def reset_state(self) -> None: ...
     def train(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
               targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *,
-              dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0,
+              dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0, weight_decay: float = 0.0,
               pal_noise: float = 0.0, pal_rate: float = 0.0, pal_decay: float | None = None,
               pal_seed: SupportsIndex = 0, threads: SupportsIndex | None = None) -> tuple[float, ...]: ...
     def state_dicts(self) -> list[_Checkpoint]: ...

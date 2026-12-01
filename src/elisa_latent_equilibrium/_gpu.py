@@ -79,7 +79,7 @@ class GPUTraining:
         native.elisa_gpu_zero.argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
         native.elisa_gpu_run.argtypes = [
             c_void_p, c_void_p, c_uint, c_void_p, c_void_p, c_uint, c_uint,
-            c_uint, c_uint, c_float, c_float, c_float, c_float, c_float,
+            c_uint, c_uint, c_float, c_float, c_float, c_float, c_float, c_float,
             c_float, c_float, c_float, c_uint, c_uint, c_void_p,
             c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
         ]
@@ -136,7 +136,8 @@ class GPUTraining:
     def run(self, frames, signals, trajectory, record_layer, batch, steps, supervised, parameters, alignment):
         """Run one chunk per network. Returns one loss per network, or one float for a single network.
 
-        `parameters` holds dt, tau_m, tau_r, eta and eta_backward, and
+        `parameters` holds dt, tau_m, tau_r, eta, eta_backward and the factor
+        weight decay leaves on the weights each step, and
         `alignment` the Phaseless Alignment Learning settings.
         """
         losses = (c_float * self._networks)()

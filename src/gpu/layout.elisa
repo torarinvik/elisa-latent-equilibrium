@@ -114,6 +114,8 @@ struct ChunkPlan:
     tau_r: f32
     eta: f32
     eta_backward: f32
+    # What each update multiplies the weights by first: one less eta times the weight decay.
+    weight_keep: f32
     alignment: AlignmentPlan
 
 # One layer's work for one step. The flags are 32-bit so the layout matches C.
@@ -133,6 +135,8 @@ struct Dispatch:
     tau_r: f32
     eta: f32
     eta_backward: f32
+    # What each update multiplies the weights by first: one less eta times the weight decay.
+    weight_keep: f32
     alignment: AlignmentCall
 
 """
@@ -171,6 +175,7 @@ module Layout:
                 tau_r: plan.tau_r,
                 eta: plan.eta,
                 eta_backward: plan.eta_backward,
+                weight_keep: plan.weight_keep,
                 alignment: alignment_for(layers, plan.layer_count, plan.alignment, index, step)
             }
 
@@ -226,6 +231,7 @@ module Layout:
                 tau_r: call.tau_r,
                 eta: call.eta,
                 eta_backward: call.eta_backward,
+                weight_keep: call.weight_keep,
                 alignment: call.alignment
             }
 

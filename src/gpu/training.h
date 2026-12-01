@@ -252,7 +252,8 @@ static inline void learn_element(device float *state, device float *chunk,
         for (unsigned int sample = 0; sample < call.batch; ++sample)
             gradient += state[layer.errors + sample * layer.outputs + output]
                         * inputs[call.input + sample * layer.inputs + feature];
-        state[layer.weights + index] += call.eta * gradient / float(call.batch);
+        state[layer.weights + index] = state[layer.weights + index] * call.weight_keep
+                                       + call.eta * gradient / float(call.batch);
     } else {
         const unsigned int output = index - weight_count;
         for (unsigned int sample = 0; sample < call.batch; ++sample)

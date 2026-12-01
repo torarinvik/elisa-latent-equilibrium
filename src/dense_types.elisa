@@ -69,6 +69,9 @@ struct Rule:
     eta: f32
     # The learning rate of the backward weights.
     eta_backward: f32
+    # What each step multiplies the forward weights by before adding their gradient: one less
+    # eta times the weight decay, so exactly one without decay.
+    weight_keep: f32
     vectorized: bool
     # Whether the last layer is trained on targets instead of driven by error signals.
     supervised: bool

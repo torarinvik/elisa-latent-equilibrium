@@ -47,7 +47,8 @@ struct Dispatch {
     LayerLayout layer;
     unsigned int batch, input, signal, squares, capture;
     unsigned int external_input, external_signal, supervised, recording;
-    float dt, tau_m, tau_r, eta, eta_backward;
+    // weight_keep scales the weights before each update: one less eta times the weight decay.
+    float dt, tau_m, tau_r, eta, eta_backward, weight_keep;
     AlignmentCall alignment;
 };
 

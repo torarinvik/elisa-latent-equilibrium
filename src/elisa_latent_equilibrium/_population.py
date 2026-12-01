@@ -1,7 +1,7 @@
 """Networks of one shape trained side by side."""
 from array import array
 
-from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _STATE_FIELDS, _alignment,
+from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _STATE_FIELDS, _alignment, _weight_keep,
                _check_time_constants, _cpu_backend, _finite_fp32, _layer_checkpoint, _sequence_buffer,
                _step_parameters, _thread_count)
 
@@ -76,8 +76,8 @@ class GLEPopulation:
             for member in self._members:
                 member.reset_state()
 
-    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, eta_backward=0.0, pal_noise=0.0,
-              pal_rate=0.0, pal_decay=None, pal_seed=0, threads=None):
+    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, eta_backward=0.0, weight_decay=0.0,
+              pal_noise=0.0, pal_rate=0.0, pal_decay=None, pal_seed=0, threads=None):
         """Train every network on its own chunk and return each pre-update mean squared error.
 
         Inputs hold one sequence per network: FP32 with shape
@@ -86,17 +86,16 @@ class GLEPopulation:
         width. Every network takes the same number of steps. On the CPU,
         threads caps how many threads share the networks; the result does
         not depend on it. eta_backward is the learning rate of the layers'
-        backward weights, and the pal_ settings turn on Phaseless Alignment
-        Learning as MultilayerGLE.run() describes.
+        backward weights, and weight_decay and the pal_ settings work as
+        MultilayerGLE.run() describes.
         """
         width, outputs = self._shape[0][1], self._shape[-1][2]
         backward_rate = _finite_fp32(eta_backward, "eta_backward")
         alignment = _alignment(pal_noise, pal_rate, pal_decay, pal_seed, self._steps)
-        if self._device == "cpu":
-            return self._train_on_cpu(inputs, targets,
-                                      (*_step_parameters(1, dt, tau_m, tau_r, eta)[1:], backward_rate),
-                                      alignment, _thread_count(threads))
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
+        rates = (backward_rate, _weight_keep(integration[3], weight_decay))
+        if self._device == "cpu":
+            return self._train_on_cpu(inputs, targets, (*integration, *rates), alignment, _thread_count(threads))
         for layer in self._layers:
             _check_time_constants(layer, integration[0])
         batch = self._shape[0][0]
@@ -107,7 +106,7 @@ class GLEPopulation:
         if steps == 0:
             raise ValueError("targets must contain at least one frame")
         losses = self._gpu.run(frames, wanted, array("f"), len(self._shape), batch, steps, True,
-                               (*integration, backward_rate), alignment)
+                               (*integration, *rates), alignment)
         self._steps += steps
         return losses if self._count > 1 else (losses,)
 

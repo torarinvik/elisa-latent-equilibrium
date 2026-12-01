@@ -130,7 +130,7 @@ module Message:
 module Plan:
     public:
         # The chunk buffer holds every network's frames, then their signals, then their recorded rates.
-        def build(layers: LayerLayout&, layer_count: u32, network_count: u32, state_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, alignment: AlignmentPlan) -> ChunkPlan:
+        def build(layers: LayerLayout&, layer_count: u32, network_count: u32, state_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, alignment: AlignmentPlan) -> ChunkPlan:
             requires layer_count > 0 and network_count > 0
             ChunkPlan{
                 network_count: network_count,
@@ -150,6 +150,7 @@ module Plan:
                 tau_r: tau_r,
                 eta: eta,
                 eta_backward: eta_backward,
+                weight_keep: weight_keep,
                 alignment: alignment
             }
 
@@ -316,10 +317,11 @@ module Matrices:
 
         # Biases update first: they read the same errors and are independent of weights.
         def learn(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
-            one: mutable f32 = 1.0
+            # The weights are scaled by `weight_keep` as the gradient is added, which is the weight decay.
+            keep: mutable f32 = call.weight_keep
             rate: mutable f32 = call.eta / call.batch.f32()
             status: mutable i32 = learn_bias(trainer, call)
-            status <- multiply_status(cublasSgemm_v2(trainer.matrices, CUBLAS_KEEP, CUBLAS_TRANSPOSE, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&rate).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&one).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32())) if status == 0
+            status <- multiply_status(cublasSgemm_v2(trainer.matrices, CUBLAS_KEEP, CUBLAS_TRANSPOSE, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&rate).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&keep).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32())) if status == 0
             status
 
         def learn_bias(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:

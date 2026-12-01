@@ -184,7 +184,7 @@ module Training:
         def learn_element(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> void:
             weight_count: u32 = call.layer.inputs * call.layer.outputs
             if index < weight_count:
-                state[call.layer.weights + index] <- state[call.layer.weights + index] + call.eta * weight_gradient(state, chunk, call, index) / call.batch.f32()
+                state[call.layer.weights + index] <- state[call.layer.weights + index] * call.weight_keep + call.eta * weight_gradient(state, chunk, call, index) / call.batch.f32()
             else:
                 state[call.layer.bias + index - weight_count] <- state[call.layer.bias + index - weight_count] + call.eta * bias_gradient(state, call, index - weight_count) / call.batch.f32()
 

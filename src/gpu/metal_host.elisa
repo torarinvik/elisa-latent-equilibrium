@@ -86,6 +86,8 @@ struct Integration:
     tau_r: f32
     eta: f32
     eta_backward: f32
+    # What each update multiplies the weights by first: one less eta times the weight decay.
+    weight_keep: f32
     alignment: AlignmentPlan
 
 """
@@ -220,6 +222,7 @@ module Shape:
                     tau_r: shape.rule.tau_r,
                     eta: shape.rule.eta,
                     eta_backward: shape.rule.eta_backward,
+                    weight_keep: shape.rule.weight_keep,
                     alignment: Layout::alignment_for(layers, shape.layer_count, shape.rule.alignment, index, step)
                 },
                 strides: NetworkStrides{

@@ -85,6 +85,33 @@ class ModelTests(unittest.TestCase):
                 network, reference = build(12, activations=activations)
                 self.compare(network, reference, False, frames(2, WIDTHS[0]), frames(3, WIDTHS[-1], .3))
 
+    def test_weight_decay_matches_the_reference(self):
+        decay = .5
+        for activations, learned_backward in ((ACTIVATIONS, True), (("linear", "linear", "linear"), False)):
+            with self.subTest(activations=activations):
+                network, reference = build(14, activations=activations, learned_backward=learned_backward,
+                                           own_times=learned_backward)
+                for frame, target in zip(frames(8, WIDTHS[0]), frames(9, WIDTHS[-1], .5)):
+                    network.train([frame], [target], weight_decay=decay, **self.OPTIONS)
+                    reference_model.step_network(reference, frame, target, True, DT, self.OPTIONS["eta"],
+                                                 self.OPTIONS["eta_backward"], weight_decay=decay)
+                for position, (layer, wanted) in enumerate(zip(network.layers, reference)):
+                    assert_close(self, layer.weights, flat(wanted["weights"]), (position, "weights"))
+                    assert_close(self, layer.bias, wanted["bias"], (position, "bias"))
+
+    def test_weight_decay_shrinks_weights_without_a_gradient(self):
+        network, _ = build(15, activations=("linear", "linear", "linear"), learned_backward=False, own_times=False)
+        before = [list(layer.weights) for layer in network.layers]
+        silence = [[[0.] * WIDTHS[-1] for _ in range(BATCH)]]
+        network.run([[[0.] * WIDTHS[0] for _ in range(BATCH)]], silence, dt=DT, tau_m=.5, tau_r=.3, eta=.1,
+                    weight_decay=2.)
+        for layer, old in zip(network.layers, before):
+            assert_close(self, layer.weights, [value * (1 - .1 * 2.) for value in old], "decayed")
+        with self.assertRaises(ValueError):
+            network.run([], [], dt=DT, tau_m=.5, tau_r=.3, eta=.1, weight_decay=-1.)
+        with self.assertRaises(ValueError):
+            network.run([], [], dt=DT, tau_m=.5, tau_r=.3, eta=1., weight_decay=1.)
+
     def test_chunks_match_single_steps_and_checkpoints_resume(self):
         inputs, targets = frames(4, WIDTHS[0]), frames(5, WIDTHS[-1], .5)
         whole, _ = build(13)

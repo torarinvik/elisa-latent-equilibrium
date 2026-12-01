@@ -64,6 +64,11 @@ keeps the weights and biases.
 Use `run(inputs, signals, **settings)` when your experiment supplies
 output error signals directly. `examples.multilayer` shows that workflow.
 
+`weight_decay=` on `run()` and `train()` shrinks every forward
+weight toward zero: each step scales it by `1 - eta * weight_decay`
+before adding its gradient, which is L2 regularisation. Biases and
+backward weights do not decay. The default, 0, leaves training as it was.
+
 ## Supported methods
 
 The layers follow Generalized Latent Equilibrium. Three related methods

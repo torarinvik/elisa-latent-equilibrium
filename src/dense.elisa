@@ -129,17 +129,18 @@ module DenseLayer:
                 for feature in first_feature..<first_feature + count:
                     transposed[feature * output_count + output] <- weights[output * input_count + feature]
 
-        # Learns `count` neighbouring weights of one output from the batch's errors and inputs.
-        def learn_block[BlockWidth: usize](weights: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, output: usize, first_feature: usize, count: usize, learning_rate: f32) -> void:
+        # Learns `count` neighbouring weights of one output from the batch's errors and inputs,
+        # scaling each weight by `keep` first, which is one without weight decay.
+        def learn_block[BlockWidth: usize](weights: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, output: usize, first_feature: usize, count: usize, learning_rate: f32, keep: f32) -> void:
             requires batch_size > 0 and count <= BlockWidth
             gradients: mutable f32[BlockWidth] = zeroed
             add_scaled_rows(gradients[0:count], inputs[first_feature:inputs.len], errors[output:errors.len], input_count, output_count, batch_size)
             for lane in 0..<count:
                 position: usize = output * input_count + first_feature + lane
-                weights[position] <- weights[position] + learning_rate * gradients[lane] / batch_size.f32()
+                weights[position] <- weights[position] * keep + learning_rate * gradients[lane] / batch_size.f32()
 
         # Learns the weights of outputs `first_output` up to `stop_output`, in the original batch order.
-        def learn_weights[BlockWidth: usize](weights: mutable view[f32], transposed: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, first_output: usize, stop_output: usize, learning_rate: f32) -> void:
+        def learn_weights[BlockWidth: usize](weights: mutable view[f32], transposed: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, first_output: usize, stop_output: usize, learning_rate: f32, keep: f32) -> void:
             requires batch_size > 0 and stop_output <= output_count
             for output in first_output..<stop_output:
                 # Reduce independent features together.
@@ -147,7 +148,7 @@ module DenseLayer:
                     count: usize =
                         remaining: usize = input_count - first_feature
                         remaining if remaining < BlockWidth else BlockWidth
-                    learn_block[BlockWidth](weights, errors, inputs, batch_size, input_count, output_count, output, first_feature, count, learning_rate)
+                    learn_block[BlockWidth](weights, errors, inputs, batch_size, input_count, output_count, output, first_feature, count, learning_rate, keep)
                     copy_to_transposed(weights, transposed, output, first_feature, count, input_count, output_count)
                     first_feature <- first_feature + count
 
@@ -227,9 +228,9 @@ module DenseLayer:
             if work.rule.eta != 0.0:
                 # Wider blocks reuse each batch error across more contiguous features.
                 if work.width >= 64:
-                    learn_weights[128](work.layer.weights, work.transposed, work.layer.errors, work.inputs, work.batch, work.width, work.outputs, first, stop, work.rule.eta)
+                    learn_weights[128](work.layer.weights, work.transposed, work.layer.errors, work.inputs, work.batch, work.width, work.outputs, first, stop, work.rule.eta, work.rule.weight_keep)
                 else:
-                    learn_weights[32](work.layer.weights, work.transposed, work.layer.errors, work.inputs, work.batch, work.width, work.outputs, first, stop, work.rule.eta)
+                    learn_weights[32](work.layer.weights, work.transposed, work.layer.errors, work.inputs, work.batch, work.width, work.outputs, first, stop, work.rule.eta, work.rule.weight_keep)
                 learn_bias(work.layer.bias, work.layer.errors, work.batch, work.outputs, first, stop, work.rule.eta)
 
         def forward_band(band: Band) -> i64 can[Unsafe.PointerCast]:
@@ -355,7 +356,7 @@ module DenseLayer:
         # One step of a single plain layer on the calling thread.
         def single_step(layer: LayerBuffers, inputs: view[f32], signals: view[f32], batch: Dimension, width: usize, outputs: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> void can[Unsafe.PointerCast]:
             unused: mutable darray[f64] = []
-            work: LayerStep = LayerStep{layer: layer, model: plain_model(layer), scratch: no_backward_scratch(layer), transposed: layer.weights[0:0], inputs: inputs, signals: signals, squared_errors: unused[0:0], batch: batch, width: width, outputs: outputs, rule: Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: 0.0, vectorized: false, supervised: false, alignment: quiet_alignment()}, supervised: false, feeds_back: true, alignment: quiet_step()}
+            work: LayerStep = LayerStep{layer: layer, model: plain_model(layer), scratch: no_backward_scratch(layer), transposed: layer.weights[0:0], inputs: inputs, signals: signals, squared_errors: unused[0:0], batch: batch, width: width, outputs: outputs, rule: Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: 0.0, weight_keep: 1.0, vectorized: false, supervised: false, alignment: quiet_alignment()}, supervised: false, feeds_back: true, alignment: quiet_step()}
             _ = step_layer(work, Workers{pool: 0, count: 1}, 0.0)
 
         def no_backward_scratch(layer: LayerBuffers) -> BackwardScratch:
@@ -527,12 +528,12 @@ module DenseLayer:
         `models` is empty for plain layers, or names one model per layer.
         `alignment` says how Phaseless Alignment Learning runs.
         """
-        def advance_sequence(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], signals: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, alignment: Alignment, threads: usize) -> bool can[Unsafe.PointerCast]:
-            sequence(layers, models, inputs, signals, trajectory, record_layer, batch, steps, Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, vectorized: false, supervised: false, alignment: alignment}, threads) >= 0.0
+        def advance_sequence(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], signals: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, alignment: Alignment, threads: usize) -> bool can[Unsafe.PointerCast]:
+            sequence(layers, models, inputs, signals, trajectory, record_layer, batch, steps, Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, weight_keep: weight_keep, vectorized: false, supervised: false, alignment: alignment}, threads) >= 0.0
 
         # As `advance_sequence`, with the last layer trained on `targets`; returns the mean squared error.
-        def train_sequence(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], targets: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, alignment: Alignment, vectorized: bool, threads: usize) -> f64 can[Unsafe.PointerCast]:
-            sequence(layers, models, inputs, targets, trajectory, record_layer, batch, steps, Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, vectorized: vectorized, supervised: true, alignment: alignment}, threads)
+        def train_sequence(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], targets: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, alignment: Alignment, vectorized: bool, threads: usize) -> f64 can[Unsafe.PointerCast]:
+            sequence(layers, models, inputs, targets, trajectory, record_layer, batch, steps, Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, weight_keep: weight_keep, vectorized: vectorized, supervised: true, alignment: alignment}, threads)
 
         """
         Trains `network_count` networks of one shape, each on its own equal
@@ -541,12 +542,12 @@ module DenseLayer:
         `layers` lists the first network's layers, then the second's, and
         `models` does the same or is empty.
         """
-        def train_population(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], targets: view[f32], losses: mutable view[f64], network_count: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, alignment: Alignment, vectorized: bool, threads: usize) -> bool can[Unsafe.PointerCast]:
+        def train_population(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], targets: view[f32], losses: mutable view[f64], network_count: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, alignment: Alignment, vectorized: bool, threads: usize) -> bool can[Unsafe.PointerCast]:
             return false if network_count == 0 or losses.len != network_count
             return false if layers.count % network_count != 0 or inputs.len % network_count != 0 or targets.len % network_count != 0
             return false if models.count != 0 and models.count != layers.count
             region population_scope:
-                run: PopulationRun = PopulationRun{layers: address_of_layers(&layers), models: address_of_models(&models), layer_count: layers.count / network_count, network_count: network_count, inputs: inputs, targets: targets, losses: losses, batch: batch, steps: steps, rule: Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, vectorized: vectorized, supervised: true, alignment: alignment}}
+                run: PopulationRun = PopulationRun{layers: address_of_layers(&layers), models: address_of_models(&models), layer_count: layers.count / network_count, network_count: network_count, inputs: inputs, targets: targets, losses: losses, batch: batch, steps: steps, rule: Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, weight_keep: weight_keep, vectorized: vectorized, supervised: true, alignment: alignment}}
                 if threads > 1 and network_count > 1:
                     train_networks_in_bands(&run, threads if threads < network_count else network_count)
                 else:

@@ -28,12 +28,17 @@ def chunks(seed, width):
 
 class PopulationTests(unittest.TestCase):
     def test_each_network_trains_as_it_would_alone(self):
+        for options in (OPTIONS, dict(OPTIONS, weight_decay=.3)):
+            with self.subTest(options=options):
+                self.check_each_network_trains_as_it_would_alone(options)
+
+    def check_each_network_trains_as_it_would_alone(self, options):
         inputs, targets = chunks(1, WIDTHS[0]), chunks(2, WIDTHS[-1])
         population = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
         alone = [network(seed) for seed in range(NETWORKS)]
         for _ in range(3):
-            together = population.train(inputs, targets, **OPTIONS)
-            apart = [member.train(chunk, target, **OPTIONS)
+            together = population.train(inputs, targets, **options)
+            apart = [member.train(chunk, target, **options)
                      for member, chunk, target in zip(alone, inputs, targets)]
             self.assertEqual(len(together), NETWORKS)
             for actual, expected in zip(together, apart):
