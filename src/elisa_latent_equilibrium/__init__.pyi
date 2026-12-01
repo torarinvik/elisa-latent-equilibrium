@@ -13,6 +13,7 @@ else:
     from typing_extensions import NotRequired
 
 _Matrix = Iterable[float] | Sequence[Sequence[float]] | Buffer
+_Initialization = Literal["glorot", "he", "uniform"]
 _Activation = Literal["linear", "tanh", "logistic", "relu", "softmax", "leaky_relu", "elu", "softplus"]
 
 class DenseGLE:
@@ -38,6 +39,14 @@ class DenseGLE:
                  activation: _Activation = "linear", tau_m: Iterable[float] | None = None,
                  tau_r: Iterable[float] | None = None, backward_weights: _Matrix | None = None,
                  aligned_weights: _Matrix | None = None) -> None: ...
+    @classmethod
+    def initialized(cls, batch: SupportsIndex, inputs: SupportsIndex, outputs: SupportsIndex, *,
+                    initialization: _Initialization = "glorot", scale: float | None = None,
+                    seed: int | None = None, backward_initialization: _Initialization | None = None,
+                    bias: Iterable[float] | None = None, activation: _Activation = "linear",
+                    tau_m: Iterable[float] | None = None, tau_r: Iterable[float] | None = None,
+                    backward_weights: _Matrix | None = None,
+                    aligned_weights: _Matrix | None = None) -> DenseGLE: ...
     @property
     def is_plain(self) -> bool: ...
     @property

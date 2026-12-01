@@ -69,6 +69,23 @@ weight toward zero: each step scales it by `1 - eta * weight_decay`
 before adding its gradient, which is L2 regularisation. Biases and
 backward weights do not decay. The default, 0, leaves training as it was.
 
+### Initialise a layer from a seed
+
+`DenseGLE.initialized()` draws a layer's starting weights from a seed, so
+you do not have to write them out:
+
+```python
+network = MultilayerGLE([
+    DenseGLE.initialized(batch=8, inputs=4, outputs=16, activation="tanh", seed=0),
+    DenseGLE.initialized(batch=8, inputs=16, outputs=2, initialization="he", seed=1),
+], device="cpu")
+```
+
+`initialization` is `"glorot"` (the default, for tanh and logistic
+layers), `"he"` (for rectifiers) or `"uniform"` with a `scale`.
+`backward_initialization=` draws backward weights the same way. Every
+other keyword reaches the constructor.
+
 ## Supported methods
 
 The layers follow Generalized Latent Equilibrium. Three related methods

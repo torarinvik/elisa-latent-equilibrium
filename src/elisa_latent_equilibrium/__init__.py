@@ -6,6 +6,8 @@ from math import isfinite
 from operator import index
 import os
 
+from ._initialization import InitializedLayer
+
 _STATE_FIELDS = ("weights", "bias", "soma", "error_state", "rates", "errors", "feedback")
 # The activations a layer can use, in the order the CPU backend numbers them.
 _ACTIVATIONS = ("linear", "tanh", "logistic", "relu", "softmax", "leaky_relu", "elu", "softplus")
@@ -177,7 +179,7 @@ def _step_parameters(steps, dt, tau_m, tau_r, eta):
     return steps, dt, tau_m, tau_r, eta
 
 
-class DenseGLE:
+class DenseGLE(InitializedLayer):
     """One GLE layer with persistent FP32 state.
 
     Weights have shape (outputs, inputs) and bias has length outputs.
