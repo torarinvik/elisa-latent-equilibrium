@@ -17,6 +17,12 @@ def _framed(packed, start, stop, batch, width):
     return memoryview(packed).cast("B")[start * frame:stop * frame].cast("f", (stop - start, batch, width))
 
 
+def _spread(epoch, epochs, losses):
+    """One line with a pass's lowest, mean and highest loss across the networks."""
+    return (f"epoch {epoch + 1}/{epochs}: loss {min(losses):.6g} lowest, {sum(losses) / len(losses):.6g} mean, "
+            f"{max(losses):.6g} highest")
+
+
 def _kind(layer):
     """What a layer's device layout depends on beyond its shape."""
     return (layer.activation, layer.eta_scale, *(getattr(layer, name) is None for name in _MODEL_PARTS))
@@ -188,13 +194,14 @@ class GLEPopulation:
                 for position, chunk in enumerate(chunks)]
 
     def fit(self, inputs, targets, *, epochs, dt, tau_m, tau_r, eta, chunk_steps=None, schedule=None,
-            reset_each_epoch=True, callback=None, **settings):
+            reset_each_epoch=True, callback=None, verbose=False, **settings):
         """Train every network for `epochs` passes over its sequence and return each pass's mean losses.
 
         The arguments work as MultilayerGLE.fit describes, with one sequence
         per network as `train` takes them. Each entry of the returned list
         holds one mean loss per network, and callback(epoch, losses) stops
-        training by returning False.
+        training by returning False. verbose=True prints each pass's lowest,
+        mean and highest loss.
         """
         epochs = index(epochs)
         if epochs < 0:
@@ -225,6 +232,8 @@ class GLEPopulation:
             history.append(tuple(total / steps for total in totals))
             if not all(map(isfinite, history[-1])):
                 raise FloatingPointError(f"a loss became {history[-1]} at epoch {epoch}; lower eta")
+            if verbose:
+                print(_spread(epoch, epochs, history[-1]))
             if callback is not None and callback(epoch, history[-1]) is False:
                 break
         return history

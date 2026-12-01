@@ -298,7 +298,8 @@ shape `(networks, steps, batch, width)`, or a sequence of the chunks
 whole population, and `save(path)` and `GLEPopulation.load(path)` keep it in
 a JSON file. `fit(inputs, targets, epochs=..., **settings)` trains
 every network for several passes as `MultilayerGLE.fit()` does and returns
-each pass's losses, one per network. `evaluate(inputs, targets, **settings)` returns each
+each pass's losses, one per network; `verbose=True` prints each pass's
+lowest, mean and highest loss. `evaluate(inputs, targets, **settings)` returns each
 network's loss with learning off and leaves the population unchanged,
 `copy()` makes an independent population, and `network(position)` takes one
 network out as a `MultilayerGLE`, for example the best one of a sweep.

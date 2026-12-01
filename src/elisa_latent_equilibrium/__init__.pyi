@@ -187,7 +187,7 @@ class GLEPopulation:
             targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, epochs: SupportsIndex, dt: float,
             tau_m: float, tau_r: float, eta: float, chunk_steps: SupportsIndex | None = None,
             schedule: Callable[[int], float] | None = None, reset_each_epoch: bool = True,
-            callback: Callable[[int, tuple[float, ...]], bool | None] | None = None,
+            callback: Callable[[int, tuple[float, ...]], bool | None] | None = None, verbose: bool = False,
             eta_backward: float = 0.0, weight_decay: float = 0.0, pal_noise: float = 0.0,
             pal_rate: float = 0.0, pal_decay: float | None = None, pal_seed: SupportsIndex = 0,
             threads: SupportsIndex | None = None) -> list[tuple[float, ...]]: ...

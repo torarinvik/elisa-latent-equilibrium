@@ -1,4 +1,6 @@
 from array import array
+import contextlib
+import io
 from math import isclose
 import os
 from pathlib import Path
@@ -109,6 +111,16 @@ class PopulationTests(unittest.TestCase):
         self.assertEqual(history, expected)
         self.assertEqual(seen, [0, 1])
         self.assertEqual(fitted.state_dicts(), manual.state_dicts())
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            quiet = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE).fit(
+                inputs, targets, epochs=2, eta=.05, chunk_steps=4, schedule=lambda epoch: .05 / (epoch + 1),
+                verbose=True, **settings)
+        self.assertEqual(quiet, history)
+        lines = printed.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[1].startswith("epoch 2/2: loss "), lines[1])
+        self.assertIn(f"{max(history[1]):.6g} highest", lines[1])
         stopped = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
         self.assertEqual(len(stopped.fit(inputs, targets, epochs=3, eta=.05, callback=lambda epoch, losses: False,
                                          **settings)), 1)
