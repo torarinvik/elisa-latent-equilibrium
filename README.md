@@ -208,7 +208,9 @@ row's rates over the steps for scoring.
 out `fraction` of them, returning `(train_samples, train_labels,
 held_samples, held_labels)`, and `folds(samples, labels, count, seed=0)`
 returns `count` such splits that hold out every sample once, for
-cross-validation. `standardize(samples, reference)` shifts and
+cross-validation. With `stratify=True` both hold out each class in
+proportion, to within one sample, which keeps rare classes on both sides
+of a split. `standardize(samples, reference)` shifts and
 scales each feature by its mean and standard deviation over `reference`,
 the samples themselves by default. `two_moons(count, noise=0.1)` and
 `spirals(count, classes=3)` return small `(samples, labels)` point sets

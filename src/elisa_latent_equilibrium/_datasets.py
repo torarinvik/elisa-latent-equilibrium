@@ -112,11 +112,29 @@ def standardize(samples, reference=None):
     return [[(value - mean) / scale for value, mean, scale in zip(row, means, scales)] for row in rows]
 
 
-def split(samples, labels, fraction, *, seed=0):
+def _order(labels, seed, stratify):
+    """Every position in a shuffled order; with stratify, each class spread evenly through it."""
+    order = list(range(len(labels)))
+    Random(seed).shuffle(order)
+    if not stratify:
+        return order
+    members = {}
+    for position in order:
+        try:
+            members.setdefault(labels[position], []).append(position)
+        except TypeError:
+            raise TypeError("stratify needs hashable labels, such as class numbers") from None
+    # Each class's members take evenly spaced places, so any stretch of the order holds every class in proportion.
+    placed = [((rank + .5) / len(group), position) for group in members.values() for rank, position in enumerate(group)]
+    return [position for _, position in sorted(placed)]
+
+
+def split(samples, labels, fraction, *, seed=0, stratify=False):
     """Shuffled (train_samples, train_labels, held_samples, held_labels) with `fraction` of the samples held out.
 
     The order comes from `random.Random(seed)`, so a split repeats. At
-    least one sample lands on each side.
+    least one sample lands on each side. stratify=True holds out each class
+    in proportion, to within one sample.
     """
     samples, labels = list(samples), list(labels)
     if len(samples) != len(labels):
@@ -126,19 +144,19 @@ def split(samples, labels, fraction, *, seed=0):
     held = min(max(round(len(samples) * fraction), 1), len(samples) - 1)
     if held < 1:
         raise ValueError("split needs at least two samples")
-    order = list(range(len(samples)))
-    Random(seed).shuffle(order)
+    order = _order(labels, seed, stratify)
     kept, taken = order[held:], order[:held]
     return ([samples[position] for position in kept], [labels[position] for position in kept],
             [samples[position] for position in taken], [labels[position] for position in taken])
 
 
-def folds(samples, labels, count, *, seed=0):
+def folds(samples, labels, count, *, seed=0, stratify=False):
     """`count` shuffled (train_samples, train_labels, held_samples, held_labels) splits for cross-validation.
 
     Every sample is held out in exactly one split. The order comes from
     `random.Random(seed)`, and the held-out parts differ in size by at
-    most one sample.
+    most one sample. stratify=True gives each part every class in
+    proportion, to within one sample.
     """
     samples, labels = list(samples), list(labels)
     if len(samples) != len(labels):
@@ -146,8 +164,7 @@ def folds(samples, labels, count, *, seed=0):
     count = index(count)
     if not 2 <= count <= len(samples):
         raise ValueError(f"count must lie between 2 and the {len(samples)} samples")
-    order = list(range(len(samples)))
-    Random(seed).shuffle(order)
+    order = _order(labels, seed, stratify)
     bounds = [len(order) * part // count for part in range(count + 1)]
     splits = []
     for first, last in zip(bounds, bounds[1:]):

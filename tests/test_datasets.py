@@ -1,4 +1,5 @@
 """Turning samples into frames, holding samples out, scaling features and the toy point sets."""
+from collections import Counter
 from random import Random
 import unittest
 
@@ -76,6 +77,28 @@ class DatasetTests(unittest.TestCase):
                       lambda: folds(samples, labels[:-1], 2)):
             with self.assertRaises(ValueError):
                 wrong()
+
+    def test_a_stratified_split_holds_out_each_class_in_proportion(self):
+        labels = [0] * 60 + [1] * 20 + [2] * 10
+        samples = [[float(position)] for position in range(len(labels))]
+        kept, kept_labels, held, held_labels = split(samples, labels, .2, seed=3, stratify=True)
+        self.assertEqual(Counter(held_labels), {0: 12, 1: 4, 2: 2})
+        self.assertEqual(Counter(kept_labels), {0: 48, 1: 16, 2: 8})
+        self.assertEqual([labels[int(sample[0])] for sample in held], held_labels)
+        self.assertEqual(split(samples, labels, .2, seed=3, stratify=True)[3], held_labels)
+        with self.assertRaisesRegex(TypeError, "hashable labels"):
+            split(samples[:4], [[1.], [0.], [1.], [0.]], .5, stratify=True)
+
+    def test_stratified_folds_give_every_part_each_class_in_proportion(self):
+        labels = [position % 7 // 5 for position in range(70)]
+        samples = [[float(position)] for position in range(len(labels))]
+        splits = folds(samples, labels, 4, seed=1, stratify=True)
+        self.assertEqual(sorted(label for _, _, _, held_labels in splits for label in held_labels), sorted(labels))
+        for _, _, held, held_labels in splits:
+            share = len(held_labels) * labels.count(1) / len(labels)
+            self.assertLessEqual(abs(held_labels.count(1) - share), 1)
+            self.assertEqual([labels[int(sample[0])] for sample in held], held_labels)
+
 
     def test_standardize_scales_each_feature_by_the_reference(self):
         samples = [[1., 5., 2.], [3., 5., 4.], [5., 5., 9.]]
