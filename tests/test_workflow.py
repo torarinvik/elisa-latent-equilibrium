@@ -6,8 +6,9 @@ from random import Random
 import tempfile
 import unittest
 
-from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, cosine_decay, cross_entropy,
-                                      exponential_decay, final_rates, one_hot, present, step_decay, warmup)
+from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, confusion_matrix, cosine_decay,
+                                      cross_entropy, exponential_decay, final_rates, one_hot, present, split,
+                                      step_decay, warmup)
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -231,6 +232,21 @@ class DatasetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             final_rates(rates, 4)
 
+    def test_split_holds_out_a_seeded_fraction(self):
+        samples, labels = [[float(value)] for value in range(10)], list(range(10))
+        kept, kept_labels, held, held_labels = split(samples, labels, .3, seed=5)
+        self.assertEqual((len(kept), len(held)), (7, 3))
+        self.assertEqual(sorted(kept_labels + held_labels), labels)
+        self.assertEqual([[float(label)] for label in kept_labels], kept)
+        self.assertEqual([[float(label)] for label in held_labels], held)
+        self.assertEqual(split(samples, labels, .3, seed=5), (kept, kept_labels, held, held_labels))
+        self.assertNotEqual(split(samples, labels, .3, seed=6)[3], held_labels)
+        self.assertEqual(len(split(samples[:2], labels[:2], .01)[2]), 1)
+        for wrong in (lambda: split(samples, labels[:-1], .3), lambda: split(samples, labels, 1.),
+                      lambda: split(samples[:1], labels[:1], .5)):
+            with self.assertRaises(ValueError):
+                wrong()
+
     def test_a_held_dataset_trains_and_scores(self):
         random = Random(29)
         samples = [[random.uniform(-1, 1) for _ in range(3)] for _ in range(5)]
@@ -260,6 +276,15 @@ class MetricTests(unittest.TestCase):
         self.assertEqual(accuracy(predicted, labels), 1.)
         self.assertAlmostEqual(cross_entropy(predicted, labels), cross_entropy(last, labels))
 
+    def test_confusion_matrix_counts_labels_against_predictions(self):
+        rates = [[.7, .2, .1], [.1, .3, .6], [.2, .5, .3], [.6, .3, .1]]
+        self.assertEqual(confusion_matrix(rates, [0, 1, 1, 2]), [[1, 0, 0], [0, 1, 1], [1, 0, 0]])
+        matrix = confusion_matrix(rates, [0, 2, 1, 0])
+        self.assertEqual(sum(matrix[row][row] for row in range(3)) / len(rates), accuracy(rates, [0, 2, 1, 0]))
+        with self.assertRaises(ValueError):
+            confusion_matrix(rates, [0, 1, 3, 0])
+        with self.assertRaises(ValueError):
+            confusion_matrix(rates, [0, 1])
 
 if __name__ == "__main__":
     unittest.main()

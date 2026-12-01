@@ -1,6 +1,7 @@
 """Turning a dataset of separate samples into the frames a network trains on, and reading results back."""
 from array import array
 from operator import index
+from random import Random
 
 
 def _rows(samples, name):
@@ -53,3 +54,24 @@ def final_rates(rates, steps, count=None):
         raise ValueError("rates must hold a whole number of held batches")
     rows = [row for last in range(steps - 1, len(frames), steps) for row in frames[last]]
     return rows if count is None else rows[:index(count)]
+
+
+def split(samples, labels, fraction, *, seed=0):
+    """Shuffled (train_samples, train_labels, held_samples, held_labels) with `fraction` of the samples held out.
+
+    The order comes from `random.Random(seed)`, so a split repeats. At
+    least one sample lands on each side.
+    """
+    samples, labels = list(samples), list(labels)
+    if len(samples) != len(labels):
+        raise ValueError(f"expected {len(samples)} labels, received {len(labels)}")
+    if not 0 < fraction < 1:
+        raise ValueError("fraction must lie strictly between 0 and 1")
+    held = min(max(round(len(samples) * fraction), 1), len(samples) - 1)
+    if held < 1:
+        raise ValueError("split needs at least two samples")
+    order = list(range(len(samples)))
+    Random(seed).shuffle(order)
+    kept, taken = order[held:], order[:held]
+    return ([samples[position] for position in kept], [labels[position] for position in kept],
+            [samples[position] for position in taken], [labels[position] for position in taken])

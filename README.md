@@ -146,18 +146,24 @@ a checkpoint in a JSON file.
 For classification, `one_hot(labels, classes)` builds target rows, and
 `accuracy(rates, labels)` and `cross_entropy(rates, labels)` score a
 `(batch, classes)` matrix of rates, or the last step of what `predict()`
-returns.
+returns. `confusion_matrix(rates, labels)` counts each label, by row,
+against the class with the largest rate, by column.
 
 A dataset of separate samples becomes frames with `present(samples,
 batch, steps)`, which holds each batch of samples for `steps` steps; a
 last, short batch is filled from the first samples again unless
 `drop_last=True`. `final_rates(rates, steps, count)` reads each sample's
-rates at the last step it was held, in the same order:
+rates at the last step it was held, in the same order.
+`split(samples, labels, fraction, seed=0)` shuffles the samples and holds
+out `fraction` of them, returning `(train_samples, train_labels,
+held_samples, held_labels)`:
 
 ```python
+train_samples, train_labels, test_samples, test_labels = split(samples, labels, 0.2)
 held_inputs = present(train_samples, batch=32, steps=20)
 held_targets = present(one_hot(train_labels, 10), batch=32, steps=20)
-network.fit(held_inputs, held_targets, epochs=10, eta=0.05, dt=0.1, tau_m=0.4, tau_r=0.4)
+network.fit(held_inputs, held_targets, epochs=10, eta=0.05, shuffle=True, hold=20,
+            dt=0.1, tau_m=0.4, tau_r=0.4)
 rates = network.predict(present(test_samples, 32, 20), dt=0.1, tau_m=0.4, tau_r=0.4)
 print(accuracy(final_rates(rates, 20, len(test_samples)), test_labels))
 ```

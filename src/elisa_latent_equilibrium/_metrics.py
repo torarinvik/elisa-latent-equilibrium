@@ -34,11 +34,33 @@ def accuracy(rates, labels):
     such as `predict` returns, whose last step is used.
     """
     rows = _rows(rates, "rates")
+    predicted, labels = _predicted(rows, labels)
+    return sum(guess == label for guess, label in zip(predicted, labels)) / len(rows)
+
+
+def _predicted(rows, labels):
+    """Each row's class with the largest rate, beside the labels as integers."""
     labels = [index(label) for label in labels]
     if len(labels) != len(rows):
         raise ValueError(f"expected {len(rows)} labels, received {len(labels)}")
-    hits = sum(max(range(len(row)), key=row.__getitem__) == label for row, label in zip(rows, labels))
-    return hits / len(rows)
+    return [max(range(len(row)), key=row.__getitem__) for row in rows], labels
+
+
+def confusion_matrix(rates, labels):
+    """Counts of each label against each predicted class, as rows by label and columns by prediction.
+
+    Takes the same shapes as `accuracy`; the prediction is the class with
+    the largest rate.
+    """
+    rows = _rows(rates, "rates")
+    predicted, labels = _predicted(rows, labels)
+    classes = len(rows[0])
+    counts = [[0] * classes for _ in range(classes)]
+    for position, (label, guess) in enumerate(zip(labels, predicted)):
+        if not 0 <= label < classes:
+            raise ValueError(f"labels[{position}] is {label}, outside 0 to {classes - 1}")
+        counts[label][guess] += 1
+    return counts
 
 
 def cross_entropy(rates, labels, *, floor=1e-12):
