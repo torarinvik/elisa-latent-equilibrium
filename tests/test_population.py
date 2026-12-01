@@ -1,7 +1,9 @@
 from array import array
 from math import isclose
 import os
+from pathlib import Path
 from random import Random
+import tempfile
 import unittest
 
 from elisa_latent_equilibrium import DenseGLE, GLEPopulation, MultilayerGLE
@@ -110,6 +112,20 @@ class PopulationTests(unittest.TestCase):
         stopped = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
         self.assertEqual(len(stopped.fit(inputs, targets, epochs=3, eta=.05, callback=lambda epoch, losses: False,
                                          **settings)), 1)
+
+    def test_save_and_load_restore_every_network(self):
+        inputs, targets = chunks(9, WIDTHS[0]), chunks(10, WIDTHS[-1])
+        population = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        population.train(inputs, targets, **OPTIONS)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "population.json"
+            population.save(path)
+            restored = GLEPopulation.load(path, device=DEVICE)
+            self.assertEqual(restored.state_dicts(), population.state_dicts())
+            self.assertEqual(restored.train(inputs, targets, **OPTIONS), population.train(inputs, targets, **OPTIONS))
+            path.write_text("[]")
+            with self.assertRaisesRegex(ValueError, "does not hold a population"):
+                GLEPopulation.load(path)
 
     def test_rejects_mismatched_networks_and_chunks(self):
         other = MultilayerGLE([DenseGLE(BATCH, 3, 2, [0.] * 6)])

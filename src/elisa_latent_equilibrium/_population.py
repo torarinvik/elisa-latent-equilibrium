@@ -1,7 +1,10 @@
 """Networks of one shape trained side by side."""
 from array import array
+import json
 from math import isfinite
 from operator import index
+import os
+from pathlib import Path
 
 from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _alignment, _record, _weight_keep,
                _check_time_constants, _cpu_backend, _finite_fp32, _layer_checkpoint, _sequence_buffer,
@@ -261,3 +264,18 @@ class GLEPopulation:
         """Create an independent population from checkpoints produced by state_dicts."""
         return cls((MultilayerGLE.from_state_dict(checkpoint) for checkpoint in checkpoints),
                    device=device)
+
+    def save(self, path):
+        """Write every network's checkpoint to `path` as JSON, replacing the file only once it is complete."""
+        target = Path(path)
+        partial = target.with_name(target.name + ".partial")
+        partial.write_text(json.dumps({"version": 1, "networks": self.state_dicts()}, allow_nan=False))
+        os.replace(partial, target)
+
+    @classmethod
+    def load(cls, path, *, device="cpu"):
+        """A population restored from a file that `save` wrote."""
+        saved = json.loads(Path(path).read_text())
+        if not isinstance(saved, dict) or saved.get("version") != 1 or not isinstance(saved.get("networks"), list):
+            raise ValueError(f"{path} does not hold a population that GLEPopulation.save wrote")
+        return cls.from_state_dicts(saved["networks"], device=device)
