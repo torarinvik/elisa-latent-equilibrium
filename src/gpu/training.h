@@ -181,8 +181,22 @@ static inline unsigned int within_group(unsigned int first, unsigned int item, u
     return first + (item < length ? item : 0);
 }
 
+// The four values from `values[at]` on, which need only the alignment of one value.
+static inline float4 four_at(const device float *values, unsigned int at) {
+    return float4(*(const device packed_float4 *)(values + at));
+}
+
+// Adds the four products of `weight` and `value` to `total` in order.
+static inline float add_four(float total, float4 weight, float4 value) {
+    total += weight.x * value.x;
+    total += weight.y * value.y;
+    total += weight.z * value.z;
+    total += weight.w * value.w;
+    return total;
+}
+
 // Element `index` is one output of the layer for one group of samples. Each drive adds its
-// products in input order, as it would alone.
+// products in input order, as it would alone, four inputs to a load.
 template <unsigned int Size>
 static inline void forward_samples(device float *state, device float *chunk,
                                    Dispatch call, unsigned int index) {
@@ -198,7 +212,28 @@ static inline void forward_samples(device float *state, device float *chunk,
         drives[item] = state[layer.bias + output];
         rows[item] = call.input + within_group(first, item, length) * layer.inputs;
     }
-    for (unsigned int feature = 0; feature < layer.inputs; ++feature) {
+    // A small group loads several fours of inputs before adding any, so the loads wait together.
+    // A large group has loads enough in flight already.
+    constexpr unsigned int ahead = Size >= 8u ? 1u : 4u / Size;
+    const unsigned int whole = ahead > 1u ? layer.inputs / (4u * ahead) * (4u * ahead) : 0u;
+    for (unsigned int feature = 0; feature < whole; feature += 4u * ahead) {
+        float4 weight[ahead];
+        float4 input[ahead][Size];
+        for (unsigned int step = 0; step < ahead; ++step) {
+            weight[step] = four_at(state, weights + feature + 4u * step);
+            for (unsigned int item = 0; item < Size; ++item)
+                input[step][item] = four_at(inputs, rows[item] + feature + 4u * step);
+        }
+        for (unsigned int step = 0; step < ahead; ++step)
+            for (unsigned int item = 0; item < Size; ++item)
+                drives[item] = add_four(drives[item], weight[step], input[step][item]);
+    }
+    for (unsigned int feature = whole; feature < layer.inputs / 4u * 4u; feature += 4u) {
+        const float4 weight = four_at(state, weights + feature);
+        for (unsigned int item = 0; item < Size; ++item)
+            drives[item] = add_four(drives[item], weight, four_at(inputs, rows[item] + feature));
+    }
+    for (unsigned int feature = layer.inputs / 4u * 4u; feature < layer.inputs; ++feature) {
         const float weight = state[weights + feature];
         for (unsigned int item = 0; item < Size; ++item)
             drives[item] += weight * inputs[rows[item] + feature];
@@ -270,7 +305,7 @@ static inline void settle_feedback(device float *state, Dispatch call, unsigned 
 }
 
 // Element `index` is one input of the layer for one group of samples. Each total adds its
-// products in output order, as it would alone.
+// products in output order, as it would alone, four errors to a load.
 template <unsigned int Size>
 static inline void feedback_samples(device float *state, Dispatch call, unsigned int index) {
     const LayerLayout layer = call.layer;
@@ -287,7 +322,15 @@ static inline void feedback_samples(device float *state, Dispatch call, unsigned
         totals[item] = 0;
         rows[item] = layer.errors + within_group(first, item, length) * layer.outputs;
     }
-    for (unsigned int output = 0; output < layer.outputs; ++output) {
+    const unsigned int whole = layer.outputs / 4u * 4u;
+    for (unsigned int output = 0; output < whole; output += 4u) {
+        const unsigned int at = start + output * stride;
+        const float4 weight = backward ? four_at(state, at)
+            : float4(state[at], state[at + stride], state[at + 2u * stride], state[at + 3u * stride]);
+        for (unsigned int item = 0; item < Size; ++item)
+            totals[item] = add_four(totals[item], weight, four_at(state, rows[item] + output));
+    }
+    for (unsigned int output = whole; output < layer.outputs; ++output) {
         const float weight = state[start + output * stride];
         for (unsigned int item = 0; item < Size; ++item)
             totals[item] += weight * state[rows[item] + output];
@@ -322,11 +365,41 @@ static inline void learn_outputs(device float *state, device float *chunk,
         gradients[item] = 0;
         columns[item] = within_group(first, item, length);
     }
-    for (unsigned int sample = 0; sample < call.batch; ++sample) {
-        const float input = inputs[call.input + sample * layer.inputs + feature];
-        const unsigned int row = layer.errors + sample * layer.outputs;
-        for (unsigned int item = 0; item < Size; ++item)
-            gradients[item] += state[row + columns[item]] * input;
+    if (Size >= 4u && length == Size) {
+        // A whole group's errors lie side by side, so they load four at a time.
+        // Several samples' values load before any of them is added, so the loads wait together:
+        // sixteen errors in all, which a thread holds without crowding the others out.
+        constexpr unsigned int ahead = Size >= 16u ? 1u : 16u / Size;
+        const unsigned int whole = call.batch / ahead * ahead;
+        for (unsigned int sample = 0; sample < whole; sample += ahead) {
+            float input[ahead];
+            float4 errors[ahead][(Size + 3u) / 4u];
+            for (unsigned int step = 0; step < ahead; ++step) {
+                input[step] = inputs[call.input + (sample + step) * layer.inputs + feature];
+                for (unsigned int quarter = 0; quarter < Size / 4u; ++quarter)
+                    errors[step][quarter] = four_at(state, layer.errors + (sample + step) * layer.outputs + first + 4u * quarter);
+            }
+            for (unsigned int step = 0; step < ahead; ++step)
+                for (unsigned int quarter = 0; quarter < Size / 4u; ++quarter)
+                    for (unsigned int lane = 0; lane < 4u; ++lane)
+                        gradients[4u * quarter + lane] += errors[step][quarter][lane] * input[step];
+        }
+        for (unsigned int sample = whole; sample < call.batch; ++sample) {
+            const float input = inputs[call.input + sample * layer.inputs + feature];
+            const unsigned int row = layer.errors + sample * layer.outputs + first;
+            for (unsigned int quarter = 0; quarter < Size / 4u; ++quarter) {
+                const float4 errors = four_at(state, row + 4u * quarter);
+                for (unsigned int lane = 0; lane < 4u; ++lane)
+                    gradients[4u * quarter + lane] += errors[lane] * input;
+            }
+        }
+    } else {
+        for (unsigned int sample = 0; sample < call.batch; ++sample) {
+            const float input = inputs[call.input + sample * layer.inputs + feature];
+            const unsigned int row = layer.errors + sample * layer.outputs;
+            for (unsigned int item = 0; item < Size; ++item)
+                gradients[item] += state[row + columns[item]] * input;
+        }
     }
     for (unsigned int item = 0; item < length; ++item) {
         const unsigned int weight = layer.weights + (first + item) * layer.inputs + feature;

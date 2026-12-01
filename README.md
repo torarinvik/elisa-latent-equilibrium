@@ -280,7 +280,9 @@ In a large segment each Metal thread takes a group of up to sixteen
 samples, or of up to sixteen outputs while the weights learn, so every
 weight or input it loads serves the whole group. A segment takes the
 largest groups that still leave it enough threads to keep the GPU busy, and
-a small one takes one item per thread. Each sum still adds its terms in
+a small one takes one item per thread. A thread loads the values it sums
+four at a time, and a small group loads several fours before adding any,
+so its loads wait on memory together. Each sum still adds its terms in
 order, so the bits match taking the items one at a time.
 
 The CUDA backend is written in Elisa. The host
