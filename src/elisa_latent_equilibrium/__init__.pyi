@@ -2,7 +2,7 @@ from array import array
 from collections.abc import Callable, Iterable, Sequence
 import os
 import sys
-from typing import Literal, SupportsIndex, TypedDict, overload
+from typing import Generic, Literal, SupportsIndex, TypedDict, TypeVar, overload
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
@@ -104,9 +104,12 @@ class _DeviceMetrics(TypedDict):
 
 _Device = Literal["cpu", "metal", "cuda"]
 
-class FitHistory(list[float]):
-    validation: list[float]
+_Loss = TypeVar("_Loss", float, tuple[float, ...])
+
+class FitHistory(list[_Loss], Generic[_Loss]):
+    validation: list[_Loss]
     best_epoch: int | None
+    seconds: list[float]
 
 class MultilayerGLE:
     def __init__(self, layers: Iterable[DenseGLE], *, device: _Device = "cpu") -> None: ...
@@ -170,7 +173,7 @@ class MultilayerGLE:
             checkpoint: str | os.PathLike[str] | None = None, repeat: SupportsIndex = 1,
             eta_backward: float = 0.0, weight_decay: float = 0.0, pal_noise: float = 0.0,
             pal_rate: float = 0.0, pal_decay: float | None = None, pal_seed: SupportsIndex = 0,
-            vectorized: bool = False, threads: SupportsIndex | None = None) -> FitHistory: ...
+            vectorized: bool = False, threads: SupportsIndex | None = None) -> FitHistory[float]: ...
 
 class _PopulationMetrics(TypedDict):
     seconds: float
@@ -201,7 +204,7 @@ class GLEPopulation:
             checkpoint: str | os.PathLike[str] | None = None, repeat: SupportsIndex = 1,
             eta_backward: float = 0.0, weight_decay: float = 0.0, pal_noise: float = 0.0,
             pal_rate: float = 0.0, pal_decay: float | None = None, pal_seed: SupportsIndex = 0,
-            threads: SupportsIndex | None = None) -> FitHistory: ...
+            threads: SupportsIndex | None = None) -> FitHistory[tuple[float, ...]]: ...
     def set_eta_scale(self, layer: SupportsIndex, scale: float) -> None: ...
     def load_state_dicts(self, checkpoints: Iterable[_Checkpoint]) -> None: ...
     def copy(self, *, device: _Device | None = None) -> GLEPopulation: ...

@@ -185,7 +185,10 @@ class WorkflowTests(unittest.TestCase):
                                     **SETTINGS)
         lines = printed.getvalue().splitlines()
         self.assertEqual(len(lines), 2)
-        self.assertEqual(lines[1], f"epoch 2/2: loss {history[1]:.6g}, validation {history.validation[1]:.6g}")
+        self.assertEqual(lines[1], f"epoch 2/2: loss {history[1]:.6g}, validation {history.validation[1]:.6g}, "
+                                   f"{history.seconds[1]:.3g} s")
+        self.assertEqual(len(history.seconds), 2)
+        self.assertTrue(all(seconds > 0 for seconds in history.seconds))
 
     def test_fit_stops_when_the_callback_says_so(self):
         history = network().fit(frames(12, WIDTHS[0]), frames(13, WIDTHS[-1]), epochs=5, eta=.01,

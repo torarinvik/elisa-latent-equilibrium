@@ -6,6 +6,7 @@ from operator import index
 import os
 from pathlib import Path
 from random import Random
+from time import perf_counter
 
 
 def _frames(values, batch, width, name):
@@ -60,23 +61,26 @@ def _shape(network):
 
 
 def _progress(epoch, epochs, history):
-    """One line with a pass's training loss and, when `fit` has validation data, its validation loss."""
+    """One line with a pass's training loss, its validation loss when `fit` has validation data, and its time."""
     line = f"epoch {epoch + 1}/{epochs}: loss {history[-1]:.6g}"
-    return line + (f", validation {history.validation[-1]:.6g}" if history.validation else "")
+    line += f", validation {history.validation[-1]:.6g}" if history.validation else ""
+    return line + f", {history.seconds[-1]:.3g} s"
 
 
 class FitHistory(list):
     """Each pass's mean training loss, in order, as `fit` returns it.
 
     `validation` holds each pass's validation loss when `fit` had
-    validation data, and `best_epoch` the pass whose validation loss was
-    lowest, or None.
+    validation data, `best_epoch` the pass whose validation loss was
+    lowest, or None, and `seconds` how long each pass took, validation
+    included.
     """
 
     def __init__(self):
         super().__init__()
         self.validation = []
         self.best_epoch = None
+        self.seconds = []
 
 
 class NetworkWorkflow:
@@ -274,6 +278,7 @@ class NetworkWorkflow:
         history = FitHistory()
         best_state, waited = None, 0
         for epoch in range(epochs):
+            started = perf_counter()
             rate = eta if schedule is None else schedule(epoch)
             if reset_each_epoch:
                 self.reset_state()
@@ -295,6 +300,7 @@ class NetworkWorkflow:
                     best_state = self.state_dict() if restore_best else None
                 else:
                     waited += 1
+            history.seconds.append(perf_counter() - started)
             if hasattr(schedule, "observe"):
                 schedule.observe(history.validation[-1] if validation is not None else history[-1])
             if checkpoint is not None and (validation is None or history.best_epoch == epoch):

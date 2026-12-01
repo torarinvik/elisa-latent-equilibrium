@@ -156,8 +156,9 @@ history = network.fit(inputs, targets, epochs=100, eta=0.05,
 print(history.validation, history.best_epoch)
 ```
 
-The returned list holds the training losses; its `validation` and
-`best_epoch` attributes hold the validation losses and the best pass.
+The returned list holds the training losses; its `validation`,
+`best_epoch` and `seconds` attributes hold the validation losses, the best
+pass and how long each pass took.
 `checkpoint=path` saves the network after each pass, or with validation
 data after each pass that sets a new best, so an interrupted fit keeps its
 progress.
@@ -370,7 +371,7 @@ each thread takes the next network nobody has taken.
 | `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
 | `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
 | `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts`, `load_state_dicts` |
-| `FitHistory` | What `fit` returns: each pass's loss, with `validation` and `best_epoch` |
+| `FitHistory` | What `fit` returns: each pass's loss, with `validation`, `best_epoch` and `seconds` |
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |
 | `available_devices()` | The devices that can train here, `"cpu"` first |
 | `present`, `final_rates` | Turn samples into held frames, and read each sample's rates back |

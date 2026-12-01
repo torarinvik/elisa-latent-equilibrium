@@ -2,16 +2,18 @@
 from math import inf, isfinite
 from operator import index
 from random import Random
+from time import perf_counter
 
 from ._workflow import FitHistory, _chunk, _reordered, _repeat
 
 
 def _spread(epoch, epochs, history):
-    """One line with a pass's lowest, mean and highest loss across the networks, and the mean validation loss."""
+    """One line with a pass's lowest, mean and highest loss, its mean validation loss, and its time."""
     losses = history[-1]
     line = (f"epoch {epoch + 1}/{epochs}: loss {min(losses):.6g} lowest, {sum(losses) / len(losses):.6g} mean, "
             f"{max(losses):.6g} highest")
-    return line + (f", validation {_mean(history.validation[-1]):.6g} mean" if history.validation else "")
+    line += f", validation {_mean(history.validation[-1]):.6g} mean" if history.validation else ""
+    return line + f", {history.seconds[-1]:.3g} s"
 
 
 def _mean(losses):
@@ -59,6 +61,7 @@ class PopulationFitting:
             raise ValueError("chunk_steps must be at least 1")
         history, best_state, waited = FitHistory(), None, 0
         for epoch in range(epochs):
+            started = perf_counter()
             if reset_each_epoch:
                 self.reset_state()
             epoch_sources, epoch_wanted = sources, wanted
@@ -77,6 +80,7 @@ class PopulationFitting:
                     best_state = self.state_dicts() if restore_best else None
                 else:
                     waited += 1
+            history.seconds.append(perf_counter() - started)
             if hasattr(schedule, "observe"):
                 schedule.observe(_mean(history.validation[-1] if validation is not None else history[-1]))
             if checkpoint is not None and (validation is None or history.best_epoch == epoch):
