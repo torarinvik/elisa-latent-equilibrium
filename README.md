@@ -106,7 +106,10 @@ Each pass trains on chunks of `chunk_steps` frames and starts from rest
 unless `reset_each_epoch=False`. `schedule` maps the pass number to that
 pass's `eta`. `callback(epoch, loss)` runs after each pass and stops
 training by returning `False`. A loss that stops being finite raises
-`FloatingPointError`.
+`FloatingPointError`. `shuffle=True` trains every pass on the sequence in a
+new order, `hold` frames at a time, so the frames `present` holds one batch
+for stay together; the order of pass `epoch` comes from
+`random.Random(seed + epoch)`, so a fit repeats.
 
 `step_decay(eta, factor, every)`, `exponential_decay(eta, factor)`,
 `cosine_decay(eta, epochs, floor=0.0)` and `warmup(schedule, epochs)`

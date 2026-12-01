@@ -128,6 +128,31 @@ class WorkflowTests(unittest.TestCase):
         history = network(15).fit(inputs, targets, epochs=15, eta=.05, dt=.1, tau_m=.1, tau_r=.1)
         self.assertLess(history[-1], history[0] * .5)
 
+    def test_shuffled_fit_trains_on_each_pass_held_blocks_in_a_seeded_order(self):
+        inputs, targets = frames(16, WIDTHS[0]), frames(17, WIDTHS[-1])
+        fitted, manual = network(), network()
+        history = fitted.fit(inputs, targets, epochs=2, eta=.05, chunk_steps=3, shuffle=True, hold=2, seed=7,
+                             **SETTINGS)
+        expected = []
+        for epoch in range(2):
+            order = list(range(STEPS // 2))
+            Random(7 + epoch).shuffle(order)
+            shuffled_inputs = [frame for block in order for frame in inputs[2 * block:2 * block + 2]]
+            shuffled_targets = [frame for block in order for frame in targets[2 * block:2 * block + 2]]
+            manual.reset_state()
+            total = 0.
+            for start in range(0, STEPS, 3):
+                stop = min(start + 3, STEPS)
+                total += manual.train(shuffled_inputs[start:stop], shuffled_targets[start:stop], eta=.05,
+                                      **SETTINGS) * (stop - start)
+            expected.append(total / STEPS)
+        self.assertEqual(history, expected)
+        self.assertEqual(fitted.state_dict(), manual.state_dict())
+        unshuffled = network().fit(inputs, targets, epochs=2, eta=.05, chunk_steps=3, **SETTINGS)
+        self.assertNotEqual(history, unshuffled)
+        with self.assertRaises(ValueError):
+            network().fit(inputs, targets, epochs=1, eta=.05, shuffle=True, hold=3, **SETTINGS)
+
 
     def test_fit_stops_after_patience_and_restores_the_best_pass(self):
         trained = network()

@@ -5,6 +5,7 @@ from math import inf, isfinite
 from operator import index
 import os
 from pathlib import Path
+from random import Random
 
 
 def _frames(values, batch, width, name):
@@ -18,6 +19,16 @@ def _chunk(packed, first, last, batch, width):
     """Frames first to last of a flat sequence, shaped as `train` takes them."""
     frame = batch * width
     return memoryview(packed)[first * frame:last * frame].cast("B").cast("f", (last - first, batch, width))
+
+
+def _reordered(packed, order, hold, frame):
+    """The frames of a flat sequence, `hold` at a time, in the order of the block numbers in `order`."""
+    block = hold * frame * array("f").itemsize
+    view = memoryview(packed).cast("B")
+    result = array("f")
+    for position in order:
+        result.frombytes(view[position * block:(position + 1) * block])
+    return result
 
 
 def _edges(network):
@@ -131,7 +142,7 @@ class NetworkWorkflow:
 
     def fit(self, inputs, targets, *, epochs, dt, tau_m, tau_r, eta, chunk_steps=None, schedule=None,
             reset_each_epoch=True, callback=None, validation=None, patience=None, restore_best=False,
-            **settings):
+            shuffle=False, hold=1, seed=0, **settings):
         """Train for `epochs` passes over a sequence and return each pass's mean loss.
 
         Each pass trains on chunks of chunk_steps frames, all of them by
@@ -140,6 +151,11 @@ class NetworkWorkflow:
         With reset_each_epoch the traces start from rest at every pass and
         the weights carry over. callback(epoch, loss) runs after each pass
         and stops training by returning False. Other keywords reach `train`.
+
+        With shuffle=True every pass takes the sequence in a new order,
+        `hold` frames at a time, so the frames `present` holds one batch for
+        stay together. The order of pass `epoch` is drawn from
+        `random.Random(seed + epoch)`, so a fit repeats.
 
         validation, an (inputs, targets) pair, is evaluated from rest after
         each pass. Training stops once the validation loss has not improved
@@ -164,17 +180,26 @@ class NetworkWorkflow:
         length = steps if chunk_steps is None else index(chunk_steps)
         if length < 1:
             raise ValueError("chunk_steps must be at least 1")
+        hold = index(hold)
+        if hold < 1 or steps % hold:
+            raise ValueError("hold must be at least 1 and divide the number of frames")
         history = FitHistory()
         best_state, waited = None, 0
         for epoch in range(epochs):
             rate = eta if schedule is None else schedule(epoch)
             if reset_each_epoch:
                 self.reset_state()
+            epoch_inputs, epoch_targets = packed_inputs, packed_targets
+            if shuffle:
+                order = list(range(steps // hold))
+                Random(index(seed) + epoch).shuffle(order)
+                epoch_inputs = _reordered(packed_inputs, order, hold, batch * input_width)
+                epoch_targets = _reordered(packed_targets, order, hold, batch * output_width)
             total = 0.0
             for start in range(0, steps, length):
                 stop = min(start + length, steps)
-                loss = self.train(_chunk(packed_inputs, start, stop, batch, input_width),
-                                  _chunk(packed_targets, start, stop, batch, output_width),
+                loss = self.train(_chunk(epoch_inputs, start, stop, batch, input_width),
+                                  _chunk(epoch_targets, start, stop, batch, output_width),
                                   dt=dt, tau_m=tau_m, tau_r=tau_r, eta=rate, **settings)
                 total += loss * (stop - start)
             history.append(total / steps)

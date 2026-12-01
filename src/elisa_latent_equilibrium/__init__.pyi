@@ -34,12 +34,13 @@ class DenseGLE:
     backward_weights: array[float] | None
     error_slope: array[float] | None
     aligned_weights: array[float] | None
+    eta_scale: float
 
     def __init__(self, batch: SupportsIndex, inputs: SupportsIndex, outputs: SupportsIndex,
                  weights: _Matrix, *, bias: Iterable[float] | None = None,
                  activation: _Activation = "linear", tau_m: Iterable[float] | None = None,
                  tau_r: Iterable[float] | None = None, backward_weights: _Matrix | None = None,
-                 aligned_weights: _Matrix | None = None) -> None: ...
+                 aligned_weights: _Matrix | None = None, eta_scale: float = 1.0) -> None: ...
     @classmethod
     def initialized(cls, batch: SupportsIndex, inputs: SupportsIndex, outputs: SupportsIndex, *,
                     initialization: _Initialization = "glorot", scale: float | None = None,
@@ -47,7 +48,7 @@ class DenseGLE:
                     bias: Iterable[float] | None = None, activation: _Activation = "linear",
                     tau_m: Iterable[float] | None = None, tau_r: Iterable[float] | None = None,
                     backward_weights: _Matrix | None = None,
-                    aligned_weights: _Matrix | None = None) -> DenseGLE: ...
+                    aligned_weights: _Matrix | None = None, eta_scale: float = 1.0) -> DenseGLE: ...
     @property
     def is_plain(self) -> bool: ...
     @property
@@ -89,6 +90,7 @@ class _LayerState(TypedDict):
     backward_weights: NotRequired[list[float]]
     error_slope: NotRequired[list[float]]
     aligned_weights: NotRequired[list[float]]
+    eta_scale: NotRequired[float]
 
 class _Checkpoint(TypedDict):
     version: int
@@ -101,6 +103,10 @@ class _DeviceMetrics(TypedDict):
     phase_seconds: tuple[float, float, float] | None
 
 _Device = Literal["cpu", "metal", "cuda"]
+
+class FitHistory(list[float]):
+    validation: list[float]
+    best_epoch: int | None
 
 class MultilayerGLE:
     def __init__(self, layers: Iterable[DenseGLE], *, device: _Device = "cpu") -> None: ...
@@ -140,6 +146,9 @@ class MultilayerGLE:
     def save(self, path: str | os.PathLike[str]) -> None: ...
     @classmethod
     def load(cls, path: str | os.PathLike[str], *, device: _Device = "cpu") -> MultilayerGLE: ...
+    def load_state_dict(self, checkpoint: _Checkpoint) -> None: ...
+    def set_eta_scale(self, layer: SupportsIndex, scale: float) -> None: ...
+    def summary(self) -> str: ...
     def predict(self, inputs: Iterable[_Matrix] | Buffer, *, dt: float, tau_m: float, tau_r: float,
                 from_rest: bool = False, threads: SupportsIndex | None = None) -> memoryview: ...
     def evaluate(self, inputs: Iterable[_Matrix] | Buffer, targets: Iterable[_Matrix] | Buffer, *,
@@ -149,9 +158,12 @@ class MultilayerGLE:
             epochs: SupportsIndex, dt: float, tau_m: float, tau_r: float, eta: float,
             chunk_steps: SupportsIndex | None = None, schedule: Callable[[int], float] | None = None,
             reset_each_epoch: bool = True, callback: Callable[[int, float], bool | None] | None = None,
+            validation: tuple[Iterable[_Matrix] | Buffer, Iterable[_Matrix] | Buffer] | None = None,
+            patience: SupportsIndex | None = None, restore_best: bool = False, shuffle: bool = False,
+            hold: SupportsIndex = 1, seed: SupportsIndex = 0,
             eta_backward: float = 0.0, weight_decay: float = 0.0, pal_noise: float = 0.0,
             pal_rate: float = 0.0, pal_decay: float | None = None, pal_seed: SupportsIndex = 0,
-            vectorized: bool = False, threads: SupportsIndex | None = None) -> list[float]: ...
+            vectorized: bool = False, threads: SupportsIndex | None = None) -> FitHistory: ...
 
 class _PopulationMetrics(TypedDict):
     seconds: float
@@ -179,3 +191,13 @@ def one_hot(labels: Iterable[SupportsIndex], classes: SupportsIndex) -> list[lis
 def accuracy(rates: memoryview | Sequence[Sequence[float]], labels: Iterable[SupportsIndex]) -> float: ...
 def cross_entropy(rates: memoryview | Sequence[Sequence[float]], labels: Iterable[SupportsIndex], *,
                   floor: float = 1e-12) -> float: ...
+
+def step_decay(eta: float, factor: float, every: SupportsIndex) -> Callable[[int], float]: ...
+def exponential_decay(eta: float, factor: float) -> Callable[[int], float]: ...
+def cosine_decay(eta: float, epochs: SupportsIndex, floor: float = 0.0) -> Callable[[int], float]: ...
+def warmup(schedule: Callable[[int], float], epochs: SupportsIndex) -> Callable[[int], float]: ...
+
+def present(samples: Iterable[Iterable[float]], batch: SupportsIndex, steps: SupportsIndex, *,
+            drop_last: bool = False) -> memoryview: ...
+def final_rates(rates: memoryview | Sequence[Sequence[Sequence[float]]], steps: SupportsIndex,
+                count: SupportsIndex | None = None) -> list[list[float]]: ...
