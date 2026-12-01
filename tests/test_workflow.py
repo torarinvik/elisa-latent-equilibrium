@@ -10,7 +10,8 @@ import unittest
 
 from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, available_devices, class_scores,
                                       confusion_matrix, cosine_decay, cross_entropy, exponential_decay,
-                                      final_rates, one_hot, present, split, standardize, step_decay, warmup)
+                                      final_rates, folds, one_hot, present, split, standardize, step_decay,
+                                      warmup)
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -281,6 +282,21 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(len(split(samples[:2], labels[:2], .01)[2]), 1)
         for wrong in (lambda: split(samples, labels[:-1], .3), lambda: split(samples, labels, 1.),
                       lambda: split(samples[:1], labels[:1], .5)):
+            with self.assertRaises(ValueError):
+                wrong()
+
+    def test_folds_hold_out_every_sample_once(self):
+        samples, labels = [[float(value)] for value in range(10)], list(range(10))
+        splits = folds(samples, labels, 3, seed=2)
+        self.assertEqual(sorted(len(held) for _, _, held, _ in splits), [3, 3, 4])
+        self.assertEqual(sorted(label for _, _, _, held_labels in splits for label in held_labels), labels)
+        for kept, kept_labels, held, held_labels in splits:
+            self.assertEqual(sorted(kept_labels + held_labels), labels)
+            self.assertEqual([[float(label)] for label in kept_labels], kept)
+            self.assertEqual([[float(label)] for label in held_labels], held)
+        self.assertEqual(folds(samples, labels, 3, seed=2), splits)
+        for wrong in (lambda: folds(samples, labels, 1), lambda: folds(samples, labels, 11),
+                      lambda: folds(samples, labels[:-1], 2)):
             with self.assertRaises(ValueError):
                 wrong()
 

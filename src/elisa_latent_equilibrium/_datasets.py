@@ -95,3 +95,27 @@ def split(samples, labels, fraction, *, seed=0):
     kept, taken = order[held:], order[:held]
     return ([samples[position] for position in kept], [labels[position] for position in kept],
             [samples[position] for position in taken], [labels[position] for position in taken])
+
+
+def folds(samples, labels, count, *, seed=0):
+    """`count` shuffled (train_samples, train_labels, held_samples, held_labels) splits for cross-validation.
+
+    Every sample is held out in exactly one split. The order comes from
+    `random.Random(seed)`, and the held-out parts differ in size by at
+    most one sample.
+    """
+    samples, labels = list(samples), list(labels)
+    if len(samples) != len(labels):
+        raise ValueError(f"expected {len(samples)} labels, received {len(labels)}")
+    count = index(count)
+    if not 2 <= count <= len(samples):
+        raise ValueError(f"count must lie between 2 and the {len(samples)} samples")
+    order = list(range(len(samples)))
+    Random(seed).shuffle(order)
+    bounds = [len(order) * part // count for part in range(count + 1)]
+    splits = []
+    for first, last in zip(bounds, bounds[1:]):
+        kept, taken = order[:first] + order[last:], order[first:last]
+        splits.append(([samples[position] for position in kept], [labels[position] for position in kept],
+                       [samples[position] for position in taken], [labels[position] for position in taken]))
+    return splits
