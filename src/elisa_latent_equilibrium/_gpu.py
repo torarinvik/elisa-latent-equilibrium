@@ -1,5 +1,6 @@
 """Native GPU command submission and packed model state."""
 from array import array
+import atexit
 from ctypes import (CDLL, byref, c_char_p, c_double, c_float, c_uint, c_ulonglong,
                     c_void_p, create_string_buffer)
 import os
@@ -19,6 +20,69 @@ _DYNAMIC_PARTS = (2, 3, 4, 5, 6, 10)
 # Where `device_state` puts the parts a checkpoint keeps, in the order checkpoints list them:
 # the seven buffers, the time constants, the backward weights, the last slopes, the aligned weights.
 _CHECKPOINT_PARTS = (*range(11), 14)
+# Each backend library loaded once, and its kernels compiled once, for every trainer of the process.
+_BACKENDS = {}
+_BACKENDS_LOCK = Lock()
+
+
+def _kernel_source(device, library):
+    """The kernels' text, shipped beside the backend library, which the device compiles."""
+    if device == "metal":
+        folder = library.with_name("_metal_sources")
+        return (folder / "layout.h").read_bytes() + b"\n" + (folder / "training.h").read_bytes()
+    return library.with_name("_cuda_kernels.ptx").read_bytes()
+
+
+def _backend(device):
+    """The loaded library for `device`, and its kernels compiled once where the backend can share them.
+
+    The second value is None where each trainer compiles its own kernels.
+    """
+    with _BACKENDS_LOCK:
+        if device in _BACKENDS:
+            return _BACKENDS[device]
+        extension = ".dylib" if device == "metal" else ".so"
+        library = Path(__file__).with_name("_" + device + extension)
+        try:
+            native = CDLL(str(library))
+        except OSError as error:
+            raise RuntimeError(f"unable to load the {device} backend; run make {device}: {error}") from error
+        _declare(native)
+        compiled = None
+        if hasattr(native, "elisa_gpu_compile"):
+            native.elisa_gpu_compile.argtypes = [c_char_p, c_void_p]
+            native.elisa_gpu_compile.restype = c_void_p
+            native.elisa_gpu_create_compiled.argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
+            native.elisa_gpu_create_compiled.restype = c_void_p
+            native.elisa_gpu_release_compiled.argtypes = [c_void_p]
+            native.elisa_gpu_release_compiled.restype = None
+            error = create_string_buffer(1024)
+            compiled = native.elisa_gpu_compile(_kernel_source(device, library), error)
+            if not compiled:
+                raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
+            # Trainers hold their own references, so the shared kernels can go first at exit.
+            atexit.register(native.elisa_gpu_release_compiled, compiled)
+        _BACKENDS[device] = (native, library, compiled)
+        return _BACKENDS[device]
+
+
+def _declare(native):
+    """Give the entry points every backend exports their C signatures."""
+    native.elisa_gpu_create.argtypes = [c_char_p, c_void_p, c_uint, c_void_p]
+    native.elisa_gpu_create.restype = c_void_p
+    native.elisa_gpu_destroy.argtypes = [c_void_p]
+    native.elisa_gpu_destroy.restype = None
+    native.elisa_gpu_read.argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
+    native.elisa_gpu_zero.argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
+    native.elisa_gpu_run.argtypes = [
+        c_void_p, c_void_p, c_uint, c_void_p, c_void_p, c_uint, c_uint,
+        c_uint, c_uint, c_float, c_float, c_float, c_float, c_float, c_float,
+        c_float, c_float, c_float, c_uint, c_uint, c_void_p,
+        c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
+    ]
+    # Layer count is followed by the network count. The rest matches elisa_gpu_run.
+    native.elisa_gpu_run_networks.argtypes = [
+        c_void_p, c_void_p, c_uint, c_uint, *native.elisa_gpu_run.argtypes[3:]]
 
 
 def device_state(layer, state):
@@ -69,29 +133,8 @@ class GPUTraining:
             raise RuntimeError("Metal requires macOS and a Metal-capable GPU")
         if device == "cuda" and not sys.platform.startswith("linux"):
             raise RuntimeError("CUDA requires Linux with a compatible NVIDIA GPU and CUDA toolkit")
-        extension = ".dylib" if device == "metal" else ".so"
-        library = Path(__file__).with_name("_" + device + extension)
-        try:
-            self._library = CDLL(str(library))
-        except OSError as error:
-            raise RuntimeError(f"unable to load the {device} backend; run make {device}: {error}") from error
+        self._library, library, compiled = _backend(device)
         native = self._library
-        native.elisa_gpu_create.argtypes = [c_char_p, c_void_p, c_uint, c_void_p]
-        native.elisa_gpu_create.restype = c_void_p
-        native.elisa_gpu_destroy.argtypes = [c_void_p]
-        native.elisa_gpu_destroy.restype = None
-        native.elisa_gpu_read.argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
-        native.elisa_gpu_zero.argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
-        native.elisa_gpu_run.argtypes = [
-            c_void_p, c_void_p, c_uint, c_void_p, c_void_p, c_uint, c_uint,
-            c_uint, c_uint, c_float, c_float, c_float, c_float, c_float, c_float,
-            c_float, c_float, c_float, c_uint, c_uint, c_void_p,
-            c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
-        ]
-        if networks > 1:
-            # Layer count is followed by the network count. The rest matches elisa_gpu_run.
-            native.elisa_gpu_run_networks.argtypes = [
-                c_void_p, c_void_p, c_uint, c_uint, *native.elisa_gpu_run.argtypes[3:]]
 
         initial = array("f")
         offsets = []
@@ -122,14 +165,12 @@ class GPUTraining:
         self._dynamic = (c_uint * len(dynamic))(*dynamic)
         self._layer_count = len(layers)
         self._signal_stride = layers[-1].batch * layers[-1].outputs
-        # Each backend compiles its kernels on the device from text shipped beside it.
-        if device == "metal":
-            folder = library.with_name("_metal_sources")
-            source = (folder / "layout.h").read_bytes() + b"\n" + (folder / "training.h").read_bytes()
-        else:
-            source = library.with_name("_cuda_kernels.ptx").read_bytes()
         error = create_string_buffer(1024)
-        self._handle = native.elisa_gpu_create(source, _pointer(initial), self._count, error)
+        if compiled is not None:
+            self._handle = native.elisa_gpu_create_compiled(compiled, _pointer(initial), self._count, error)
+        else:
+            self._handle = native.elisa_gpu_create(_kernel_source(device, library), _pointer(initial), self._count,
+                                                   error)
         if not self._handle:
             raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
         self.seconds = 0.

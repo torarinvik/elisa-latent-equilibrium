@@ -447,7 +447,10 @@ The Metal host is written in Elisa
 Objective-C runtime
 ([`src/gpu/objc_runtime.elisa`](src/gpu/objc_runtime.elisa)). The kernels
 ([`src/gpu/training.h`](src/gpu/training.h)) are Metal Shading Language,
-which the device compiles when a model is created.
+which the device compiles when the first Metal model of a process is
+created. Every later model, copy and population reuses those compiled
+kernels, and each holds its own reference to them, so a model stays
+usable however long it outlives the others.
 
 A chunk's work on Metal is a list of segments: each layer's forward pass,
 feedback and updates, step after step. The host

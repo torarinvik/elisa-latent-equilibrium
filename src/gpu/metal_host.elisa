@@ -67,6 +67,11 @@ struct EncoderSelectors:
     dispatch: mutable uintptr
     barrier: mutable uintptr
 
+# The device and its compiled kernels, which every trainer of a process can share.
+struct Compiled:
+    device: mutable uintptr
+    pipelines: mutable Pipelines
+
 struct Trainer:
     device: mutable uintptr
     queue: mutable uintptr

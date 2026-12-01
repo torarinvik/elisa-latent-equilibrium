@@ -58,6 +58,10 @@ module Objc:
         def string_of(text: cstr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             send_text(class_named("NSString"), selector("stringWithUTF8String:"), text)
 
+        # Takes one more ownership of `object` and passes it on.
+        def retained(object: uintptr) -> uintptr:
+            call(object, "retain")
+
         # Gives up one ownership of `object`.
         def release(object: uintptr) -> void:
             _ = call(object, "release")
