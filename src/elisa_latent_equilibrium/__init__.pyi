@@ -151,10 +151,11 @@ class MultilayerGLE:
     def set_eta_scale(self, layer: SupportsIndex, scale: float) -> None: ...
     def summary(self) -> str: ...
     def predict(self, inputs: Iterable[_Matrix] | Buffer, *, dt: float, tau_m: float, tau_r: float,
-                from_rest: bool = False, threads: SupportsIndex | None = None) -> memoryview: ...
+                from_rest: bool = False, threads: SupportsIndex | None = None,
+                repeat: SupportsIndex = 1) -> memoryview: ...
     def evaluate(self, inputs: Iterable[_Matrix] | Buffer, targets: Iterable[_Matrix] | Buffer, *,
                  dt: float, tau_m: float, tau_r: float, from_rest: bool = False,
-                 threads: SupportsIndex | None = None) -> float: ...
+                 threads: SupportsIndex | None = None, repeat: SupportsIndex = 1) -> float: ...
     def fit(self, inputs: Iterable[_Matrix] | Buffer, targets: Iterable[_Matrix] | Buffer, *,
             epochs: SupportsIndex, dt: float, tau_m: float, tau_r: float, eta: float,
             chunk_steps: SupportsIndex | None = None, schedule: Callable[[int], float] | None = None,
@@ -162,7 +163,8 @@ class MultilayerGLE:
             validation: tuple[Iterable[_Matrix] | Buffer, Iterable[_Matrix] | Buffer] | None = None,
             patience: SupportsIndex | None = None, restore_best: bool = False, shuffle: bool = False,
             hold: SupportsIndex = 1, seed: SupportsIndex = 0, verbose: bool = False,
-            checkpoint: str | os.PathLike[str] | None = None, eta_backward: float = 0.0, weight_decay: float = 0.0, pal_noise: float = 0.0,
+            checkpoint: str | os.PathLike[str] | None = None, repeat: SupportsIndex = 1,
+            eta_backward: float = 0.0, weight_decay: float = 0.0, pal_noise: float = 0.0,
             pal_rate: float = 0.0, pal_decay: float | None = None, pal_seed: SupportsIndex = 0,
             vectorized: bool = False, threads: SupportsIndex | None = None) -> FitHistory: ...
 

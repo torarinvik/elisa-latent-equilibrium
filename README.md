@@ -116,6 +116,13 @@ for stay together; the order of pass `epoch` comes from
 `random.Random(seed + epoch)`, so a fit repeats. `verbose=True` prints each
 pass's training loss and validation loss.
 
+A large dataset held for many steps fills memory once every frame is
+written out. With `repeat=n`, `fit`, `predict` and `evaluate` take one
+frame per batch, from `present(samples, batch, 1)`, and hold each for `n`
+steps, expanding one chunk at a time; the result is the same as passing
+`present(samples, batch, n)`. `hold` then counts the frames given, and
+`chunk_steps` the steps trained.
+
 `step_decay(eta, factor, every)`, `exponential_decay(eta, factor)`,
 `cosine_decay(eta, epochs, floor=0.0)` and `warmup(schedule, epochs)`
 build common schedules. `reduce_on_plateau(eta, factor=0.5, patience=3)`

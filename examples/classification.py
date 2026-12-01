@@ -38,11 +38,12 @@ def main(device: str) -> float:
         DenseGLE.initialized(BATCH_SIZE, 16, CLASSES, activation="softmax", seed=1),
     ], device=device)
     epochs = 12
-    history = network.fit(present(train_samples, BATCH_SIZE, HOLD_STEPS),
-                          present(one_hot(train_labels, CLASSES), BATCH_SIZE, HOLD_STEPS),
+    # One frame per batch; repeat= holds each for HOLD_STEPS steps.
+    history = network.fit(present(train_samples, BATCH_SIZE, 1),
+                          present(one_hot(train_labels, CLASSES), BATCH_SIZE, 1),
                           epochs=epochs, eta=.1, schedule=cosine_decay(.1, epochs), shuffle=True,
-                          hold=HOLD_STEPS, seed=2, **DYNAMICS)
-    rates = network.predict(present(test_samples, BATCH_SIZE, HOLD_STEPS), from_rest=True, **DYNAMICS)
+                          seed=2, repeat=HOLD_STEPS, **DYNAMICS)
+    rates = network.predict(present(test_samples, BATCH_SIZE, 1), from_rest=True, repeat=HOLD_STEPS, **DYNAMICS)
     predicted = final_rates(rates, HOLD_STEPS, count=len(test_samples))
     print(f"Training loss {history[0]:.4f} -> {history[-1]:.4f} over {epochs} epochs on {device}")
     held_out_accuracy = accuracy(predicted, test_labels)

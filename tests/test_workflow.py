@@ -247,6 +247,32 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(saved, states[1])
         self.assertNotEqual(states[1], states[3])
 
+    def test_repeat_trains_predicts_and_evaluates_as_the_expanded_frames_do(self):
+        random = Random(50)
+        samples = [[random.uniform(-1, 1) for _ in range(WIDTHS[0])] for _ in range(6)]
+        answers = [[random.uniform(-1, 1) for _ in range(WIDTHS[-1])] for _ in range(6)]
+        compact = {"inputs": present(samples, BATCH, 1), "targets": present(answers, BATCH, 1)}
+        expanded = {"inputs": present(samples, BATCH, 3), "targets": present(answers, BATCH, 3)}
+        compact_network, expanded_network = network(), network()
+        # Chunks of four steps split a held sample between two calls.
+        compact_history = compact_network.fit(
+            **compact, epochs=2, eta=.05, chunk_steps=4, shuffle=True, seed=3, repeat=3,
+            validation=(present(samples[:2], BATCH, 1), present(answers[:2], BATCH, 1)), **SETTINGS)
+        expanded_history = expanded_network.fit(
+            **expanded, epochs=2, eta=.05, chunk_steps=4, shuffle=True, hold=3, seed=3,
+            validation=(present(samples[:2], BATCH, 3), present(answers[:2], BATCH, 3)), **SETTINGS)
+        self.assertEqual(compact_history, expanded_history)
+        self.assertEqual(compact_history.validation, expanded_history.validation)
+        self.assertEqual(compact_network.state_dict(), expanded_network.state_dict())
+        self.assertEqual(compact_network.predict(compact["inputs"], repeat=3, **SETTINGS).tolist(),
+                         expanded_network.predict(expanded["inputs"], **SETTINGS).tolist())
+        self.assertEqual(compact_network.evaluate(**compact, repeat=3, **SETTINGS),
+                         expanded_network.evaluate(**expanded, **SETTINGS))
+        with self.assertRaises(ValueError):
+            compact_network.fit(**compact, epochs=1, eta=.05, repeat=0, **SETTINGS)
+        with self.assertRaises(ValueError):
+            compact_network.evaluate(**compact, repeat=0, **SETTINGS)
+
     def test_fit_saves_every_pass_without_validation(self):
         trained = network()
         with tempfile.TemporaryDirectory() as directory:
