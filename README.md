@@ -133,7 +133,10 @@ The returned list holds the training losses; its `validation` and
 `best_epoch` attributes hold the validation losses and the best pass.
 `load_state_dict(checkpoint)` puts a checkpoint's parameters and state into
 a network of the same shape on its own device, and `summary()` returns a
-table of the layers and their parameter counts.
+table of the layers and their parameter counts. `with_batch(batch)` returns
+a network with the same parameters for batches of another size, starting
+from rest; each row runs on its own, so a network trained on batches of 32
+can predict one sample at a time with identical rates.
 
 `predict(inputs, **settings)` returns the output rates of a forward pass
 with no error signals, with shape `(steps, batch, outputs)`.

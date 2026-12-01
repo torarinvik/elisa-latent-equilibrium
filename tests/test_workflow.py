@@ -87,6 +87,22 @@ class WorkflowTests(unittest.TestCase):
         expected = trained.copy().run(inputs, silence, eta=0., record_layer=-1, **SETTINGS)
         self.assertEqual(rates.tolist(), expected.tolist())
 
+    def test_with_batch_predicts_each_row_as_the_wider_batch_does(self):
+        trained = network()
+        trained.train(frames(30, WIDTHS[0]), frames(31, WIDTHS[-1]), eta=.05, **SETTINGS)
+        inputs = frames(32, WIDTHS[0], 4)
+        together = trained.predict(inputs, from_rest=True, **SETTINGS).tolist()
+        single = trained.with_batch(1)
+        self.assertEqual(single.layers[0].batch, 1)
+        self.assertEqual(single.device, DEVICE)
+        for row in range(BATCH):
+            alone = single.predict([[frame[row]] for frame in inputs], **SETTINGS).tolist()
+            self.assertEqual([frame[0] for frame in alone], [frame[row] for frame in together])
+        wider = trained.with_batch(3).state_dict()
+        self.assertEqual([layer["weights"] for layer in wider["layers"]],
+                         [layer["weights"] for layer in trained.state_dict()["layers"]])
+        self.assertTrue(all(value == 0. for layer in wider["layers"] for value in layer["rates"]))
+
     def test_prediction_from_rest_ignores_the_current_traces(self):
         trained = network()
         trained.train(frames(7, WIDTHS[0]), frames(8, WIDTHS[-1]), eta=0., **SETTINGS)

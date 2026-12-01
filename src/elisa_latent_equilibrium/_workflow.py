@@ -67,6 +67,21 @@ class NetworkWorkflow:
         """An independent network with the same parameters and state, on `device` or this one's."""
         return type(self).from_state_dict(self.state_dict(), device=self.device if device is None else device)
 
+    def with_batch(self, batch, *, device=None):
+        """A network with this one's parameters for batches of `batch` rows, starting from rest.
+
+        Each row of a batch runs on its own, so a network trained on large
+        batches can predict one sample at a time, and the other way round.
+        """
+        from . import DenseGLE, _MODEL_FIELDS
+        checkpoint = self.state_dict()
+        layers = [DenseGLE(batch, state["inputs"], state["outputs"], state["weights"], bias=state["bias"],
+                           **{name: state[name] for name in _MODEL_FIELDS if name in state})
+                  for state in checkpoint["layers"]]
+        network = type(self)(layers, device=self.device if device is None else device)
+        network._steps = checkpoint["steps"]
+        return network
+
     def save(self, path):
         """Write a checkpoint to `path` as JSON, replacing the file only once it is complete."""
         target = Path(path)
