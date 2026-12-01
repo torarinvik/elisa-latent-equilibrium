@@ -1,0 +1,130 @@
+"""Turning samples into frames, holding samples out, scaling features and the toy point sets."""
+from random import Random
+import unittest
+
+from elisa_latent_equilibrium import (DenseGLE, MultilayerGLE, accuracy, final_rates, folds, mean_rates, one_hot,
+                                      present, sequence_batches, spirals, split, standardize, two_moons)
+from test_workflow import BATCH, DEVICE, SETTINGS, WIDTHS, frames, network
+
+
+class DatasetTests(unittest.TestCase):
+    def test_present_holds_each_batch_and_fills_the_last(self):
+        held = present([[1., 2.], [3., 4.], [5., 6.]], batch=2, steps=3)
+        self.assertEqual(held.shape, (6, 2, 2))
+        self.assertEqual(held.tolist(), [[[1., 2.], [3., 4.]]] * 3 + [[[5., 6.], [1., 2.]]] * 3)
+        self.assertEqual(present([[1.], [2.], [3.]], 2, 1, drop_last=True).tolist(), [[[1.], [2.]]])
+        for wrong in (lambda: present([], 2, 1), lambda: present([[1.], [2., 3.]], 2, 1),
+                      lambda: present([[1.]], 2, 1, drop_last=True), lambda: present([[1.]], 1, 0)):
+            with self.assertRaises(ValueError):
+                wrong()
+
+    def test_final_rates_read_each_sample_at_its_last_held_step(self):
+        rates = [[[step, row] for row in range(2)] for step in range(6)]
+        self.assertEqual(final_rates(rates, 3), [[2, 0], [2, 1], [5, 0], [5, 1]])
+        self.assertEqual(final_rates(rates, 3, count=3), [[2, 0], [2, 1], [5, 0]])
+        with self.assertRaises(ValueError):
+            final_rates(rates, 4)
+
+    def test_sequence_batches_carry_each_sequence_through_every_step(self):
+        sequences = [[1., 2., 3.], [4., 5., 6.], [7., 8., 9.]]
+        batches = sequence_batches(sequences, 2)
+        self.assertEqual([view.shape for view in batches], [(3, 2, 1), (3, 2, 1)])
+        self.assertEqual(batches[0].tolist(), [[[1.], [4.]], [[2.], [5.]], [[3.], [6.]]])
+        self.assertEqual(batches[1].tolist(), [[[7.], [1.]], [[8.], [2.]], [[9.], [3.]]])
+        self.assertEqual(len(sequence_batches(sequences, 2, drop_last=True)), 1)
+        wide = sequence_batches([[[1., 2.], [3., 4.]]], 1)
+        self.assertEqual(wide[0].tolist(), [[[1., 2.]], [[3., 4.]]])
+        for wrong in (lambda: sequence_batches([], 1), lambda: sequence_batches([[1.], [1., 2.]], 1),
+                      lambda: sequence_batches([[1.]], 2, drop_last=True), lambda: sequence_batches([[1.]], 0)):
+            with self.assertRaises(ValueError):
+                wrong()
+
+    def test_mean_rates_average_each_row_over_the_steps(self):
+        rates = [[[1., 0.], [0., 2.]], [[3., 0.], [0., 4.]]]
+        self.assertEqual(mean_rates(rates), [[2., 0.], [0., 3.]])
+        network_rates = network().predict(frames(17, WIDTHS[0], 4), **SETTINGS)
+        self.assertEqual(len(mean_rates(network_rates)), BATCH)
+        with self.assertRaises(ValueError):
+            mean_rates([])
+
+    def test_split_holds_out_a_seeded_fraction(self):
+        samples, labels = [[float(value)] for value in range(10)], list(range(10))
+        kept, kept_labels, held, held_labels = split(samples, labels, .3, seed=5)
+        self.assertEqual((len(kept), len(held)), (7, 3))
+        self.assertEqual(sorted(kept_labels + held_labels), labels)
+        self.assertEqual([[float(label)] for label in kept_labels], kept)
+        self.assertEqual([[float(label)] for label in held_labels], held)
+        self.assertEqual(split(samples, labels, .3, seed=5), (kept, kept_labels, held, held_labels))
+        self.assertNotEqual(split(samples, labels, .3, seed=6)[3], held_labels)
+        self.assertEqual(len(split(samples[:2], labels[:2], .01)[2]), 1)
+        for wrong in (lambda: split(samples, labels[:-1], .3), lambda: split(samples, labels, 1.),
+                      lambda: split(samples[:1], labels[:1], .5)):
+            with self.assertRaises(ValueError):
+                wrong()
+
+    def test_folds_hold_out_every_sample_once(self):
+        samples, labels = [[float(value)] for value in range(10)], list(range(10))
+        splits = folds(samples, labels, 3, seed=2)
+        self.assertEqual(sorted(len(held) for _, _, held, _ in splits), [3, 3, 4])
+        self.assertEqual(sorted(label for _, _, _, held_labels in splits for label in held_labels), labels)
+        for kept, kept_labels, held, held_labels in splits:
+            self.assertEqual(sorted(kept_labels + held_labels), labels)
+            self.assertEqual([[float(label)] for label in kept_labels], kept)
+            self.assertEqual([[float(label)] for label in held_labels], held)
+        self.assertEqual(folds(samples, labels, 3, seed=2), splits)
+        for wrong in (lambda: folds(samples, labels, 1), lambda: folds(samples, labels, 11),
+                      lambda: folds(samples, labels[:-1], 2)):
+            with self.assertRaises(ValueError):
+                wrong()
+
+    def test_standardize_scales_each_feature_by_the_reference(self):
+        samples = [[1., 5., 2.], [3., 5., 4.], [5., 5., 9.]]
+        scaled = standardize(samples)
+        for column in zip(*scaled):
+            self.assertAlmostEqual(sum(column), 0.)
+        for column in (0, 2):
+            self.assertAlmostEqual(sum(row[column] ** 2 for row in scaled) / 3, 1.)
+        self.assertEqual([row[1] for row in scaled], [0., 0., 0.])
+        held = standardize([[3., 7., 8.]], reference=samples)
+        self.assertEqual(held[0][0], 0.)
+        self.assertEqual(held[0][1], 2.)
+        self.assertAlmostEqual(held[0][2], (8. - 5.) / (26 / 3) ** .5)
+        with self.assertRaises(ValueError):
+            standardize([[1., 2.]], reference=samples)
+        with self.assertRaises(ValueError):
+            standardize([])
+
+    def test_a_held_dataset_trains_and_scores(self):
+        random = Random(29)
+        samples = [[random.uniform(-1, 1) for _ in range(3)] for _ in range(5)]
+        labels = [int(sample[0] > 0) for sample in samples]
+        classifier = MultilayerGLE([DenseGLE.initialized(BATCH, 3, 2, activation="softmax", seed=4)], device=DEVICE)
+        classifier.fit(present(samples, BATCH, 4), present(one_hot(labels, 2), BATCH, 4), epochs=2, eta=.1,
+                       **SETTINGS)
+        rows = final_rates(classifier.predict(present(samples, BATCH, 4), **SETTINGS), 4, count=len(samples))
+        self.assertEqual(len(rows), len(samples))
+        self.assertTrue(0. <= accuracy(rows, labels) <= 1.)
+
+
+    def test_toy_point_sets_take_turns_and_repeat_for_a_seed(self):
+        samples, labels = two_moons(7, noise=0., seed=1)
+        self.assertEqual(labels, [0, 1, 0, 1, 0, 1, 0])
+        for (x, y), label in zip(samples, labels):
+            # Without noise each point lies on its half circle.
+            centre = (0., 0.) if label == 0 else (1., .5)
+            self.assertAlmostEqual((x - centre[0]) ** 2 + (y - centre[1]) ** 2, 1.)
+            self.assertTrue(y >= 0. if label == 0 else y <= .5)
+        self.assertEqual(two_moons(5, seed=2), two_moons(5, seed=2))
+        self.assertNotEqual(two_moons(5, seed=2), two_moons(5, seed=3))
+        arms, arm_labels = spirals(8, 4, noise=0., seed=1)
+        self.assertEqual(arm_labels, [0, 1, 2, 3, 0, 1, 2, 3])
+        self.assertTrue(all(x * x + y * y <= 1. + 1e-12 for x, y in arms))
+        self.assertEqual(spirals(6, seed=4), spirals(6, seed=4))
+        for wrong in (lambda: two_moons(0), lambda: two_moons(3, noise=-1.), lambda: spirals(3, 1),
+                      lambda: spirals(3, turns=0.)):
+            with self.assertRaises(ValueError):
+                wrong()
+
+
+if __name__ == "__main__":
+    unittest.main()
