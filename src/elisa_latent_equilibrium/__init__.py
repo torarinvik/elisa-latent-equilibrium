@@ -343,15 +343,25 @@ _MODEL_FIELDS = ("activation", "tau_m", "tau_r", "backward_weights", "aligned_we
 _MODEL_PARTS = ("tau_m", "tau_r", "backward_weights", "error_slope", "aligned_weights")
 
 
-def _layer_checkpoint(layer, parts):
-    """One layer's checkpoint entry from its buffers followed by its model parts, None where absent."""
+def _borrowed(buffer):
+    """The buffer itself, for a checkpoint that a constructor, which copies every buffer, takes at once."""
+    return buffer
+
+
+def _layer_checkpoint(layer, parts, detach=list):
+    """One layer's checkpoint entry from its buffers followed by its model parts, None where absent.
+
+    detach turns each buffer into the entry's value: a list, the entry's
+    own copy, for a checkpoint that may be kept or written out, or
+    `_borrowed` for one that only builds another network.
+    """
     entry = {"batch": layer.batch, "inputs": layer.inputs, "outputs": layer.outputs,
-             **{name: list(buffer) for name, buffer in zip(_STATE_FIELDS, parts)}}
+             **{name: detach(buffer) for name, buffer in zip(_STATE_FIELDS, parts)}}
     model = dict(zip(_MODEL_PARTS, parts[len(_STATE_FIELDS):]))
     # A plain layer adds nothing, so its checkpoint reads the same as before layers had models.
     if layer.activation != "linear" or any(part is not None for part in model.values()):
         entry["activation"] = layer.activation
-        entry.update((name, list(part)) for name, part in model.items() if part is not None)
+        entry.update((name, detach(part)) for name, part in model.items() if part is not None)
     if layer.eta_scale != 1.0:
         entry["eta_scale"] = layer.eta_scale
     return entry
@@ -552,12 +562,16 @@ class MultilayerGLE(NetworkWorkflow):
 
     def state_dict(self):
         """Return detached Python data containing parameters and all dynamic state."""
+        return self._checkpoint(list)
+
+    def _checkpoint(self, detach):
+        """The parameters and state, each buffer detached by `detach` as `_layer_checkpoint` describes."""
         if self._gpu is not None:
             parts = self._gpu.snapshot()
         else:
             parts = (_host_parts(layer, state) for layer, state in zip(self._layers, self._validated_state()))
         return {"version": 1, "steps": self._steps,
-                "layers": [_layer_checkpoint(layer, state) for layer, state in zip(self._layers, parts)]}
+                "layers": [_layer_checkpoint(layer, state, detach) for layer, state in zip(self._layers, parts)]}
 
     @classmethod
     def from_state_dict(cls, checkpoint, *, device="cpu"):

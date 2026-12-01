@@ -118,7 +118,9 @@ class NetworkWorkflow:
 
     def copy(self, *, device=None):
         """An independent network with the same parameters and state, on `device` or this one's."""
-        return type(self).from_state_dict(self.state_dict(), device=self.device if device is None else device)
+        from . import _borrowed
+        target = self.device if device is None else device
+        return type(self).from_state_dict(self._checkpoint(_borrowed), device=target)
 
     def with_batch(self, batch, *, device=None):
         """A network with this one's parameters for batches of `batch` rows, starting from rest.
@@ -126,8 +128,8 @@ class NetworkWorkflow:
         Each row of a batch runs on its own, so a network trained on large
         batches can predict one sample at a time, and the other way round.
         """
-        from . import DenseGLE, _MODEL_FIELDS
-        checkpoint = self.state_dict()
+        from . import DenseGLE, _MODEL_FIELDS, _borrowed
+        checkpoint = self._checkpoint(_borrowed)
         layers = [DenseGLE(batch, state["inputs"], state["outputs"], state["weights"], bias=state["bias"],
                            **{name: state[name] for name in _MODEL_FIELDS if name in state})
                   for state in checkpoint["layers"]]
@@ -170,11 +172,13 @@ class NetworkWorkflow:
     def summary(self):
         """A table of the layers: widths, activation and trained parameters, with their total."""
         lines = [f"{'layer':>5}  {'inputs':>6}  {'outputs':>7}  {'activation':<10}  {'parameters':>10}"]
+        from . import _borrowed
         total = 0
-        for position, layer in enumerate(self.state_dict()["layers"]):
+        for position, layer in enumerate(self._checkpoint(_borrowed)["layers"]):
             count = len(layer["weights"]) + len(layer["bias"]) + len(layer.get("backward_weights") or ())
             total += count
-            lines.append(f"{position:>5}  {layer['inputs']:>6}  {layer['outputs']:>7}  {layer.get('activation', 'linear'):<10}  {count:>10}")
+            activation = layer.get("activation", "linear")
+            lines.append(f"{position:>5}  {layer['inputs']:>6}  {layer['outputs']:>7}  {activation:<10}  {count:>10}")
         lines.append(f"{'':>5}  {'':>6}  {'':>7}  {'total':<10}  {total:>10}")
         return "\n".join(lines)
 

@@ -108,6 +108,18 @@ class WorkflowTests(unittest.TestCase):
             self.assertFalse((Path(directory) / "network.json.partial").exists())
         self.assertEqual(restored.state_dict(), original.state_dict())
 
+    def test_copy_carries_every_part_a_checkpoint_does(self):
+        layers = [DenseGLE.initialized(BATCH, WIDTHS[0], WIDTHS[1], activation="elu", tau_m=[.3, .4, .5, .6, .7],
+                                       backward_initialization="glorot", eta_scale=.5, seed=40),
+                  DenseGLE.initialized(BATCH, WIDTHS[1], WIDTHS[2], activation="softmax", seed=41)]
+        original = MultilayerGLE(layers, device=DEVICE)
+        original.train(frames(42, WIDTHS[0]), frames(43, WIDTHS[-1]), eta=.05, eta_backward=.01, **SETTINGS)
+        self.assertEqual(original.copy().state_dict(), original.state_dict())
+        self.assertEqual(original.copy().state_dict(),
+                         MultilayerGLE.from_state_dict(original.state_dict(), device=DEVICE).state_dict())
+        self.assertEqual(original.with_batch(BATCH).state_dict()["layers"][0]["backward_weights"],
+                         original.state_dict()["layers"][0]["backward_weights"])
+
     def test_copies_are_independent(self):
         original = network()
         duplicate = original.copy()

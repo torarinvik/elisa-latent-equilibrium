@@ -6,8 +6,8 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _alignment, _record, _weight_keep,
-               _check_time_constants, _cpu_backend, _eta_scale, _finite_fp32, _layer_checkpoint, _sequence_buffer,
+from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _alignment, _record, _weight_keep, _check_time_constants,
+               _cpu_backend, _eta_scale, _finite_fp32, _borrowed, _layer_checkpoint, _sequence_buffer,
                _step_parameters, _thread_count)
 from ._population_fit import PopulationFitting
 from ._workflow import _chunk, _repeat
@@ -234,7 +234,8 @@ class GLEPopulation(PopulationFitting):
 
     def copy(self, *, device=None):
         """An independent population with the same parameters and state, on `device` or this one's."""
-        return type(self).from_state_dicts(self.state_dicts(), device=self._device if device is None else device)
+        target = self._device if device is None else device
+        return type(self).from_state_dicts(self._checkpoints(_borrowed), device=target)
 
     def network(self, position, *, device="cpu"):
         """A detached MultilayerGLE holding network `position`'s parameters and state, on `device`."""
@@ -324,9 +325,13 @@ class GLEPopulation(PopulationFitting):
 
     def state_dicts(self):
         """Return one detached checkpoint per network, as MultilayerGLE.state_dict does."""
+        return self._checkpoints(list)
+
+    def _checkpoints(self, detach):
+        """One checkpoint per network, each buffer detached by `detach` as `_layer_checkpoint` describes."""
         if self._gpu is None:
-            return [member.state_dict() for member in self._members]
-        entries = [_layer_checkpoint(layer, parts) for layer, parts in zip(self._layers, self._gpu.snapshot())]
+            return [member._checkpoint(detach) for member in self._members]
+        entries = [_layer_checkpoint(layer, parts, detach) for layer, parts in zip(self._layers, self._gpu.snapshot())]
         depth = len(self._shape)
         return [{"version": 1, "steps": self._steps, "layers": entries[position * depth:(position + 1) * depth]}
                 for position in range(self._count)]
