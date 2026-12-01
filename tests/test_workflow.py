@@ -1,4 +1,6 @@
 """Initialization, saving, copying, inference and epoch loops."""
+import contextlib
+import io
 from math import isfinite, log, sqrt
 import os
 from pathlib import Path
@@ -132,6 +134,16 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(seen, list(enumerate(history)))
         self.assertEqual(fitted.state_dict(), manual.state_dict())
         self.assertTrue(all(map(isfinite, history)))
+
+    def test_verbose_fit_prints_each_pass(self):
+        printed = io.StringIO()
+        inputs, targets = frames(33, WIDTHS[0]), frames(34, WIDTHS[-1])
+        with contextlib.redirect_stdout(printed):
+            history = network().fit(inputs, targets, epochs=2, eta=.05, validation=(inputs, targets), verbose=True,
+                                    **SETTINGS)
+        lines = printed.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[1], f"epoch 2/2: loss {history[1]:.6g}, validation {history.validation[1]:.6g}")
 
     def test_fit_stops_when_the_callback_says_so(self):
         history = network().fit(frames(12, WIDTHS[0]), frames(13, WIDTHS[-1]), epochs=5, eta=.01,

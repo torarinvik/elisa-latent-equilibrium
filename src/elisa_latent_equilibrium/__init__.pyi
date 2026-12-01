@@ -161,7 +161,7 @@ class MultilayerGLE:
             reset_each_epoch: bool = True, callback: Callable[[int, float], bool | None] | None = None,
             validation: tuple[Iterable[_Matrix] | Buffer, Iterable[_Matrix] | Buffer] | None = None,
             patience: SupportsIndex | None = None, restore_best: bool = False, shuffle: bool = False,
-            hold: SupportsIndex = 1, seed: SupportsIndex = 0,
+            hold: SupportsIndex = 1, seed: SupportsIndex = 0, verbose: bool = False,
             eta_backward: float = 0.0, weight_decay: float = 0.0, pal_noise: float = 0.0,
             pal_rate: float = 0.0, pal_decay: float | None = None, pal_seed: SupportsIndex = 0,
             vectorized: bool = False, threads: SupportsIndex | None = None) -> FitHistory: ...

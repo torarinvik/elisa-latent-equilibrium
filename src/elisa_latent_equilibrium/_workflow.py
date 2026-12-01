@@ -42,6 +42,12 @@ def _shape(network):
     return [(layer.batch, layer.inputs, layer.outputs, layer.activation) for layer in network._layers]
 
 
+def _progress(epoch, epochs, history):
+    """One line with a pass's training loss and, when `fit` has validation data, its validation loss."""
+    line = f"epoch {epoch + 1}/{epochs}: loss {history[-1]:.6g}"
+    return line + (f", validation {history.validation[-1]:.6g}" if history.validation else "")
+
+
 class FitHistory(list):
     """Each pass's mean training loss, in order, as `fit` returns it.
 
@@ -157,7 +163,7 @@ class NetworkWorkflow:
 
     def fit(self, inputs, targets, *, epochs, dt, tau_m, tau_r, eta, chunk_steps=None, schedule=None,
             reset_each_epoch=True, callback=None, validation=None, patience=None, restore_best=False,
-            shuffle=False, hold=1, seed=0, **settings):
+            shuffle=False, hold=1, seed=0, verbose=False, **settings):
         """Train for `epochs` passes over a sequence and return each pass's mean loss.
 
         Each pass trains on chunks of chunk_steps frames, all of them by
@@ -170,7 +176,8 @@ class NetworkWorkflow:
         With shuffle=True every pass takes the sequence in a new order,
         `hold` frames at a time, so the frames `present` holds one batch for
         stay together. The order of pass `epoch` is drawn from
-        `random.Random(seed + epoch)`, so a fit repeats.
+        `random.Random(seed + epoch)`, so a fit repeats. verbose=True prints
+        each pass's losses.
 
         validation, an (inputs, targets) pair, is evaluated from rest after
         each pass. Training stops once the validation loss has not improved
@@ -210,14 +217,8 @@ class NetworkWorkflow:
                 Random(index(seed) + epoch).shuffle(order)
                 epoch_inputs = _reordered(packed_inputs, order, hold, batch * input_width)
                 epoch_targets = _reordered(packed_targets, order, hold, batch * output_width)
-            total = 0.0
-            for start in range(0, steps, length):
-                stop = min(start + length, steps)
-                loss = self.train(_chunk(epoch_inputs, start, stop, batch, input_width),
-                                  _chunk(epoch_targets, start, stop, batch, output_width),
-                                  dt=dt, tau_m=tau_m, tau_r=tau_r, eta=rate, **settings)
-                total += loss * (stop - start)
-            history.append(total / steps)
+            history.append(self._train_pass(epoch_inputs, epoch_targets, steps, length,
+                                            dict(settings, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=rate)))
             if not isfinite(history[-1]):
                 raise FloatingPointError(f"the loss became {history[-1]} at epoch {epoch}; lower eta")
             if validation is not None:
@@ -228,6 +229,8 @@ class NetworkWorkflow:
                     best_state = self.state_dict() if restore_best else None
                 else:
                     waited += 1
+            if verbose:
+                print(_progress(epoch, epochs, history))
             if callback is not None and callback(epoch, history[-1]) is False:
                 break
             if patience is not None and waited >= patience:
@@ -235,3 +238,13 @@ class NetworkWorkflow:
         if best_state is not None:
             self.load_state_dict(best_state)
         return history
+
+    def _train_pass(self, inputs, targets, steps, length, settings):
+        """Train on a flat sequence in chunks of `length` frames and return the mean loss over its steps."""
+        batch, input_width, output_width = _edges(self)
+        total = 0.0
+        for start in range(0, steps, length):
+            stop = min(start + length, steps)
+            total += self.train(_chunk(inputs, start, stop, batch, input_width),
+                                _chunk(targets, start, stop, batch, output_width), **settings) * (stop - start)
+        return total / steps

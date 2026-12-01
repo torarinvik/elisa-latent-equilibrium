@@ -109,7 +109,8 @@ training by returning `False`. A loss that stops being finite raises
 `FloatingPointError`. `shuffle=True` trains every pass on the sequence in a
 new order, `hold` frames at a time, so the frames `present` holds one batch
 for stay together; the order of pass `epoch` comes from
-`random.Random(seed + epoch)`, so a fit repeats.
+`random.Random(seed + epoch)`, so a fit repeats. `verbose=True` prints each
+pass's training loss and validation loss.
 
 `step_decay(eta, factor, every)`, `exponential_decay(eta, factor)`,
 `cosine_decay(eta, epochs, floor=0.0)` and `warmup(schedule, epochs)`
