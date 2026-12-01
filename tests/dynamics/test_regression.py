@@ -6,8 +6,8 @@ from random import Random
 import unittest
 
 from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
-from test_multilayer import INPUTS, OPTIONS, SIGNALS, WEIGHTS, model
-from test_two_layer import initial, project, reference_step
+from dynamics.test_multilayer import INPUTS, OPTIONS, SIGNALS, WEIGHTS, model
+from dynamics.test_two_layer import initial, project, reference_step
 
 
 class RegressionTests(unittest.TestCase):

@@ -515,6 +515,12 @@ check GPU training and checkpoint moves. Set `ELISA_MNIST1D_DATA` to the
 MNIST-1D pickle to also train the sequence example on it and compare the
 selected device with the CPU.
 
+The tests are grouped by what they hold to account: `tests/dynamics`
+checks layers and networks against references written out step by step,
+`tests/backends` checks that how a backend splits its work never changes
+what it computes, `tests/training` covers fitting, populations, datasets
+and scores, and `tests/example_scripts` runs the examples end to end.
+
 Use `python3 -m benchmarks.devices cpu metal` or
 `python3 -m benchmarks.devices cpu cuda` to compare backends on your machine.
 Use `--sweep` to compare batch sizes and `--phases` to time individual GPU

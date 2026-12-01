@@ -3,7 +3,7 @@ from math import isclose
 import unittest
 
 from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
-from test_two_layer import initial, reference_step
+from dynamics.test_two_layer import initial, reference_step
 
 
 WEIGHTS = ([[1., 0.], [0., 1.], [.5, -.5]],

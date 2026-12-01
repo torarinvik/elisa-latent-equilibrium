@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from examples import sequence_classification  # noqa: E402  (needs the repository root on the path)
 
 DATA = os.environ.get("ELISA_MNIST1D_DATA")
