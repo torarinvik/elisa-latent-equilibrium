@@ -71,6 +71,20 @@ class GLEPopulation:
         else:
             self._members = members
 
+    @classmethod
+    def from_widths(cls, count, batch, widths, *, seed=0, device="cpu", **options):
+        """`count` networks built by MultilayerGLE.from_widths, each from its own seeds.
+
+        Network `n` draws its layers from seed + n * layers onward, so no
+        two layers share a seed. Every other keyword reaches from_widths.
+        """
+        count, widths = index(count), list(widths)
+        if count < 1:
+            raise ValueError("count must be at least 1")
+        layers = len(widths) - 1
+        return cls((MultilayerGLE.from_widths(batch, widths, seed=seed + network * layers, **options)
+                    for network in range(count)), device=device)
+
     def __len__(self):
         return self._count
 

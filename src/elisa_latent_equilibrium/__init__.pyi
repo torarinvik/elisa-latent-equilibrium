@@ -205,6 +205,11 @@ class GLEPopulation:
                  targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, dt: float, tau_m: float,
                  tau_r: float, from_rest: bool = False, threads: SupportsIndex | None = None,
                  repeat: SupportsIndex = 1) -> tuple[float, ...]: ...
+    @classmethod
+    def from_widths(cls, count: SupportsIndex, batch: SupportsIndex, widths: Iterable[SupportsIndex], *,
+                    seed: int = 0, device: _Device = "cpu", activation: _Activation = "tanh",
+                    output_activation: _Activation = "linear", initialization: _Initialization = "glorot",
+                    **layer_options: object) -> GLEPopulation: ...
     def predict(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, dt: float, tau_m: float,
                 tau_r: float, from_rest: bool = False, threads: SupportsIndex | None = None,
                 repeat: SupportsIndex = 1) -> list[memoryview]: ...

@@ -89,6 +89,16 @@ class PopulationTests(unittest.TestCase):
         with self.assertRaises(IndexError):
             population.network(NETWORKS)
 
+    def test_from_widths_gives_each_network_its_own_seeds(self):
+        population = GLEPopulation.from_widths(3, BATCH, WIDTHS, seed=2, activation="relu", device=DEVICE)
+        self.assertEqual(len(population), 3)
+        layers = len(WIDTHS) - 1
+        expected = [MultilayerGLE.from_widths(BATCH, WIDTHS, seed=2 + network * layers, activation="relu").state_dict()
+                    for network in range(3)]
+        self.assertEqual(population.state_dicts(), expected)
+        with self.assertRaises(ValueError):
+            GLEPopulation.from_widths(0, BATCH, WIDTHS)
+
     def test_predict_matches_each_network_alone_and_leaves_the_population(self):
         population = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
         settings = {name: OPTIONS[name] for name in ("dt", "tau_m", "tau_r")}

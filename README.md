@@ -334,7 +334,9 @@ widths. On a GPU they also share each layer's activation and which of its
 options are set. Inputs and targets hold one chunk per network: an FP32 buffer of
 shape `(networks, steps, batch, width)`, or a sequence of the chunks
 `MultilayerGLE.train()` accepts. `train()` returns one loss per network.
-`state_dicts()` and `GLEPopulation.from_state_dicts()` save and restore the
+`GLEPopulation.from_widths(count, batch, widths, seed=0)` builds `count`
+networks as `MultilayerGLE.from_widths` does, each from its own seeds, for
+an ensemble or a sweep over starting weights. `state_dicts()` and `GLEPopulation.from_state_dicts()` save and restore the
 whole population, and `save(path)` and `GLEPopulation.load(path)` keep it in
 a JSON file. `fit(inputs, targets, epochs=..., **settings)` trains
 every network for several passes as `MultilayerGLE.fit()` does and returns
@@ -360,7 +362,7 @@ each thread takes the next network nobody has taken.
 | --- | --- |
 | `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
 | `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
-| `GLEPopulation(networks, device=...)` | Many networks of one shape: `train`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts` |
+| `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts` |
 | `FitHistory` | What `fit` returns: each pass's loss, with `validation` and `best_epoch` |
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |
 | `available_devices()` | The devices that can train here, `"cpu"` first |
