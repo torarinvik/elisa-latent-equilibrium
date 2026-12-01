@@ -42,6 +42,40 @@ module DenseLayer:
             else:
                 project(weights, inputs, bias, weight_offset, input_offset, width)
 
+        # Rows shorter than this gain nothing from being added four at a time.
+        const SHORTEST_JOINED_ROW: usize = 16
+
+        # Adds four scaled rows in turn, with each total kept in a register between them.
+        def add_four_scaled_rows(totals: mutable view[f32], rows: view[f32], row_stride: usize, first_scale: f32, second_scale: f32, third_scale: f32, fourth_scale: f32) -> void:
+            requires 3 * row_stride + totals.len <= rows.len
+            first: view[f32] = rows[0:totals.len]
+            second: view[f32] = rows[row_stride:row_stride + totals.len]
+            third: view[f32] = rows[2 * row_stride:2 * row_stride + totals.len]
+            fourth: view[f32] = rows[3 * row_stride:3 * row_stride + totals.len]
+            for position in 0..<totals.len:
+                totals[position] <- totals[position] + first[position] * first_scale + second[position] * second_scale + third[position] * third_scale + fourth[position] * fourth_scale
+
+        """
+        Adds `row_count` rows of a matrix to `totals`, each scaled by its own
+        factor: row `r` starts at `rows[r * row_stride]` and its factor is
+        `scales[r * scale_stride]`. Long rows are added four at a time. Every
+        total takes its rows in order, so the bits match adding one row at a
+        time.
+        """
+        @inline(always)
+        def add_scaled_rows(totals: mutable view[f32], rows: view[f32], scales: view[f32], row_stride: usize, scale_stride: usize, row_count: usize) -> void:
+            requires row_count == 0 or (row_count - 1) * row_stride + totals.len <= rows.len
+            requires row_count == 0 or (row_count - 1) * scale_stride < scales.len
+            grouped: usize = row_count / 4 if totals.len >= SHORTEST_JOINED_ROW else 0
+            for group in 0..<grouped:
+                row: usize = 4 * group
+                add_four_scaled_rows(totals, rows[row * row_stride:(row + 3) * row_stride + totals.len], row_stride, scales[row * scale_stride], scales[(row + 1) * scale_stride], scales[(row + 2) * scale_stride], scales[(row + 3) * scale_stride])
+            for row in 4 * grouped..<row_count:
+                scale: f32 = scales[row * scale_stride]
+                offset: usize = row * row_stride
+                for position in 0..<totals.len:
+                    totals[position] <- totals[position] + rows[offset + position] * scale
+
         """
         Copies the weights with inputs as rows, so that the drive of every
         output of a layer can be summed one input at a time.
@@ -60,11 +94,7 @@ module DenseLayer:
             row: usize = sample * output_count
             for output in 0..<output_count:
                 drives[row + output] <- bias[output]
-            for feature in 0..<input_count:
-                activity: f32 = inputs[sample * input_count + feature]
-                column: usize = feature * output_count
-                for output in 0..<output_count:
-                    drives[row + output] <- drives[row + output] + transposed[column + output] * activity
+            add_scaled_rows(drives[row:row + output_count], transposed, inputs[sample * input_count:(sample + 1) * input_count], output_count, 1, input_count)
 
         """
         Whether a layer keeps a transposed copy of its weights. Summing by
@@ -89,12 +119,7 @@ module DenseLayer:
             feedback_offset: usize = sample * input_count
             for feature in 0..<input_count:
                 feedback[feedback_offset + feature] <- 0.0
-            for output in 0..<output_count:
-                output_error: f32 = errors[sample * output_count + output]
-                weight_offset: usize = output * input_count
-                for feature in 0..<input_count:
-                    position: usize = feedback_offset + feature
-                    feedback[position] <- feedback[position] + weights[weight_offset + feature] * output_error
+            add_scaled_rows(feedback[feedback_offset:feedback_offset + input_count], weights, errors[sample * output_count:(sample + 1) * output_count], input_count, 1, output_count)
 
         # Brings one output's freshly learned weights into the transposed copy, when the layer keeps one.
         def copy_to_transposed(weights: view[f32], transposed: mutable view[f32], output: usize, first_feature: usize, count: usize, input_count: usize, output_count: usize) -> void:
@@ -105,11 +130,8 @@ module DenseLayer:
         # Learns `count` neighbouring weights of one output from the batch's errors and inputs.
         def learn_block[BlockWidth: usize](weights: mutable view[f32], errors: view[f32], inputs: view[f32], batch_size: Dimension, input_count: usize, output_count: usize, output: usize, first_feature: usize, count: usize, learning_rate: f32) -> void:
             requires batch_size > 0 and count <= BlockWidth
-            gradients: f32[BlockWidth] = for sample in 0..<batch_size |sums: f32[BlockWidth] = zeroed| -> sums:
-                output_error: f32 = errors[sample * output_count + output]
-                input_offset: usize = sample * input_count + first_feature
-                for lane in 0..<count:
-                    sums[lane] <- sums[lane] + output_error * inputs[input_offset + lane]
+            gradients: mutable f32[BlockWidth] = zeroed
+            add_scaled_rows(gradients[0:count], inputs[first_feature:inputs.len], errors[output:errors.len], input_count, output_count, batch_size)
             for lane in 0..<count:
                 position: usize = output * input_count + first_feature + lane
                 weights[position] <- weights[position] + learning_rate * gradients[lane] / batch_size.f32()
