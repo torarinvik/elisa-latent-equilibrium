@@ -64,6 +64,27 @@ class PopulationTests(unittest.TestCase):
                                     second.train(inputs, targets, **OPTIONS)):
             self.assertTrue(isclose(actual, expected, rel_tol=1e-6, abs_tol=1e-8))
 
+    def test_evaluate_copy_and_network_leave_the_population_unchanged(self):
+        inputs, targets = chunks(5, WIDTHS[0]), chunks(6, WIDTHS[-1])
+        population = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        population.train(inputs, targets, **OPTIONS)
+        before = population.state_dicts()
+        settings = {name: OPTIONS[name] for name in ("dt", "tau_m", "tau_r")}
+        losses = population.evaluate(inputs, targets, **settings)
+        self.assertEqual(population.state_dicts(), before)
+        # Evaluation is training with learning off, on a copy.
+        self.assertEqual(losses, population.copy().train(inputs, targets, **dict(OPTIONS, eta=0.)))
+        rested = population.copy()
+        rested.reset_state()
+        self.assertEqual(population.evaluate(inputs, targets, from_rest=True, **settings),
+                         rested.train(inputs, targets, **dict(OPTIONS, eta=0.)))
+        last = population.network(-1, device=DEVICE)
+        self.assertEqual(last.state_dict(), before[-1])
+        last.train(inputs[-1], targets[-1], **OPTIONS)
+        self.assertEqual(population.state_dicts(), before)
+        with self.assertRaises(IndexError):
+            population.network(NETWORKS)
+
     def test_rejects_mismatched_networks_and_chunks(self):
         other = MultilayerGLE([DenseGLE(BATCH, 3, 2, [0.] * 6)])
         with self.assertRaisesRegex(ValueError, "share one shape"):

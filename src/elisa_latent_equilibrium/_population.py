@@ -176,6 +176,27 @@ class GLEPopulation:
         return [_sequence_buffer(chunk, batch, width, f"{name}[{position}]")
                 for position, chunk in enumerate(chunks)]
 
+    def copy(self, *, device=None):
+        """An independent population with the same parameters and state, on `device` or this one's."""
+        return type(self).from_state_dicts(self.state_dicts(), device=self._device if device is None else device)
+
+    def network(self, position, *, device="cpu"):
+        """A detached MultilayerGLE holding network `position`'s parameters and state, on `device`."""
+        checkpoints = self.state_dicts()
+        return MultilayerGLE.from_state_dict(checkpoints[range(len(checkpoints))[position]], device=device)
+
+    def evaluate(self, inputs, targets, *, dt, tau_m, tau_r, from_rest=False, threads=None):
+        """Each network's mean squared error on its own targets with learning off.
+
+        This is the loss `train` would report with eta=0. It runs on a copy,
+        which starts from rest with from_rest=True, so this population's
+        weights and traces stay as they are.
+        """
+        trial = self.copy()
+        if from_rest:
+            trial.reset_state()
+        return trial.train(inputs, targets, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=0.0, threads=threads)
+
     def state_dicts(self):
         """Return one detached checkpoint per network, as MultilayerGLE.state_dict does."""
         if self._gpu is None:
