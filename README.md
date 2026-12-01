@@ -136,8 +136,10 @@ steps, expanding one chunk at a time; the result is the same as passing
 `chunk_steps` the steps trained.
 
 `step_decay(eta, factor, every)`, `exponential_decay(eta, factor)`,
-`cosine_decay(eta, epochs, floor=0.0)` and `warmup(schedule, epochs)`
-build common schedules. `reduce_on_plateau(eta, factor=0.5, patience=3)`
+`linear_decay(eta, epochs, floor=0.0)`, `cosine_decay(eta, epochs,
+floor=0.0)`, `cosine_restarts(eta, period, floor=0.0, growth=1)`, which
+starts each cycle again from `eta` and makes each one `growth` times longer,
+and `warmup(schedule, epochs)` build common schedules. `reduce_on_plateau(eta, factor=0.5, patience=3)`
 multiplies `eta` by `factor` once the loss has not improved for `patience`
 passes; it hears the validation loss when `fit` has validation data, and
 the training loss otherwise, so each fit takes a new one.
@@ -381,7 +383,7 @@ each thread takes the next network nobody has taken.
 | `one_hot`, `predicted_labels`, `accuracy`, `top_k_accuracy`, `cross_entropy` | Classification targets, predictions and scores |
 | `confusion_matrix`, `class_scores` | Per-class counts, and precision, recall and F1 from them |
 | `mean_squared_error`, `mean_absolute_error`, `r2_score` | Regression scores against real-valued targets |
-| `step_decay`, `exponential_decay`, `cosine_decay`, `warmup`, `reduce_on_plateau` | Learning-rate schedules for `fit` |
+| `step_decay`, `exponential_decay`, `linear_decay`, `cosine_decay`, `cosine_restarts`, `warmup`, `reduce_on_plateau` | Learning-rate schedules for `fit` |
 
 ## How a training step works
 

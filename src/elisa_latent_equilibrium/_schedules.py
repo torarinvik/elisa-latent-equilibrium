@@ -31,6 +31,30 @@ def cosine_decay(eta, epochs, floor=0.0):
     return lambda epoch: floor + (eta - floor) * (1 + cos(pi * min(epoch, epochs) / epochs)) / 2
 
 
+def linear_decay(eta, epochs, floor=0.0):
+    """eta falling in a straight line to floor at pass `epochs`, and floor after it."""
+    epochs = index(epochs)
+    _positive(epochs, "epochs")
+    return lambda epoch: floor + (eta - floor) * (1 - min(epoch, epochs) / epochs)
+
+
+def cosine_restarts(eta, period, floor=0.0, growth=1):
+    """`cosine_decay` over `period` passes, starting again from eta each time it reaches floor.
+
+    Each cycle lasts `growth` times as many passes as the one before it.
+    """
+    period, growth = index(period), index(growth)
+    _positive(period, "period")
+    _positive(growth, "growth")
+
+    def rate(epoch):
+        length, start = period, 0
+        while epoch >= start + length:
+            start, length = start + length, length * growth
+        return floor + (eta - floor) * (1 + cos(pi * (epoch - start) / length)) / 2
+    return rate
+
+
 def warmup(schedule, epochs):
     """schedule, scaled up in even steps over the first `epochs` passes."""
     epochs = index(epochs)

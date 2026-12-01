@@ -9,8 +9,9 @@ import tempfile
 import unittest
 
 from elisa_latent_equilibrium import (DenseGLE, GLEPopulation, MultilayerGLE, accuracy, available_devices,
-                                      class_scores, confusion_matrix, cosine_decay, cross_entropy,
-                                      exponential_decay, final_rates, folds, mean_absolute_error, mean_rates,
+                                      class_scores, confusion_matrix, cosine_decay, cosine_restarts, cross_entropy,
+                                      exponential_decay, final_rates, folds, linear_decay, mean_absolute_error,
+                                      mean_rates,
                                       mean_squared_error, one_hot, predicted_labels, present, r2_score,
                                       reduce_on_plateau, sequence_batches, spirals, split, standardize, step_decay,
                                       top_k_accuracy, two_moons, warmup)
@@ -349,6 +350,23 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual([cosine(4), cosine(9)], [.2, .2])
         self.assertEqual([warmup(lambda epoch: 3., 3)(epoch) for epoch in range(4)], [1., 2., 3., 3.])
         for wrong in (lambda: step_decay(1., .5, 0), lambda: cosine_decay(1., 0), lambda: warmup(lambda e: 1., 0)):
+            with self.assertRaises(ValueError):
+                wrong()
+
+    def test_linear_decay_and_cosine_restarts_follow_their_cycles(self):
+        decay = linear_decay(1., 4, floor=.2)
+        self.assertEqual([decay(0), decay(4), decay(7)], [1., .2, .2])
+        self.assertAlmostEqual(decay(2), .6)
+        restarts = cosine_restarts(1., 2, growth=2)
+        # Cycles of 2, 4 and 8 passes start at passes 0, 2 and 6.
+        self.assertEqual([restarts(epoch) for epoch in (0, 2, 6)], [1., 1., 1.])
+        self.assertAlmostEqual(restarts(1), .5)
+        self.assertAlmostEqual(restarts(4), .5)
+        self.assertAlmostEqual(restarts(10), .5)
+        same = cosine_restarts(1., 3)
+        self.assertEqual([same(epoch) for epoch in range(3)], [same(epoch + 3) for epoch in range(3)])
+        for wrong in (lambda: linear_decay(1., 0), lambda: cosine_restarts(1., 0),
+                      lambda: cosine_restarts(1., 2, growth=0)):
             with self.assertRaises(ValueError):
                 wrong()
 
