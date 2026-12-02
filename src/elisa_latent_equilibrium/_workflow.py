@@ -70,15 +70,25 @@ def _progress(epoch, epochs, history):
     return line + f", {history.seconds[-1]:.3g} s"
 
 
-def _sets_best(history, mean=float):
-    """Whether the latest pass is the best so far: the highest score where `fit` has one, else the lowest validation loss.
+def _sets_best(history, mean=float, min_delta=0.0):
+    """Whether the latest pass is a new best: the first, or one that beats the best pass by more than `min_delta`.
 
-    `mean` turns one pass's entry into one number, so a population's
-    entries, one number per network, compare by their mean.
+    A pass is better for a higher score where `fit` has one, else for a
+    lower validation loss. `mean` turns one pass's entry into one number,
+    so a population's entries, one number per network, compare by their
+    mean.
     """
-    if history.scores:
-        return mean(history.scores[-1]) > max(map(mean, history.scores[:-1]), default=-inf)
-    return mean(history.validation[-1]) < min(map(mean, history.validation[:-1]), default=inf)
+    entries, sign = (history.scores, 1.0) if history.scores else (history.validation, -1.0)
+    best = -inf if history.best_epoch is None else sign * mean(entries[history.best_epoch]) + min_delta
+    return sign * mean(entries[-1]) > best
+
+
+def _min_delta(min_delta):
+    """min_delta as a float, checked to be finite and not negative."""
+    min_delta = float(min_delta)
+    if not isfinite(min_delta) or min_delta < 0.0:
+        raise ValueError("min_delta must be finite and not negative")
+    return min_delta
 
 
 class FitHistory(list):
@@ -241,7 +251,7 @@ class NetworkWorkflow:
 
     def fit(self, inputs, targets, *, epochs, dt, tau_m, tau_r, eta, chunk_steps=None, schedule=None,
             reset_each_epoch=True, callback=None, validation=None, score=None, patience=None, restore_best=False,
-            shuffle=False, hold=1, seed=0, verbose=False, checkpoint=None, repeat=1, **settings):
+            min_delta=0.0, shuffle=False, hold=1, seed=0, verbose=False, checkpoint=None, repeat=1, **settings):
         """Train for `epochs` passes over a sequence and return each pass's mean loss.
 
         Each pass trains on chunks of chunk_steps frames, all of them by
@@ -272,7 +282,9 @@ class NetworkWorkflow:
         returns a number where higher is better, such as the accuracy on
         held-out data. FitHistory keeps them in `scores`, and with a score,
         patience, restore_best and the best pass follow the score instead of
-        the validation loss.
+        the validation loss. A pass counts as a new best only when it beats
+        the best pass so far by more than min_delta, so smaller gains run
+        out the patience.
 
         A schedule with an observe(loss) method, such as `reduce_on_plateau`
         returns, hears each pass's validation loss, or its training loss
@@ -287,6 +299,7 @@ class NetworkWorkflow:
             raise ValueError("patience and restore_best need validation data or a score")
         if patience is not None and index(patience) < 1:
             raise ValueError("patience must be at least 1")
+        min_delta = _min_delta(min_delta)
         batch, input_width, output_width = _edges(self)
         packed_inputs, steps = _frames(inputs, batch, input_width, "inputs")
         packed_targets, target_steps = _frames(targets, batch, output_width, "targets")
@@ -324,7 +337,7 @@ class NetworkWorkflow:
             if score is not None:
                 history.scores.append(float(score(self)))
             if validation is not None or score is not None:
-                if _sets_best(history):
+                if _sets_best(history, min_delta=min_delta):
                     history.best_epoch, waited = epoch, 0
                     best_state = self.state_dict() if restore_best else None
                 else:

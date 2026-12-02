@@ -152,7 +152,9 @@ the training loss otherwise, so each fit takes a new one.
 `validation=(inputs, targets)` evaluates the network from rest after each
 pass. `patience=` stops training once the validation loss has not improved
 for that many passes, and `restore_best=True` ends with the weights and
-state of the pass whose validation loss was lowest:
+state of the pass whose validation loss was lowest. With `min_delta=`, a
+pass counts as an improvement only when it beats the best pass so far by
+more than that much:
 
 ```python
 history = network.fit(inputs, targets, epochs=100, eta=0.05,

@@ -191,6 +191,18 @@ class PopulationTests(unittest.TestCase):
             population.fit(chunks(20, WIDTHS[0]), chunks(21, WIDTHS[-1]), epochs=1, eta=.05,
                            score=lambda scored: [1.] * (NETWORKS + 1), **settings)
 
+    def test_min_delta_follows_the_mean_score(self):
+        population = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        # The mean score rises by 0.02 at pass 1, too little to count, and by 0.2 at pass 2.
+        scripted = iter([(.5,) * NETWORKS, (.52,) * NETWORKS, (.7, .74) + (.72,) * (NETWORKS - 2)])
+        settings = {name: OPTIONS[name] for name in ("dt", "tau_m", "tau_r")}
+        history = population.fit(chunks(20, WIDTHS[0]), chunks(21, WIDTHS[-1]), epochs=3, eta=.05,
+                                 score=lambda scored: next(scripted), min_delta=.1, **settings)
+        self.assertEqual(history.best_epoch, 2)
+        with self.assertRaises(ValueError):
+            population.fit(chunks(20, WIDTHS[0]), chunks(21, WIDTHS[-1]), epochs=1, eta=.05,
+                           score=lambda scored: [1.] * NETWORKS, min_delta=-1., **settings)
+
     def test_load_state_dicts_takes_checkpoints_of_the_same_shape(self):
         source = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
         source.train(chunks(24, WIDTHS[0]), chunks(25, WIDTHS[-1]), **OPTIONS)

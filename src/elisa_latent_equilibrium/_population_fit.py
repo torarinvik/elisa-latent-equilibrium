@@ -4,7 +4,7 @@ from operator import index
 from random import Random
 from time import perf_counter
 
-from ._workflow import FitHistory, _chunk, _reordered, _repeat, _sets_best
+from ._workflow import FitHistory, _chunk, _min_delta, _reordered, _repeat, _sets_best
 
 
 def _spread(epoch, epochs, history):
@@ -26,7 +26,7 @@ class PopulationFitting:
 
     def fit(self, inputs, targets, *, epochs, dt, tau_m, tau_r, eta, chunk_steps=None, schedule=None,
             reset_each_epoch=True, callback=None, validation=None, score=None, patience=None, restore_best=False,
-            shuffle=False, hold=1, seed=0, verbose=False, checkpoint=None, repeat=1, **settings):
+            min_delta=0.0, shuffle=False, hold=1, seed=0, verbose=False, checkpoint=None, repeat=1, **settings):
         """Train every network for `epochs` passes over its sequence and return each pass's mean losses.
 
         The arguments work as MultilayerGLE.fit describes, with one sequence
@@ -48,6 +48,7 @@ class PopulationFitting:
         and returns one number per network where higher is better. FitHistory
         keeps them in `scores`, and with a score, patience, restore_best and
         the best pass follow the mean score instead of the validation loss.
+        A new best must beat the best pass by more than min_delta.
         """
         epochs = index(epochs)
         if epochs < 0:
@@ -56,6 +57,7 @@ class PopulationFitting:
             raise ValueError("patience and restore_best need validation data or a score")
         if patience is not None and index(patience) < 1:
             raise ValueError("patience must be at least 1")
+        min_delta = _min_delta(min_delta)
         sources, wanted, given = self._sequences(inputs, targets)
         if given == 0:
             raise ValueError("targets must contain at least one frame")
@@ -84,7 +86,7 @@ class PopulationFitting:
             if score is not None:
                 history.scores.append(self._scores(score))
             if validation is not None or score is not None:
-                if _sets_best(history, _mean):
+                if _sets_best(history, _mean, min_delta):
                     history.best_epoch, waited = epoch, 0
                     best_state = self.state_dicts() if restore_best else None
                 else:

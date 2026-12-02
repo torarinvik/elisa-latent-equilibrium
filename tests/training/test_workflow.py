@@ -280,6 +280,32 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(saved, states[2])
         self.assertNotEqual(states[2], states[4])
 
+    def test_min_delta_counts_only_gains_larger_than_it(self):
+        trained = network()
+        # Each loss falls, but after pass 1 by no more than 0.05 at a time, and pass 4 is 0.06 below pass 1.
+        scripted = iter([.5, .3, .26, .25, .24, .23])
+        trained.evaluate = lambda inputs, targets, **settings: next(scripted)
+        history = trained.fit(frames(17, WIDTHS[0]), frames(18, WIDTHS[-1]), epochs=6, eta=.05,
+                              validation=(frames(19, WIDTHS[0]), frames(20, WIDTHS[-1])), patience=3,
+                              min_delta=.05, **SETTINGS)
+        self.assertEqual(history.validation, [.5, .3, .26, .25, .24, .23])
+        self.assertEqual(history.best_epoch, 4)
+        for wrong in (-.1, float("nan"), float("inf")):
+            with self.subTest(min_delta=wrong), self.assertRaises(ValueError):
+                network().fit(frames(17, WIDTHS[0]), frames(18, WIDTHS[-1]), epochs=1, eta=.05,
+                              validation=(frames(19, WIDTHS[0]), frames(20, WIDTHS[-1])), min_delta=wrong,
+                              **SETTINGS)
+
+    def test_min_delta_runs_out_the_patience_on_small_gains(self):
+        trained = network()
+        scripted = iter([.5, .48, .47, .46])
+        trained.evaluate = lambda inputs, targets, **settings: next(scripted)
+        history = trained.fit(frames(17, WIDTHS[0]), frames(18, WIDTHS[-1]), epochs=6, eta=.05,
+                              validation=(frames(19, WIDTHS[0]), frames(20, WIDTHS[-1])), patience=2,
+                              min_delta=.05, **SETTINGS)
+        self.assertEqual(history.validation, [.5, .48, .47])
+        self.assertEqual(history.best_epoch, 0)
+
     def test_a_score_alone_allows_patience_and_shows_in_verbose_lines(self):
         trained = network()
         scripted = iter([.2, .1, .1])
