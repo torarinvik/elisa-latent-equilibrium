@@ -106,7 +106,8 @@ class BlockLearning(unittest.TestCase):
             import numpy  # noqa: F401
             choices.extend([dict(optimizer="gauss_newton", eta=1.0),
                             dict(optimizer="gauss_newton", eta=1.0, damping_floor=.01, step_bound=.5),
-                            dict(optimizer="gauss_newton", eta=1.0, damping_floor=.01, step_bound=.5, probe_every=3)])
+                            dict(optimizer="gauss_newton", eta=1.0, damping_floor=.01, step_bound=.5, probe_every=3),
+                            dict(optimizer="gauss_newton", eta=1.0, damping=.01, step_bound=.5, trust=False)])
         except ImportError:
             pass
         for choice in choices:

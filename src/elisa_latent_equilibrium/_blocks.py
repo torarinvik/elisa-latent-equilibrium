@@ -189,19 +189,20 @@ class BlockLearner:
 
     def _gauss_newton_block(self, gpu, chunk, settings, newton):
         """One block of every network: its gradient, a probe every `probe_every` blocks, a step, and the trust
-        region's verdict per network."""
-        start = gpu.raw_state()
+        region's verdict per network. Only the trust region needs the state copies."""
+        trusting = newton["trust"]
+        start = gpu.raw_state() if trusting else None
         before = _per_network(gpu.run_blocks(*chunk, _plan(settings, _credit_phases(settings), self.continues)))
         self.continues = True
         gradients = [gpu.gradient(network) for network in range(gpu.networks)]
         if self._blocks % newton["probe_every"] == 0:
             self._probe(gpu, chunk, settings, newton["seed"])
         self._blocks += 1
-        kept = gpu.raw_state()
+        kept = gpu.raw_state() if trusting else None
         for network, (curvature, gradient) in enumerate(zip(self.curvatures, gradients)):
             gpu.set_gradient(curvature.precondition(gradient), network)
         gpu.run_blocks(*chunk, _plan(settings, _STEP, True))
-        if not newton["trust"]:
+        if not trusting:
             return before
         ended = gpu.raw_state()
         gpu.set_raw_state(gpu.with_trajectory_of(ended, start))
