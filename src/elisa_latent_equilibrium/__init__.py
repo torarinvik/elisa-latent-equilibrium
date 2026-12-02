@@ -493,10 +493,10 @@ def _adam_count(adam_steps):
     return {"adam_steps": adam_steps} if adam_steps else {}
 
 
-from ._population import GLEPopulation  # noqa: E402  (imports names defined above)
+from ._population import DeviceChunk, GLEPopulation  # noqa: E402  (imports names defined above)
 from ._two_layer import TwoLayerGLE  # noqa: E402  (imports names defined above)
 
-__all__ = ["DenseGLE", "FitHistory", "GLEPopulation", "MultilayerGLE", "TwoLayerGLE", "accuracy", "available_devices",
+__all__ = ["DenseGLE", "DeviceChunk", "FitHistory", "GLEPopulation", "MultilayerGLE", "TwoLayerGLE", "accuracy", "available_devices",
            "balanced_accuracy", "class_scores", "confusion_matrix", "cosine_decay", "cosine_restarts",
            "cross_entropy", "encode_labels", "exponential_decay", "final_rates", "folds", "linear_decay",
            "mean_absolute_error", "mean_rates", "mean_squared_error", "one_hot", "predicted_labels", "present",

@@ -198,6 +198,11 @@ class _PopulationMetrics(TypedDict):
     seconds: float
     allocated_bytes: int
 
+class DeviceChunk:
+    device: _Device
+    shape: tuple[int, int, int, int]
+    def __len__(self) -> int: ...
+
 class GLEPopulation:
     def __init__(self, networks: Iterable[MultilayerGLE], *, device: _Device = "cpu") -> None: ...
     def __len__(self) -> int: ...
@@ -206,13 +211,15 @@ class GLEPopulation:
     @property
     def device_metrics(self) -> _PopulationMetrics | None: ...
     def reset_state(self) -> None: ...
-    def train(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
-              targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *,
+    def train(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer | DeviceChunk,
+              targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer | DeviceChunk, *,
               dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0, weight_decay: float = 0.0,
               momentum: float = 0.0, nesterov: bool = False, optimizer: _Optimizer = "sgd",
               betas: tuple[float, float] | None = None, epsilon: float | None = None, pal_noise: float = 0.0,
               pal_rate: float = 0.0, pal_decay: float | None = None,
               pal_seed: SupportsIndex = 0, threads: SupportsIndex | None = None) -> tuple[float, ...]: ...
+    def to_device(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
+                  targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer) -> tuple[DeviceChunk, DeviceChunk]: ...
     def fit(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
             targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, epochs: SupportsIndex, dt: float,
             tau_m: float, tau_r: float, eta: float, chunk_steps: SupportsIndex | None = None,

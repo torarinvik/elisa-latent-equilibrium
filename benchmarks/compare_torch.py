@@ -50,7 +50,8 @@ class Library:
         self.options = dict(options) if population else dict(options, vectorized=device == "cpu")
         self.model = (GLEPopulation.from_state_dicts(checkpoints, device=device) if population
                       else MultilayerGLE.from_state_dict(checkpoints[0], device=device))
-        self.inputs, self.targets = (inputs, targets) if population else (inputs.cast("B").cast(
+        # Each side keeps its data on its device, as PyTorch's tensors are.
+        self.inputs, self.targets = self.model.to_device(inputs, targets) if population else (inputs.cast("B").cast(
             "f", inputs.shape[1:]), targets.cast("B").cast("f", targets.shape[1:]))
 
     def chunk(self):

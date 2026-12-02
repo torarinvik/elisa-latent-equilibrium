@@ -430,6 +430,10 @@ shape `(networks, steps, batch, width)`, or a sequence of the chunks
 `MultilayerGLE.train()` accepts. `train()` returns one loss per network,
 and with `momentum=` or `optimizer="adam"` each network keeps moments of its
 own; the networks share one count of Adam steps.
+`to_device(inputs, targets)` packs a chunk once and keeps it on the
+population's device as two `DeviceChunk`s, which `train()` takes in place of
+buffers: a chunk trained on again and again then crosses to a CUDA or ROCm
+device once rather than with every call.
 `GLEPopulation.from_widths(count, batch, widths, seed=0)` builds `count`
 networks as `MultilayerGLE.from_widths` does, each from its own seeds, for
 an ensemble or a sweep over starting weights. `state_dicts()` and `GLEPopulation.from_state_dicts()` save and restore the
@@ -468,7 +472,7 @@ slower core holds a network for a few steps rather than a whole chunk.
 | --- | --- |
 | `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
 | `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
-| `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts`, `load_state_dicts` |
+| `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `to_device`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts`, `load_state_dicts` |
 | `FitHistory` | What `fit` returns: each pass's loss, with `validation`, `scores`, `best_epoch` and `seconds` |
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |
 | `available_devices()` | The devices that can train here, `"cpu"` first |

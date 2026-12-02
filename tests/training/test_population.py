@@ -316,6 +316,41 @@ class PopulationTests(unittest.TestCase):
         if DEVICE != "cpu":
             self.assertEqual([member.state_dict() for member in originals], untouched)
 
+    def test_chunks_kept_on_the_device_train_as_their_buffers_do(self):
+        inputs, targets = chunks(5, WIDTHS[0]), chunks(6, WIDTHS[-1])
+        given = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        kept = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        kept_inputs, kept_targets = kept.to_device(inputs, targets)
+        self.assertEqual(kept_inputs.shape, (NETWORKS, STEPS, BATCH, WIDTHS[0]))
+        self.assertEqual(kept_targets.shape, (NETWORKS, STEPS, BATCH, WIDTHS[-1]))
+        self.assertEqual(kept_targets.device, DEVICE)
+        for _ in range(3):
+            expected = given.train(inputs, targets, **OPTIONS)
+            actual = kept.train(kept_inputs, kept_targets, **OPTIONS)
+            for mine, theirs in zip(actual, expected):
+                self.assertTrue(isclose(mine, theirs, rel_tol=1e-6, abs_tol=1e-9), (mine, theirs))
+        self.assertEqual(kept.state_dicts(), given.state_dicts())
+        # A copy of the same shape on the same device trains on them too.
+        self.assertEqual(len(kept.copy().train(kept_inputs, kept_targets, **OPTIONS)), NETWORKS)
+
+    def test_kept_chunks_go_only_to_train_on_a_population_they_fit(self):
+        population = GLEPopulation([network(0), network(1)], device=DEVICE)
+        inputs, targets = chunks(1, WIDTHS[0])[:2], chunks(2, WIDTHS[-1])[:2]
+        kept_inputs, kept_targets = population.to_device(inputs, targets)
+        with self.assertRaisesRegex(TypeError, "both come from to_device"):
+            population.train(kept_inputs, targets, **OPTIONS)
+        larger = GLEPopulation([network(0), network(1), network(2)], device=DEVICE)
+        with self.assertRaisesRegex(ValueError, "does not fit"):
+            larger.train(kept_inputs, kept_targets, **OPTIONS)
+        with self.assertRaisesRegex(TypeError, "already kept"):
+            population.to_device(kept_inputs, kept_targets)
+        with self.assertRaisesRegex(TypeError, r"train\(\) only"):
+            population.predict(kept_inputs, dt=OPTIONS["dt"], tau_m=OPTIONS["tau_m"], tau_r=OPTIONS["tau_r"])
+        if DEVICE != "cpu":
+            elsewhere = GLEPopulation([network(0), network(1)])
+            with self.assertRaisesRegex(ValueError, "not on the population's"):
+                elsewhere.train(kept_inputs, kept_targets, **OPTIONS)
+
     def test_rejects_mismatched_networks_and_chunks(self):
         other = MultilayerGLE([DenseGLE(BATCH, 3, 2, [0.] * 6)])
         with self.assertRaisesRegex(ValueError, "share one shape"):

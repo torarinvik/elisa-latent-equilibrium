@@ -144,3 +144,8 @@ summation order can differ from the CPU's in the last bits. Phase timing uses
 the matrix path, so it covers those networks. A layer that keeps moments for
 momentum or Adam has its summed weight gradients written by one multiply, and
 a kernel then moves each weight through its moments.
+
+Each chunk's inputs and targets are copied to the device ahead of its
+kernels, on the same stream. A population's `to_device()` copies them once
+into device memory of their own, which later chunks copy from on the
+device instead of from the host.

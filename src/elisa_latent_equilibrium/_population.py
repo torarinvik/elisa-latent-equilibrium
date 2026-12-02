@@ -16,9 +16,35 @@ from ._population_fit import PopulationFitting
 from ._workflow import _chunk, _repeat
 
 
+def _owned(values):
+    """An FP32 array of `values` that nothing else can change."""
+    owned = array("f")
+    owned.frombytes(memoryview(values).cast("B"))
+    return owned
+
+
 def _kind(layer):
     """What a layer's device layout depends on beyond its shape."""
     return (layer.activation, layer.eta_scale, *(_model_part(layer, name) is None for name in _MODEL_PARTS))
+
+
+class DeviceChunk:
+    """One chunk of a population's inputs or targets, packed once and kept on its device.
+
+    `GLEPopulation.to_device()` makes them and `train()` takes them in place
+    of buffers, so a chunk trained on again and again is packed, and on a GPU
+    copied to the device, only once. `shape` is (networks, steps, batch,
+    width) and `device` the device that holds the values.
+    """
+
+    def __init__(self, values, device, shape):
+        self._values, self.device, self.shape = values, device, shape
+
+    def __len__(self):
+        return len(self._values)
+
+    def __repr__(self):
+        return f"DeviceChunk(shape={self.shape}, device={self.device!r})"
 
 
 class GLEPopulation(PopulationFitting):
@@ -123,8 +149,11 @@ class GLEPopulation(PopulationFitting):
         not depend on it. eta_backward is the learning rate of the layers'
         backward weights, and weight_decay, momentum, nesterov, optimizer,
         betas, epsilon and the pal_ settings work as MultilayerGLE.run() describes;
-        each network keeps its own moments.
+        each network keeps its own moments. Inputs and targets may instead
+        both be the DeviceChunks to_device() gives.
         """
+        if isinstance(inputs, DeviceChunk) != isinstance(targets, DeviceChunk):
+            raise TypeError("inputs and targets must both come from to_device(), or neither")
         width, outputs = self._shape[0][1], self._shape[-1][2]
         backward_rate = _finite_fp32(eta_backward, "eta_backward")
         alignment = _alignment(pal_noise, pal_rate, pal_decay, pal_seed, self._steps)
@@ -149,6 +178,28 @@ class GLEPopulation(PopulationFitting):
         self._steps += steps
         self._adam_steps += steps if adam["stepping"] else 0
         return losses if self._count > 1 else (losses,)
+
+    def to_device(self, inputs, targets):
+        """Inputs and targets packed once and kept on the population's device, as two DeviceChunks for train().
+
+        They take the shapes train() accepts. On CUDA and ROCm the chunk then
+        crosses to the device once rather than with every call; elsewhere it
+        is packed once. A chunk serves any population of this one's shape on
+        the same device.
+        """
+        if isinstance(inputs, DeviceChunk) or isinstance(targets, DeviceChunk):
+            raise TypeError("inputs and targets are already kept on a device")
+        batch, width, outputs = *self._shape[0][:2], self._shape[-1][2]
+        frames, wanted = self._packed(inputs, width, "inputs"), self._packed(targets, outputs, "targets")
+        steps = len(frames) // (self._count * batch * width)
+        if len(wanted) != self._count * steps * batch * outputs:
+            raise ValueError("inputs and targets must contain the same number of frames")
+        if steps == 0:
+            raise ValueError("targets must contain at least one frame")
+        kept = ((self._gpu.keep_frames(frames), self._gpu.keep_frames(wanted))
+                if self._gpu is not None and self._gpu.keeps_frames() else (_owned(frames), _owned(wanted)))
+        return (DeviceChunk(kept[0], self._device, (self._count, steps, batch, width)),
+                DeviceChunk(kept[1], self._device, (self._count, steps, batch, outputs)))
 
     def _start_moments(self, names):
         """Give every network's layers zero moments `names` where they keep none yet."""
@@ -190,6 +241,8 @@ class GLEPopulation(PopulationFitting):
 
     def _packed(self, values, width, name):
         """Every network's chunk in one FP32 buffer, without copying an already packed one."""
+        if isinstance(values, DeviceChunk):
+            return self._kept_values(values, width, name)
         view = self._packed_view(values, width, name)
         if view is not None:
             return view
@@ -200,6 +253,14 @@ class GLEPopulation(PopulationFitting):
         for chunk in chunks:
             packed.frombytes(memoryview(chunk).cast("B"))
         return packed
+
+    def _kept_values(self, chunk, width, name):
+        """What `chunk` holds, once it is known to fit this population."""
+        if chunk.device != self._device:
+            raise ValueError(f"{name} are kept on {chunk.device!r}, not on the population's {self._device!r}")
+        if chunk.shape[0] != self._count or chunk.shape[2:] != (self._shape[0][0], width):
+            raise ValueError(f"{name} were kept with shape {chunk.shape}, which does not fit this population")
+        return chunk._values
 
     def _packed_view(self, values, width, name):
         """A flat view of a (networks, steps, batch, width) FP32 buffer, or None for other input."""
@@ -230,6 +291,8 @@ class GLEPopulation(PopulationFitting):
 
     def _chunks(self, values, width, name):
         """One packed FP32 sequence per network."""
+        if isinstance(values, DeviceChunk):
+            raise TypeError(f"{name} kept by to_device() go to train() only")
         batch = self._shape[0][0]
         flat = self._packed_view(values, width, name)
         if flat is not None:

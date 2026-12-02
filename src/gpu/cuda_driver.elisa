@@ -26,6 +26,7 @@ extern cuMemcpyHtoD_v2(destination: uintptr, source: uintptr, bytes: usize) -> i
 extern cuMemcpyHtoDAsync_v2(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32
 extern cuMemcpyDtoH_v2(destination: uintptr, source: uintptr, bytes: usize) -> i32
 extern cuMemcpyDtoHAsync_v2(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32
+extern cuMemcpyDtoDAsync_v2(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32
 # Page-locked host memory, which the device reads and writes without staging.
 extern cuMemAllocHost_v2(address: mutable uintptr&, bytes: usize) -> i32
 extern cuMemFreeHost(address: uintptr) -> i32
@@ -103,6 +104,10 @@ module Driver:
 
         def copy_to_device_async(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32:
             cuMemcpyHtoDAsync_v2(destination, source, bytes, stream)
+
+        # Queues a copy between two device addresses.
+        def copy_on_device_async(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32:
+            cuMemcpyDtoDAsync_v2(destination, source, bytes, stream)
 
         def copy_to_host(destination: uintptr, source: uintptr, bytes: usize) -> i32:
             cuMemcpyDtoH_v2(destination, source, bytes)

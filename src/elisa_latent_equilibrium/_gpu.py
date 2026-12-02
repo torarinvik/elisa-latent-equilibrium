@@ -93,6 +93,12 @@ def _declare(native):
     # Layer count is followed by the network count. The rest matches elisa_gpu_run.
     native.elisa_gpu_run_networks.argtypes = [
         c_void_p, c_void_p, c_uint, c_uint, *native.elisa_gpu_run.argtypes[3:]]
+    if hasattr(native, "elisa_gpu_keep"):
+        native.elisa_gpu_keep.argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
+        native.elisa_gpu_keep.restype = c_void_p
+        native.elisa_gpu_release_kept.argtypes = [c_void_p, c_void_p]
+        native.elisa_gpu_release_kept.restype = None
+        native.elisa_gpu_run_networks_kept.argtypes = native.elisa_gpu_run_networks.argtypes
 
 
 def device_state(layer, state):
@@ -127,6 +133,32 @@ def _pointer(values):
     buffer_type = c_float * len(values)
     return (buffer_type.from_buffer_copy(values) if view.readonly
             else buffer_type.from_buffer(values))
+
+
+class DeviceFrames:
+    """FP32 values a trainer copied into device memory of their own, which its chunks read in place of host frames.
+
+    The memory lives as long as this object. It keeps the trainer that made
+    it alive, and with it the device's context.
+    """
+
+    def __init__(self, training, values):
+        self._training = training
+        self._count = len(values)
+        error = create_string_buffer(1024)
+        with training._lock:
+            training._check_state()
+            self.address = training._library.elisa_gpu_keep(training._handle, _pointer(values), self._count, error)
+        if not self.address:
+            raise RuntimeError(error.value.decode(errors="replace"))
+
+    def __len__(self):
+        return self._count
+
+    def __del__(self):
+        # No lock: a collection may run while this thread holds the trainer's.
+        if getattr(self, "address", None):
+            self._training._library.elisa_gpu_release_kept(self._training._handle, self.address)
 
 
 class GPUTraining:
@@ -194,6 +226,14 @@ class GPUTraining:
         self.memory_bytes = 0
         self.phase_seconds = None
 
+    def keeps_frames(self):
+        """Whether `keep_frames` can hold values on this backend's device."""
+        return hasattr(self._library, "elisa_gpu_keep")
+
+    def keep_frames(self, values):
+        """`values` in device memory that `run` reads as its frames or signals, uploaded once."""
+        return DeviceFrames(self, values)
+
     def keeps(self, moment):
         """Whether the layers keep `moment`, one of the moments `_MOMENT_PARTS` names."""
         return any(counts[_MOMENT_PARTS[moment]] is not None for counts in self._counts)
@@ -227,7 +267,8 @@ class GPUTraining:
         `alignment` the Phaseless Alignment Learning settings, and
         `descent` the momentum that carries the velocities of layers that
         keep them, whether steps look ahead by Nesterov's rule, and the
-        chunk's Adam settings.
+        chunk's Adam settings. Frames and signals are both host buffers, or
+        both `DeviceFrames`.
         """
         losses = (c_float * self._networks)()
         seconds = c_double()
@@ -242,10 +283,17 @@ class GPUTraining:
         with self._lock:
             self._check_state()
             self._set_descent(*descent)
-            shared = (_pointer(frames), _pointer(signals), batch, steps, record_layer, supervised,
+            kept = isinstance(frames, DeviceFrames)
+            if kept != isinstance(signals, DeviceFrames):
+                raise TypeError("frames and signals must both be kept on the device, or neither")
+            sources = (frames.address, signals.address) if kept else (_pointer(frames), _pointer(signals))
+            shared = (*sources, batch, steps, record_layer, supervised,
                       *parameters, *(alignment[name] for name in ("deviation", "rate", "decay", "seed", "first_step")),
                       losses, _pointer(trajectory), byref(seconds), byref(memory), phases, error)
-            if self._networks > 1:
+            if kept:
+                status = self._library.elisa_gpu_run_networks_kept(
+                    self._handle, self._layout, self._layer_count, self._networks, *shared)
+            elif self._networks > 1:
                 status = self._library.elisa_gpu_run_networks(
                     self._handle, self._layout, self._layer_count, self._networks, *shared)
             else:

@@ -24,6 +24,7 @@ extern hipMemcpyHtoD(destination: uintptr, source: uintptr, bytes: usize) -> i32
 extern hipMemcpyHtoDAsync(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32
 extern hipMemcpyDtoH(destination: uintptr, source: uintptr, bytes: usize) -> i32
 extern hipMemcpyDtoHAsync(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32
+extern hipMemcpyDtoDAsync(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32
 # Page-locked host memory, which the device reads and writes without staging.
 extern hipHostMalloc(address: mutable uintptr&, bytes: usize, flags: u32) -> i32
 extern hipHostFree(address: uintptr) -> i32
@@ -102,6 +103,10 @@ module Driver:
 
         def copy_to_device_async(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32:
             hipMemcpyHtoDAsync(destination, source, bytes, stream)
+
+        # Queues a copy between two device addresses.
+        def copy_on_device_async(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32:
+            hipMemcpyDtoDAsync(destination, source, bytes, stream)
 
         def copy_to_host(destination: uintptr, source: uintptr, bytes: usize) -> i32:
             hipMemcpyDtoH(destination, source, bytes)
