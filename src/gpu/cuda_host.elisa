@@ -13,7 +13,7 @@ include "./cuda_driver.elisa"
 # Threads per block of `train_chunk` and of `add_squares`.
 const CHUNK_THREADS: u32 = 256
 # The widest stage, in elements, that `train_chunk` runs in a single block.
-const SINGLE_BLOCK_ELEMENTS: usize = 1024
+const SINGLE_BLOCK_ELEMENTS: usize = 256
 # Threads per block of the other kernels.
 const GROUP_THREADS: u32 = 128
 # Matrix multiplies take over once a layer's forward pass reaches this many multiply-accumulates.
