@@ -1,6 +1,7 @@
 """
-How a layer's step, or a population's chunk, spreads over threads. Samples
-are independent while the neurons advance, outputs while they learn, and
+How a layer's step, or a population's chunk, spreads over threads. Outputs
+are independent while a layer that keeps transposed weights writes its
+drives, samples while the neurons advance, outputs while they learn, and
 inputs while the backward weights learn, and networks of a population
 share nothing, so each phase splits into runs that no two workers share.
 Every worker takes the next run nobody has taken until none is left, so a
@@ -31,6 +32,14 @@ extend DenseLayer:
             requires first <= runs.stop
             first + runs.length if runs.stop - first > runs.length else runs.stop
 
+        def project_band(band: Band) -> i64 can[Unsafe.PointerCast]:
+            region band_scope:
+                work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
+                while first < band.runs.stop |first: usize = next_run(band.runs)|:
+                    project_panels(work, first, run_end(band.runs, first))
+                    first <- next_run(band.runs)
+            0
+
         def forward_band(band: Band) -> i64 can[Unsafe.PointerCast]:
             region band_scope:
                 work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
@@ -47,6 +56,14 @@ extend DenseLayer:
                     first <- next_run(band.runs)
             0
 
+        def learn_panel_band(band: Band) -> i64 can[Unsafe.PointerCast]:
+            region band_scope:
+                work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
+                while first < band.runs.stop |first: usize = next_run(band.runs)|:
+                    learn_panels(work, first, run_end(band.runs, first))
+                    first <- next_run(band.runs)
+            0
+
         def learn_backward_band(band: Band) -> i64 can[Unsafe.PointerCast]:
             region band_scope:
                 work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
@@ -58,10 +75,23 @@ extend DenseLayer:
         # Runs one layer's step on `count` workers of the pool, one phase after the other.
         def step_in_bands(work: LayerStep&, pool: mutable ThreadPool&, count: Dimension) -> void can[Unsafe.PointerCast]:
             address: uintptr = address_of_step(work)
+            if work.transposed.len != 0:
+                project_in_bands(address, pool, count, panel_count(work.outputs))
             forward_in_bands(address, pool, count, work.batch)
-            learn_in_bands(address, pool, count, work.outputs)
+            if learns_by_panel(work):
+                learn_panels_in_bands(address, pool, count, panel_count(work.outputs))
+            else:
+                learn_in_bands(address, pool, count, work.outputs)
             if learns_backward(work) or learns_aligned(work):
                 learn_backward_in_bands(address, pool, count, work.width)
+
+        # Writes the drives of a layer that keeps transposed weights one panel of outputs per run.
+        def project_in_bands(address: uintptr, pool: mutable ThreadPool&, count: Dimension, panels: usize) -> void can[Unsafe.PointerCast]:
+            taken: mutable AtomicCell[i64] = zeroed
+            can Parallel:
+                nursery on(pool):
+                    for worker in 0..<count:
+                        submit project_band(Band{step: address, runs: Runs{taken: address_of_counter(&taken), length: 1, stop: panels}})
 
         def forward_in_bands(address: uintptr, pool: mutable ThreadPool&, count: Dimension, samples: usize) -> void can[Unsafe.PointerCast]:
             taken: mutable AtomicCell[i64] = zeroed
@@ -76,6 +106,14 @@ extend DenseLayer:
                 nursery on(pool):
                     for worker in 0..<count:
                         submit learn_band(Band{step: address, runs: Runs{taken: address_of_counter(&taken), length: RUN_LENGTH, stop: outputs}})
+
+        # Learns the weights of a layer that keeps transposed weights one panel of outputs per run.
+        def learn_panels_in_bands(address: uintptr, pool: mutable ThreadPool&, count: Dimension, panels: usize) -> void can[Unsafe.PointerCast]:
+            taken: mutable AtomicCell[i64] = zeroed
+            can Parallel:
+                nursery on(pool):
+                    for worker in 0..<count:
+                        submit learn_panel_band(Band{step: address, runs: Runs{taken: address_of_counter(&taken), length: 1, stop: panels}})
 
         def learn_backward_in_bands(address: uintptr, pool: mutable ThreadPool&, count: Dimension, inputs: usize) -> void can[Unsafe.PointerCast]:
             taken: mutable AtomicCell[i64] = zeroed

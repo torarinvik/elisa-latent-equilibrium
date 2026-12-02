@@ -427,15 +427,22 @@ each thread takes the next network nobody has taken.
 
 The CPU backend runs a chunk in Elisa. A layer with enough work spreads
 over threads: samples are independent while the neurons advance, and
-outputs are independent while they learn. Each phase splits into runs of
-four samples or four outputs, and every thread takes the next run nobody
-has taken, so a faster core takes more runs. `threads=` on `run()` and
-`train()` caps how many are used, and defaults to the available cores up
-to sixteen. The result is the same bits on any number of threads. The
+outputs are independent while the drives are summed and while the weights
+learn. Each phase splits into runs, and every thread takes the next run
+nobody has taken, so a faster core takes more runs. `threads=` on `run()`
+and `train()` caps how many are used, and defaults to the available cores
+up to sixteen. The result is the same bits on any number of threads. The
 drives, the feedback and the weight gradients each take four samples, or
 four outputs, at a time, so every weight row loaded serves four totals;
 each total still adds its rows in order, so the bits match taking them
 one by one. A layer as narrow as four inputs takes them this way too.
+
+A layer with sixteen outputs or more keeps a copy of its weights with
+inputs as rows, grouped into panels of sixteen outputs whose rows sit side
+by side. A run sums the drives of one panel for every group of four
+samples, a chunk of inputs at a time, so the chunk's rows stay in the
+nearest cache while each group adds them. A run also learns one panel,
+four inputs at a time, from the panel's errors copied side by side.
 
 Metal and CUDA run the full update
 on the GPU and reuse model state and workspace across calls. A GPU

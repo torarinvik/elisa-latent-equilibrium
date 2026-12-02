@@ -19,8 +19,8 @@ struct FourTotals:
     # From one row's factor to the next row's, within a run.
     scale_step: usize
 
-# Four neighbouring outputs whose weights learn together, and what they learn from.
-struct FourOutputs:
+# Neighbouring outputs whose weights learn together, four or a panel of sixteen, and what they learn from.
+struct OutputGroup:
     weights: mutable view[f32]
     # Empty where the layer keeps no transposed copy of its weights.
     transposed: mutable view[f32]
@@ -29,7 +29,7 @@ struct FourOutputs:
     batch_size: Dimension
     input_count: usize
     output_count: usize
-    # The first of the four.
+    # The first of the group.
     output: usize
     learning_rate: f32
     # What each weight is scaled by before its step, which is one without weight decay.
@@ -120,7 +120,7 @@ extend DenseLayer:
         # Advances samples `sample` to `sample + 3` of a plain layer and sends their errors to its inputs.
         def forward_four_plain_samples(work: LayerStep&, sample: usize) -> void:
             if work.transposed.len != 0:
-                project_four_samples(work.transposed, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs)
+                take_drives(work.drives, work.layer.rates, sample, work.outputs, panel_count(work.outputs) * BLOCK_LANES)
             for member in sample..<sample + BLOCK_RUNS:
                 advance_plain_neurons(work, member)
             if work.feeds_back:
@@ -129,7 +129,7 @@ extend DenseLayer:
         """
         Advances samples `sample` to `sample + 3` of a layer with an activation
         or time constants of its own. Each sample's errors move and its rates
-        are kept before any of the four projections overwrite them.
+        are kept before any of the four drives overwrite them.
         """
         def forward_four_general_samples(work: LayerStep&, sample: usize) -> void:
             for member in sample..<sample + BLOCK_RUNS:
@@ -137,7 +137,7 @@ extend DenseLayer:
                     move_errors(work, member)
                 keep_rates(work, member)
             if work.transposed.len != 0:
-                project_four_samples(work.transposed, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs)
+                take_drives(work.drives, work.layer.rates, sample, work.outputs, panel_count(work.outputs) * BLOCK_LANES)
             else:
                 for member in sample..<sample + BLOCK_RUNS:
                     project_sample(work, member)
@@ -166,12 +166,69 @@ extend DenseLayer:
                 for member in sample..<sample + BLOCK_RUNS:
                     propagate_feedback(work.layer.weights, work.layer.errors, work.layer.feedback, member, work.width, work.outputs)
 
-        # Writes the drives of samples `sample` to `sample + 3` into `drives`, summing by input.
-        def project_four_samples(transposed: view[f32], bias: view[f32], inputs: view[f32], drives: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
-            first: usize = sample * output_count
-            for position in 0..<BLOCK_RUNS * output_count:
-                drives[first + position] <- bias[position % output_count]
-            add_rows_to_runs(drives[first:first + BLOCK_RUNS * output_count], transposed, inputs[sample * input_count:(sample + BLOCK_RUNS) * input_count], FourTotals{total_stride: output_count, row_stride: output_count, row_count: input_count, scale_stride: input_count, scale_step: 1}, output_count)
+        """
+        Moves the drives of samples `sample` to `sample + 3`, written ahead a
+        panel at a time, into their rates. Each sample's drives fill whole
+        panels, so they sit `padded_count` apart.
+        """
+        def take_drives(drives: view[f32], rates: mutable view[f32], sample: usize, output_count: usize, padded_count: usize) -> void:
+            requires output_count <= padded_count and (sample + BLOCK_RUNS) * padded_count <= drives.len
+            requires (sample + BLOCK_RUNS) * output_count <= rates.len
+            for member in sample..<sample + BLOCK_RUNS:
+                for output in 0..<output_count:
+                    rates[member * output_count + output] <- drives[member * padded_count + output]
+
+        # How many inputs every group of four samples adds to a panel's drives before the groups move on to the next inputs.
+        const PANEL_CHUNK: usize = 256
+
+        # How many panels of sixteen outputs cover `outputs`, the last padded when sixteen do not divide them.
+        def panel_count(outputs: usize) -> usize:
+            (outputs + BLOCK_LANES - 1) / BLOCK_LANES
+
+        # Writes the drives of panels `first` up to `stop` for every sample that goes four at a time.
+        def project_panels(work: LayerStep&, first: usize, stop: usize) -> void:
+            for panel in first..<stop:
+                project_panel(work.transposed, work.layer.bias, work.inputs, work.drives, grouped_count(work.batch), work.width, work.outputs, panel)
+
+        """
+        Writes into `drives` the drives of the first `samples` samples, four
+        at a time, for the sixteen outputs of `panel`, those past the last
+        output being zero. Every group of four samples adds a chunk of the
+        inputs before the next group adds the same chunk, so all but the
+        first group read that chunk of the panel's weights from the nearest
+        cache. Each drive still adds its inputs one by one in order, so the
+        bits match adding all the inputs at once.
+        """
+        def project_panel(transposed: view[f32], bias: view[f32], inputs: view[f32], drives: mutable view[f32], samples: usize, input_count: usize, output_count: usize, panel: usize) -> void:
+            requires panel < panel_count(output_count) and samples % BLOCK_RUNS == 0 and bias.len == output_count
+            requires transposed.len == panel_count(output_count) * BLOCK_LANES * input_count
+            requires samples * input_count <= inputs.len and samples * panel_count(output_count) * BLOCK_LANES <= drives.len
+            padded_count: usize = panel_count(output_count) * BLOCK_LANES
+            first_output: usize = BLOCK_LANES * panel
+            start_panel(bias, drives, samples, first_output, padded_count)
+            rows: view[f32] = transposed[panel * BLOCK_LANES * input_count:(panel + 1) * BLOCK_LANES * input_count]
+            for chunk in 0..<(input_count + PANEL_CHUNK - 1) / PANEL_CHUNK:
+                first_input: usize = PANEL_CHUNK * chunk
+                stop_input: usize = first_input + PANEL_CHUNK if first_input + PANEL_CHUNK < input_count else input_count
+                for group in 0..<samples / BLOCK_RUNS:
+                    # The four samples' drives for the panel's outputs, from the first sample's first one.
+                    first_drive: usize = BLOCK_RUNS * group * padded_count + first_output
+                    add_rows_to_four_runs[16, 64](drives[first_drive:first_drive + (BLOCK_RUNS - 1) * padded_count + BLOCK_LANES], rows[first_input * BLOCK_LANES:stop_input * BLOCK_LANES], inputs[BLOCK_RUNS * group * input_count + first_input:(BLOCK_RUNS * group + BLOCK_RUNS) * input_count], FourTotals{total_stride: padded_count, row_stride: BLOCK_LANES, row_count: stop_input - first_input, scale_stride: input_count, scale_step: 1}, 0, 0)
+
+        # Starts the first `samples` samples' drives for the sixteen outputs from `first_output` at their biases, and at zero past the last output.
+        def start_panel(bias: view[f32], drives: mutable view[f32], samples: usize, first_output: usize, padded_count: usize) -> void:
+            requires first_output + BLOCK_LANES <= padded_count and samples * padded_count <= drives.len
+            for sample in 0..<samples:
+                for lane in first_output..<first_output + BLOCK_LANES:
+                    drives[sample * padded_count + lane] <- (bias[lane] if lane < bias.len else 0.0)
+
+        """
+        Where the transposed weights keep the weight from input `feature` to
+        `output`: each panel of sixteen outputs holds its inputs' rows in
+        turn, sixteen weights to a row.
+        """
+        def packed_position(feature: usize, output: usize, input_count: usize) -> usize:
+            ((output / BLOCK_LANES) * input_count + feature) * BLOCK_LANES + output % BLOCK_LANES
 
         # Sends the errors of samples `sample` to `sample + 3` to their inputs through the forward weights.
         def feed_back_four_samples(weights: view[f32], errors: view[f32], feedback: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
@@ -181,7 +238,7 @@ extend DenseLayer:
             add_rows_to_runs(feedback[first:first + BLOCK_RUNS * input_count], weights, errors[sample * output_count:(sample + BLOCK_RUNS) * output_count], FourTotals{total_stride: input_count, row_stride: input_count, row_count: output_count, scale_stride: output_count, scale_step: 1}, input_count)
 
         # Learns the weights of four outputs, in the widest pieces of sixteen, eight or four features their rows hold.
-        def learn_four_outputs(group: FourOutputs) -> void:
+        def learn_four_outputs(group: OutputGroup) -> void:
             requires NARROWEST_BLOCK <= group.input_count and group.output + BLOCK_RUNS <= group.output_count
             if group.input_count >= BLOCK_LANES:
                 learn_in_pieces[16, 64](group)
@@ -196,7 +253,7 @@ extend DenseLayer:
         of `Lanes`, the last `Lanes` features learn only those no other piece
         covers.
         """
-        def learn_in_pieces[Lanes: usize, Size: usize](group: FourOutputs) -> void:
+        def learn_in_pieces[Lanes: usize, Size: usize](group: OutputGroup) -> void:
             requires Lanes <= group.input_count
             for piece in 0..<group.input_count / Lanes:
                 learn_four_output_lanes[Lanes, Size](group, piece * Lanes, 0)
@@ -204,12 +261,55 @@ extend DenseLayer:
                 learn_four_output_lanes[Lanes, Size](group, group.input_count - Lanes, Lanes - group.input_count % Lanes)
 
         # Learns `Lanes` features, from `feature`, of the four outputs, skipping the first `first_learned` of them.
-        def learn_four_output_lanes[Lanes: usize, Size: usize](group: FourOutputs, feature: usize, first_learned: usize) -> void:
+        def learn_four_output_lanes[Lanes: usize, Size: usize](group: OutputGroup, feature: usize, first_learned: usize) -> void:
             requires feature + Lanes <= group.input_count
             gradients: f32[Size] = sums_of_four_runs[Lanes, Size](zeroed, group.inputs[feature:group.inputs.len], group.errors[group.output:group.errors.len], FourTotals{total_stride: Lanes, row_stride: group.input_count, row_count: group.batch_size, scale_stride: 1, scale_step: group.output_count}, 0)
             for lane in 0..<Size:
                 if lane % Lanes >= first_learned:
                     store_learned_weight(group.weights, group.transposed, group.output + lane / Lanes, feature + lane % Lanes, gradients[lane], group.learning_rate, group.keep, group.batch_size, group.input_count, group.output_count)
+
+        # Whether a layer learns a panel of sixteen outputs at a time, which needs its transposed weights and drive memory.
+        def learns_by_panel(work: LayerStep&) -> bool:
+            work.transposed.len != 0 and work.width >= NARROWEST_BLOCK
+
+        # Learns the weights and biases of panels `first` up to `stop`.
+        def learn_panels(work: LayerStep&, first: usize, stop: usize) -> void:
+            requires learns_by_panel(work) and work.drives.len == work.batch * panel_count(work.outputs) * BLOCK_LANES
+            if work.rule.eta != 0.0:
+                for panel in first..<stop:
+                    first_output: usize = panel * BLOCK_LANES
+                    learn_panel(OutputGroup{weights: work.layer.weights, transposed: work.transposed, errors: work.layer.errors, inputs: work.inputs, batch_size: work.batch, input_count: work.width, output_count: work.outputs, output: first_output, learning_rate: work.rule.eta, keep: work.rule.weight_keep}, work.drives[panel * work.batch * BLOCK_LANES:(panel + 1) * work.batch * BLOCK_LANES])
+                    learn_bias(work.layer.bias, work.layer.errors, work.batch, work.outputs, first_output, (first_output + BLOCK_LANES if first_output + BLOCK_LANES < work.outputs else work.outputs), work.rule.eta)
+
+        """
+        Learns the weights of the sixteen outputs from `group.output`, four
+        inputs at a time. Their errors are first copied side by side into
+        `gathered`, sample after sample, so that every four inputs read them
+        from the nearest cache. Each gradient still adds the batch in order,
+        so the bits match learning four outputs at a time.
+        """
+        def learn_panel(group: OutputGroup, gathered: mutable view[f32]) -> void:
+            requires gathered.len == group.batch_size * BLOCK_LANES and NARROWEST_BLOCK <= group.input_count
+            gather_panel_errors(group.errors, gathered, group.batch_size, group.output, group.output_count)
+            for piece in 0..<group.input_count / BLOCK_RUNS:
+                learn_panel_inputs(group, gathered, BLOCK_RUNS * piece, 0)
+            if group.input_count % BLOCK_RUNS != 0:
+                learn_panel_inputs(group, gathered, group.input_count - BLOCK_RUNS, BLOCK_RUNS - group.input_count % BLOCK_RUNS)
+
+        # Copies the batch's errors of the sixteen outputs from `first_output` side by side, zero past the last output.
+        def gather_panel_errors(errors: view[f32], gathered: mutable view[f32], batch_size: Dimension, first_output: usize, output_count: usize) -> void:
+            requires gathered.len == batch_size * BLOCK_LANES and errors.len == batch_size * output_count
+            for sample in 0..<batch_size:
+                for lane in 0..<BLOCK_LANES:
+                    gathered[sample * BLOCK_LANES + lane] <- (errors[sample * output_count + first_output + lane] if first_output + lane < output_count else 0.0)
+
+        # Learns inputs `feature` to `feature + 3` of the panel's outputs, skipping the first `first_learned` of those inputs.
+        def learn_panel_inputs(group: OutputGroup, gathered: view[f32], feature: usize, first_learned: usize) -> void:
+            requires feature + BLOCK_RUNS <= group.input_count
+            gradients: f32[64] = sums_of_four_runs[16, 64](zeroed, gathered, group.inputs[feature:group.inputs.len], FourTotals{total_stride: BLOCK_LANES, row_stride: BLOCK_LANES, row_count: group.batch_size, scale_stride: 1, scale_step: group.input_count}, 0)
+            for lane in 0..<BLOCK_RUNS * BLOCK_LANES:
+                if lane / BLOCK_LANES >= first_learned and group.output + lane % BLOCK_LANES < group.output_count:
+                    store_learned_weight(group.weights, group.transposed, group.output + lane % BLOCK_LANES, feature + lane / BLOCK_LANES, gradients[lane], group.learning_rate, group.keep, group.batch_size, group.input_count, group.output_count)
 
         # Learns one weight from its gradient and copies it into the transposed weights, when the layer keeps them.
         def store_learned_weight(weights: mutable view[f32], transposed: mutable view[f32], output: usize, feature: usize, gradient: f32, learning_rate: f32, keep: f32, batch_size: Dimension, input_count: usize, output_count: usize) -> void:
@@ -217,4 +317,4 @@ extend DenseLayer:
             position: usize = output * input_count + feature
             weights[position] <- learned_weight(weights[position], gradient, learning_rate, keep, batch_size)
             if transposed.len != 0:
-                transposed[feature * output_count + output] <- weights[position]
+                transposed[packed_position(feature, output, input_count)] <- weights[position]

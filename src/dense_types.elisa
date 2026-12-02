@@ -107,6 +107,8 @@ struct LayerStep:
     model: LayerModel
     scratch: BackwardScratch
     transposed: mutable view[f32]
+    # Where a layer that keeps transposed weights writes its drives ahead of its neurons, else empty.
+    drives: mutable view[f32]
     inputs: view[f32]
     signals: view[f32]
     # One entry per sample, filled when the layer is trained on targets.
