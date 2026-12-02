@@ -19,10 +19,15 @@ module DenseLayer:
     private:
         # How many weight uses per phase of a step make one more thread worth sharing it with.
         const WORK_PER_THREAD: usize = 65536
+        # How many weights make one more thread worth sharing a layer with however small the batch: each thread then reads only its share of them.
+        const WEIGHTS_PER_THREAD: usize = 8192
 
-        # How many of `threads` are worth using for `work` weight uses.
-        def threads_for(work: usize, threads: usize) -> usize:
-            wanted: usize = work / WORK_PER_THREAD
+        # How many of `threads` are worth using for a layer of `weights` weights making `work` weight uses.
+        def threads_for(work: usize, weights: usize, threads: usize) -> usize:
+            wanted: usize =
+                by_work: usize = work / WORK_PER_THREAD
+                by_weights: usize = weights / WEIGHTS_PER_THREAD
+                by_work if by_work > by_weights else by_weights
             threads if threads < wanted else wanted
 
         def matches_matrix(length: usize, rows: Dimension, columns: Dimension) -> bool:
@@ -216,7 +221,7 @@ module DenseLayer:
 
         # How many of `thread_count` threads are worth using for the layer at `position`.
         def threads_for_layer(layers: darray[LayerBuffers], position: usize, batch: usize, thread_count: usize) -> usize:
-            threads_for(batch * layers[position].weights.len, thread_count)
+            threads_for(batch * layers[position].weights.len, layers[position].weights.len, thread_count)
 
         # Adds the step's squared errors to `total`, sample by sample.
         def with_squared_errors(work: LayerStep&, total: f64) -> f64:

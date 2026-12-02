@@ -59,6 +59,27 @@ class ThreadTests(unittest.TestCase):
                 with self.subTest(method=method, vectorized=vectorized, threads=threads):
                     self.assertEqual(self.trained(method, threads, vectorized), alone)
 
+    def test_wide_layers_shared_at_a_small_batch_change_nothing(self):
+        """
+        A layer of many weights spreads over the threads even for one or two
+        samples, where only its outputs and inputs give the workers runs.
+        """
+        widths = (256, 384, 64)
+        for batch in (1, 2):
+            def trained(threads):
+                model = network(13, batch, widths)
+                inputs = packed(7, (self.STEPS, batch, widths[0]))
+                signals = packed(8, (self.STEPS, batch, widths[-1]))
+                loss, trajectory = model.train(inputs, signals, threads=threads, record_layer=0, vectorized=True,
+                                               **OPTIONS)
+                return loss, trajectory.tobytes(), b"".join(array("f", values).tobytes() for values in state(model))
+
+            alone = trained(1)
+            for threads in (2, 5, 16):
+                for part, shared, lone in zip(("loss", "trajectory", "state"), trained(threads), alone):
+                    with self.subTest(batch=batch, threads=threads, part=part):
+                        self.assertEqual(shared, lone)
+
     def test_layers_stepped_alone_between_shared_layers_change_nothing(self):
         """
         Layers too small to share alternate with shared ones, and some workers

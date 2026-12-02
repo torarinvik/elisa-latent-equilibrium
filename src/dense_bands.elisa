@@ -56,7 +56,7 @@ extend DenseLayer:
         decides.
         """
         def chunk_threads(layers: darray[LayerBuffers], models: darray[LayerModel], rule: Rule, batch: usize, threads: usize) -> usize:
-            return threads_for(widest_work(layers, batch), threads) if not sweeps_network(layers, models, rule)
+            return threads_for(widest_work(layers, batch), largest_layer(layers), threads) if not sweeps_network(layers, models, rule)
             fewest: usize =
                 sample_runs: usize = (batch + RUN_LENGTH - 1) / RUN_LENGTH
                 wanted: usize = network_work(layers, batch) / SWEPT_WORK_PER_THREAD
