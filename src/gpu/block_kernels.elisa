@@ -475,9 +475,21 @@ def block_whiten_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCal
 
 @callconv(gpu_kernel)
 def block_gradient_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
-    member: Member = BlockTape::member(Gpu::block_in_grid(), BlockTape::tile_count(block, layers))
+    member: Member = BlockTape::member(Gpu::block_in_grid(), BlockTape::tile_count(block, layers) * GRADIENT_PARTS)
     can Global{Read, Write}:
-        BlockGradient::run(chunk, BlockTape::for_network(block, member.network), layers, tape, member.index)
+        BlockGradient::run(chunk, BlockTape::for_network(block, member.network), layers, tape, Piece{tile: member.index / GRADIENT_PARTS, part: member.index % GRADIENT_PARTS})
+
+@callconv(gpu_kernel)
+def block_gather_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+    member: Member = BlockTape::member(Gpu::thread_in_grid(), block.parameters)
+    if member.network < block.population.networks:
+        gather_parameter(BlockTape::for_network(block, member.network), layers, tape, member.index)
+
+# Gives parameter `index` of the block's network its gradient from the parts of its layer's tiles.
+def gather_parameter(block: BlockCall, layers: BlockLayer&, tape: mutable f32&, index: u32) -> void:
+    requires index < block.parameters
+    layer: BlockLayer = layers[BlockTape::layer_of_parameter(layers, block, index)]
+    BlockGradient::gather(layer, tape, block.parameters, index - layer.first_parameter)
 
 @callconv(gpu_kernel)
 def block_step_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
@@ -491,4 +503,5 @@ export fn block_reverse(state: mutable f32&, chunk: mutable f32&, block: BlockCa
 export fn block_calibrate(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_calibrate_entry
 export fn block_whiten(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_whiten_entry
 export fn block_gradient(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_gradient_entry
+export fn block_gather(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_gather_entry
 export fn block_step(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_step_entry

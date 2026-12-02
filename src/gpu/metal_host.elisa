@@ -63,6 +63,7 @@ struct BlockPipelines:
     calibrate: mutable Pipeline
     whiten: mutable Pipeline
     gradient: mutable Pipeline
+    gather: mutable Pipeline
     step: mutable Pipeline
 
 """

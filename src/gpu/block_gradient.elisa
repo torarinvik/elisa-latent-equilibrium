@@ -2,9 +2,10 @@
 A block's gradient as a matrix product. For each layer, the gradient of its
 weights and biases is the credits of its neurons, taken over every step and
 sample of the block, times the rates of its inputs with a column of ones for
-the biases, over the batch. A block of threads computes one tile of a
-layer's gradient: the steps and samples pass through shared memory a slice
-at a time, and each thread adds up a square of the tile.
+the biases, over the batch. A block of threads computes one part of one tile
+of a layer's gradient: the part's steps and samples pass through shared
+memory a slice at a time, and each thread adds up a square of the tile. A
+thread per parameter then adds the parts in order.
 """
 include "./block_layout.elisa"
 include "./block_scratch.elisa"
@@ -15,6 +16,11 @@ const SLICE: u32 = 32
 # How many threads share a tile's squares, each of SQUARE by SQUARE values.
 const TILE_THREADS: u32 = 64
 const SQUARE: u32 = 2
+
+# The tile a block of threads works on, counted over the network's layers, and the part of the tile's rows.
+struct Piece:
+    tile: u32
+    part: u32
 
 # Where one tile of one layer lies: the layer's place in the table, and the tile's first output and input.
 struct Tile:
@@ -32,44 +38,67 @@ struct Square:
 module BlockGradient:
     public:
         """
-        Leaves tile `tile_index` of the block's network its gradient. Every thread
-        takes part in loading each slice, so all of them reach every barrier;
-        with fewer threads than TILE_THREADS each takes several squares.
+        Leaves part `part` of tile `tile_index` of the block's network its
+        partial gradient. Every thread takes part in loading each slice, so
+        all of them reach every barrier; with fewer threads than TILE_THREADS
+        each takes several squares.
         """
-        def run(chunk: f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&, tile_index: u32) -> void can[Global.Read, Global.Write]:
+        def run(chunk: f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&, piece: Piece) -> void can[Global.Read, Global.Write]:
+            requires piece.part < GRADIENT_PARTS
             source: Source =
-                tile: Tile = tile_of(block, layers, tile_index)
+                tile: Tile = tile_of(block, layers, piece.tile)
                 return if tile.position >= block.first_layer + block.layer_count
-                source_of(block, layers, tile)
+                source_of(block, layers, tile, piece.part)
             for round in 0..<(TILE_THREADS + Gpu::threads_per_block() - 1) / Gpu::threads_per_block() |tape|:
                 square: u32 = Gpu::thread_in_block() + round * Gpu::threads_per_block()
                 summed: Square = (sums(chunk, source, tape, square) can Global{Read, Write})
                 if square < TILE_THREADS:
                     store(source, tape, square, summed)
 
+        # Adds parameter `local` of `layer` over the parts, whose partial gradients lie `stride` apart, in order, and leaves it over the batch as its gradient.
+        def gather(layer: BlockLayer, tape: mutable f32&, stride: u32, local: u32) -> void:
+            tape[layer.parts.gradient + local] <- summed_parts(tape, layer.parts.partials + local, stride) / layer.call.batch.f32()
+
     private:
+        # The parts of one sum, the first at `first` and each `stride` after the one before, added in order.
+        def summed_parts(tape: f32&, first: u32, stride: u32) -> f32:
+            for part in 0..<GRADIENT_PARTS |sum: f32 = 0.0| -> sum:
+                sum <- sum + tape[first + part * stride]
+
         """
-        What one tile reads and writes, taken from its layer's table entry
-        once: where the layer's credits and gradient lie, where its inputs'
-        rates lie and whether they are the chunk's frames, its widths and
-        batch, the rows of the block, and the tile's first output and input.
+        What one part of one tile reads and writes, taken from its layer's
+        table entry once: where the layer's credits and partial gradient lie,
+        where its inputs' rates lie and whether they are the chunk's frames,
+        its widths, the rows of the block and the part's slices of them, and
+        the tile's first output and input.
         """
         struct Source:
             credits: u32
-            gradient: u32
+            partials: u32
             rates: u32
             external: bool
             outputs: u32
             inputs: u32
-            batch: u32
             rows: u32
+            slices: Slices
             first_output: u32
             first_input: u32
 
-        def source_of(block: BlockCall, layers: BlockLayer&, tile: Tile) -> Source:
+        # The slices of rows one part of a tile sums: from `first` up to, not including, `last`.
+        struct Slices:
+            first: u32
+            last: u32
+
+        def source_of(block: BlockCall, layers: BlockLayer&, tile: Tile, part: u32) -> Source:
             layer: BlockLayer = layers[tile.position]
             external: bool = layer.call.external_input != 0
-            Source{credits: layer.parts.credits, gradient: layer.parts.gradient, rates: layer.call.input if external else layers[tile.position - 1].parts.rates, external: external, outputs: layer.call.layer.outputs, inputs: layer.call.layer.inputs, batch: layer.call.batch, rows: block.steps * layer.call.batch, first_output: tile.first_output, first_input: tile.first_input}
+            Source{credits: layer.parts.credits, partials: layer.parts.partials + part * block.parameters, rates: layer.call.input if external else layers[tile.position - 1].parts.rates, external: external, outputs: layer.call.layer.outputs, inputs: layer.call.layer.inputs, rows: block.steps * layer.call.batch, slices: slices_of(block.steps * layer.call.batch, part), first_output: tile.first_output, first_input: tile.first_input}
+
+        # Part `part`'s slices of `rows` rows: the slices are shared out in order, as evenly as whole numbers allow.
+        def slices_of(rows: u32, part: u32) -> Slices:
+            requires part < GRADIENT_PARTS
+            each: u32 = ((rows + SLICE - 1) / SLICE + GRADIENT_PARTS - 1) / GRADIENT_PARTS
+            Slices{first: part * each, last: (part + 1) * each}
 
         # The tile the block of threads at `group` computes, counting the tiles of each layer in turn.
         def tile_of(block: BlockCall, layers: BlockLayer&, group: u32) -> Tile:
@@ -79,9 +108,9 @@ module BlockGradient:
                     found <- Tile{position: position, first_output: (group - before) / GradientTiles::columns(layers[position].call.layer.inputs) * TILE, first_input: (group - before) % GradientTiles::columns(layers[position].call.layer.inputs) * TILE}
                 before <- before + count
 
-        # One thread's square of sums over every step and sample of the block, a slice at a time.
+        # One thread's square of sums over the part's steps and samples, a slice at a time. Slices past the rows hold zeros.
         def sums(chunk: f32&, source: Source, tape: f32&, square: u32) -> Square can[Global.Read, Global.Write]:
-            for slice in 0..<(source.rows + SLICE - 1) / SLICE |total: Square = Square{top_left: 0.0, top_right: 0.0, bottom_left: 0.0, bottom_right: 0.0}| -> total:
+            for slice in source.slices.first..<source.slices.last |total: Square = Square{top_left: 0.0, top_right: 0.0, bottom_left: 0.0, bottom_right: 0.0}| -> total:
                 can Global.Write:
                     load(chunk, source, tape, slice * SLICE)
                 Gpu::block_barrier()
@@ -132,7 +161,7 @@ module BlockGradient:
         def with_products(sum: Square, values: Products4) -> Square:
             Square{top_left: sum.top_left + values.up * values.left, top_right: sum.top_right + values.up * values.right, bottom_left: sum.bottom_left + values.low * values.left, bottom_right: sum.bottom_right + values.low * values.right}
 
-        # Leaves the square's four sums, over the batch, at their weights or biases.
+        # Leaves the square's four sums at their weights' or biases' places in the part's partial gradient.
         def store(source: Source, tape: mutable f32&, square: u32, summed: Square) -> void:
             down: u32 = source.first_output + square / (TILE / SQUARE) * SQUARE
             across: u32 = source.first_input + square % (TILE / SQUARE) * SQUARE
@@ -144,6 +173,6 @@ module BlockGradient:
         # Stores one sum: a weight's where the column is an input, the bias's where it is one past them.
         def keep(source: Source, tape: mutable f32&, output: u32, column: u32, sum: f32) -> void:
             if output < source.outputs and column < source.inputs:
-                tape[source.gradient + output * source.inputs + column] <- sum / source.batch.f32()
+                tape[source.partials + output * source.inputs + column] <- sum
             elif output < source.outputs and column == source.inputs:
-                tape[source.gradient + source.outputs * source.inputs + output] <- sum / source.batch.f32()
+                tape[source.partials + source.outputs * source.inputs + output] <- sum

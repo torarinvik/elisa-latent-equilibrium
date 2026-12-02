@@ -34,6 +34,7 @@ module Kernels:
                 calibrate: pipeline(device, library, "block_calibrate", failure),
                 whiten: pipeline(device, library, "block_whiten", failure),
                 gradient: grouped_pipeline(device, library, "block_gradient", failure),
+                gather: pipeline(device, library, "block_gather", failure),
                 step: pipeline(device, library, "block_step", failure)
             })
 
@@ -110,7 +111,7 @@ module Kernels:
 
         # The pipelines of block learning before its kernels are compiled.
         def no_blocks() -> BlockPipelines:
-            BlockPipelines{transpose: Pipeline{state: 0, width: 0}, forward: Pipeline{state: 0, width: 0}, reverse: Pipeline{state: 0, width: 0}, calibrate: Pipeline{state: 0, width: 0}, whiten: Pipeline{state: 0, width: 0}, gradient: Pipeline{state: 0, width: 0}, step: Pipeline{state: 0, width: 0}}
+            BlockPipelines{transpose: Pipeline{state: 0, width: 0}, forward: Pipeline{state: 0, width: 0}, reverse: Pipeline{state: 0, width: 0}, calibrate: Pipeline{state: 0, width: 0}, whiten: Pipeline{state: 0, width: 0}, gradient: Pipeline{state: 0, width: 0}, gather: Pipeline{state: 0, width: 0}, step: Pipeline{state: 0, width: 0}}
 
         # The pipeline of a kernel whose threadgroups work together: they take SWEEP_THREADS threads where the device allows that many, else one SIMD group.
         def grouped_pipeline(device: uintptr, library: uintptr, name: cstr, failure: mutable uintptr&) -> Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:

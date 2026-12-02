@@ -136,9 +136,11 @@ and a thread finds its network from its place in the launch.
 5. The gradient sums credit times input over the block and the batch as a
    matrix product per layer ([`src/gpu/block_gradient.elisa`](../src/gpu/block_gradient.elisa)),
    with the biases as one more input that is always one. A threadgroup of
-   64 threads computes a tile of 16 outputs by 16 inputs: the block's
-   steps and samples pass through the threadgroup's memory 32 at a time,
-   and each thread adds up a square of two by two.
+   64 threads computes one of eight parts of a tile of 16 outputs by 16
+   inputs: the part's eighth of the block's steps and samples passes
+   through the threadgroup's memory 32 at a time, and each thread adds up
+   a square of two by two. A thread per parameter then adds the eight
+   parts in order and divides by the batch.
 6. The step moves the parameters, plainly, along their velocities or by
    Adam.
 

@@ -9,6 +9,9 @@ include "./layout.elisa"
 # The outputs and inputs one tile of a layer's gradient covers; the biases count as one more input.
 const GRADIENT_TILE: u32 = 16
 
+# How many parts a tile's steps and samples are split into, each summed by a block of threads of its own.
+const GRADIENT_PARTS: u32 = 8
+
 module GradientTiles:
     public:
         # How many tiles across a layer with `inputs` inputs has.
@@ -30,7 +33,9 @@ smoothed. The adjoint is what later steps owe each membrane. The feature is
 the error neurons' estimate of the adjoint after the block, and the earlier
 feature that of the block before. Each neuron's gain is its sum of products
 of feature and adjoint over its sum of squared features. The gradient holds
-one value for each weight, then one for each bias. The transposed weights
+one value for each weight, then one for each bias. The partial gradients
+hold the same sums for each part of the block's steps and samples, one
+network's worth after another. The transposed weights
 are a copy of the layer's weights made at the start of each block, input by
 input, so that the forward pass's neighbouring threads, which take
 neighbouring neurons, read neighbouring values.
@@ -46,6 +51,7 @@ struct BlockParts:
     squares: u32
     gains: u32
     gradient: u32
+    partials: u32
     transposed: u32
 
 """
