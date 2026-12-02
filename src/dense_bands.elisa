@@ -15,7 +15,8 @@ each run of samples advances through every layer, since a sample's neurons
 need nothing of the other samples, and then every layer learns at once,
 since no layer's learning reads what another layer's learning writes. The
 workers then meet twice a step. Networks of a population share nothing, so
-its workers take whole networks.
+its workers take them a few steps at a time, as dense_population.elisa
+describes.
 """
 
 extend DenseLayer:
@@ -64,9 +65,6 @@ extend DenseLayer:
 
         # How many counts apart the barrier and the two run counters lie, so that each has a cache line to itself.
         const SYNC_SPACING: usize = 16
-
-        def address_of_counter(counter: mutable AtomicCell[i64]&) -> uintptr can[Unsafe.PointerCast]:
-            counter.cast[uintptr]
 
         def address_of_slot(memory: mutable darray[i64]&, index: usize) -> uintptr can[Unsafe.PointerCast]:
             requires index < memory.count
@@ -313,21 +311,3 @@ extend DenseLayer:
                 run_chunk_workers(address_of_chunk_work(&work), thread_count)
             total[0]
 
-        def train_network_band(band: NetworkBand) -> i64 can[Unsafe.PointerCast]:
-            region band_scope:
-                run: PopulationRun& = band.run.cast[PopulationRun&] can Unsafe.PointerCast
-                while network < band.runs.stop |network: usize = next_run(band.runs)|:
-                    train_networks(run, network, run_end(band.runs, network))
-                    network <- next_run(band.runs)
-            0
-
-        # Trains a population's networks on `thread_count` workers, one network per run.
-        def train_networks_in_bands(run: PopulationRun&, thread_count: Dimension) -> void can[Unsafe.PointerCast]:
-            taken: mutable AtomicCell[i64] = zeroed
-            train_networks_taking(address_of_run(run), Runs{taken: address_of_counter(&taken), length: 1, stop: run.network_count}, thread_count)
-
-        def train_networks_taking(address: uintptr, runs: Runs, thread_count: Dimension) -> void:
-            can Parallel:
-                nursery workers(thread_count):
-                    for worker in 0..<thread_count:
-                        submit train_network_band(NetworkBand{run: address, runs: runs})

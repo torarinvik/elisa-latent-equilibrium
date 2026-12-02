@@ -11,6 +11,7 @@ include "./dense_alignment.elisa"
 include "./dense_blocked.elisa"
 include "./dense_transposed.elisa"
 include "./dense_bands.elisa"
+include "./dense_population.elisa"
 
 module DenseLayer:
     private:
@@ -390,18 +391,19 @@ module DenseLayer:
                 rates: view[f32] = layers[chunk.record_layer].rates
                 capture_rates(chunk.trajectory, rates, iteration * record_stride)
 
-        # Steps the network once per frame on the calling thread and returns the summed squared error of a supervised chunk.
-        def frames_alone(layers: darray[LayerBuffers], models: darray[LayerModel], memory: StepMemory, chunk: Chunk) -> f64:
-            for iteration in 0..<chunk.steps |total: f64 = 0.0| -> total:
+        # Steps the network once per frame on the calling thread and returns `total` plus the summed squared error of a supervised chunk.
+        def frames_alone(layers: darray[LayerBuffers], models: darray[LayerModel], memory: StepMemory, chunk: Chunk, total: f64) -> f64:
+            for iteration in 0..<chunk.steps |total: f64 = total| -> total:
                 total <- step_network(layers, models, memory, frame_at(chunk, iteration), chunk.batch, chunk.rule, total)
                 record_rates(layers, chunk, iteration)
 
         """
         Steps the network once per frame on `thread_count` threads and
-        returns the summed squared error of a supervised chunk. The threads
-        sweep the whole network in each phase when `sweeps`.
+        returns `total` plus the summed squared error of a supervised chunk.
+        The threads sweep the whole network in each phase when `sweeps`. On
+        one thread the chunk adds each step's errors to `total` in turn.
         """
-        def run_frames(layers: darray[LayerBuffers], models: darray[LayerModel], chunk: Chunk, thread_count: usize, sweeps: bool) -> f64 can[Unsafe.PointerCast]:
+        def run_frames(layers: darray[LayerBuffers], models: darray[LayerModel], chunk: Chunk, thread_count: usize, sweeps: bool, total: f64) -> f64 can[Unsafe.PointerCast]:
             requires not sweeps or thread_count > 1
             scratch: mutable darray[f32] = scratch_for(layers)
             transposed: mutable view[f32] = scratch[0:scratch.count]
@@ -410,7 +412,7 @@ module DenseLayer:
             backward_memory: mutable darray[f32] = backward_memory_for(layers, models, chunk.rule)
             sample_errors: mutable darray[f64] = zeroed_errors(chunk.batch)
             memory: StepMemory = StepMemory{transposed: transposed, drives: drive_memory[0:drive_memory.count], backward: backward_scratch_in(backward_memory[0:backward_memory.count]), squared_errors: sample_errors[0:sample_errors.count], sweeps: sweeps}
-            frames_on_workers(&layers, &models, memory, chunk, thread_count) if thread_count > 1 else frames_alone(layers, models, memory, chunk)
+            frames_on_workers(&layers, &models, memory, chunk, thread_count) + total if thread_count > 1 else frames_alone(layers, models, memory, chunk, total)
 
         """
         Runs one chunk and returns its mean squared error when supervised,
@@ -421,7 +423,7 @@ module DenseLayer:
             return -1.0 if not chunk_shape_valid(layers, models, inputs, signals, trajectory, record_layer, batch, steps)
             squared_error: f64 =
                 thread_count: usize = chunk_threads(layers, models, rule, batch, threads)
-                run_frames(layers, models, Chunk{inputs: inputs, signals: signals, trajectory: trajectory, record_layer: record_layer, batch: batch, steps: steps, rule: rule}, thread_count, thread_count > 1 and sweeps_network(layers, models, rule))
+                run_frames(layers, models, Chunk{inputs: inputs, signals: signals, trajectory: trajectory, record_layer: record_layer, batch: batch, steps: steps, rule: rule}, thread_count, thread_count > 1 and sweeps_network(layers, models, rule), 0.0)
             squared_error / (signals.len.f64()) if rule.supervised else 0.0
 
         # One network's share of an array that lists every network's layers in turn.
@@ -498,7 +500,7 @@ module DenseLayer:
             region population_scope:
                 run: PopulationRun = PopulationRun{layers: address_of_layers(&layers), models: address_of_models(&models), layer_count: layers.count / network_count, network_count: network_count, inputs: inputs, targets: targets, losses: losses, batch: batch, steps: steps, rule: Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, weight_keep: weight_keep, momentum: momentum, vectorized: vectorized, supervised: true, alignment: alignment}}
                 if threads > 1 and network_count > 1:
-                    train_networks_in_bands(&run, threads if threads < network_count else network_count)
+                    train_networks_in_pieces(&run, threads if threads < network_count else network_count)
                 else:
                     train_networks(&run, 0, network_count)
             true

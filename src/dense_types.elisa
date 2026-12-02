@@ -218,8 +218,3 @@ struct PopulationRun:
     batch: usize
     steps: usize
     rule: Rule
-
-# The networks of the PopulationRun at address `run`, as runs for workers to take.
-struct NetworkBand:
-    run: uintptr
-    runs: Runs

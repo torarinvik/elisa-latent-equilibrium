@@ -198,6 +198,38 @@ class ThreadTests(unittest.TestCase):
             with self.subTest(threads=threads):
                 self.assertEqual(trained(threads), alone)
 
+    def test_population_pieces_draw_the_noise_and_carry_the_velocities_of_whole_chunks(self):
+        # Workers step each network a few steps at a time; nine steps leave a short last piece.
+        networks, batch, widths, steps = 7, 3, (4, 6, 5, 3), 9
+        learning = dict(OPTIONS, eta=.01, eta_backward=.001, pal_noise=.02, pal_rate=.1, momentum=.5)
+        inputs = packed(5, (networks, steps, batch, widths[0]))
+        targets = packed(6, (networks, steps, batch, widths[-1]))
+
+        def learner(seed):
+            random = Random(seed)
+            return MultilayerGLE(DenseGLE(batch, inputs, outputs,
+                                          [random.uniform(-.3, .3) for _ in range(inputs * outputs)],
+                                          activation="tanh", backward_weights=None if position == 0 else
+                                          [random.uniform(-.3, .3) for _ in range(inputs * outputs)])
+                                 for position, (inputs, outputs) in enumerate(zip(widths, widths[1:])))
+
+        def trained(threads):
+            members = [learner(seed) for seed in range(networks)]
+            population = GLEPopulation(members, device="cpu")
+            losses = [population.train(inputs, targets, threads=threads, **learning) for _ in range(2)]
+            return losses, [member.state_dict() for member in members]
+
+        apart = [learner(seed) for seed in range(networks)]
+        for _ in range(2):
+            losses = tuple(member.train(chunk_of(inputs, position), chunk_of(targets, position), **learning)
+                           for position, member in enumerate(apart))
+        for threads in (1, 3, 16):
+            with self.subTest(threads=threads):
+                together = trained(threads)
+                self.assertTrue(all(loss < 1. for loss in losses), losses)
+                self.assertEqual(together[0][-1], losses)
+                self.assertEqual(together[1], [member.state_dict() for member in apart])
+
 
 if __name__ == "__main__":
     unittest.main()

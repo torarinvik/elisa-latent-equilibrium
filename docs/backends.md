@@ -27,6 +27,14 @@ four outputs, at a time, so every weight row loaded serves four totals;
 each total still adds its rows in order, so the bits match taking them
 one by one. A layer as narrow as four inputs takes them this way too.
 
+A population's networks share nothing, but each one's steps follow each
+other, so no two threads step one network at once. Each network's chunk is
+cut into pieces of four steps, and a thread claims the unfinished network
+with the fewest pieces done that no other thread holds, steps it through
+one piece and lets it go. A piece carries on the squared error its network
+has summed so far and draws the noise of its own steps, so the bits match
+stepping each network alone.
+
 A layer with sixteen outputs or more keeps a copy of its weights with
 inputs as rows, grouped into panels of sixteen outputs whose rows sit side
 by side. A run sums the drives of one panel for every group of four

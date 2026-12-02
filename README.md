@@ -433,7 +433,9 @@ validation loss, and averages their votes on held-out samples.
 On a GPU every network trains in the same kernel launches, so a network
 too small to fill the GPU alone costs little more as part of a population.
 An FP32 buffer backed by `bytes` is uploaded without copying. On the CPU
-each thread takes the next network nobody has taken.
+each thread takes networks a few steps at a time: the one that has come
+least far that no other thread holds. The networks advance together, and a
+slower core holds a network for a few steps rather than a whole chunk.
 
 ## API at a glance
 
