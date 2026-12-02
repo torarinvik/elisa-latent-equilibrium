@@ -348,13 +348,26 @@ extend DenseLayer:
             if group.input_count % Lanes != 0:
                 learn_four_output_lanes[Lanes, Size, Carries](group, group.input_count - Lanes, Lanes - group.input_count % Lanes)
 
-        # Learns `Lanes` features, from `feature`, of the four outputs, skipping the first `first_learned` of them.
+        """
+        Learns `Lanes` features, from `feature`, of the four outputs, skipping
+        the first `first_learned` of them. Each output's features sit side by
+        side in its row, so they learn as one run, and only then go to the
+        transposed weights.
+        """
         def learn_four_output_lanes[Lanes: usize, Size: usize, Carries: usize](group: OutputGroup, feature: usize, first_learned: usize) -> void:
-            requires feature + Lanes <= group.input_count
+            requires feature + Lanes <= group.input_count and first_learned < Lanes and group.output + BLOCK_RUNS <= group.output_count
             gradients: f32[Size] = sums_of_four_runs[Lanes, Size](zeroed, group.inputs[feature:group.inputs.len], group.errors[group.output:group.errors.len], FourTotals{total_stride: Lanes, row_stride: group.input_count, row_count: group.batch_size, scale_stride: 1, scale_step: group.output_count}, 0)
-            for lane in 0..<Size:
-                if lane % Lanes >= first_learned:
-                    store_learned_weight[Carries](group.weights, group.transposed, group.moments, group.output + lane / Lanes, feature + lane % Lanes, gradients[lane], group.descent, group.batch_size, group.input_count, group.output_count)
+            for member in 0..<BLOCK_RUNS:
+                output: usize = group.output + member
+                learn_row_piece[Carries](group.weights, group.moments, gradients[member * Lanes + first_learned:(member + 1) * Lanes], output * group.input_count + feature + first_learned, group.descent, group.batch_size)
+                copy_to_transposed(group.weights, group.transposed, output, feature + first_learned, Lanes - first_learned, group.input_count, group.output_count)
+
+        # Learns the neighbouring weights from `first_position`, one for each of `gradients`, the way `Carries` names.
+        def learn_row_piece[Carries: usize](weights: mutable view[f32], moments: Moments, gradients: view[f32], first_position: usize, descent: Descent, batch_size: Dimension) -> void:
+            requires batch_size > 0 and first_position + gradients.len <= weights.len
+            for lane in 0..<gradients.len:
+                position: usize = first_position + lane
+                weights[position] <- moved_weight[Carries](weights[position], moments, position, gradients[lane], descent, batch_size)
 
         # Whether a layer learns a panel of sixteen outputs at a time, which needs its transposed weights and drive memory.
         def learns_by_panel(work: LayerStep&) -> bool:
