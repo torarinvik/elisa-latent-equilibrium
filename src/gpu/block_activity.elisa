@@ -32,14 +32,15 @@ module BlockActivity:
 
         """
         One output's bias plus its weighted input from the rates in half
-        `half`, summed in the order `Products::sum` sums, four products a round.
+        `half`, summed in the order `Products::sum` sums, four products a
+        round. Its weights come from the layer's transposed copy, which
+        starts at `transposed` in `tape` and holds each input's weights to
+        every output together.
         """
-        def weighted(state: f32&, call: Dispatch, half: u32, output: u32) -> f32 can[Global.Read]:
-            row: u32 = call.layer.weights + output * call.layer.inputs
-            first: u32 = half * SHARED_WIDTH
+        def weighted(state: f32&, tape: f32&, transposed: u32, call: Dispatch, half: u32, output: u32) -> f32 can[Global.Read]:
             whole: u32 = call.layer.inputs / 4 * 4
             can Global.Read:
-                return rest(state, Pair{weight: row + whole, rate: first + whole}, call.layer.inputs - whole, fours(state, Pair{weight: row, rate: first}, Sum{rounds: whole / 4, start: state[call.layer.bias + output]}))
+                return rest(tape, Pair{weight: transposed + output + whole * call.layer.outputs, rate: half * SHARED_WIDTH + whole}, Shape{stride: call.layer.outputs, count: call.layer.inputs - whole}, fours(tape, Pair{weight: transposed + output, rate: half * SHARED_WIDTH}, call.layer.outputs, Sum{rounds: whole / 4, start: state[call.layer.bias + output]}))
 
         # Whether the credits of the layer of `call` pass to the layer below through shared memory.
         def holds_credits(call: Dispatch) -> bool:
@@ -67,19 +68,25 @@ module BlockActivity:
             rounds: u32
             start: f32
 
-        def fours(state: f32&, start: Pair, plan: Sum) -> f32 can[Global.Read]:
+        # How far apart a sum's weights lie, and how many products it takes.
+        struct Shape:
+            stride: u32
+            count: u32
+
+        # Four products a round, of weights `stride` apart from `start.weight` and rates in a row from `start.rate`.
+        def fours(weights: f32&, start: Pair, stride: u32, plan: Sum) -> f32 can[Global.Read]:
             can Global.Read:
                 total: f32 = for round in 0..<plan.rounds |sum: f32 = plan.start| -> sum:
-                    sum <- sum + state[start.weight + 4 * round] * BlockScratch::read(start.rate + 4 * round)
-                    sum <- sum + state[start.weight + 4 * round + 1] * BlockScratch::read(start.rate + 4 * round + 1)
-                    sum <- sum + state[start.weight + 4 * round + 2] * BlockScratch::read(start.rate + 4 * round + 2)
-                    sum <- sum + state[start.weight + 4 * round + 3] * BlockScratch::read(start.rate + 4 * round + 3)
+                    sum <- sum + weights[start.weight + 4 * round * stride] * BlockScratch::read(start.rate + 4 * round)
+                    sum <- sum + weights[start.weight + (4 * round + 1) * stride] * BlockScratch::read(start.rate + 4 * round + 1)
+                    sum <- sum + weights[start.weight + (4 * round + 2) * stride] * BlockScratch::read(start.rate + 4 * round + 2)
+                    sum <- sum + weights[start.weight + (4 * round + 3) * stride] * BlockScratch::read(start.rate + 4 * round + 3)
                 return total
 
-        def rest(state: f32&, start: Pair, count: u32, total: f32) -> f32 can[Global.Read]:
+        def rest(weights: f32&, start: Pair, shape: Shape, total: f32) -> f32 can[Global.Read]:
             can Global.Read:
-                summed: f32 = for index in 0..<count |sum: f32 = total| -> sum:
-                    sum <- sum + state[start.weight + index] * BlockScratch::read(start.rate + index)
+                summed: f32 = for index in 0..<shape.count |sum: f32 = total| -> sum:
+                    sum <- sum + weights[start.weight + index * shape.stride] * BlockScratch::read(start.rate + index)
                 return summed
 
         # Four products a round down one column of the weights of `upper`, whose rows lie `upper.layer.inputs` apart.

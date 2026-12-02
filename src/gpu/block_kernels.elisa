@@ -115,7 +115,7 @@ module BlockForward:
         def advance_layer(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layer: BlockLayer, tape: mutable f32&, lane: Lane, moment: Moment) -> void:
             call: Dispatch = BlockTape::at_step(layer, block, moment.step)
             can Global.Read:
-                advance_neurons(state, chunk, call, lane, BlockActivity::written_half(moment.place + 1))
+                advance_neurons(state, chunk, tape, call, lane, Reading{transposed: layer.parts.transposed, half: BlockActivity::written_half(moment.place + 1)})
             if call.layer.activation == SOFTMAX:
                 settle(state, chunk, call, lane)
             can Global.Write:
@@ -125,21 +125,26 @@ module BlockForward:
             if block.feeds_back != 0 and call.external_input == 0:
                 feed_back(state, call, lane)
 
+        # Where a layer's transposed weights start in the block buffer, and the half of shared memory its inputs lie in.
+        struct Reading:
+            transposed: u32
+            half: u32
+
         """
         This thread's share of the layer's neurons, each supervised one
         leaving its squared failure in the chunk. Inputs the layer below left
-        in shared memory are read from half `read_half` there.
+        in shared memory are read there, with the weights' transposed copy.
         """
-        def advance_neurons(state: mutable f32&, chunk: mutable f32&, call: Dispatch, lane: Lane, read_half: u32) -> void:
+        def advance_neurons(state: mutable f32&, chunk: mutable f32&, tape: f32&, call: Dispatch, lane: Lane, reading: Reading) -> void:
             can Global.Read:
                 while output < call.layer.outputs |output: u32 = lane.index, chunk|:
-                    keep_square(chunk, call, lane.sample * call.layer.outputs + output, advance_neuron(state, chunk, call, lane.sample * call.layer.outputs + output, read_half))
+                    keep_square(chunk, call, lane.sample * call.layer.outputs + output, advance_neuron(state, chunk, tape, call, lane.sample * call.layer.outputs + output, reading))
                     output <- output + lane.width
             Gpu::block_barrier()
 
-        def advance_neuron(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32, read_half: u32) -> f32:
+        def advance_neuron(state: mutable f32&, chunk: mutable f32&, tape: f32&, call: Dispatch, index: u32, reading: Reading) -> f32:
             return Training::forward_element(state, chunk, call, index) if not BlockActivity::holds_inputs(call)
-            Training::advance_neuron(state, chunk, call, index, (BlockActivity::weighted(state, call, read_half, index % call.layer.outputs) can Global.Read))
+            Training::advance_neuron(state, chunk, call, index, (BlockActivity::weighted(state, tape, reading.transposed, call, reading.half, index % call.layer.outputs) can Global.Read))
 
         # Only the supervised layer has room in the chunk for its neurons' squared failures.
         def keep_square(chunk: mutable f32&, call: Dispatch, index: u32, square: f32) -> void:
@@ -183,6 +188,26 @@ module BlockForward:
             while feature < call.layer.inputs |feature: u32 = lane.index|:
                 Training::feedback_element(state, call, lane.sample * call.layer.inputs + feature)
                 feature <- feature + lane.width
+
+module BlockTranspose:
+    public:
+        # Copies weight `index` of the network, counted through each layer's rows in turn, to its place in the layer's transposed copy.
+        def copy(state: f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&, index: u32) -> void:
+            requires index < block.parameters - block.neurons
+            layer: BlockLayer = layers[layer_of_weight(layers, block, index)]
+            can Global{Read, Write}:
+                place(state, layer.call.layer, tape, layer.parts.transposed, index - (layer.first_parameter - layer.first_neuron))
+
+    private:
+        # Weight `local` of a layer, from output `local / inputs` to input `local % inputs`, goes where input `local % inputs` keeps its weights.
+        def place(state: f32&, layer: LayerLayout, tape: mutable f32&, transposed: u32, local: u32) -> void can[Global.Read, Global.Write]:
+            can Global{Read, Write}:
+                tape[transposed + local % layer.inputs * layer.outputs + local / layer.inputs] <- state[layer.weights + local]
+
+        # Where in the table the layer of weight `index` of the network lies: the layers below it have no more weights than that.
+        def layer_of_weight(layers: BlockLayer&, block: BlockCall, index: u32) -> u32:
+            for position in block.first_layer..<block.first_layer + block.layer_count |found: u32 = block.first_layer| -> found:
+                found <- position if layers[position].first_parameter - layers[position].first_neuron <= index else found
 
 module BlockReverse:
     public:
@@ -243,12 +268,12 @@ module BlockReverse:
         """
         What an output neuron is shown at one step: a probe's noise, the
         distance to its target, or the error signal the caller gave. Its rate
-        is taped at `taped`. The noise is drawn by the place a lone network
-        would tape the rate at, so each network of a population probes as it
-        would alone.
+        is taped at `taped`. The noise is drawn by the rate's place on its
+        network's own tape of rates, so each network of a population probes
+        as it would alone, whatever else the block buffer holds.
         """
         def output_signal(chunk: mutable f32&, call: Dispatch, block: BlockCall, tape: mutable f32&, index: u32, taped: u32) -> f32:
-            return Noise::value(block.key, taped - block.population.tape_shift - block.population.network * block.population.tape_stride, Noise::scale_for(1.0)) if block.probing != 0
+            return Noise::value(block.key, taped - block.population.rates_tape - block.population.network * block.population.tape_stride, Noise::scale_for(1.0)) if block.probing != 0
             chunk[call.signal + index] - tape[taped] if call.supervised != 0 else chunk[call.signal + index]
 
         # The credits of the layer above one neuron at one step, carried through that layer's weights.
@@ -420,6 +445,13 @@ module BlockDescent:
 
 # Kernel entry points. Every kernel takes the model state, the chunk, the block's call, the table of layers and the block buffer, in that order, and finds its network from its place in the launch.
 @callconv(gpu_kernel)
+def block_transpose_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+    member: Member = BlockTape::member(Gpu::thread_in_grid(), block.parameters - block.neurons)
+    if member.network < block.population.networks:
+        can Global{Read, Write}:
+            BlockTranspose::copy(state, BlockTape::for_network(block, member.network), layers, tape, member.index)
+
+@callconv(gpu_kernel)
 def block_forward_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
     can Global{Read, Write}:
         BlockForward::run(state, chunk, BlockTape::for_network(block, Gpu::block_in_grid() / BlockTape::batch_of(block, layers)), layers, tape)
@@ -453,6 +485,7 @@ def block_step_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall,
     if member.network < block.population.networks:
         BlockDescent::step(state, BlockTape::for_network(block, member.network), layers, tape, member.index)
 
+export fn block_transpose(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_transpose_entry
 export fn block_forward(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_forward_entry
 export fn block_reverse(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_reverse_entry
 export fn block_calibrate(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_calibrate_entry

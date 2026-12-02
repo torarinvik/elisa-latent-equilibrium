@@ -30,7 +30,10 @@ smoothed. The adjoint is what later steps owe each membrane. The feature is
 the error neurons' estimate of the adjoint after the block, and the earlier
 feature that of the block before. Each neuron's gain is its sum of products
 of feature and adjoint over its sum of squared features. The gradient holds
-one value for each weight, then one for each bias.
+one value for each weight, then one for each bias. The transposed weights
+are a copy of the layer's weights made at the start of each block, input by
+input, so that the forward pass's neighbouring threads, which take
+neighbouring neurons, read neighbouring values.
 """
 struct BlockParts:
     rates: u32
@@ -43,6 +46,7 @@ struct BlockParts:
     squares: u32
     gains: u32
     gradient: u32
+    transposed: u32
 
 """
 One layer's part in one block: its work on the block's first step, the
@@ -71,16 +75,15 @@ struct Whitening:
 How many networks of one shape a block's launches train side by side. The
 table holds each block's layers network by network, and each network's
 losses lie `loss_stride` values after the network's before it, its tapes
-`tape_stride` after. The first network's tapes lie `tape_shift` values
-after a lone network's, since every network's values that are not tapes
-come first. `network` is the network a call describes: the first, as the
+`tape_stride` after. The first network's tape of rates starts at
+`rates_tape`. `network` is the network a call describes: the first, as the
 host passes it, until a kernel moves the call to its own network.
 """
 struct BlockPopulation:
     networks: u32
     loss_stride: u32
     tape_stride: u32
-    tape_shift: u32
+    rates_tape: u32
     network: u32
 
 """

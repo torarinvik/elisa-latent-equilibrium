@@ -28,6 +28,7 @@ module Kernels:
         def load_blocks(device: uintptr, source: cstr, failure: mutable uintptr&) -> BlockPipelines can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             library: uintptr = compile(device, source, failure)
             Objc::release_after[BlockPipelines](library, BlockPipelines{
+                transpose: pipeline(device, library, "block_transpose", failure),
                 forward: grouped_pipeline(device, library, "block_forward", failure),
                 reverse: grouped_pipeline(device, library, "block_reverse", failure),
                 calibrate: pipeline(device, library, "block_calibrate", failure),
@@ -109,7 +110,7 @@ module Kernels:
 
         # The pipelines of block learning before its kernels are compiled.
         def no_blocks() -> BlockPipelines:
-            BlockPipelines{forward: Pipeline{state: 0, width: 0}, reverse: Pipeline{state: 0, width: 0}, calibrate: Pipeline{state: 0, width: 0}, whiten: Pipeline{state: 0, width: 0}, gradient: Pipeline{state: 0, width: 0}, step: Pipeline{state: 0, width: 0}}
+            BlockPipelines{transpose: Pipeline{state: 0, width: 0}, forward: Pipeline{state: 0, width: 0}, reverse: Pipeline{state: 0, width: 0}, calibrate: Pipeline{state: 0, width: 0}, whiten: Pipeline{state: 0, width: 0}, gradient: Pipeline{state: 0, width: 0}, step: Pipeline{state: 0, width: 0}}
 
         # The pipeline of a kernel whose threadgroups work together: they take SWEEP_THREADS threads where the device allows that many, else one SIMD group.
         def grouped_pipeline(device: uintptr, library: uintptr, name: cstr, failure: mutable uintptr&) -> Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:

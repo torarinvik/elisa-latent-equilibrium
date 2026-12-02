@@ -121,6 +121,9 @@ and a thread finds its network from its place in the launch.
    layer reads what they wrote. A layer leaves its rates in the
    threadgroup's memory as well as on the tape, and the layer above reads
    its inputs there; a layer wider than 256 neurons is read from the tape.
+   Before the pass a thread per weight copies each layer's weights
+   transposed, input by input, so that the threads summing neighbouring
+   neurons' inputs read neighbouring weights.
 2. The reverse walks the tape backwards, in the same layout, and leaves
    every neuron's credit at every step. It starts from the boundary: zero,
    or the error neurons' estimate times each neuron's gain. Each layer's
@@ -147,7 +150,8 @@ chunk step by step, with one dispatch per block rather than per step.
 
 Each network's gradient, sums for the gains and the gains themselves stay
 in a block buffer between calls, every network's first. Each network's
-samples' features, adjoints and losses follow, and the tapes come last,
+samples' features, adjoints and losses follow, then its transposed
+weights, and the tapes come last,
 tape by tape and network by network within a tape. A call allocates only
 the tapes it uses: the rates always, the credits where it reverses, whitens
 or sums a gradient, and the smoothed credits where whitening lifts the
@@ -156,8 +160,9 @@ leaves for the next one stays where the next one reads it, whichever tapes
 either holds. The host reads each network's gradient out and writes its
 step back for Gauss-Newton, whose matrices it keeps in NumPy, one pair of
 factors per network; a probe reruns the reverse on random output errors
-over the tape already there, drawn by each value's place in a lone
-network's tape, so a network probes in a population as it would alone.
+over the tape already there, drawn by each value's place on its own
+network's tape of rates, so a network probes in a population as it would
+alone and the same way whatever else the buffer holds.
 The trust region replays every network's block at once and keeps or
 refuses each network's step by that network's own loss.
 

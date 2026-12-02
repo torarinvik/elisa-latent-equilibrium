@@ -75,9 +75,13 @@ module BlockBuffer:
         def kept_count(sizes: BlockSizes) -> u32:
             sizes.parameters + 3 * sizes.neurons
 
-        # How many values of one network's share depend on the batch, its tapes left out.
+        # How many values of one network's share belong to one call, its tapes left out: those that depend on the batch, then its weights transposed.
         def call_count(sizes: BlockSizes) -> u32:
-            3 * sizes.batch * sizes.neurons + sizes.batch
+            3 * sizes.batch * sizes.neurons + sizes.batch + weight_count(sizes)
+
+        # How many weights one network has: its parameters but the biases, one per neuron.
+        def weight_count(sizes: BlockSizes) -> u32:
+            sizes.parameters - sizes.neurons
 
         # How many values one tape of one network holds: one per step, sample and neuron.
         def tape_length(sizes: BlockSizes) -> u32:
@@ -109,7 +113,8 @@ module BlockBuffer:
                 products: kept + sizes.parameters + below,
                 squares: kept + sizes.parameters + sizes.neurons + below,
                 gains: kept + sizes.parameters + 2 * sizes.neurons + below,
-                gradient: kept + parameters_below(layers, index)
+                gradient: kept + parameters_below(layers, index),
+                transposed: losses(sizes, network) + sizes.batch + parameters_below(layers, index) - below
             }
 
         # How many neurons the layers below layer `index` have.
@@ -229,7 +234,7 @@ module Blocks:
                 learns_gains: flag(block > 0 or plan.continues != 0),
                 forgetting: plan.forgetting,
                 whitening: plan.whitening,
-                population: BlockPopulation{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes), tape_shift: (sizes.networks - 1) * (BlockBuffer::kept_count(sizes) + BlockBuffer::call_count(sizes)), tape_stride: BlockBuffer::tape_length(sizes), network: 0}
+                population: BlockPopulation{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes), rates_tape: BlockBuffer::tapes_start(sizes), tape_stride: BlockBuffer::tape_length(sizes), network: 0}
             }
 
         # The steps of block `block`: a full block, or what the chunk has left.
@@ -243,7 +248,8 @@ module Blocks:
             (plan.phases & phase) != 0
 
         """
-        Encodes one block's phases for every network. The forward pass and
+        Encodes one block's phases for every network. The forward pass,
+        after a thread per weight has copied the weights transposed, and
         the reverse take a threadgroup per sample; the gains a thread per
         neuron; whitening one per sample and neuron; the gradient a
         threadgroup per tile; the step one thread per parameter.
@@ -251,6 +257,7 @@ module Blocks:
         def encode_block(trainer: Trainer&, encoder: uintptr, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: BlockPipelines = trainer.pipelines.blocks
             if asks(plan, TAPES_PHASE):
+                dispatch(trainer, encoder, kernels.transpose, &call, sizes.networks * BlockBuffer::weight_count(sizes))
                 dispatch(trainer, encoder, kernels.forward, &call, sizes.networks * sizes.batch * kernels.forward.width)
             if asks(plan, REVERSE_PHASE):
                 dispatch(trainer, encoder, kernels.reverse, &call, sizes.networks * sizes.batch * kernels.reverse.width)
