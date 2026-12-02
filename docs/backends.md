@@ -143,7 +143,10 @@ hearing from the layer above. It ends in the same state as running the
 chunk step by step, with one dispatch per block rather than per step.
 
 Gradient, sums for the gains and the gains themselves stay in a block
-buffer between calls, followed by each sample's loss and the tapes. The
+buffer between calls, followed by each sample's loss and the tapes. A call
+allocates only the tapes it uses: the rates always, the credits where it
+reverses, whitens or sums a gradient, and the smoothed credits where
+whitening lifts the credits above them. The
 host reads the gradient out and writes a step back for Gauss-Newton,
 whose matrices it keeps in NumPy; a probe reruns the reverse on random
 output errors over the tape already there.

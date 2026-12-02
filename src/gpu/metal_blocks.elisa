@@ -42,18 +42,24 @@ struct BlockPlan:
     forgetting: f32
     whitening: Whitening
 
-# How many neurons and parameters one network has, its batch, the steps of a full block, and the tiles of its gradient.
+"""
+How many neurons and parameters one network has, its batch, the steps of a
+full block, the tiles of its gradient, and how many tapes a call needs: the
+rates; the credits where it reverses, whitens or sums a gradient; and the
+smoothed credits where whitening lifts the credits above them.
+"""
 struct BlockSizes:
     neurons: u32
     parameters: u32
     batch: u32
     steps: u32
     tiles: u32
+    tapes: u32
 
 module BlockBuffer:
     public:
         def sizes(layers: LayerLayout&, shape: ChunkShape, plan: BlockPlan) -> BlockSizes:
-            BlockSizes{neurons: neurons_below(layers, shape.layer_count), parameters: parameters_below(layers, shape.layer_count), batch: shape.batch, steps: plan.length, tiles: tiles_below(layers, shape.layer_count)}
+            BlockSizes{neurons: neurons_below(layers, shape.layer_count), parameters: parameters_below(layers, shape.layer_count), batch: shape.batch, steps: plan.length, tiles: tiles_below(layers, shape.layer_count), tapes: tapes_needed(plan, shape.rule.dt)}
 
         # How many values the buffer keeps from call to call, which lie first.
         def kept_count(sizes: BlockSizes) -> u32:
@@ -61,7 +67,7 @@ module BlockBuffer:
 
         # How many values the whole buffer holds.
         def value_count(sizes: BlockSizes) -> u32:
-            tapes(sizes) + 3 * sizes.steps * sizes.batch * sizes.neurons
+            tapes(sizes) + sizes.tapes * sizes.steps * sizes.batch * sizes.neurons
 
         # Where each sample's loss lies.
         def losses(sizes: BlockSizes) -> u32:
@@ -99,6 +105,11 @@ module BlockBuffer:
                 total <- total + layers[layer].outputs * (layers[layer].inputs + 1)
 
     private:
+        def tapes_needed(plan: BlockPlan, dt: f32) -> u32:
+            credits: bool = (plan.phases & (REVERSE_PHASE | WHITEN_PHASE | GRADIENT_PHASE)) != 0
+            lifted: bool = (plan.phases & WHITEN_PHASE) != 0 and plan.whitening.strength != 0.0 and plan.whitening.cut > dt
+            3 if lifted else 2 if credits else 1
+
         # Where the tapes start: after each sample's loss.
         def tapes(sizes: BlockSizes) -> u32:
             losses(sizes) + sizes.batch
