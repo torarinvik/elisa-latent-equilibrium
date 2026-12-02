@@ -37,6 +37,16 @@ def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt):
             "strength": numbers["whiten"], "cut": numbers["whiten_cut"], "band": numbers["whiten_band"]}
 
 
+def _bounds(damping_floor, step_bound):
+    """The Gauss-Newton step's damping floor and step bound, checked."""
+    floor = _finite_fp32(damping_floor, "damping_floor")
+    if floor < 0:
+        raise ValueError("damping_floor must not be negative")
+    if step_bound is not None and _finite_fp32(step_bound, "step_bound") <= 0:
+        raise ValueError("step_bound must be positive, or None for no bound")
+    return {"damping_floor": floor, "step_bound": step_bound}
+
+
 def _plan(settings, phases, continues, probing=0, seed=0):
     """A plan for training blocks: the targets are the signals, nothing is recorded, and the hidden layers'
     error neurons hear from above where the calibrated boundary reads them."""
@@ -52,6 +62,10 @@ def _credit_phases(settings):
     return _TAPE | _REVERSE | calibrate | whiten | _GRADIENT
 
 
+# The damping's range under the trust region.
+_LEAST_DAMPING, _MOST_DAMPING = 1e-8, 1e4
+
+
 class Curvature:
     """A Kronecker-factored Gauss-Newton matrix for each layer, estimated from probes.
 
@@ -60,13 +74,18 @@ class Curvature:
     one more input, satisfies E[vec(G) vec(G)^T] = J^T J, the Gauss-Newton
     matrix of the block's outputs in that layer's parameters. The factors
     are running means of G G^T and G^T G.
+
+    The damping, relative to the mean curvature, never falls below
+    `damping_floor`, and a layer's step whose root mean square exceeds
+    `step_bound` is scaled down to it.
     """
 
-    def __init__(self, shapes, damping, decay):
+    def __init__(self, shapes, damping, decay, damping_floor=0.0, step_bound=None):
         import numpy
         self._numpy = numpy
         self.shapes = shapes
-        self.damping, self.decay, self.probes = damping, decay, 0
+        self.damping_floor, self.step_bound = damping_floor, step_bound
+        self.damping, self.decay, self.probes = max(damping, damping_floor), decay, 0
         self.left = [numpy.zeros((outputs, outputs)) for outputs, _ in shapes]
         self.right = [numpy.zeros((inputs + 1, inputs + 1)) for _, inputs in shapes]
 
@@ -95,9 +114,22 @@ class Curvature:
             scale = numpy.trace(left)
             left = left + self.damping * scale / len(left) * numpy.eye(len(left))
             right = right + self.damping * scale / len(right) * numpy.eye(len(right))
-            step = scale * numpy.linalg.solve(right, numpy.linalg.solve(left, matrix).T).T
+            step = self._bounded(scale * numpy.linalg.solve(right, numpy.linalg.solve(left, matrix).T).T)
             steps.extend((step[:, :-1].ravel(), step[:, -1]))
         return array("f", numpy.concatenate(steps).astype(numpy.float32).tobytes())
+
+    def _bounded(self, step):
+        """A layer's step, scaled down to a root mean square of step_bound where it is larger."""
+        size = float(self._numpy.sqrt(self._numpy.mean(step * step)))
+        return step * (self.step_bound / size) if self.step_bound is not None and size > self.step_bound else step
+
+    def kept(self):
+        """A step lowered its block's loss: trust the curvature more, down to the floor."""
+        self.damping = max(self.damping / 2, self.damping_floor, _LEAST_DAMPING)
+
+    def refused(self):
+        """A step raised its block's loss: trust the curvature less."""
+        self.damping = min(self.damping * 4, _MOST_DAMPING)
 
 
 class BlockLearner:
@@ -127,8 +159,8 @@ class BlockLearner:
         gpu, length, total = self._model._gpu, settings["length"], 0.0
         layers = self._model._layers
         if self.curvature is None:
-            self.curvature = Curvature([(layer.outputs, layer.inputs) for layer in layers],
-                                       newton["damping"], newton["curvature_decay"])
+            self.curvature = Curvature([(layer.outputs, layer.inputs) for layer in layers], newton["damping"],
+                                       newton["curvature_decay"], newton["damping_floor"], newton["step_bound"])
         widths = batch * layers[0].inputs, batch * layers[-1].outputs
         for first in range(0, steps, length):
             count = min(length, steps - first)
@@ -155,11 +187,11 @@ class BlockLearner:
         after = gpu.run_blocks(*chunk, _plan(settings, _TAPE, True))
         if after < before:
             self.accepted += 1
-            self.curvature.damping = max(self.curvature.damping / 2, 1e-8)
+            self.curvature.kept()
             gpu.set_raw_state(gpu.with_trajectory_of(ended, kept))
         else:
             self.rejected += 1
-            self.curvature.damping = min(self.curvature.damping * 4, 1e4)
+            self.curvature.refused()
             gpu.set_raw_state(kept)
         return before
 
@@ -193,7 +225,7 @@ def train_population_blocks(population, inputs, targets, **options):
 
 def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta, boundary, forgetting, whiten,
            whiten_cut, whiten_band, weight_decay, optimizer, momentum, nesterov, betas, epsilon, damping,
-           curvature_decay, trust, probe_seed):
+           curvature_decay, trust, probe_seed, damping_floor, step_bound):
     """Trains a network, or every network of a population, on frames and targets packed network by network."""
     gpu = owner._gpu
     if gpu is None or not gpu.learns_blocks:
@@ -206,7 +238,8 @@ def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta,
     settings = _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, integration[0])
     learner = owner._block_learner
     if optimizer == "gauss_newton":
-        newton = {"damping": damping, "curvature_decay": curvature_decay, "trust": trust, "seed": probe_seed}
+        newton = {"damping": damping, "curvature_decay": curvature_decay, "trust": trust, "seed": probe_seed,
+                  **_bounds(damping_floor, step_bound)}
         loss = learner.train_gauss_newton(frames, wanted, batch, steps, integration, settings, newton)
     else:
         descent = _descent(optimizer, momentum, nesterov, betas, epsilon, owner._adam_steps)

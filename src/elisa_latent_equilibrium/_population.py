@@ -170,7 +170,8 @@ class GLEPopulation(PopulationFitting):
                                        boundary=boundary, forgetting=forgetting, whiten=whiten, whiten_cut=whiten_cut,
                                        whiten_band=whiten_band, weight_decay=weight_decay, optimizer=optimizer,
                                        momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
-                                       damping=1.0, curvature_decay=0.95, trust=True, probe_seed=0)
+                                       damping=1.0, curvature_decay=0.95, trust=True, probe_seed=0,
+                                       damping_floor=0.0, step_bound=None)
 
     def _start_moments(self, names):
         """Give every network's layers zero moments `names` where they keep none yet."""

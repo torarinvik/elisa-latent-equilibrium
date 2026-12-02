@@ -366,6 +366,7 @@ loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=
 | `whiten_band=` | Smooths the credit with this time constant, forwards and backwards, so the whitening does not amplify what lies above the signal. |
 | `optimizer=` | `"sgd"` with `momentum=` and `nesterov=`, `"adam"`, or `"gauss_newton"`. |
 | `damping=`, `curvature_decay=`, `trust=` | For `"gauss_newton"`: each layer's gradient is divided by a Kronecker-factored Gauss-Newton matrix estimated from one random probe of the block's reverse per block. With `trust`, a step is kept only where replaying the block shows a lower loss. It needs NumPy. |
+| `damping_floor=`, `step_bound=` | For `"gauss_newton"`: the least damping, relative to the mean curvature, that kept steps lower it to, and the largest root mean square of a layer's step before `eta`. A few probes leave directions of little curvature poorly measured, and an undamped, unbounded step along them can throw a layer into saturation. |
 
 A chunk longer than `block` is a run of blocks, each stepping in turn;
 the last may be shorter. The gains of the calibrated boundary stay with

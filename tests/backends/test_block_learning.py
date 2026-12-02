@@ -103,7 +103,8 @@ class BlockLearning(unittest.TestCase):
                    dict(optimizer="adam", eta=.01)]
         try:
             import numpy  # noqa: F401
-            choices.append(dict(optimizer="gauss_newton", eta=1.0))
+            choices.extend([dict(optimizer="gauss_newton", eta=1.0),
+                            dict(optimizer="gauss_newton", eta=1.0, damping_floor=.01, step_bound=.5)])
         except ImportError:
             pass
         for choice in choices:
@@ -157,6 +158,12 @@ class BlockLearning(unittest.TestCase):
             model.train_blocks(INPUTS, TARGETS, block=0, eta=.01, **INTEGRATION)
         with self.assertRaisesRegex(ValueError, "whiten"):
             model.train_blocks(INPUTS, TARGETS, block=4, eta=.01, whiten=-1.0, **INTEGRATION)
+        with self.assertRaisesRegex(ValueError, "damping_floor"):
+            model.train_blocks(INPUTS, TARGETS, block=4, eta=1.0, optimizer="gauss_newton", damping_floor=-.1,
+                               **INTEGRATION)
+        with self.assertRaisesRegex(ValueError, "step_bound"):
+            model.train_blocks(INPUTS, TARGETS, block=4, eta=1.0, optimizer="gauss_newton", step_bound=0.0,
+                               **INTEGRATION)
         with self.assertRaisesRegex(RuntimeError, "GPU"):
             MultilayerGLE.from_widths(BATCH, WIDTHS).train_blocks(INPUTS, TARGETS, block=4, eta=.01, **INTEGRATION)
 
