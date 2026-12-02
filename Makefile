@@ -1,3 +1,5 @@
+.DELETE_ON_ERROR:
+
 ELISAC ?= elisac-stage1
 PYTHON ?= python3
 
