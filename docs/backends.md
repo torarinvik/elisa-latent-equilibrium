@@ -128,6 +128,12 @@ dispatch per phase:
 6. The step moves the parameters, plainly, along their velocities or by
    Adam.
 
+A chunk that leaves the weights still, as `predict`, `evaluate` and any
+call with `eta=0` and no momentum, Adam or alignment do, runs only the
+forward pass, in blocks of 64 steps, with every layer's error neurons
+hearing from the layer above. It ends in the same state as running the
+chunk step by step, with one dispatch per block rather than per step.
+
 Gradient, sums for the gains and the gains themselves stay in a block
 buffer between calls, followed by each sample's loss and the tapes. The
 host reads the gradient out and writes a step back for Gauss-Newton,

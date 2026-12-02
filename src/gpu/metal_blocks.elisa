@@ -23,9 +23,11 @@ const STEP_PHASE: u32 = 32
 What a caller asks of a chunk's blocks: how many steps a block has, which
 phases every block runs, what the reverse starts from, whether it runs a
 probe on noise seeded with `seed`, whether the chunk's first block follows
-the block before it in time, how the gains forget, and how credits are
-whitened. Python fills it through the C interface, so every field is 32
-bits wide.
+the block before it in time, whether the hidden layers' error neurons hear
+from the layers above, whether the signals are targets, which layer's rates
+are recorded (none past the last), how the gains forget, and how credits
+are whitened. Python fills it through the C interface, so every field is
+32 bits wide.
 """
 struct BlockPlan:
     length: u32
@@ -34,6 +36,9 @@ struct BlockPlan:
     probing: u32
     seed: u32
     continues: u32
+    feeds_back: u32
+    supervised: u32
+    record_layer: u32
     forgetting: f32
     whitening: Whitening
 
@@ -137,7 +142,8 @@ module Blocks:
                 parameters: sizes.parameters,
                 losses: BlockBuffer::losses(sizes),
                 boundary: plan.boundary,
-                feeds_back: flag(plan.boundary == CALIBRATED_BOUNDARY),
+                feeds_back: plan.feeds_back,
+                capture_stride: shape.capture_stride,
                 probing: plan.probing,
                 key: Noise::key(plan.seed, block, shape.layer_count),
                 learns_gains: flag(block > 0 or plan.continues != 0),
@@ -190,9 +196,10 @@ module BlockRun:
         Runs the phases `plan` asks of every block of one chunk, in one
         command buffer. Returns one on success, else zero with `message`
         describing the failure. `loss` receives the chunk's mean squared
-        failure where the blocks were taped.
+        failure where the blocks were taped, and `trajectory`, where it is
+        not zero, the recorded layer's rates at every step.
         """
-        def run(trainer: mutable Trainer&, layers: LayerLayout&, shape: ChunkShape, plan: BlockPlan, inputs: uintptr, signals: uintptr, loss: mutable f32&, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def run(trainer: mutable Trainer&, layers: LayerLayout&, shape: ChunkShape, plan: BlockPlan, inputs: uintptr, signals: uintptr, loss: mutable f32&, trajectory: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             return Message::fail(message, "block learning needs the block kernels, which were not compiled") if trainer.pipelines.blocks.forward.state == 0
             return Message::fail(message, "a block needs at least one step") if plan.length == 0 or shape.steps == 0
             return Message::fail(message, "unable to allocate Metal block workspace") if not reserve(trainer, shape, plan, BlockBuffer::sizes(layers, shape, plan))
@@ -203,7 +210,7 @@ module BlockRun:
                 Blocks::encode(trainer, encoder, layers, shape, plan)
                 Encoder::finish(encoder, command_buffer)
             _ = Objc::call(command_buffer, "waitUntilCompleted")
-            finish(trainer, shape, BlockBuffer::losses(BlockBuffer::sizes(layers, shape, plan)), command_buffer, encoded, loss, message)
+            finish(trainer, shape, BlockBuffer::losses(BlockBuffer::sizes(layers, shape, plan)), command_buffer, encoded, loss, trajectory, message)
 
     private:
         # Makes the chunk buffer, the table and the block buffer at least as long as the chunk needs. False if the device has no room.
@@ -235,11 +242,13 @@ module BlockRun:
             if (plan.phases & TAPES_PHASE) != 0:
                 _ = memset(Objc::call(trainer.blocks, "contents") + BlockBuffer::losses(BlockBuffer::sizes(layers, shape, plan)).usize() * size_of(f32), 0, shape.batch.usize() * size_of(f32))
 
-        # Checks that the blocks ran and hands the chunk's mean squared failure out. Returns one on success.
-        def finish(trainer: Trainer&, shape: ChunkShape, losses: u32, command_buffer: uintptr, encoded: bool, loss: mutable f32&, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        # Checks that the blocks ran and hands the chunk's mean squared failure and recorded rates out. Returns one on success.
+        def finish(trainer: Trainer&, shape: ChunkShape, losses: u32, command_buffer: uintptr, encoded: bool, loss: mutable f32&, trajectory: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             return Message::fail(message, "unable to create a Metal compute command encoder") if not encoded
             return Message::fail_with(message, Objc::call(command_buffer, "error"), "Metal block learning failed") if Objc::call(command_buffer, "status") != BUFFER_COMPLETED
             loss[0] <- summed((Objc::call(trainer.blocks, "contents").cast[f32&] can Unsafe.PointerCast), losses, shape.batch) / (shape.signal_stride * shape.steps).f32()
+            if trajectory != 0 and shape.capture_stride != 0:
+                _ = memcpy(trajectory, Objc::call(trainer.chunk, "contents") + shape.capture_offset.usize() * size_of(f32), Shape::capture_count(shape).usize() * size_of(f32))
             1
 
         # Adds `count` values from `values[first]` on, in order.

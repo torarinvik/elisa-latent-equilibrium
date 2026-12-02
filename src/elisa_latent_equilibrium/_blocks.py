@@ -16,6 +16,8 @@ from ._gpu import BlockPlan
 _TAPE, _REVERSE, _CALIBRATE, _WHITEN, _GRADIENT, _STEP = 1, 2, 4, 8, 16, 32
 _BOUNDARIES = {"zero": 0, "calibrated": 1}
 _COUNTER_RANGE = 2**32
+# A recorded layer past every network's last: the block kernels record nothing.
+_NOTHING_RECORDED = 2**32 - 1
 
 
 def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt):
@@ -36,7 +38,11 @@ def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt):
 
 
 def _plan(settings, phases, continues, probing=0, seed=0):
-    return BlockPlan(phases=phases, continues=int(continues), probing=probing, seed=seed % _COUNTER_RANGE, **settings)
+    """A plan for training blocks: the targets are the signals, nothing is recorded, and the hidden layers'
+    error neurons hear from above where the calibrated boundary reads them."""
+    return BlockPlan(phases=phases, continues=int(continues), probing=probing, seed=seed % _COUNTER_RANGE,
+                     feeds_back=int(settings["boundary"] == _BOUNDARIES["calibrated"]), supervised=1,
+                     record_layer=_NOTHING_RECORDED, **settings)
 
 
 def _credit_phases(settings):

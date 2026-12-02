@@ -57,8 +57,10 @@ struct Whitening:
 """
 One phase of one block. `first_layer` is where the block's layers start in
 the table and `losses` where the block buffer keeps each sample's summed
-squared failure. A probe runs the reverse on noise from stream `key` in
-place of the output errors. `forgetting` weighs the gains' earlier sums down.
+squared failure. The recorded layer's rates of one step lie `capture_stride`
+after those of the step before. A probe runs the reverse on noise from
+stream `key` in place of the output errors. `forgetting` weighs the gains'
+earlier sums down.
 """
 struct BlockCall:
     first_layer: u32
@@ -71,6 +73,7 @@ struct BlockCall:
     losses: u32
     boundary: u32
     feeds_back: u32
+    capture_stride: u32
     probing: u32
     key: u32
     learns_gains: u32

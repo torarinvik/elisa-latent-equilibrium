@@ -126,6 +126,29 @@ class BlockLearning(unittest.TestCase):
                                              **INTEGRATION))
         self.assertLess(losses[-1], .5 * losses[0])
 
+    def test_a_chunk_that_leaves_the_weights_still_runs_forward_in_blocks(self):
+        """Its loss, recorded rates and end state match running it step by step."""
+        backend = type(network()._gpu)
+        results = []
+        for in_blocks in (False, True):
+            model = MultilayerGLE.from_widths(BATCH, WIDTHS, output_activation="softmax", device="metal")
+            chosen = backend._leaves_weights_still
+            if not in_blocks:
+                backend._leaves_weights_still = lambda *arguments: False
+            try:
+                loss, rates = model.train(INPUTS, TARGETS, eta=0.0, record_layer=-1, **INTEGRATION)
+                hidden = model.run(INPUTS, TARGETS, eta=0.0, record_layer=0, **INTEGRATION)
+            finally:
+                backend._leaves_weights_still = chosen
+            state = [value for layer in model.state_dict()["layers"] for name in ("soma", "rates", "errors")
+                     for value in layer[name]]
+            results.append((loss, list(rates.cast("B").cast("f")), list(hidden.cast("B").cast("f")), state))
+        (loss, *values), (blocked_loss, *blocked_values) = results
+        self.assertAlmostEqual(loss, blocked_loss, places=6)
+        for one, other in zip(values, blocked_values):
+            self.assertEqual(len(one), len(other))
+            self.assertLess(max(abs(a - b) for a, b in zip(one, other)), 1e-5)
+
     def test_what_block_learning_cannot_do_is_refused(self):
         model = network()
         with self.assertRaisesRegex(ValueError, "boundary"):

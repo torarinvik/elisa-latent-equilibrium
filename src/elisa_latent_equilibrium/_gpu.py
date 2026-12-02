@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 from threading import Lock
+from time import perf_counter
 
 from ._descent import _QUIET_ADAM
 
@@ -34,11 +35,18 @@ _BACKENDS = {}
 _BACKENDS_LOCK = Lock()
 
 
+# Steps per block when a chunk that leaves the weights still runs forward in blocks.
+_FORWARD_BLOCK = 64
+# The phase of block learning that runs the forward pass and tapes it.
+_TAPE_PHASE = 1
+
+
 class BlockPlan(Structure):
     """What a call asks of a chunk's blocks, as the backend's `BlockPlan` lays it out."""
     _fields_ = [("length", c_uint), ("phases", c_uint), ("boundary", c_uint), ("probing", c_uint),
-                ("seed", c_uint), ("continues", c_uint), ("forgetting", c_float), ("strength", c_float),
-                ("cut", c_float), ("band", c_float)]
+                ("seed", c_uint), ("continues", c_uint), ("feeds_back", c_uint), ("supervised", c_uint),
+                ("record_layer", c_uint), ("forgetting", c_float), ("strength", c_float), ("cut", c_float),
+                ("band", c_float)]
 
 
 def _kernel_source(device, library):
@@ -116,7 +124,7 @@ def _declare_blocks(native):
         getattr(native, name).argtypes = [c_void_p, c_void_p, c_uint, c_uint, c_void_p]
     native.elisa_gpu_run_blocks.argtypes = [
         c_void_p, c_void_p, c_uint, c_void_p, c_void_p, c_uint, c_uint,
-        c_float, c_float, c_float, c_float, c_float, c_void_p, c_void_p, c_void_p]
+        c_float, c_float, c_float, c_float, c_float, c_void_p, c_void_p, c_void_p, c_void_p]
 
 
 def device_state(layer, state):
@@ -253,6 +261,8 @@ class GPUTraining:
         keep them, whether steps look ahead by Nesterov's rule, and the
         chunk's Adam settings.
         """
+        if self._leaves_weights_still(parameters, alignment, descent):
+            return self._run_forward(frames, signals, trajectory, record_layer, batch, steps, supervised, parameters)
         losses = (c_float * self._networks)()
         seconds = c_double()
         memory = c_ulonglong()
@@ -284,6 +294,26 @@ class GPUTraining:
             return None
         return tuple(losses) if self._networks > 1 else losses[0]
 
+    def _leaves_weights_still(self, parameters, alignment, descent):
+        """Whether a chunk changes nothing but the activity, so that one network may run it forward in blocks."""
+        momentum, _, adam = descent
+        quiet = parameters[3] == 0.0 and parameters[4] == 0.0 and momentum == 0.0 and not adam["stepping"]
+        return quiet and self.learns_blocks and alignment["deviation"] == 0.0 and alignment["rate"] == 0.0
+
+    def _run_forward(self, frames, signals, trajectory, record_layer, batch, steps, supervised, parameters):
+        """Run a chunk that leaves the weights still with one dispatch per block of steps rather than per step.
+
+        Every layer's error neurons hear from the layer above, as in a step
+        by step run, so the network's state ends the same.
+        """
+        started = perf_counter()
+        plan = BlockPlan(length=min(steps, _FORWARD_BLOCK), phases=_TAPE_PHASE, feeds_back=1,
+                         supervised=int(supervised), record_layer=record_layer, cut=1.0)
+        loss = self.run_blocks(frames, signals, batch, steps, (*parameters[:4], parameters[5]), plan,
+                               trajectory=trajectory if len(trajectory) else None)
+        self.seconds, self.phase_seconds = perf_counter() - started, None
+        return loss if supervised else None
+
     @property
     def learns_blocks(self):
         """Whether the backend has the kernels of block learning."""
@@ -299,11 +329,13 @@ class GPUTraining:
         """How many forward weights and biases the network has."""
         return sum(counts[0] + counts[1] for counts in self._counts)
 
-    def run_blocks(self, frames, signals, batch, steps, parameters, plan, descent=(0.0, False, _QUIET_ADAM)):
+    def run_blocks(self, frames, signals, batch, steps, parameters, plan, descent=(0.0, False, _QUIET_ADAM),
+                   trajectory=None):
         """Run the phases `plan` asks of every block of one chunk. Returns the chunk's mean squared failure.
 
         `parameters` holds dt, tau_m, tau_r, eta and the factor weight decay
-        leaves on the weights at each block's step, and `descent` is as `run` takes it.
+        leaves on the weights at each block's step, and `descent` is as `run`
+        takes it. `trajectory`, where given, receives the recorded layer's rates.
         """
         loss = c_float()
         error = create_string_buffer(1024)
@@ -312,7 +344,8 @@ class GPUTraining:
             self._set_descent(*descent)
             if not self._library.elisa_gpu_run_blocks(
                     self._handle, self._layout, self._layer_count, _pointer(frames), _pointer(signals), batch, steps,
-                    *parameters, byref(plan), byref(loss), error):
+                    *parameters, byref(plan), byref(loss), None if trajectory is None else _pointer(trajectory),
+                    error):
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))
         return loss.value
