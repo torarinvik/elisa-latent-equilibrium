@@ -154,8 +154,7 @@ extend DenseLayer:
                 take_four_drives(work, sample)
             elif reassociates(work.rule.vectorized, work.width):
                 project_four_reassociated(work, sample)
-            drives_written: bool = work.transposed.len != 0 or reassociates(work.rule.vectorized, work.width)
-            for member in sample..<sample + BLOCK_RUNS:
+            for member in sample..<sample + BLOCK_RUNS |drives_written: bool = work.transposed.len != 0 or reassociates(work.rule.vectorized, work.width)|:
                 advance_plain_neurons(work, member, drives_written)
             if work.feeds_back:
                 feed_back_through_weights(work, sample)
