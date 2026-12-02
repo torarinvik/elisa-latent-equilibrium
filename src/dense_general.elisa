@@ -92,13 +92,41 @@ extend DenseLayer:
         # Turns the drives one sample's rates hold into its rates: noise, traces, then the activation.
         def settle_potentials(work: LayerStep&, sample: usize) -> void:
             add_noise(work, sample)
-            for output in 0..<work.outputs:
-                position: usize = sample * work.outputs + output
-                advance_trace(work.layer.soma, work.layer.rates, position, work.layer.rates[position], work.rule.dt, time_of(work.model.tau_m, output, work.rule.tau_m), time_of(work.model.tau_r, output, work.rule.tau_r))
-                activate(work.layer.rates, position, work.model.activation)
+            settle_sample(work.layer, work.model, sample, work.outputs, work.rule)
             if work.model.activation == Activation::SOFTMAX:
                 Activation::normalise(work.layer.rates, sample * work.outputs, work.outputs)
             note_rate_changes(work, sample)
+
+        # Advances one sample's potentials and turns them into rates. Each activation has a loop of its own, which knows its rate.
+        def settle_sample(layer: LayerBuffers, model: LayerModel, sample: usize, outputs: usize, rule: Rule) -> void:
+            if model.activation == Activation::HYPERBOLIC_TANGENT:
+                settle_through(Activation::HYPERBOLIC_TANGENT, layer, model, sample, outputs, rule)
+            elif model.activation == Activation::LOGISTIC:
+                settle_through(Activation::LOGISTIC, layer, model, sample, outputs, rule)
+            elif model.activation == Activation::RECTIFIER:
+                settle_through(Activation::RECTIFIER, layer, model, sample, outputs, rule)
+            elif model.activation == Activation::LEAKY_RECTIFIER:
+                settle_through(Activation::LEAKY_RECTIFIER, layer, model, sample, outputs, rule)
+            elif model.activation == Activation::EXPONENTIAL_LINEAR:
+                settle_through(Activation::EXPONENTIAL_LINEAR, layer, model, sample, outputs, rule)
+            elif model.activation == Activation::SOFTPLUS:
+                settle_through(Activation::SOFTPLUS, layer, model, sample, outputs, rule)
+            else:
+                # A linear neuron's rate is its potential, as is a softmax neuron's until its layer is normalised.
+                settle_through(Activation::LINEAR, layer, model, sample, outputs, rule)
+
+        """
+        Inlined into each branch above, where `kind` is a constant, so that
+        the rate's test of it folds away. Each neuron's time constants are
+        looked up inside the loop, so its traces divide by them exactly
+        whether they are its own or the network's.
+        """
+        @inline(always)
+        def settle_through(kind: usize, layer: LayerBuffers, model: LayerModel, sample: usize, outputs: usize, rule: Rule) -> void:
+            for output in 0..<outputs:
+                position: usize = sample * outputs + output
+                advance_trace(layer.soma, layer.rates, position, layer.rates[position], rule.dt, time_of(model.tau_m, output, rule.tau_m), time_of(model.tau_r, output, rule.tau_r))
+                activate(layer.rates, position, kind)
 
         """
         One sample of a layer driven by incoming error signals. The errors
@@ -111,9 +139,41 @@ extend DenseLayer:
 
         # Moves one sample's errors toward the incoming signals, through the slopes of its current rates.
         def move_errors(work: LayerStep&, sample: usize) -> void:
-            for output in 0..<work.outputs:
-                position: usize = sample * work.outputs + output
-                advance_error(work, position, output, Activation::slope(work.model.activation, work.layer.rates[position]) * work.signals[position])
+            if learns_backward(work):
+                for output in 0..<work.outputs:
+                    position: usize = sample * work.outputs + output
+                    advance_error(work, position, output, Activation::slope(work.model.activation, work.layer.rates[position]) * work.signals[position])
+            else:
+                move_sample_errors(work.layer, work.model, work.signals, sample, work.outputs, work.rule)
+
+        """
+        Moves one sample's errors toward the incoming signals where no
+        curvature is noted for backward weights. Each activation has a loop
+        of its own, which knows its slope.
+        """
+        def move_sample_errors(layer: LayerBuffers, model: LayerModel, signals: view[f32], sample: usize, outputs: usize, rule: Rule) -> void:
+            if model.activation == Activation::HYPERBOLIC_TANGENT:
+                move_errors_through(Activation::HYPERBOLIC_TANGENT, layer, model, signals, sample, outputs, rule)
+            elif model.activation == Activation::LOGISTIC:
+                move_errors_through(Activation::LOGISTIC, layer, model, signals, sample, outputs, rule)
+            elif model.activation == Activation::RECTIFIER:
+                move_errors_through(Activation::RECTIFIER, layer, model, signals, sample, outputs, rule)
+            elif model.activation == Activation::LEAKY_RECTIFIER:
+                move_errors_through(Activation::LEAKY_RECTIFIER, layer, model, signals, sample, outputs, rule)
+            elif model.activation == Activation::EXPONENTIAL_LINEAR:
+                move_errors_through(Activation::EXPONENTIAL_LINEAR, layer, model, signals, sample, outputs, rule)
+            elif model.activation == Activation::SOFTPLUS:
+                move_errors_through(Activation::SOFTPLUS, layer, model, signals, sample, outputs, rule)
+            else:
+                # A linear or softmax neuron's slope is one.
+                move_errors_through(Activation::LINEAR, layer, model, signals, sample, outputs, rule)
+
+        # As `settle_through`, inlined where `kind` is a constant, with each neuron's time constants looked up inside the loop.
+        @inline(always)
+        def move_errors_through(kind: usize, layer: LayerBuffers, model: LayerModel, signals: view[f32], sample: usize, outputs: usize, rule: Rule) -> void:
+            for output in 0..<outputs:
+                position: usize = sample * outputs + output
+                advance_trace(layer.error_state, layer.errors, position, Activation::slope(kind, layer.rates[position]) * signals[position], rule.dt, time_of(model.tau_r, output, rule.tau_r), time_of(model.tau_m, output, rule.tau_m))
 
         # Moves one output neuron's error toward its target and returns how far its rate was from it.
         def target_error(work: LayerStep&, position: usize, output: usize) -> f64:
