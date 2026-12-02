@@ -257,7 +257,7 @@ module DenseLayer:
             upstream: view[f32] = frame.inputs if position == 0 else layers[position - 1].rates
             downstream: view[f32] = frame.signals if position + 1 == layers.count else layers[position + 1].feedback
             transposed: mutable view[f32] = transposed_of(memory.transposed, layers, position, rule.vectorized)
-            LayerStep{layer: layer, model: model_of(models, layers, position), scratch: memory.backward, transposed: transposed, drives: memory.drives[0:(padded_rates(layer) if transposed.len != 0 else 0)], inputs: upstream, signals: downstream, squared_errors: memory.squared_errors, batch: batch, width: upstream.len / batch, outputs: layer.bias.len, rule: scaled_rule(rule, layer.eta_scale), supervised: rule.supervised and position + 1 == layers.count, feeds_back: position != 0 or frame.final_step, alignment: alignment_step(models, rule.alignment, position, frame.step)}
+            LayerStep{layer: layer, model: model_of(models, layers, position), scratch: memory.backward, transposed: transposed, drives: drives_of(memory, layers, position, transposed.len != 0), inputs: upstream, signals: downstream, squared_errors: memory.squared_errors, batch: batch, width: upstream.len / batch, outputs: layer.bias.len, rule: scaled_rule(rule, layer.eta_scale), supervised: rule.supervised and position + 1 == layers.count, feeds_back: position != 0 or frame.final_step, sweeps: memory.sweeps, alignment: alignment_step(models, rule.alignment, position, frame.step)}
 
         # Steps every layer in turn on the calling thread and returns `total` plus the last layer's squared error.
         def step_network(layers: darray[LayerBuffers], models: darray[LayerModel], memory: StepMemory, frame: Frame, batch: Dimension, rule: Rule, total: f64) -> f64:
@@ -284,7 +284,7 @@ module DenseLayer:
         # One step of a single plain layer on the calling thread.
         def single_step(layer: LayerBuffers, inputs: view[f32], signals: view[f32], batch: Dimension, width: usize, outputs: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> void can[Unsafe.PointerCast]:
             unused: mutable darray[f64] = []
-            work: LayerStep = LayerStep{layer: layer, model: plain_model(layer), scratch: no_backward_scratch(layer), transposed: layer.weights[0:0], drives: layer.weights[0:0], inputs: inputs, signals: signals, squared_errors: unused[0:0], batch: batch, width: width, outputs: outputs, rule: Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: 0.0, weight_keep: 1.0, vectorized: false, supervised: false, alignment: quiet_alignment()}, supervised: false, feeds_back: true, alignment: quiet_step()}
+            work: LayerStep = LayerStep{layer: layer, model: plain_model(layer), scratch: no_backward_scratch(layer), transposed: layer.weights[0:0], drives: layer.weights[0:0], inputs: inputs, signals: signals, squared_errors: unused[0:0], batch: batch, width: width, outputs: outputs, rule: Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: 0.0, weight_keep: 1.0, vectorized: false, supervised: false, alignment: quiet_alignment()}, supervised: false, feeds_back: true, sweeps: false, alignment: quiet_step()}
             _ = step_layer(work, 0.0)
 
         def no_backward_scratch(layer: LayerBuffers) -> BackwardScratch:
@@ -359,15 +359,20 @@ module DenseLayer:
                 total <- step_network(layers, models, memory, frame_at(chunk, iteration), chunk.batch, chunk.rule, total)
                 record_rates(layers, chunk, iteration)
 
-        # Steps the network once per frame on `thread_count` threads and returns the summed squared error of a supervised chunk.
-        def run_frames(layers: darray[LayerBuffers], models: darray[LayerModel], chunk: Chunk, thread_count: usize) -> f64 can[Unsafe.PointerCast]:
+        """
+        Steps the network once per frame on `thread_count` threads and
+        returns the summed squared error of a supervised chunk. The threads
+        sweep the whole network in each phase when `sweeps`.
+        """
+        def run_frames(layers: darray[LayerBuffers], models: darray[LayerModel], chunk: Chunk, thread_count: usize, sweeps: bool) -> f64 can[Unsafe.PointerCast]:
+            requires not sweeps or thread_count > 1
             scratch: mutable darray[f32] = scratch_for(layers)
             transposed: mutable view[f32] = scratch[0:scratch.count]
             transpose_all(transposed, layers, chunk.rule.vectorized)
-            drive_memory: mutable darray[f32] = drive_memory_for(layers)
+            drive_memory: mutable darray[f32] = drive_memory_for(layers, sweeps)
             backward_memory: mutable darray[f32] = backward_memory_for(layers, models, chunk.rule)
             sample_errors: mutable darray[f64] = zeroed_errors(chunk.batch)
-            memory: StepMemory = StepMemory{transposed: transposed, drives: drive_memory[0:drive_memory.count], backward: backward_scratch_in(backward_memory[0:backward_memory.count]), squared_errors: sample_errors[0:sample_errors.count]}
+            memory: StepMemory = StepMemory{transposed: transposed, drives: drive_memory[0:drive_memory.count], backward: backward_scratch_in(backward_memory[0:backward_memory.count]), squared_errors: sample_errors[0:sample_errors.count], sweeps: sweeps}
             frames_on_workers(&layers, &models, memory, chunk, thread_count) if thread_count > 1 else frames_alone(layers, models, memory, chunk)
 
         """
@@ -377,7 +382,9 @@ module DenseLayer:
         def sequence(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], signals: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, rule: Rule, threads: usize) -> f64 can[Unsafe.PointerCast]:
             return -1.0 if batch == 0 or steps == 0 or layers.count == 0
             return -1.0 if not chunk_shape_valid(layers, models, inputs, signals, trajectory, record_layer, batch, steps)
-            squared_error: f64 = run_frames(layers, models, Chunk{inputs: inputs, signals: signals, trajectory: trajectory, record_layer: record_layer, batch: batch, steps: steps, rule: rule}, threads_for(widest_work(layers, batch), threads))
+            squared_error: f64 =
+                thread_count: usize = chunk_threads(layers, models, rule, batch, threads)
+                run_frames(layers, models, Chunk{inputs: inputs, signals: signals, trajectory: trajectory, record_layer: record_layer, batch: batch, steps: steps, rule: rule}, thread_count, thread_count > 1 and sweeps_network(layers, models, rule))
             squared_error / (signals.len.f64()) if rule.supervised else 0.0
 
         # One network's share of an array that lists every network's layers in turn.

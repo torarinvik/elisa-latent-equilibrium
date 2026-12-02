@@ -216,24 +216,30 @@ extend DenseLayer:
         def panel_count(outputs: usize) -> usize:
             (outputs + BLOCK_LANES - 1) / BLOCK_LANES
 
+        # Whether a layer keeps transposed weights a panel or more wide, so that it sums its drives and learns a panel at a time.
+        def sums_by_panel(work: LayerStep&) -> bool:
+            work.transposed.len != 0 and not rounds_products(work.outputs)
+
         """
         Whether a layer sums its drives a panel at a time in a phase of their
         own. A layer narrower than a panel has one panel, which would give
         its whole batch to one thread, so each run of four samples sums its
-        own drives instead.
+        own drives instead, as every layer does when the workers sweep the
+        network.
         """
         def projects_by_panel(work: LayerStep&) -> bool:
-            work.transposed.len != 0 and not rounds_products(work.outputs)
+            sums_by_panel(work) and not work.sweeps
 
         # Writes the drives of panels `first` up to `stop` for every sample that goes four at a time.
         def project_panels(work: LayerStep&, first: usize, stop: usize) -> void:
             for panel in first..<stop:
                 project_panel(work.transposed, work.layer.bias, work.inputs, work.drives, 0, grouped_count(work.batch), work.width, work.outputs, panel)
 
-        # Moves the drives of samples `sample` to `sample + 3` into their rates, summing them first where no panel phase did.
+        # Moves the drives of samples `sample` to `sample + 3` into their rates, summing them first, panel by panel, where no panel phase did.
         def take_four_drives(work: LayerStep&, sample: usize) -> void:
             if not projects_by_panel(work):
-                project_panel(work.transposed, work.layer.bias, work.inputs, work.drives, sample, sample + BLOCK_RUNS, work.width, work.outputs, 0)
+                for panel in 0..<panel_count(work.outputs):
+                    project_panel(work.transposed, work.layer.bias, work.inputs, work.drives, sample, sample + BLOCK_RUNS, work.width, work.outputs, panel)
             take_drives(work.drives, work.layer.rates, sample, work.outputs, panel_count(work.outputs) * BLOCK_LANES)
 
         """
@@ -316,7 +322,7 @@ extend DenseLayer:
 
         # Whether a layer learns a panel of sixteen outputs at a time, which needs its transposed weights and drive memory.
         def learns_by_panel(work: LayerStep&) -> bool:
-            projects_by_panel(work) and work.width >= NARROWEST_BLOCK
+            sums_by_panel(work) and work.width >= NARROWEST_BLOCK
 
         # Learns the weights and biases of panels `first` up to `stop`.
         def learn_panels(work: LayerStep&, first: usize, stop: usize) -> void:

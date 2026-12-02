@@ -120,11 +120,26 @@ extend DenseLayer:
             scratch <- scratch.resize(total_transposed(layers, layers.count))
             scratch
 
-        # Zeroed memory for the drives of any one layer, each sample's filling whole panels of sixteen outputs.
-        def drive_memory_for(layers: darray[LayerBuffers]) -> mutable darray[f32]:
+        """
+        Zeroed memory for drives, each sample's filling whole panels of
+        sixteen outputs: for any one layer, which every layer shares in turn,
+        or for every layer at once when the workers sweep the network.
+        """
+        def drive_memory_for(layers: darray[LayerBuffers], sweeps: bool) -> mutable darray[f32]:
             memory: mutable darray[f32] = []
-            memory <- memory.resize(widest_padded_rates(layers))
+            memory <- memory.resize(total_padded_rates(layers, layers.count) if sweeps else widest_padded_rates(layers))
             memory
+
+        # The drive memory of the layer at `position`, which is empty where the layer keeps no transposed weights.
+        def drives_of(memory: StepMemory, layers: darray[LayerBuffers], position: usize, kept: bool) -> mutable view[f32]:
+            return memory.drives[0:0] if not kept
+            offset: usize = total_padded_rates(layers, position) if memory.sweeps else 0
+            memory.drives[offset:offset + padded_rates(layers[position])]
+
+        # How many drives the batches of the first `count` layers write.
+        def total_padded_rates(layers: darray[LayerBuffers], count: usize) -> usize:
+            for position in 0..<count |total: usize = 0| -> total:
+                total <- total + padded_rates(layers[position])
 
         # The most drives any layer's batch writes.
         def widest_padded_rates(layers: darray[LayerBuffers]) -> usize:

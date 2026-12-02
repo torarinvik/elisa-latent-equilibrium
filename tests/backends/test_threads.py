@@ -60,8 +60,12 @@ class ThreadTests(unittest.TestCase):
                     self.assertEqual(self.trained(method, threads, vectorized), alone)
 
     def test_layers_stepped_alone_between_shared_layers_change_nothing(self):
-        """Layers too small to share alternate with shared ones, and some workers find no run to take."""
-        widths = (40, 128, 8, 256, 6)
+        """
+        Layers too small to share alternate with shared ones, and some workers
+        find no run to take. The first layer is too large for the workers to
+        sweep the whole network, so they step it layer by layer.
+        """
+        widths = (40, 448, 4, 512, 2)
 
         def trained(method, threads):
             model = network(11, self.BATCH, widths)
@@ -78,6 +82,44 @@ class ThreadTests(unittest.TestCase):
                 for part, shared, lone in zip(("loss", "trajectory", "state"), trained(method, threads), alone):
                     with self.subTest(method=method, threads=threads, part=part):
                         self.assertEqual(shared, lone)
+
+    def test_networks_of_small_layers_swept_by_the_workers_change_nothing(self):
+        """
+        Every layer is small, so the workers sweep the whole network: each run
+        of samples goes through every layer, then every layer learns at once.
+        The layers keep transposed weights of several panels, of one panel and
+        none, the batch is not a multiple of four, one layer has time constants
+        of its own and backward weights that do not learn, and another is frozen.
+        """
+        batch, widths = 30, (70, 120, 100, 12, 3)
+
+        def trained(method, threads, vectorized):
+            random = Random(13)
+
+            def weights(inputs, outputs):
+                return [random.uniform(-.2, .2) for _ in range(inputs * outputs)]
+
+            model = MultilayerGLE([
+                DenseGLE(batch, 70, 120, weights(70, 120), activation="tanh"),
+                DenseGLE(batch, 120, 100, weights(120, 100), activation="logistic",
+                         tau_m=[random.uniform(.5, 2.) for _ in range(100)], backward_weights=weights(120, 100)),
+                DenseGLE(batch, 100, 12, weights(100, 12), activation="relu", eta_scale=0.),
+                DenseGLE(batch, 12, 3, weights(12, 3))])
+            inputs = packed(7, (self.STEPS, batch, widths[0]))
+            signals = packed(8, (self.STEPS, batch, widths[-1]))
+            options = dict(OPTIONS, threads=threads, record_layer=2)
+            if method == "train":
+                options["vectorized"] = vectorized
+            result = getattr(model, method)(inputs, signals, **options)
+            loss, trajectory = result if method == "train" else (None, result)
+            return loss, trajectory.tobytes(), b"".join(array("f", values).tobytes() for values in state(model))
+
+        for method, vectorized in (("train", False), ("train", True), ("run", False)):
+            alone = trained(method, 1, vectorized)
+            for threads in (2, 3, 7, 16):
+                for part, swept, lone in zip(("loss", "trajectory", "state"), trained(method, threads, vectorized), alone):
+                    with self.subTest(method=method, vectorized=vectorized, threads=threads, part=part):
+                        self.assertEqual(swept, lone)
 
     def test_extended_layers_are_identical_on_any_number_of_threads(self):
         random = Random(9)

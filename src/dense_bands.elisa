@@ -7,14 +7,46 @@ outputs while they learn, and inputs while the backward weights learn, so
 each phase splits into runs that no two workers share. Every worker takes the
 next run nobody has taken until none is left, so a faster core takes more
 runs. Which worker takes a run never changes the bits. A layer with too
-little work to share is stepped by the first worker alone. Networks of a
-population share nothing, so its workers take whole networks.
+little work to share is stepped by the first worker alone.
+
+A network of small layers has too little work in each layer's phase to pay
+for the meeting after it, so its workers sweep the whole network instead:
+each run of samples advances through every layer, since a sample's neurons
+need nothing of the other samples, and then every layer learns at once,
+since no layer's learning reads what another layer's learning writes. The
+workers then meet twice a step. Networks of a population share nothing, so
+its workers take whole networks.
 """
 
 extend DenseLayer:
     private:
         # How many samples, outputs or inputs one run of a layer's phase covers: as many as the CPU kernel takes at once.
         const RUN_LENGTH: usize = 4
+
+        # The most weights a layer may have for the workers to sweep the network, few enough to stay in a core's nearest cache while each run of samples reads them all.
+        const LARGEST_SWEPT_LAYER: usize = 16384
+
+        """
+        Whether a chunk's workers sweep the whole network in each phase.
+        Backward weights that learn share scratch memory between the layers,
+        so they keep the workers to one layer at a time.
+        """
+        def sweeps_network(layers: darray[LayerBuffers], models: darray[LayerModel], rule: Rule) -> bool:
+            not any_backward_learns(models, rule) and largest_layer(layers) <= LARGEST_SWEPT_LAYER
+
+        # How many weights the largest layer has.
+        def largest_layer(layers: darray[LayerBuffers]) -> usize:
+            for position in 0..<layers.count |largest: usize = 0| -> largest:
+                largest <- layers[position].weights.len if layers[position].weights.len > largest else largest
+
+        # How many weight uses one phase of a sweep makes over the whole network.
+        def network_work(layers: darray[LayerBuffers], batch: usize) -> usize:
+            for position in 0..<layers.count |total: usize = 0| -> total:
+                total <- total + batch * layers[position].weights.len
+
+        # How many of `threads` threads are worth using for a chunk: by the work of the whole network where its workers sweep it, else of its largest layer.
+        def chunk_threads(layers: darray[LayerBuffers], models: darray[LayerModel], rule: Rule, batch: usize, threads: usize) -> usize:
+            threads_for(network_work(layers, batch) if sweeps_network(layers, models, rule) else widest_work(layers, batch), threads)
 
         # How many counts apart the barrier and the two run counters lie, so that each has a cache line to itself.
         const SYNC_SPACING: usize = 16
@@ -151,6 +183,68 @@ extend DenseLayer:
                 walked <- work_layer(work, layers, &step, worker, position, walked)
 
         """
+        One step of the chunk as worker `worker` when the workers sweep the
+        network: each run of samples advances through every layer, and then
+        every layer learns, all of them taking runs from one count. The
+        first worker sums the squared errors between the two phases.
+        """
+        def sweep_layers(work: ChunkWork&, layers: darray[LayerBuffers]&, models: darray[LayerModel]&, worker: usize, frame: Frame, walk: Walk) -> Walk can[Unsafe.PointerCast]:
+            sweep_runs(work, layers, models, frame, runs_of(work, walk.phase, RUN_LENGTH, work.chunk.batch))
+            finish_phase(work, worker, walk.phase)
+            total: f64 = walk.total if worker != 0 else network_squared_errors(work, layers, models, frame, walk.total)
+            learn_swept(work, layers, models, frame, runs_of(work, walk.phase + 1, 1, learning_runs_of_network(work, layers, models, frame)))
+            finish_phase(work, worker, walk.phase + 1)
+            Walk{phase: walk.phase + 2, total: total}
+
+        # Advances each run of samples the worker takes through every layer in turn.
+        def sweep_runs(work: ChunkWork&, layers: darray[LayerBuffers]&, models: darray[LayerModel]&, frame: Frame, runs: Runs) -> void can[Unsafe.PointerCast]:
+            while first < runs.stop |first: usize = next_run(runs)|:
+                for position in 0..<layers.count:
+                    step: LayerStep = layer_step(layers, models, work.memory, frame, work.chunk.batch, work.chunk.rule, position)
+                    forward_samples(&step, first, run_end(runs, first))
+                first <- next_run(runs)
+
+        # `total` plus the squared error of the last layer, when it is trained on targets.
+        def network_squared_errors(work: ChunkWork&, layers: darray[LayerBuffers]&, models: darray[LayerModel]&, frame: Frame, total: f64) -> f64:
+            last: LayerStep = layer_step(layers, models, work.memory, frame, work.chunk.batch, work.chunk.rule, layers.count - 1)
+            with_squared_errors(&last, total)
+
+        # How many runs a layer's learning splits into: its panels, or its outputs four at a time.
+        def learning_runs(step: LayerStep&) -> usize:
+            panel_count(step.outputs) if learns_by_panel(step) else (step.outputs + RUN_LENGTH - 1) / RUN_LENGTH
+
+        def learning_runs_of_network(work: ChunkWork&, layers: darray[LayerBuffers]&, models: darray[LayerModel]&, frame: Frame) -> usize:
+            for position in 0..<layers.count |total: usize = 0| -> total:
+                step: LayerStep = layer_step(layers, models, work.memory, frame, work.chunk.batch, work.chunk.rule, position)
+                total <- total + learning_runs(&step)
+
+        """
+        Learns the runs the worker takes. The runs of every layer follow each
+        other in one count, and a worker's taken runs only grow, so it walks
+        the layers once, learning each run it holds in the layer that has it.
+        """
+        def learn_swept(work: ChunkWork&, layers: darray[LayerBuffers]&, models: darray[LayerModel]&, frame: Frame, runs: Runs) -> void can[Unsafe.PointerCast]:
+            _ = for position in 0..<layers.count |taken: usize = next_run(runs), first_of_layer: usize = 0| -> taken:
+                step: LayerStep = layer_step(layers, models, work.memory, frame, work.chunk.batch, work.chunk.rule, position)
+                taken <- learn_layer_runs(&step, runs, taken, first_of_layer)
+                first_of_layer <- first_of_layer + learning_runs(&step)
+
+        # Learns the layer's runs from `taken` on, which the layer numbers from `first_of_layer`, and returns the first run taken past them.
+        def learn_layer_runs(step: LayerStep&, runs: Runs, taken: usize, first_of_layer: usize) -> usize can[Unsafe.PointerCast]:
+            stop: usize = first_of_layer + learning_runs(step)
+            while current < stop |current: usize = taken| -> current:
+                learn_run(step, current - first_of_layer)
+                current <- next_run(runs)
+
+        # Learns run `run` of a layer: one panel, or four outputs.
+        def learn_run(step: LayerStep&, run: usize) -> void:
+            if learns_by_panel(step):
+                learn_panels(step, run, run + 1)
+            else:
+                first: usize = run * RUN_LENGTH
+                learn_outputs(step, first, first + RUN_LENGTH if first + RUN_LENGTH < step.outputs else step.outputs)
+
+        """
         One step of the chunk as worker `worker`. Where the chunk records a
         layer's rates, the first worker copies them once the step is done,
         while the others wait so that none changes them first.
@@ -159,7 +253,8 @@ extend DenseLayer:
             stepped: Walk =
                 layers: darray[LayerBuffers]& = work.layers.cast[darray[LayerBuffers]&] can Unsafe.PointerCast
                 models: darray[LayerModel]& = work.models.cast[darray[LayerModel]&] can Unsafe.PointerCast
-                work_layers(work, layers, models, worker, frame_at(work.chunk, iteration), walk)
+                frame: Frame = frame_at(work.chunk, iteration)
+                sweep_layers(work, layers, models, worker, frame, walk) if work.memory.sweeps else work_layers(work, layers, models, worker, frame, walk)
             record_together(work, worker, iteration)
             stepped
 

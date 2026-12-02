@@ -456,7 +456,11 @@ learn. Each phase splits into runs, and every thread takes the next run
 nobody has taken, so a faster core takes more runs. The threads start once
 per chunk and wait for each other at a barrier between phases, so even a
 layer of a few dozen neurons is worth sharing; a layer with too little work
-is stepped by one thread while the others wait. `threads=` on `run()`
+is stepped by one thread while the others wait. A network whose layers are
+all small sweeps the whole network instead: each run of samples advances
+through every layer, then every layer learns at once, so the threads meet
+twice a step rather than after each layer's phases. Backward weights that
+learn keep a network layer by layer. `threads=` on `run()`
 and `train()` caps how many are used, and defaults to the available cores
 up to sixteen. The result is the same bits on any number of threads. The
 drives, the feedback and the weight gradients each take four samples, or

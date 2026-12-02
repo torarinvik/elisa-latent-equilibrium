@@ -107,6 +107,8 @@ struct StepMemory:
     backward: BackwardScratch
     # One entry per sample, filled when the last layer is trained on targets.
     squared_errors: mutable view[f64]
+    # Whether the workers sweep the whole network in each phase, which gives every layer drive memory of its own.
+    sweeps: bool
 
 """
 What one layer's step needs of Phaseless Alignment Learning. `scale` is the
@@ -145,6 +147,8 @@ struct LayerStep:
     supervised: bool
     # False where nothing reads the layer's feedback before the next step overwrites it.
     feeds_back: bool
+    # Whether the workers sweep the whole network, so the layer sums its drives with each run of samples, not in a phase of its own.
+    sweeps: bool
     alignment: AlignmentStep
 
 """
