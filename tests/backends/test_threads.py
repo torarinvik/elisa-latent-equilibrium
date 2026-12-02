@@ -59,6 +59,26 @@ class ThreadTests(unittest.TestCase):
                 with self.subTest(method=method, vectorized=vectorized, threads=threads):
                     self.assertEqual(self.trained(method, threads, vectorized), alone)
 
+    def test_layers_stepped_alone_between_shared_layers_change_nothing(self):
+        """Layers too small to share alternate with shared ones, and some workers find no run to take."""
+        widths = (40, 128, 8, 256, 6)
+
+        def trained(method, threads):
+            model = network(11, self.BATCH, widths)
+            inputs = packed(5, (self.STEPS, self.BATCH, widths[0]))
+            signals = packed(6, (self.STEPS, self.BATCH, widths[-1]))
+            result = getattr(model, method)(inputs, signals, threads=threads, record_layer=2, **OPTIONS)
+            loss, trajectory = result if method == "train" else (None, result)
+            # As bytes, which compare quickly even where they differ.
+            return loss, trajectory.tobytes(), b"".join(array("f", values).tobytes() for values in state(model))
+
+        for method in ("train", "run"):
+            alone = trained(method, 1)
+            for threads in (2, 3, 7, 16):
+                for part, shared, lone in zip(("loss", "trajectory", "state"), trained(method, threads), alone):
+                    with self.subTest(method=method, threads=threads, part=part):
+                        self.assertEqual(shared, lone)
+
     def test_extended_layers_are_identical_on_any_number_of_threads(self):
         random = Random(9)
 

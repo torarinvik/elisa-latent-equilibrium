@@ -1,12 +1,14 @@
 """
-How a layer's step, or a population's chunk, spreads over threads. Outputs
-are independent while a layer that keeps transposed weights writes its
-drives, samples while the neurons advance, outputs while they learn, and
-inputs while the backward weights learn, and networks of a population
-share nothing, so each phase splits into runs that no two workers share.
-Every worker takes the next run nobody has taken until none is left, so a
-faster core takes more runs. Which worker takes a run never changes the
-bits.
+How a chunk, or a population, spreads over threads. A chunk's workers last
+the whole chunk: each walks the same steps, layers and phases, and they meet
+at a barrier between phases. Outputs are independent while a layer that keeps
+transposed weights writes its drives, samples while the neurons advance,
+outputs while they learn, and inputs while the backward weights learn, so
+each phase splits into runs that no two workers share. Every worker takes the
+next run nobody has taken until none is left, so a faster core takes more
+runs. Which worker takes a run never changes the bits. A layer with too
+little work to share is stepped by the first worker alone. Networks of a
+population share nothing, so its workers take whole networks.
 """
 
 extend DenseLayer:
@@ -14,11 +16,18 @@ extend DenseLayer:
         # How many samples, outputs or inputs one run of a layer's phase covers: as many as the CPU kernel takes at once.
         const RUN_LENGTH: usize = 4
 
-        def address_of_step(work: LayerStep&) -> uintptr can[Unsafe.PointerCast]:
-            work.cast[uintptr]
+        # How many counts apart the barrier and the two run counters lie, so that each has a cache line to itself.
+        const SYNC_SPACING: usize = 16
 
         def address_of_counter(counter: mutable AtomicCell[i64]&) -> uintptr can[Unsafe.PointerCast]:
             counter.cast[uintptr]
+
+        def address_of_slot(memory: mutable darray[i64]&, index: usize) -> uintptr can[Unsafe.PointerCast]:
+            requires index < memory.count
+            (&memory[index]).cast[uintptr]
+
+        def address_of_chunk_work(work: ChunkWork&) -> uintptr can[Unsafe.PointerCast]:
+            work.cast[uintptr]
 
         # Takes the next run and returns its first item, or `runs.stop` once every run is taken.
         def next_run(runs: Runs) -> usize can[Unsafe.PointerCast]:
@@ -32,95 +41,168 @@ extend DenseLayer:
             requires first <= runs.stop
             first + runs.length if runs.stop - first > runs.length else runs.stop
 
-        def project_band(band: Band) -> i64 can[Unsafe.PointerCast]:
-            region band_scope:
-                work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
-                while first < band.runs.stop |first: usize = next_run(band.runs)|:
-                    project_panels(work, first, run_end(band.runs, first))
-                    first <- next_run(band.runs)
+        # The address of the counter that phase number `phase` takes its runs from: even and odd phases take turns.
+        def counter_of(work: ChunkWork&, phase: usize) -> uintptr:
+            work.even_taken if phase % 2 == 0 else work.odd_taken
+
+        def runs_of(work: ChunkWork&, phase: usize, length: usize, stop: usize) -> Runs:
+            Runs{taken: counter_of(work, phase), length: length, stop: stop}
+
+        def reset_counter(address: uintptr) -> void can[Unsafe.PointerCast]:
+            counter: mutable AtomicCell[i64]& = address.cast[mutable AtomicCell[i64]&] can Unsafe.PointerCast
+            atomic_store_relaxed(counter, 0)
+
+        """
+        Ends phase number `phase`. The first worker zeroes the counter of the
+        next phase, which the phase before this one used up, and every worker
+        then waits for the others, so none takes from it before it is zeroed.
+        """
+        def finish_phase(work: ChunkWork&, worker: usize, phase: usize) -> void can[Unsafe.PointerCast]:
+            if worker == 0:
+                reset_counter(counter_of(work, phase + 1))
+            barrier_wait(work.barrier)
+
+        def project_runs(step: LayerStep&, runs: Runs) -> void can[Unsafe.PointerCast]:
+            while first < runs.stop |first: usize = next_run(runs)|:
+                project_panels(step, first, run_end(runs, first))
+                first <- next_run(runs)
+
+        def forward_runs(step: LayerStep&, runs: Runs) -> void can[Unsafe.PointerCast]:
+            while first < runs.stop |first: usize = next_run(runs)|:
+                forward_samples(step, first, run_end(runs, first))
+                first <- next_run(runs)
+
+        def learn_output_runs(step: LayerStep&, runs: Runs) -> void can[Unsafe.PointerCast]:
+            while first < runs.stop |first: usize = next_run(runs)|:
+                learn_outputs(step, first, run_end(runs, first))
+                first <- next_run(runs)
+
+        def learn_panel_runs(step: LayerStep&, runs: Runs) -> void can[Unsafe.PointerCast]:
+            while first < runs.stop |first: usize = next_run(runs)|:
+                learn_panels(step, first, run_end(runs, first))
+                first <- next_run(runs)
+
+        def learn_backward_runs(step: LayerStep&, runs: Runs) -> void can[Unsafe.PointerCast]:
+            while first < runs.stop |first: usize = next_run(runs)|:
+                learn_backward(step, first, run_end(runs, first))
+                first <- next_run(runs)
+
+        # Writes the drives of a layer that projects them a panel at a time, and returns the number of the next phase.
+        def project_together(work: ChunkWork&, step: LayerStep&, worker: usize, helps: bool, phase: usize) -> usize can[Unsafe.PointerCast]:
+            return phase if not projects_by_panel(step)
+            if helps:
+                project_runs(step, runs_of(work, phase, 1, panel_count(step.outputs)))
+            finish_phase(work, worker, phase)
+            phase + 1
+
+        # Learns the layer's weights, then its backward weights where they learn, and returns the number of the next phase.
+        def learn_together(work: ChunkWork&, step: LayerStep&, worker: usize, helps: bool, phase: usize) -> usize can[Unsafe.PointerCast]:
+            if helps:
+                if learns_by_panel(step):
+                    learn_panel_runs(step, runs_of(work, phase, 1, panel_count(step.outputs)))
+                else:
+                    learn_output_runs(step, runs_of(work, phase, RUN_LENGTH, step.outputs))
+            finish_phase(work, worker, phase)
+            return phase + 1 if not (learns_backward(step) or learns_aligned(step))
+            if helps:
+                learn_backward_runs(step, runs_of(work, phase + 1, RUN_LENGTH, step.width))
+            finish_phase(work, worker, phase + 1)
+            phase + 2
+
+        """
+        Steps one layer with every worker, phase by phase; worker `worker`
+        takes runs when it `helps`. The first worker sums the squared errors
+        once every sample has advanced, before it lets the others past the
+        next phase and so before any of them can overwrite them.
+        """
+        def work_together(work: ChunkWork&, step: LayerStep&, worker: usize, helps: bool, walk: Walk) -> Walk can[Unsafe.PointerCast]:
+            forward: usize = project_together(work, step, worker, helps, walk.phase)
+            if helps:
+                forward_runs(step, runs_of(work, forward, RUN_LENGTH, step.batch))
+            finish_phase(work, worker, forward)
+            total: f64 = with_squared_errors(step, walk.total) if worker == 0 else walk.total
+            Walk{phase: learn_together(work, step, worker, helps, forward + 1), total: total}
+
+        # Steps a layer with too little work to share on the first worker; the others pass it by.
+        def work_alone(step: LayerStep&, worker: usize, walk: Walk) -> Walk:
+            return walk if worker != 0
+            step_alone(step)
+            Walk{phase: walk.phase, total: with_squared_errors(step, walk.total)}
+
+        # Whether the first worker stepped the layer before `position`, the last layer for the first.
+        def follows_lone_layer(work: ChunkWork&, layers: darray[LayerBuffers]&, position: usize) -> bool:
+            previous: usize = position - 1 if position != 0 else layers.count - 1
+            threads_for_layer(layers, previous, work.chunk.batch, work.thread_count) <= 1
+
+        """
+        Steps one layer as worker `worker`. Before a layer the workers share,
+        they wait for the first worker if it stepped the layer before alone.
+        """
+        def work_layer(work: ChunkWork&, layers: darray[LayerBuffers]&, step: LayerStep&, worker: usize, position: usize, walk: Walk) -> Walk can[Unsafe.PointerCast]:
+            helpers: usize = threads_for_layer(layers, position, work.chunk.batch, work.thread_count)
+            return work_alone(step, worker, walk) if helpers <= 1
+            if follows_lone_layer(work, layers, position):
+                barrier_wait(work.barrier)
+            work_together(work, step, worker, worker < helpers, walk)
+
+        def work_layers(work: ChunkWork&, layers: darray[LayerBuffers]&, models: darray[LayerModel]&, worker: usize, frame: Frame, walk: Walk) -> Walk can[Unsafe.PointerCast]:
+            for position in 0..<layers.count |walked: Walk = walk| -> walked:
+                step: LayerStep = layer_step(layers, models, work.memory, frame, work.chunk.batch, work.chunk.rule, position)
+                walked <- work_layer(work, layers, &step, worker, position, walked)
+
+        """
+        One step of the chunk as worker `worker`. Where the chunk records a
+        layer's rates, the first worker copies them once the step is done,
+        while the others wait so that none changes them first.
+        """
+        def work_frame(work: ChunkWork&, worker: usize, iteration: usize, walk: Walk) -> Walk can[Unsafe.PointerCast]:
+            stepped: Walk =
+                layers: darray[LayerBuffers]& = work.layers.cast[darray[LayerBuffers]&] can Unsafe.PointerCast
+                models: darray[LayerModel]& = work.models.cast[darray[LayerModel]&] can Unsafe.PointerCast
+                work_layers(work, layers, models, worker, frame_at(work.chunk, iteration), walk)
+            record_together(work, worker, iteration)
+            stepped
+
+        def record_together(work: ChunkWork&, worker: usize, iteration: usize) -> void can[Unsafe.PointerCast]:
+            layers: darray[LayerBuffers]& = work.layers.cast[darray[LayerBuffers]&] can Unsafe.PointerCast
+            if recorded_width(layers, work.chunk.record_layer) != 0:
+                if worker == 0:
+                    record_rates(layers, work.chunk, iteration)
+                barrier_wait(work.barrier)
+
+        def walk_chunk(work: ChunkWork&, worker: usize) -> Walk can[Unsafe.PointerCast]:
+            for iteration in 0..<work.chunk.steps |walk: Walk = Walk{phase: 0, total: 0.0}| -> walk:
+                walk <- work_frame(work, worker, iteration, walk)
+
+        # Steps every frame of the chunk as one of its workers; the first leaves the summed squared error behind.
+        def work_chunk(seat: ChunkWorker) -> i64 can[Unsafe.PointerCast]:
+            region worker_scope:
+                work: ChunkWork& = seat.work.cast[ChunkWork&] can Unsafe.PointerCast
+                walked: Walk = walk_chunk(work, seat.worker)
+                if seat.worker == 0:
+                    store(work.total, 0, walked.total)
             0
 
-        def forward_band(band: Band) -> i64 can[Unsafe.PointerCast]:
-            region band_scope:
-                work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
-                while first < band.runs.stop |first: usize = next_run(band.runs)|:
-                    forward_samples(work, first, run_end(band.runs, first))
-                    first <- next_run(band.runs)
-            0
-
-        def learn_band(band: Band) -> i64 can[Unsafe.PointerCast]:
-            region band_scope:
-                work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
-                while first < band.runs.stop |first: usize = next_run(band.runs)|:
-                    learn_outputs(work, first, run_end(band.runs, first))
-                    first <- next_run(band.runs)
-            0
-
-        def learn_panel_band(band: Band) -> i64 can[Unsafe.PointerCast]:
-            region band_scope:
-                work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
-                while first < band.runs.stop |first: usize = next_run(band.runs)|:
-                    learn_panels(work, first, run_end(band.runs, first))
-                    first <- next_run(band.runs)
-            0
-
-        def learn_backward_band(band: Band) -> i64 can[Unsafe.PointerCast]:
-            region band_scope:
-                work: LayerStep& = band.step.cast[LayerStep&] can Unsafe.PointerCast
-                while first < band.runs.stop |first: usize = next_run(band.runs)|:
-                    learn_backward(work, first, run_end(band.runs, first))
-                    first <- next_run(band.runs)
-            0
-
-        # Runs one layer's step on `count` workers of the pool, one phase after the other.
-        def step_in_bands(work: LayerStep&, pool: mutable ThreadPool&, count: Dimension) -> void can[Unsafe.PointerCast]:
-            address: uintptr = address_of_step(work)
-            if projects_by_panel(work):
-                project_in_bands(address, pool, count, panel_count(work.outputs))
-            forward_in_bands(address, pool, count, work.batch)
-            if learns_by_panel(work):
-                learn_panels_in_bands(address, pool, count, panel_count(work.outputs))
-            else:
-                learn_in_bands(address, pool, count, work.outputs)
-            if learns_backward(work) or learns_aligned(work):
-                learn_backward_in_bands(address, pool, count, work.width)
-
-        # Writes the drives of a layer that keeps transposed weights one panel of outputs per run.
-        def project_in_bands(address: uintptr, pool: mutable ThreadPool&, count: Dimension, panels: usize) -> void can[Unsafe.PointerCast]:
-            taken: mutable AtomicCell[i64] = zeroed
+        def run_chunk_workers(address: uintptr, thread_count: Dimension) -> void:
             can Parallel:
-                nursery on(pool):
-                    for worker in 0..<count:
-                        submit project_band(Band{step: address, runs: Runs{taken: address_of_counter(&taken), length: 1, stop: panels}})
+                nursery workers(thread_count):
+                    for worker in 0..<thread_count:
+                        submit work_chunk(ChunkWorker{work: address, worker: worker})
 
-        def forward_in_bands(address: uintptr, pool: mutable ThreadPool&, count: Dimension, samples: usize) -> void can[Unsafe.PointerCast]:
-            taken: mutable AtomicCell[i64] = zeroed
-            can Parallel:
-                nursery on(pool):
-                    for worker in 0..<count:
-                        submit forward_band(Band{step: address, runs: Runs{taken: address_of_counter(&taken), length: RUN_LENGTH, stop: samples}})
+        # Zeroed memory for the barrier and the two run counters, each on a cache line of its own.
+        def zeroed_sync_memory() -> mutable darray[i64]:
+            memory: mutable darray[i64] = []
+            memory <- memory.resize(3 * SYNC_SPACING)
+            memory
 
-        def learn_in_bands(address: uintptr, pool: mutable ThreadPool&, count: Dimension, outputs: usize) -> void can[Unsafe.PointerCast]:
-            taken: mutable AtomicCell[i64] = zeroed
-            can Parallel:
-                nursery on(pool):
-                    for worker in 0..<count:
-                        submit learn_band(Band{step: address, runs: Runs{taken: address_of_counter(&taken), length: RUN_LENGTH, stop: outputs}})
-
-        # Learns the weights of a layer that keeps transposed weights one panel of outputs per run.
-        def learn_panels_in_bands(address: uintptr, pool: mutable ThreadPool&, count: Dimension, panels: usize) -> void can[Unsafe.PointerCast]:
-            taken: mutable AtomicCell[i64] = zeroed
-            can Parallel:
-                nursery on(pool):
-                    for worker in 0..<count:
-                        submit learn_panel_band(Band{step: address, runs: Runs{taken: address_of_counter(&taken), length: 1, stop: panels}})
-
-        def learn_backward_in_bands(address: uintptr, pool: mutable ThreadPool&, count: Dimension, inputs: usize) -> void can[Unsafe.PointerCast]:
-            taken: mutable AtomicCell[i64] = zeroed
-            can Parallel:
-                nursery on(pool):
-                    for worker in 0..<count:
-                        submit learn_backward_band(Band{step: address, runs: Runs{taken: address_of_counter(&taken), length: RUN_LENGTH, stop: inputs}})
+        # Steps the network once per frame on `thread_count` workers that last the whole chunk, and returns the summed squared error.
+        def frames_on_workers(layers: darray[LayerBuffers]&, models: darray[LayerModel]&, memory: StepMemory, chunk: Chunk, thread_count: Dimension) -> f64 can[Unsafe.PointerCast]:
+            sync_memory: mutable darray[i64] = zeroed_sync_memory()
+            total: mutable darray[f64] = zeroed_errors(1)
+            region work_scope:
+                work: ChunkWork = ChunkWork{layers: address_of_layers(layers), models: address_of_models(models), memory: memory, chunk: chunk, thread_count: thread_count, barrier: barrier_make(&sync_memory, thread_count.i64()), even_taken: address_of_slot(&sync_memory, SYNC_SPACING), odd_taken: address_of_slot(&sync_memory, 2 * SYNC_SPACING), total: total[0:1]}
+                run_chunk_workers(address_of_chunk_work(&work), thread_count)
+            total[0]
 
         def train_network_band(band: NetworkBand) -> i64 can[Unsafe.PointerCast]:
             region band_scope:

@@ -79,10 +79,34 @@ struct Rule:
     supervised: bool
     alignment: Alignment
 
-# The threads a chunk may use. `pool` is the address of their ThreadPool, or zero for one worker.
-struct Workers:
-    pool: uintptr
-    count: usize
+"""
+A chunk of frames: one step's inputs and signals after another, the rates
+of layer `record_layer` to record after each step, or none past the last
+layer, and how the network integrates and learns.
+"""
+struct Chunk:
+    inputs: view[f32]
+    signals: view[f32]
+    trajectory: mutable view[f32]
+    record_layer: usize
+    batch: Dimension
+    steps: Dimension
+    rule: Rule
+
+# One step's share of a chunk: which step it is, and whether it is the chunk's last.
+struct Frame:
+    inputs: view[f32]
+    signals: view[f32]
+    step: usize
+    final_step: bool
+
+# The memory a network's steps work in besides its layers, made once per chunk.
+struct StepMemory:
+    transposed: mutable view[f32]
+    drives: mutable view[f32]
+    backward: BackwardScratch
+    # One entry per sample, filled when the last layer is trained on targets.
+    squared_errors: mutable view[f64]
 
 """
 What one layer's step needs of Phaseless Alignment Learning. `scale` is the
@@ -132,10 +156,33 @@ struct Runs:
     length: usize
     stop: usize
 
-# The samples, outputs or inputs of the LayerStep at address `step`, as runs for workers to take.
-struct Band:
-    step: uintptr
-    runs: Runs
+"""
+A chunk that `thread_count` workers step together. `layers` and `models` are
+the addresses of the network's LayerBuffers and LayerModel arrays, and
+`even_taken` and `odd_taken` those of the run counters that even and odd
+phases take runs from. The workers meet at `barrier` between phases, and
+the first leaves the chunk's summed squared error in `total`.
+"""
+struct ChunkWork:
+    layers: uintptr
+    models: uintptr
+    memory: StepMemory
+    chunk: Chunk
+    thread_count: usize
+    barrier: Barrier
+    even_taken: uintptr
+    odd_taken: uintptr
+    total: mutable view[f64]
+
+# Worker number `worker` of the ChunkWork at address `work`.
+struct ChunkWorker:
+    work: uintptr
+    worker: usize
+
+# How far a worker has come through a chunk: the phases it has passed and the squared error it has summed.
+struct Walk:
+    phase: usize
+    total: f64
 
 """
 Networks of one shape, each with its own chunk. `layers` and `models` are
