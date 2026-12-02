@@ -1,4 +1,5 @@
 """Block learning for a population on Metal: every network learns as it would alone."""
+from array import array
 from math import sin
 from pathlib import Path
 import sys
@@ -27,6 +28,12 @@ def targets_of(network):
 def members(**options):
     """Each network of the population, on the CPU, from its own seed."""
     return [MultilayerGLE.from_widths(BATCH, WIDTHS, seed=seed, **options) for seed in range(NETWORKS)]
+
+
+def packed(sequences, width):
+    """Every network's sequence as one (networks, steps, batch, width) FP32 buffer."""
+    values = array("f", [value for sequence in sequences for frame in sequence for row in frame for value in row])
+    return memoryview(values).cast("B").cast("f", [NETWORKS, STEPS, BATCH, width])
 
 
 def parameters(checkpoint):
@@ -74,15 +81,19 @@ class PopulationBlocks(unittest.TestCase):
             self.assertLess(max(abs(a - b) for a, b in zip(one, other)), 1e-5)
 
     def test_each_network_takes_gauss_newton_steps_as_it_would_alone(self):
-        """Each network probes with its own noise, keeps its own curvature, and the trust region judges it alone."""
+        """Each network probes with its own noise, keeps its own curvature, and the trust region judges it alone,
+        whether the population's sequences come as lists or as one packed buffer."""
         setting = dict(block=4, eta=1.0, optimizer="gauss_newton", damping_floor=.01, step_bound=.5, probe_seed=3)
-        population = GLEPopulation(members(), device="metal")
+        population, from_buffers = GLEPopulation(members(), device="metal"), GLEPopulation(members(), device="metal")
         alone = [MultilayerGLE.from_state_dict(member.state_dict(), device="metal") for member in members()]
+        inputs, targets = [inputs_of(n) for n in range(NETWORKS)], [targets_of(n) for n in range(NETWORKS)]
         for _ in range(3):
-            together = population.train_blocks([inputs_of(n) for n in range(NETWORKS)],
-                                               [targets_of(n) for n in range(NETWORKS)], **setting, **INTEGRATION)
+            together = population.train_blocks(inputs, targets, **setting, **INTEGRATION)
+            buffered = from_buffers.train_blocks(packed(inputs, WIDTHS[0]), packed(targets, WIDTHS[-1]), **setting,
+                                                 **INTEGRATION)
             separate = [model.train_blocks(inputs_of(n), targets_of(n), **setting, **INTEGRATION)
                         for n, model in enumerate(alone)]
+            self.assertEqual(together, buffered)
             for one, other in zip(together, separate):
                 self.assertAlmostEqual(one, other, places=6)
         for checkpoint, model in zip(population.state_dicts(), alone):

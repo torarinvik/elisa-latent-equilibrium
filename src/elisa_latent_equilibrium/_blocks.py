@@ -265,10 +265,10 @@ def _block_of(values, width, steps, first, count):
     networks = len(values) // (steps * width)
     if networks == 1:
         return values[first * width:(first + count) * width]
-    block = array("f")
+    view, block = memoryview(values), array("f")
     for network in range(networks):
         start = (network * steps + first) * width
-        block.extend(values[start:start + count * width])
+        block.frombytes(view[start:start + count * width].cast("B"))
     return block
 
 
