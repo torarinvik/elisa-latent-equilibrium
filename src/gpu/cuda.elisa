@@ -133,6 +133,7 @@ module Session:
             status <- cuModuleGetFunction(&kernels.train_chunk, kernels.loaded, "train_chunk") if status == 0
             status <- cuModuleGetFunction(&kernels.advance_layer, kernels.loaded, "advance_layer") if status == 0
             status <- cuModuleGetFunction(&kernels.learn_bias, kernels.loaded, "learn_bias") if status == 0
+            status <- cuModuleGetFunction(&kernels.step_weights, kernels.loaded, "step_weights") if status == 0
             status <- cuModuleGetFunction(&kernels.add_squares, kernels.loaded, "add_squares") if status == 0
             status
 
@@ -177,13 +178,14 @@ module Session:
             Buffer::release[f32](&workspace.chunk)
             Buffer::release[f32](&workspace.sums)
             Buffer::release[f32](&workspace.squares)
+            Buffer::release[f32](&workspace.gradients)
             Buffer::release[LayerLayout](&workspace.layouts)
             Buffer::release[f64](&workspace.element_sums)
             Buffer::release[f64](&workspace.losses)
             Buffer::release[i64](&workspace.arrivals)
 
         def workspace_bytes(workspace: Workspace&) -> usize:
-            Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.element_sums) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals)
+            Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[f32](&workspace.gradients) + Buffer::bytes[LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.element_sums) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals)
 
         # The stream runs these in order with the chunks around them.
         def zero_ranges(trainer: Trainer&, ranges: u32&, range_count: u32) -> i32:

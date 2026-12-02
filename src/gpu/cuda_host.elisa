@@ -34,6 +34,7 @@ struct Kernels:
     train_chunk: mutable uintptr
     advance_layer: mutable uintptr
     learn_bias: mutable uintptr
+    step_weights: mutable uintptr
     add_squares: mutable uintptr
 
 struct Workspace:
@@ -41,6 +42,8 @@ struct Workspace:
     chunk: mutable DeviceBuffer[f32]
     sums: mutable DeviceBuffer[f32]
     squares: mutable DeviceBuffer[f32]
+    # One layer's summed weight gradients, which the matrix path writes for a layer that keeps moments.
+    gradients: mutable DeviceBuffer[f32]
     layouts: mutable DeviceBuffer[LayerLayout]
     # One running sum of squared errors per output element of every network.
     element_sums: mutable DeviceBuffer[f64]
@@ -157,13 +160,17 @@ module Plan:
         """
         Whether the matrix path can train every layer: each turns a neuron's
         potential into its rate on its own, which softmax does not, shares the
-        call's time constants, has no backward weights, and keeps no
-        velocities, which the matrix path's updates have no room for.
+        call's time constants, and has no backward weights.
         """
         def all_plain(layers: LayerLayout&, plan: ChunkPlan) -> bool:
             for index in 0..<plan.layer_count:
-                return false if layers[index].activation == SOFTMAX or layers[index].tau_m != ABSENT or layers[index].tau_r != ABSENT or layers[index].backward != ABSENT or layers[index].descent.velocity != ABSENT
+                return false if layers[index].activation == SOFTMAX or layers[index].tau_m != ABSENT or layers[index].tau_r != ABSENT or layers[index].backward != ABSENT
             true
+
+        # The most weights any layer that keeps moments has, or zero where none keeps any.
+        def widest_moments(layers: LayerLayout&, plan: ChunkPlan) -> usize:
+            for index in 0..<plan.layer_count |widest: usize = 0| -> widest:
+                widest <- larger(widest, layers[index].inputs.usize() * layers[index].outputs.usize()) if layers[index].descent.velocity != ABSENT
 
         # The most elements any single task of a step has to cover, over all networks.
         def widest_task(layers: LayerLayout&, plan: ChunkPlan) -> usize:
@@ -260,6 +267,7 @@ module Matrices:
         def run(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, events: uintptr) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = Buffer::reserve[f32](&trainer.workspace.sums, plan.batch.usize() * Plan::widest_output(layers, plan))
             status <- Buffer::reserve[f32](&trainer.workspace.squares, plan.signal_stride.usize()) if status == 0
+            status <- Buffer::reserve[f32](&trainer.workspace.gradients, Plan::widest_moments(layers, plan)) if status == 0
             status <- Buffer::reserve[f64](&trainer.workspace.losses, 1 + CHUNK_THREADS.usize()) if status == 0
             status <- cuMemsetD8Async(trainer.workspace.losses.address, 0, size_of(f64), trainer.stream) if status == 0
             for step in 0..<plan.steps |status|:
@@ -322,6 +330,31 @@ module Matrices:
 
         # Biases update first: they read the same errors and are independent of weights.
         def learn(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
+            return learn_through_moments(trainer, call) if call.layer.descent.velocity != ABSENT
+            learn_plainly(trainer, call)
+
+        """
+        A layer that keeps moments has each weight's summed gradient written
+        by one matrix multiply, and a kernel then moves every weight through
+        its moments as the single-launch path does.
+        """
+        def learn_through_moments(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = learn_bias(trainer, call)
+            status <- sum_weight_gradients(trainer, call) if status == 0
+            status <- step_weights(trainer, call) if status == 0
+            status
+
+        # Writes each weight's gradient, summed over the batch, to the workspace's gradients.
+        def sum_weight_gradients(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
+            one: mutable f32 = 1.0
+            zero: mutable f32 = 0.0
+            multiply_status(cublasSgemm_v2(trainer.matrices, CUBLAS_KEEP, CUBLAS_TRANSPOSE, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&one).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&zero).cast[uintptr], trainer.workspace.gradients.address, call.layer.inputs.i32()))
+
+        def step_weights(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
+            launch_call: mutable Dispatch = call
+            Launch::start(trainer, trainer.kernels.step_weights, Launch::groups(call.layer.inputs * call.layer.outputs), GROUP_THREADS, (&trainer.workspace.state.address).cast[uintptr], (&trainer.workspace.gradients.address).cast[uintptr], (&launch_call).cast[uintptr], 0, 0)
+
+        def learn_plainly(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
             # The weights are scaled by `weight_keep` as the gradient is added, which is the weight decay.
             keep: mutable f32 = call.weight_keep
             rate: mutable f32 = call.eta / call.batch.f32()

@@ -482,6 +482,12 @@ module Matrices:
                 if call.supervised != 0:
                     squares[index] <- square
 
+        # Moves each weight of a layer that keeps moments from its batch's summed gradient, which a matrix multiply already wrote to `gradients`.
+        def step_weights(state: mutable f32&, gradients: f32&, call: Dispatch) -> void:
+            index: u32 = Grid::thread_in_grid()
+            if index < call.layer.inputs * call.layer.outputs:
+                state[call.layer.weights + index] <- state[call.layer.weights + index] * call.weight_keep + Training::step_along(state, call, index, gradients[index])
+
         def learn_bias(state: mutable f32&, chunk: mutable f32&, call: Dispatch) -> void:
             output: u32 = Grid::thread_in_grid()
             if output < call.layer.outputs:
@@ -523,10 +529,15 @@ def learn_bias_entry(state: mutable f32&, chunk: mutable f32&, call: Dispatch) -
     Matrices::learn_bias(state, chunk, call)
 
 @callconv(ptx_kernel)
+def step_weights_entry(state: mutable f32&, gradients: f32&, call: Dispatch) -> void:
+    Matrices::step_weights(state, gradients, call)
+
+@callconv(ptx_kernel)
 def add_squares_entry(squares: f32&, count: u32, total: mutable f64&, partials: mutable f64&) -> void:
     Matrices::add_squares(squares, count, total, partials)
 
 export fn train_chunk(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, element_sums: mutable f64&, network_sums: mutable f64&, arrivals: mutable AtomicCell[i64]&) -> void = train_chunk_entry
 export fn advance_layer(state: mutable f32&, chunk: mutable f32&, sums: f32&, squares: mutable f32&, call: Dispatch) -> void = advance_layer_entry
 export fn learn_bias(state: mutable f32&, chunk: mutable f32&, call: Dispatch) -> void = learn_bias_entry
+export fn step_weights(state: mutable f32&, gradients: f32&, call: Dispatch) -> void = step_weights_entry
 export fn add_squares(squares: f32&, count: u32, total: mutable f64&, partials: mutable f64&) -> void = add_squares_entry

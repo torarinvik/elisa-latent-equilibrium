@@ -41,8 +41,11 @@ def frames(seed, width):
 class MatrixPhaseTests(unittest.TestCase):
     def setUp(self):
         self.inputs, self.targets = frames(1, WIDTHS[0]), frames(2, WIDTHS[-1])
+        self.expect(OPTIONS)
+
+    def expect(self, options):
         self.expected = network("cpu")
-        self.expected_loss = self.expected.train(self.inputs, self.targets, **OPTIONS)
+        self.expected_loss = self.expected.train(self.inputs, self.targets, **options)
 
     def assert_matches_the_cpu(self, trained, loss):
         self.assertTrue(isclose(loss, self.expected_loss, rel_tol=1e-4, abs_tol=1e-7))
@@ -61,6 +64,23 @@ class MatrixPhaseTests(unittest.TestCase):
             loss = trained.train(self.inputs, self.targets, **OPTIONS)
         self.assertTrue(all(seconds > 0 for seconds in trained.device_metrics["phase_seconds"]))
         self.assert_matches_the_cpu(trained, loss)
+
+    def test_layers_that_keep_moments_train_as_the_cpu_does(self):
+        for descent in (dict(momentum=.9), dict(momentum=.9, nesterov=True), dict(optimizer="adam"),
+                        dict(momentum=.8, weight_decay=.2)):
+            with self.subTest(descent=descent):
+                options = dict(OPTIONS, **descent)
+                self.expect(options)
+                trained = network(DEVICE)
+                with mock.patch.dict(os.environ, {"ELISA_GPU_PROFILE": "1"}):
+                    loss = trained.train(self.inputs, self.targets, **options)
+                self.assertTrue(all(seconds > 0 for seconds in trained.device_metrics["phase_seconds"]))
+                self.assert_matches_the_cpu(trained, loss)
+                for layer, expected in zip(trained.layers, self.expected.layers):
+                    for part in ("velocity", "second_moment"):
+                        self.assertEqual(len(getattr(layer, part)), len(getattr(expected, part)))
+                        for value, wanted in zip(getattr(layer, part), getattr(expected, part)):
+                            self.assertTrue(isclose(value, wanted, rel_tol=1e-3, abs_tol=1e-5), part)
 
 
 if __name__ == "__main__":
