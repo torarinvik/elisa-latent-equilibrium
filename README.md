@@ -485,8 +485,11 @@ weight or input it loads serves the whole group. A segment takes the
 largest groups that still leave it enough threads to keep the GPU busy, and
 a small one takes one item per thread. A thread loads the values it sums
 four at a time, and a small group loads several fours before adding any,
-so its loads wait on memory together. Each sum still adds its terms in
-order, so the bits match taking the items one at a time.
+so its loads wait on memory together. A thread that sums alone, such as
+the one that adds up a network's squared errors each step or one that
+learns a bias or a small layer's weights, loads sixteen values before
+adding any. Each sum still adds its terms in order, so the bits match
+taking the items one at a time.
 
 The CUDA backend is written in Elisa. The host
 ([`src/gpu/cuda.elisa`](src/gpu/cuda.elisa)) calls the CUDA driver API and

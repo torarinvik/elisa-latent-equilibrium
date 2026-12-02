@@ -186,6 +186,26 @@ static inline float4 four_at(const device float *values, unsigned int at) {
     return float4(*(const device packed_float4 *)(values + at));
 }
 
+// How many values a thread's lone sum loads before it adds any, so that the loads wait on
+// memory together rather than one after another.
+#define LOADS_AHEAD 16u
+
+// Adds the `count` values `stride` apart from `values[first]` on to `total`, in order.
+static inline float add_in_order(float total, const device float *values, unsigned int first,
+                                 unsigned int count, unsigned int stride) {
+    const unsigned int whole = count / LOADS_AHEAD * LOADS_AHEAD;
+    for (unsigned int index = 0; index < whole; index += LOADS_AHEAD) {
+        float loaded[LOADS_AHEAD];
+        for (unsigned int step = 0; step < LOADS_AHEAD; ++step)
+            loaded[step] = values[first + (index + step) * stride];
+        for (unsigned int step = 0; step < LOADS_AHEAD; ++step)
+            total += loaded[step];
+    }
+    for (unsigned int index = whole; index < count; ++index)
+        total += values[first + index * stride];
+    return total;
+}
+
 // Adds the four products of `weight` and `value` to `total` in order.
 static inline float add_four(float total, float4 weight, float4 value) {
     total += weight.x * value.x;
@@ -349,9 +369,7 @@ static inline void learn_outputs(device float *state, device float *chunk,
     const unsigned int weight_threads = groups_of(layer.outputs, Size) * layer.inputs;
     if (index >= weight_threads) {
         const unsigned int output = index - weight_threads;
-        float gradient = 0;
-        for (unsigned int sample = 0; sample < call.batch; ++sample)
-            gradient += state[layer.errors + sample * layer.outputs + output];
+        const float gradient = add_in_order(0, state, layer.errors + output, call.batch, layer.outputs);
         state[layer.bias + output] += call.eta * gradient / float(call.batch);
         return;
     }
@@ -394,7 +412,22 @@ static inline void learn_outputs(device float *state, device float *chunk,
             }
         }
     } else {
-        for (unsigned int sample = 0; sample < call.batch; ++sample) {
+        // Several samples' values load before any of them is added, as in a whole group.
+        constexpr unsigned int ahead = Size >= LOADS_AHEAD ? 1u : LOADS_AHEAD / Size;
+        const unsigned int whole = call.batch / ahead * ahead;
+        for (unsigned int sample = 0; sample < whole; sample += ahead) {
+            float input[ahead];
+            float errors[ahead][Size];
+            for (unsigned int step = 0; step < ahead; ++step) {
+                input[step] = inputs[call.input + (sample + step) * layer.inputs + feature];
+                for (unsigned int item = 0; item < Size; ++item)
+                    errors[step][item] = state[layer.errors + (sample + step) * layer.outputs + columns[item]];
+            }
+            for (unsigned int step = 0; step < ahead; ++step)
+                for (unsigned int item = 0; item < Size; ++item)
+                    gradients[item] += errors[step][item] * input[step];
+        }
+        for (unsigned int sample = whole; sample < call.batch; ++sample) {
             const float input = inputs[call.input + sample * layer.inputs + feature];
             const unsigned int row = layer.errors + sample * layer.outputs;
             for (unsigned int item = 0; item < Size; ++item)
@@ -505,9 +538,7 @@ static inline void learn_backward_thread(device float *state, PopulationDispatch
 
 // Thread `network` sums that network's values.
 static inline void reduce_thread(device float *chunk, LossReduction call, unsigned int network) {
-    float total = 0;
-    for (unsigned int index = 0; index < call.count; ++index)
-        total += chunk[call.squares + network * call.square_stride + index];
+    const float total = add_in_order(0, chunk, call.squares + network * call.square_stride, call.count, 1u);
     chunk[call.loss + network * call.loss_stride] = total / (float(call.count) * float(call.steps));
 }
 
