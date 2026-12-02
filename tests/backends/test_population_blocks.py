@@ -73,11 +73,24 @@ class PopulationBlocks(unittest.TestCase):
         for one, other in zip(*results):
             self.assertLess(max(abs(a - b) for a, b in zip(one, other)), 1e-5)
 
-    def test_gauss_newton_steps_are_refused(self):
+    def test_each_network_takes_gauss_newton_steps_as_it_would_alone(self):
+        """Each network probes with its own noise, keeps its own curvature, and the trust region judges it alone."""
+        setting = dict(block=4, eta=1.0, optimizer="gauss_newton", damping_floor=.01, step_bound=.5, probe_seed=3)
         population = GLEPopulation(members(), device="metal")
-        with self.assertRaisesRegex(ValueError, "one network at a time"):
-            population.train_blocks([inputs_of(n) for n in range(NETWORKS)], [targets_of(n) for n in range(NETWORKS)],
-                                    block=4, eta=.01, optimizer="gauss_newton", **INTEGRATION)
+        alone = [MultilayerGLE.from_state_dict(member.state_dict(), device="metal") for member in members()]
+        for _ in range(3):
+            together = population.train_blocks([inputs_of(n) for n in range(NETWORKS)],
+                                               [targets_of(n) for n in range(NETWORKS)], **setting, **INTEGRATION)
+            separate = [model.train_blocks(inputs_of(n), targets_of(n), **setting, **INTEGRATION)
+                        for n, model in enumerate(alone)]
+            for one, other in zip(together, separate):
+                self.assertAlmostEqual(one, other, places=6)
+        for checkpoint, model in zip(population.state_dicts(), alone):
+            for one, other in zip(parameters(checkpoint), parameters(model.state_dict())):
+                self.assertAlmostEqual(one, other, places=5)
+        learners = [model._block_learner for model in alone]
+        self.assertEqual(population._block_learner.accepted, sum(learner.accepted for learner in learners))
+        self.assertEqual(population._block_learner.rejected, sum(learner.rejected for learner in learners))
 
 
 if __name__ == "__main__":

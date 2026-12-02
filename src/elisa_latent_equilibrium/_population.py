@@ -155,23 +155,24 @@ class GLEPopulation(PopulationFitting):
 
     def train_blocks(self, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary="calibrated", forgetting=0.99,
                      whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
-                     nesterov=False, betas=None, epsilon=None):
+                     nesterov=False, betas=None, epsilon=None, damping=1.0, curvature_decay=0.95, trust=True,
+                     probe_seed=0, damping_floor=0.0, step_bound=None):
         """Train every network on its own chunk with exact credit over blocks of `block` steps, on a GPU.
 
         Every network runs in the same kernel launches and learns as
-        MultilayerGLE.train_blocks describes, with its own gains, moments
-        and block buffer. Inputs and targets hold one sequence per network,
-        as `train` takes them, and every network takes the same number of
-        steps. Returns each network's mean squared error before its blocks'
-        steps. Gauss-Newton steps train one network at a time and are not
-        available here.
+        MultilayerGLE.train_blocks describes, with its own gains, moments,
+        curvature and block buffer. Inputs and targets hold one sequence
+        per network, as `train` takes them, and every network takes the
+        same number of steps. With Gauss-Newton steps the trust region
+        keeps or refuses each network's step by its own block loss.
+        Returns each network's mean squared error before its blocks' steps.
         """
         return train_population_blocks(self, inputs, targets, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta,
                                        boundary=boundary, forgetting=forgetting, whiten=whiten, whiten_cut=whiten_cut,
                                        whiten_band=whiten_band, weight_decay=weight_decay, optimizer=optimizer,
                                        momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
-                                       damping=1.0, curvature_decay=0.95, trust=True, probe_seed=0,
-                                       damping_floor=0.0, step_bound=None)
+                                       damping=damping, curvature_decay=curvature_decay, trust=trust,
+                                       probe_seed=probe_seed, damping_floor=damping_floor, step_bound=step_bound)
 
     def _start_moments(self, names):
         """Give every network's layers zero moments `names` where they keep none yet."""

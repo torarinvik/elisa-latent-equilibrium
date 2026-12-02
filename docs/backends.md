@@ -146,14 +146,20 @@ hearing from the layer above. It ends in the same state as running the
 chunk step by step, with one dispatch per block rather than per step.
 
 Each network's gradient, sums for the gains and the gains themselves stay
-in a block buffer between calls, every network's first, followed by each
-network's samples' losses and tapes. A call
-allocates only the tapes it uses: the rates always, the credits where it
-reverses, whitens or sums a gradient, and the smoothed credits where
-whitening lifts the credits above them. The
-host reads the gradient out and writes a step back for Gauss-Newton,
-whose matrices it keeps in NumPy; a probe reruns the reverse on random
-output errors over the tape already there.
+in a block buffer between calls, every network's first. Each network's
+samples' features, adjoints and losses follow, and the tapes come last,
+tape by tape and network by network within a tape. A call allocates only
+the tapes it uses: the rates always, the credits where it reverses, whitens
+or sums a gradient, and the smoothed credits where whitening lifts the
+credits above them. Since the tapes come last in that order, what a call
+leaves for the next one stays where the next one reads it, whichever tapes
+either holds. The host reads each network's gradient out and writes its
+step back for Gauss-Newton, whose matrices it keeps in NumPy, one pair of
+factors per network; a probe reruns the reverse on random output errors
+over the tape already there, drawn by each value's place in a lone
+network's tape, so a network probes in a population as it would alone.
+The trust region replays every network's block at once and keeps or
+refuses each network's step by that network's own loss.
 
 ## CUDA and ROCm
 

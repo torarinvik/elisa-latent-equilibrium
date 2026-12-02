@@ -139,7 +139,8 @@ class BlockLearner:
         self._model = model
         # Whether the next chunk follows the last block in time, so that its first block may fit the gains.
         self.continues = False
-        self.curvature = None
+        # Each network's Gauss-Newton curvature, from its first Gauss-Newton step on.
+        self.curvatures = None
         self._probes = 0
         self.accepted = self.rejected = 0
 
@@ -151,49 +152,92 @@ class BlockLearner:
         self.continues = True
         return loss
 
-    def train_gauss_newton(self, frames, targets, batch, steps, integration, settings, newton):
-        """A damped Gauss-Newton step per block, kept only where it lowers the block's loss.
+    @property
+    def curvature(self):
+        """The first network's curvature, once a Gauss-Newton step has estimated it."""
+        return None if self.curvatures is None else self.curvatures[0]
 
-        Returns the chunk's mean squared failure before each block's step.
+    def train_gauss_newton(self, frames, targets, batch, steps, integration, settings, newton):
+        """A damped Gauss-Newton step per block and network, kept only where it lowers that network's block loss.
+
+        `frames` and `targets` hold every network's chunk, network by network. Returns each network's
+        mean squared failure before its blocks' steps.
         """
-        gpu, length, total = self._model._gpu, settings["length"], 0.0
-        layers = self._model._layers
-        if self.curvature is None:
-            self.curvature = Curvature([(layer.outputs, layer.inputs) for layer in layers], newton["damping"],
-                                       newton["curvature_decay"], newton["damping_floor"], newton["step_bound"])
-        widths = batch * layers[0].inputs, batch * layers[-1].outputs
+        gpu, length = self._model._gpu, settings["length"]
+        shapes = newton["shapes"]
+        if self.curvatures is None:
+            self.curvatures = [Curvature(shapes, newton["damping"], newton["curvature_decay"], newton["damping_floor"],
+                                         newton["step_bound"]) for _ in range(gpu.networks)]
+        widths = batch * shapes[0][1], batch * shapes[-1][0]
+        totals = [0.0] * gpu.networks
         for first in range(0, steps, length):
             count = min(length, steps - first)
-            chunk = (frames[first * widths[0]:(first + count) * widths[0]],
-                     targets[first * widths[1]:(first + count) * widths[1]], batch, count, integration)
-            total += count * self._gauss_newton_block(gpu, chunk, settings, newton)
-        return total / steps
+            chunk = (_block_of(frames, widths[0], steps, first, count), _block_of(targets, widths[1], steps, first, count),
+                     batch, count, integration)
+            for network, loss in enumerate(self._gauss_newton_block(gpu, chunk, settings, newton)):
+                totals[network] += count * loss
+        losses = tuple(total / steps for total in totals)
+        return losses if gpu.networks > 1 else losses[0]
 
     def _gauss_newton_block(self, gpu, chunk, settings, newton):
+        """One block of every network: its gradient, a probe, a step, and the trust region's verdict per network."""
         start = gpu.raw_state()
-        before = gpu.run_blocks(*chunk, _plan(settings, _credit_phases(settings), self.continues))
+        before = _per_network(gpu.run_blocks(*chunk, _plan(settings, _credit_phases(settings), self.continues)))
         self.continues = True
-        gradient = gpu.gradient()
+        gradients = [gpu.gradient(network) for network in range(gpu.networks)]
         self._probes += 1
         gpu.run_blocks(*chunk, _plan(settings, _REVERSE | _GRADIENT, True, probing=1, seed=newton["seed"] + self._probes))
-        self.curvature.probe(gpu.gradient())
+        for network, curvature in enumerate(self.curvatures):
+            curvature.probe(gpu.gradient(network))
         kept = gpu.raw_state()
-        gpu.set_gradient(self.curvature.precondition(gradient))
+        for network, (curvature, gradient) in enumerate(zip(self.curvatures, gradients)):
+            gpu.set_gradient(curvature.precondition(gradient), network)
         gpu.run_blocks(*chunk, _plan(settings, _STEP, True))
         if not newton["trust"]:
             return before
         ended = gpu.raw_state()
         gpu.set_raw_state(gpu.with_trajectory_of(ended, start))
-        after = gpu.run_blocks(*chunk, _plan(settings, _TAPE, True))
-        if after < before:
-            self.accepted += 1
-            self.curvature.kept()
-            gpu.set_raw_state(gpu.with_trajectory_of(ended, kept))
-        else:
-            self.rejected += 1
-            self.curvature.refused()
-            gpu.set_raw_state(kept)
+        after = _per_network(gpu.run_blocks(*chunk, _plan(settings, _TAPE, True)))
+        gpu.set_raw_state(self._judged(gpu.with_trajectory_of(ended, kept), kept, before, after))
         return before
+
+    def _judged(self, moved, kept, before, after):
+        """The state each network keeps: moved where its step lowered its block's loss, else as it was."""
+        chosen, size = array("f", kept), len(kept) // len(before)
+        for network, curvature in enumerate(self.curvatures):
+            if after[network] < before[network]:
+                self.accepted += 1
+                curvature.kept()
+                chosen[network * size:(network + 1) * size] = moved[network * size:(network + 1) * size]
+            else:
+                self.rejected += 1
+                curvature.refused()
+        return chosen
+
+
+def _layer_shapes(owner):
+    """Each layer's outputs and inputs, of a network or of each network of a population."""
+    shape = getattr(owner, "_shape", None)
+    if shape is not None:
+        return [(outputs, inputs) for _, inputs, outputs in shape]
+    return [(layer.outputs, layer.inputs) for layer in owner._layers]
+
+
+def _per_network(loss):
+    """A block's losses as a list with one per network, whether the GPU gave one float or a tuple."""
+    return list(loss) if isinstance(loss, tuple) else [loss]
+
+
+def _block_of(values, width, steps, first, count):
+    """Steps `first` to `first + count` of every network's chunk of `steps` steps of `width` values each."""
+    networks = len(values) // (steps * width)
+    if networks == 1:
+        return values[first * width:(first + count) * width]
+    block = array("f")
+    for network in range(networks):
+        start = (network * steps + first) * width
+        block.extend(values[start:start + count * width])
+    return block
 
 
 def train_blocks(model, inputs, targets, **options):
@@ -212,8 +256,6 @@ def train_population_blocks(population, inputs, targets, **options):
     """What `GLEPopulation.train_blocks` does: every network in the same launches. Returns one loss per network."""
     if population._gpu is None:
         raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
-    if options["optimizer"] == "gauss_newton":
-        raise ValueError("Gauss-Newton steps train one network at a time; use MultilayerGLE.train_blocks")
     batch, width, outputs = population._shape[0][0], population._shape[0][1], population._shape[-1][2]
     frames, wanted = population._packed(inputs, width, "inputs"), population._packed(targets, outputs, "targets")
     steps = len(frames) // (population._count * batch * width)
@@ -239,7 +281,7 @@ def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta,
     learner = owner._block_learner
     if optimizer == "gauss_newton":
         newton = {"damping": damping, "curvature_decay": curvature_decay, "trust": trust, "seed": probe_seed,
-                  **_bounds(damping_floor, step_bound)}
+                  "shapes": _layer_shapes(owner), **_bounds(damping_floor, step_bound)}
         loss = learner.train_gauss_newton(frames, wanted, batch, steps, integration, settings, newton)
     else:
         descent = _descent(optimizer, momentum, nesterov, betas, epsilon, owner._adam_steps)

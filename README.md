@@ -469,9 +469,9 @@ shape `(networks, steps, batch, width)`, or a sequence of the chunks
 and with `momentum=` or `optimizer="adam"` each network keeps moments of its
 own; the networks share one count of Adam steps. On Metal,
 `train_blocks()` trains every network with exact credit over blocks, as
-`MultilayerGLE.train_blocks()` does, with gains and moments of its own,
-and returns one loss per network; Gauss-Newton steps train one network at
-a time.
+`MultilayerGLE.train_blocks()` does, with gains, moments and Gauss-Newton
+curvature of its own, and returns one loss per network; the trust region
+keeps or refuses each network's Gauss-Newton step by its own loss.
 `GLEPopulation.from_widths(count, batch, widths, seed=0)` builds `count`
 networks as `MultilayerGLE.from_widths` does, each from its own seeds, for
 an ensemble or a sweep over starting weights. `state_dicts()` and `GLEPopulation.from_state_dicts()` save and restore the

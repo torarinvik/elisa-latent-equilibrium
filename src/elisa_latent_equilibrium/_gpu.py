@@ -215,6 +215,8 @@ class GPUTraining:
         self._dynamic = (c_uint * len(dynamic))(*dynamic)
         self._layer_count = len(layers)
         self._signal_stride = layers[-1].batch * layers[-1].outputs
+        # What each network keeps in the block buffer from call to call: its gradient, then three sums per neuron.
+        self._block_kept = self.parameter_count + 3 * sum(layer.outputs for layer in layers)
         error = create_string_buffer(1024)
         if compiled is not None:
             self._handle = native.elisa_gpu_create_compiled(compiled, _pointer(initial), self._count, error)
@@ -327,8 +329,13 @@ class GPUTraining:
 
     @property
     def parameter_count(self):
-        """How many forward weights and biases the network has."""
-        return sum(counts[0] + counts[1] for counts in self._counts)
+        """How many forward weights and biases each network has."""
+        return sum(counts[0] + counts[1] for counts in self._counts) // self._networks
+
+    @property
+    def networks(self):
+        """How many networks the state holds, network by network and each the same size."""
+        return self._networks
 
     def run_blocks(self, frames, signals, batch, steps, parameters, plan, descent=(0.0, False, _QUIET_ADAM),
                    trajectory=None):
@@ -353,15 +360,15 @@ class GPUTraining:
                 raise RuntimeError(error.value.decode(errors="replace"))
         return tuple(losses) if self._networks > 1 else losses[0]
 
-    def gradient(self):
-        """The first network's gradient from the last block: layer by layer, the weights' and then the biases'."""
+    def gradient(self, network=0):
+        """A network's gradient from the last block: layer by layer, the weights' and then the biases'."""
         values = array("f", [0.]) * self.parameter_count
-        self._copy(self._library.elisa_gpu_read_blocks, values, 0)
+        self._copy(self._library.elisa_gpu_read_blocks, values, network * self._block_kept)
         return values
 
-    def set_gradient(self, values):
-        """Replace each of the first network's gradients, for a block's step to move its parameters along."""
-        self._copy(self._library.elisa_gpu_write_blocks, values, 0)
+    def set_gradient(self, values, network=0):
+        """Replace each of a network's gradients, for a block's step to move its parameters along."""
+        self._copy(self._library.elisa_gpu_write_blocks, values, network * self._block_kept)
 
     def raw_state(self):
         """The packed model state of the device."""

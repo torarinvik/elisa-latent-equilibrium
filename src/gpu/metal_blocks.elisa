@@ -5,9 +5,11 @@ per phase.
 
 The block buffer starts with what each network keeps from call to call,
 network by network: every parameter's gradient, then every neuron's sum of
-products, sum of squares and gain. What depends on the batch and the
-block's length follows, network by network: each sample's features,
-earlier features and adjoints, its loss, and the tapes.
+products, sum of squares and gain. What depends on the batch follows,
+network by network: each sample's features, earlier features and adjoints,
+and its loss. The tapes come last, tape by tape and network by network
+within each tape, so that nothing a later call reads moves when a call
+holds fewer tapes.
 """
 include "./metal_host.elisa"
 include "./block_layout.elisa"
@@ -19,6 +21,11 @@ const CALIBRATE_PHASE: u32 = 4
 const WHITEN_PHASE: u32 = 8
 const GRADIENT_PHASE: u32 = 16
 const STEP_PHASE: u32 = 32
+
+# The tapes in the order the block buffer holds them: the rates, the credits, and the smoothed credits.
+const RATES_TAPE: u32 = 0
+const CREDITS_TAPE: u32 = 1
+const SMOOTH_TAPE: u32 = 2
 
 """
 What a caller asks of a chunk's blocks: how many steps a block has, which
@@ -68,13 +75,21 @@ module BlockBuffer:
         def kept_count(sizes: BlockSizes) -> u32:
             sizes.parameters + 3 * sizes.neurons
 
-        # How many values of one network's share depend on the call.
+        # How many values of one network's share depend on the batch, its tapes left out.
         def call_count(sizes: BlockSizes) -> u32:
-            3 * sizes.batch * sizes.neurons + sizes.batch + sizes.tapes * sizes.steps * sizes.batch * sizes.neurons
+            3 * sizes.batch * sizes.neurons + sizes.batch
+
+        # How many values one tape of one network holds: one per step, sample and neuron.
+        def tape_length(sizes: BlockSizes) -> u32:
+            sizes.steps * sizes.batch * sizes.neurons
+
+        # Where the tapes start: after what every network keeps and every network's share of the call.
+        def tapes_start(sizes: BlockSizes) -> u32:
+            sizes.networks * (kept_count(sizes) + call_count(sizes))
 
         # How many values the whole buffer holds.
         def value_count(sizes: BlockSizes) -> u32:
-            sizes.networks * (kept_count(sizes) + call_count(sizes))
+            tapes_start(sizes) + sizes.tapes * sizes.networks * tape_length(sizes)
 
         # Where each sample's loss lies for network `network`.
         def losses(sizes: BlockSizes, network: u32) -> u32:
@@ -85,9 +100,9 @@ module BlockBuffer:
             below: u32 = neurons_below(layers, index)
             kept: u32 = network * kept_count(sizes)
             BlockParts{
-                rates: tapes(sizes, network) + sizes.steps * sizes.batch * below,
-                credits: tapes(sizes, network) + sizes.steps * sizes.batch * (sizes.neurons + below),
-                smooth: tapes(sizes, network) + sizes.steps * sizes.batch * (2 * sizes.neurons + below),
+                rates: tape(sizes, RATES_TAPE, network) + sizes.steps * sizes.batch * below,
+                credits: tape(sizes, CREDITS_TAPE, network) + sizes.steps * sizes.batch * below,
+                smooth: tape(sizes, SMOOTH_TAPE, network) + sizes.steps * sizes.batch * below,
                 adjoint: called(sizes, network) + sizes.batch * (2 * sizes.neurons + below),
                 feature: called(sizes, network) + sizes.batch * below,
                 earlier_feature: called(sizes, network) + sizes.batch * (sizes.neurons + below),
@@ -122,9 +137,9 @@ module BlockBuffer:
         def called(sizes: BlockSizes, network: u32) -> u32:
             sizes.networks * kept_count(sizes) + network * call_count(sizes)
 
-        # Where network `network`'s tapes start: after each of its samples' losses.
-        def tapes(sizes: BlockSizes, network: u32) -> u32:
-            losses(sizes, network) + sizes.batch
+        # Where tape `kind` of network `network` starts.
+        def tape(sizes: BlockSizes, kind: u32, network: u32) -> u32:
+            tapes_start(sizes) + (kind * sizes.networks + network) * tape_length(sizes)
 
 module Blocks:
     public:
@@ -214,7 +229,7 @@ module Blocks:
                 learns_gains: flag(block > 0 or plan.continues != 0),
                 forgetting: plan.forgetting,
                 whitening: plan.whitening,
-                population: BlockPopulation{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes)}
+                population: BlockPopulation{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes), tape_shift: (sizes.networks - 1) * (BlockBuffer::kept_count(sizes) + BlockBuffer::call_count(sizes)), tape_stride: BlockBuffer::tape_length(sizes), network: 0}
             }
 
         # The steps of block `block`: a full block, or what the chunk has left.
@@ -285,7 +300,7 @@ module BlockRun:
         def reserve(trainer: mutable Trainer&, shape: ChunkShape, plan: BlockPlan, sizes: BlockSizes) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             trainer.chunk <- with_room(trainer, trainer.chunk, Shape::byte_count(shape), 0)
             trainer.schedule <- with_room(trainer, trainer.schedule, Blocks::table_bytes(shape, plan), 0)
-            trainer.blocks <- with_room(trainer, trainer.blocks, BlockBuffer::value_count(sizes).usize() * size_of(f32), (sizes.networks * BlockBuffer::kept_count(sizes)).usize() * size_of(f32))
+            trainer.blocks <- with_room(trainer, trainer.blocks, BlockBuffer::value_count(sizes).usize() * size_of(f32), BlockBuffer::tapes_start(sizes).usize() * size_of(f32))
             Objc::call(trainer.chunk, "length") >= Shape::byte_count(shape) and Objc::call(trainer.schedule, "length") >= Blocks::table_bytes(shape, plan) and Objc::call(trainer.blocks, "length") >= BlockBuffer::value_count(sizes).usize() * size_of(f32)
 
         """
@@ -298,7 +313,7 @@ module BlockRun:
             larger: uintptr = Objc::send_two(trainer.device, Objc::selector("newBufferWithLength:options:"), bytes, STORAGE_SHARED)
             return buffer if larger == 0
             if buffer != 0 and kept > 0:
-                _ = memcpy(Objc::call(larger, "contents"), Objc::call(buffer, "contents"), kept)
+                _ = memcpy(Objc::call(larger, "contents"), Objc::call(buffer, "contents"), kept if Objc::call(buffer, "length") >= kept else Objc::call(buffer, "length"))
             Objc::release(buffer)
             larger
 
