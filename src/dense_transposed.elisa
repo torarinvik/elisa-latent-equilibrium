@@ -1,0 +1,145 @@
+"""
+The transposed copy of a layer's weights, with inputs as rows in panels of
+sixteen outputs, and the drive memory the panels are summed into. Sums by
+input fuse each product into the total in a layer of a panel or more, and
+round each product first in a narrower layer, as its sums over its own
+rows do.
+"""
+
+extend DenseLayer:
+    private:
+        """
+        Where the transposed weights keep the weight from input `feature` to
+        `output`: each panel of sixteen outputs holds its inputs' rows in
+        turn, sixteen weights to a row.
+        """
+        def packed_position(feature: usize, output: usize, input_count: usize) -> usize:
+            ((output / BLOCK_LANES) * input_count + feature) * BLOCK_LANES + output % BLOCK_LANES
+
+        # The side of the square tiles a transpose copies at a time, so its reads and its writes each stay within a few cache lines.
+        const TRANSPOSE_TILE: usize = 16
+
+        """
+        Copies the weights with inputs as rows, so that the drive of every
+        output of a layer can be summed one input at a time. Each panel of
+        sixteen outputs keeps its rows together, so the rows a panel adds
+        sit side by side in memory, and the zeroed copy keeps zeros past the
+        last output. The copy goes a tile at a time: copying whole rows of
+        the weights would send each write a whole panel away from the one
+        before.
+        """
+        def transpose_weights(weights: view[f32], transposed: mutable view[f32], input_count: usize, output_count: usize) -> void:
+            requires weights.len == input_count * output_count
+            requires transposed.len == panel_count(output_count) * BLOCK_LANES * input_count
+            for output_tile in 0..<(output_count + TRANSPOSE_TILE - 1) / TRANSPOSE_TILE:
+                first_output: usize = output_tile * TRANSPOSE_TILE
+                last_output: usize = first_output + TRANSPOSE_TILE if first_output + TRANSPOSE_TILE < output_count else output_count
+                for feature_tile in 0..<(input_count + TRANSPOSE_TILE - 1) / TRANSPOSE_TILE:
+                    first_feature: usize = feature_tile * TRANSPOSE_TILE
+                    last_feature: usize = first_feature + TRANSPOSE_TILE if first_feature + TRANSPOSE_TILE < input_count else input_count
+                    for feature in first_feature..<last_feature:
+                        for output in first_output..<last_output:
+                            transposed[packed_position(feature, output, input_count)] <- weights[output * input_count + feature]
+
+        # Adds rows to `totals` as `add_scaled_rows` does, rounding each product before adding it.
+        def add_rounded_rows(totals: mutable view[f32], rows: view[f32], scales: view[f32], row_stride: usize, scale_stride: usize, row_count: usize) -> void:
+            requires row_count == 0 or (row_count - 1) * row_stride + totals.len <= rows.len
+            requires row_count == 0 or (row_count - 1) * scale_stride < scales.len
+            for row in 0..<row_count:
+                scale: f32 = scales[row * scale_stride]
+                offset: usize = row * row_stride
+                for position in 0..<totals.len:
+                    product: f32 = rows[offset + position] * scale
+                    totals[position] <- totals[position] + product
+
+        """
+        Writes one sample's drives into `drives`, a panel at a time, adding
+        the inputs in the same order as the four-sample panels, so both give
+        the same bits. A layer narrower than a panel rounds each product
+        before adding it, as `project` does.
+        """
+        def project_all(transposed: view[f32], bias: view[f32], inputs: view[f32], drives: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
+            row: usize = sample * output_count
+            for output in 0..<output_count:
+                drives[row + output] <- bias[output]
+            for panel in 0..<panel_count(output_count):
+                first_output: usize = panel * BLOCK_LANES
+                stop_output: usize = first_output + BLOCK_LANES if first_output + BLOCK_LANES < output_count else output_count
+                panel_rows: view[f32] = transposed[panel * BLOCK_LANES * input_count:(panel + 1) * BLOCK_LANES * input_count]
+                sample_inputs: view[f32] = inputs[sample * input_count:(sample + 1) * input_count]
+                if rounds_products(output_count):
+                    add_rounded_rows(drives[row + first_output:row + stop_output], panel_rows, sample_inputs, BLOCK_LANES, 1, input_count)
+                else:
+                    add_scaled_rows(drives[row + first_output:row + stop_output], panel_rows, sample_inputs, BLOCK_LANES, 1, input_count)
+
+        # The fewest inputs at which a layer narrower than a panel gains from summing its drives by input.
+        const NARROW_BY_INPUT: usize = 64
+
+        """
+        Whether a layer keeps a transposed copy of its weights, to sum each
+        drive one input at a time. That pays once a layer fills a panel of
+        sixteen outputs, or once a narrower layer's sums are long: each sum
+        over its own row is one chain of additions, each waiting on the one
+        before. Reassociated sums over many inputs need no copy.
+        """
+        def keeps_transposed(input_count: usize, output_count: usize, vectorized: bool) -> bool:
+            (output_count >= BLOCK_LANES or input_count >= NARROW_BY_INPUT) and not (vectorized and input_count >= 64)
+
+        """
+        Whether a layer rounds each product of its drives before adding it,
+        which a layer narrower than a panel does: its drives keep the bits of
+        summing each over its own row of the weights, as `project` does. A
+        layer of a panel or more fuses each product into its sum.
+        """
+        def rounds_products(output_count: usize) -> bool:
+            output_count < BLOCK_LANES
+
+        # Brings one output's freshly learned weights into the transposed copy, when the layer keeps one.
+        def copy_to_transposed(weights: view[f32], transposed: mutable view[f32], output: usize, first_feature: usize, count: usize, input_count: usize, output_count: usize) -> void:
+            if transposed.len != 0:
+                for feature in first_feature..<first_feature + count:
+                    transposed[packed_position(feature, output, input_count)] <- weights[output * input_count + feature]
+
+        # The part of the scratch memory that holds one layer's transposed weights.
+        def transposed_of(scratch: mutable view[f32], layers: darray[LayerBuffers], position: usize, vectorized: bool) -> mutable view[f32]:
+            offset: usize = total_transposed(layers, position)
+            layer: LayerBuffers = layers[position]
+            kept: bool = keeps_transposed(layer.weights.len / layer.bias.len, layer.bias.len, vectorized)
+            scratch[offset:offset + transposed_size(layer)] if kept else scratch[0:0]
+
+        def transpose_all(scratch: mutable view[f32], layers: darray[LayerBuffers], vectorized: bool) -> void:
+            for position in 0..<layers.count:
+                layer: LayerBuffers = layers[position]
+                transposed: mutable view[f32] = transposed_of(scratch, layers, position, vectorized)
+                if transposed.len != 0:
+                    transpose_weights(layer.weights, transposed, layer.weights.len / layer.bias.len, layer.bias.len)
+
+        # Zeroed memory for every layer's transposed weights.
+        def scratch_for(layers: darray[LayerBuffers]) -> mutable darray[f32]:
+            scratch: mutable darray[f32] = []
+            scratch <- scratch.resize(total_transposed(layers, layers.count))
+            scratch
+
+        # Zeroed memory for the drives of any one layer, each sample's filling whole panels of sixteen outputs.
+        def drive_memory_for(layers: darray[LayerBuffers]) -> mutable darray[f32]:
+            memory: mutable darray[f32] = []
+            memory <- memory.resize(widest_padded_rates(layers))
+            memory
+
+        # The most drives any layer's batch writes.
+        def widest_padded_rates(layers: darray[LayerBuffers]) -> usize:
+            for position in 0..<layers.count |widest: usize = 0| -> widest:
+                widest <- padded_rates(layers[position]) if padded_rates(layers[position]) > widest else widest
+
+        # How many drives a layer's batch writes when every sample fills whole panels.
+        def padded_rates(layer: LayerBuffers) -> usize:
+            layer.rates.len / layer.bias.len * panel_count(layer.bias.len) * BLOCK_LANES
+
+        # How many values a layer's transposed weights take: whole panels of sixteen outputs.
+        def transposed_size(layer: LayerBuffers) -> usize:
+            panel_count(layer.bias.len) * BLOCK_LANES * (layer.weights.len / layer.bias.len)
+
+        # How many values the transposed weights of the first `count` layers take.
+        def total_transposed(layers: darray[LayerBuffers], count: usize) -> usize:
+            for position in 0..<count |total: usize = 0| -> total:
+                total <- total + transposed_size(layers[position])

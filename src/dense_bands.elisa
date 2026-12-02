@@ -75,7 +75,7 @@ extend DenseLayer:
         # Runs one layer's step on `count` workers of the pool, one phase after the other.
         def step_in_bands(work: LayerStep&, pool: mutable ThreadPool&, count: Dimension) -> void can[Unsafe.PointerCast]:
             address: uintptr = address_of_step(work)
-            if work.transposed.len != 0:
+            if projects_by_panel(work):
                 project_in_bands(address, pool, count, panel_count(work.outputs))
             forward_in_bands(address, pool, count, work.batch)
             if learns_by_panel(work):

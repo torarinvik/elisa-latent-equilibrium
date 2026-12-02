@@ -442,7 +442,14 @@ inputs as rows, grouped into panels of sixteen outputs whose rows sit side
 by side. A run sums the drives of one panel for every group of four
 samples, a chunk of inputs at a time, so the chunk's rows stay in the
 nearest cache while each group adds them. A run also learns one panel,
-four inputs at a time, from the panel's errors copied side by side.
+four inputs at a time, from the panel's errors copied side by side. Such a
+layer fuses each product into its sum.
+
+A narrower layer rounds each product before adding it. With fewer than
+64 inputs it sums each drive over its own row of the weights. With more,
+each of those sums would be one long chain of additions, each waiting on
+the one before, so the layer keeps a single panel and each run of four
+samples sums its own drives by input, which gives the same bits.
 
 Metal and CUDA run the full update
 on the GPU and reuse model state and workspace across calls. A GPU
