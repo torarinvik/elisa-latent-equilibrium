@@ -33,6 +33,12 @@ struct DeviceBuffer[Element]:
     address: mutable uintptr
     count: mutable usize
 
+# Page-locked host memory that only ever grows. The device copies into it
+# without staging, so a copy can be queued on the stream with the work it follows.
+struct PinnedBuffer[Element]:
+    address: mutable uintptr
+    count: mutable usize
+
 # The kernels of `gpu_kernels.elisa`, loaded from their compiled form.
 struct Kernels:
     loaded: mutable uintptr
@@ -55,8 +61,10 @@ struct Workspace:
     # A chunk's summed squared error per network. The matrix path keeps its one
     # total in slot zero and per-thread shares in the rest.
     losses: mutable DeviceBuffer[f64]
-    # The grid-wide barrier's arrival counter, zeroed before each launch.
+    # The grid-wide barrier's arrival counter, zeroed before each launch of more than one block.
     arrivals: mutable DeviceBuffer[i64]
+    # The host's copy of `losses`, which a chunk queues behind its last kernel.
+    loss_totals: mutable PinnedBuffer[f64]
 
 struct Trainer:
     device: mutable i32
@@ -103,6 +111,32 @@ module Buffer:
         def allocate(bytes: usize) -> (status: i32, address: uintptr):
             address: mutable uintptr = 0
             (status: Driver::allocate(&address, bytes), address: address)
+
+module Pinned:
+    public:
+        def reserve[Element](buffer: mutable PinnedBuffer[Element]&, needed: usize) -> i32:
+            ensure result != 0 or buffer.count >= needed
+            return 0 if needed <= buffer.count
+            allocation: (status: i32, address: uintptr) =
+                address: mutable uintptr = 0
+                (status: Driver::allocate_host(&address, needed * size_of(Element)), address: address)
+            if allocation.status == 0:
+                if buffer.address != 0:
+                    _ = Driver::release_host(buffer.address)
+                buffer.address <- allocation.address
+                buffer.count <- needed
+            allocation.status
+
+        def release[Element](buffer: mutable PinnedBuffer[Element]&) -> void:
+            if buffer.address != 0:
+                _ = Driver::release_host(buffer.address)
+            buffer.address <- 0
+            buffer.count <- 0
+
+        # Element `index` of a buffer of 64-bit floats.
+        def double_at(buffer: PinnedBuffer[f64]&, index: u32) -> f64 can[Unsafe.PointerCast]:
+            requires index.usize() < buffer.count
+            (buffer.address.cast[f64&] can Unsafe.PointerCast)[index]
 
 module Message:
     public:
@@ -252,7 +286,8 @@ module Resident:
             status: mutable i32 = Buffer::reserve[f64](&trainer.workspace.losses, plan.network_count.usize())
             status <- Buffer::reserve[f64](&trainer.workspace.element_sums, plan.network_count.usize() * plan.signal_stride.usize()) if status == 0
             status <- Driver::zero_async(trainer.workspace.element_sums.address, plan.network_count.usize() * plan.signal_stride.usize() * size_of(f64), trainer.stream) if status == 0
-            status <- Driver::zero_async(trainer.workspace.arrivals.address, size_of(i64), trainer.stream) if status == 0
+            # One block meets at the block barrier alone and never reads the counter.
+            status <- Driver::zero_async(trainer.workspace.arrivals.address, size_of(i64), trainer.stream) if status == 0 and blocks > 1
             status <- launch(trainer, plan, blocks) if status == 0
             status
 

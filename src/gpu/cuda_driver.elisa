@@ -25,6 +25,10 @@ extern cuMemFree_v2(address: uintptr) -> i32
 extern cuMemcpyHtoD_v2(destination: uintptr, source: uintptr, bytes: usize) -> i32
 extern cuMemcpyHtoDAsync_v2(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32
 extern cuMemcpyDtoH_v2(destination: uintptr, source: uintptr, bytes: usize) -> i32
+extern cuMemcpyDtoHAsync_v2(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32
+# Page-locked host memory, which the device reads and writes without staging.
+extern cuMemAllocHost_v2(address: mutable uintptr&, bytes: usize) -> i32
+extern cuMemFreeHost(address: uintptr) -> i32
 extern cuMemsetD8Async(destination: uintptr, value: u8, bytes: usize, stream: uintptr) -> i32
 
 extern cuStreamCreate(stream: mutable uintptr&, flags: u32) -> i32
@@ -102,6 +106,16 @@ module Driver:
 
         def copy_to_host(destination: uintptr, source: uintptr, bytes: usize) -> i32:
             cuMemcpyDtoH_v2(destination, source, bytes)
+
+        # Queues a copy into page-locked host memory from `allocate_host`.
+        def copy_to_host_async(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32:
+            cuMemcpyDtoHAsync_v2(destination, source, bytes, stream)
+
+        def allocate_host(address: mutable uintptr&, bytes: usize) -> i32:
+            cuMemAllocHost_v2(address, bytes)
+
+        def release_host(address: uintptr) -> i32:
+            cuMemFreeHost(address)
 
         def zero_async(destination: uintptr, bytes: usize, stream: uintptr) -> i32:
             cuMemsetD8Async(destination, 0, bytes, stream)
