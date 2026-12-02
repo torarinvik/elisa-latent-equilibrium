@@ -99,6 +99,21 @@ class BlockLearning(unittest.TestCase):
             self.assertTrue(all(value == value for value in changed))
             self.assertGreater(max(abs(one - other) for one, other in zip(results[0], changed)), 1e-6)
 
+    @unittest.skipIf(importlib.util.find_spec("numpy") is None, "Gauss-Newton steps need NumPy")
+    def test_a_gauss_newton_step_divides_the_whitened_gradient_by_the_plain_curvature(self):
+        """Whitening changes the gradient the curvature divides, not the probes the curvature comes from."""
+        steps, curvatures = [], []
+        for whitening in ({}, dict(whiten=1.0, whiten_band=.2)):
+            model = network()
+            model.reset_state()
+            model.train_blocks(INPUTS, TARGETS, block=STEPS, eta=1.0, optimizer="gauss_newton", trust=False,
+                               damping=.01, step_bound=.05, **whitening, **INTEGRATION)
+            steps.append([value for *_, value in parameters(model)])
+            curvatures.append([factor.tolist() for factor in model._block_learner.curvature.left])
+        self.assertTrue(all(value == value for value in steps[1]))
+        self.assertGreater(max(abs(one - other) for one, other in zip(*steps)), 1e-6)
+        self.assertEqual(curvatures[0], curvatures[1])
+
     def test_every_optimizer_lowers_the_loss(self):
         """Gauss-Newton steps take the whole sequence as one block: a step from four steps' probes is too noisy to
         lower this loss reliably, whatever the probe noise."""
