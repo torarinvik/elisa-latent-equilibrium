@@ -3,11 +3,14 @@ PYTHON ?= python3
 
 CPU_SOURCES := src/dense.elisa src/noise.elisa src/dense_types.elisa src/dense_activation.elisa src/dense_general.elisa src/dense_alignment.elisa src/dense_blocked.elisa src/dense_transposed.elisa src/dense_bands.elisa
 
-src/elisa_latent_equilibrium/_cpu.so: $(CPU_SOURCES)
+# Python loads extension modules named .pyd on Windows and .so elsewhere.
+CPU_MODULE := src/elisa_latent_equilibrium/_cpu$(if $(filter Windows_NT,$(OS)),.pyd,.so)
+
+$(CPU_MODULE): $(CPU_SOURCES)
 	PYTHON_BIN="$(PYTHON)" "$(ELISAC)" -Wnever-leak=strict -O2 -emit pymodule-so -o "$@" "$<"
 
 .PHONY: test
-test: src/elisa_latent_equilibrium/_cpu.so
+test: $(CPU_MODULE)
 	PYTHONPATH="src$${PYTHONPATH:+:$$PYTHONPATH}" $(PYTHON) -m unittest discover -s tests -v
 
 .PHONY: metal

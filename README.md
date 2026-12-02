@@ -20,6 +20,11 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 | Metal | Apple Silicon Mac with Xcode Command Line Tools and Elisa Stage1 | `make metal` | `python3 -m examples.regression --device metal` |
 | CUDA | Linux with an NVIDIA GPU, the CUDA toolkit's cuBLAS, a C compiler to link, and an Elisa Stage1 that supports `-emit ptx` | `make cuda` | `python3 -m examples.regression --device cuda` |
 
+On Windows, run `make` in an MSYS2 CLANGARM64 or CLANG64 shell, as the
+compiler's Windows guide describes; it builds the extension as `_cpu.pyd`,
+the name Python loads there, and `PYTHON` should name a Windows CPython
+such as `PYTHON=C:/Python313/python.exe`.
+
 Set `ELISAC=/path/to/elisac-stage1` on the build command if the compiler
 is outside your `PATH`, and `CUDA_LIBRARIES=/path/to/cuda/lib64` if cuBLAS
 is not under `/usr/local/cuda/lib64`. Use the same interpreter
