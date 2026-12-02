@@ -98,6 +98,25 @@ class TorchReferenceTests(unittest.TestCase):
         self.assert_close(torch_losses.tolist(), list(losses), "loss")
         self.assert_same_networks(population.state_dicts(), torch_network)
 
+    def test_a_cuda_graph_of_a_chunk_trains_as_the_steps_do(self):
+        if self.device != "cuda":
+            self.skipTest("CUDA graphs need a CUDA device")
+        checkpoints = [network(seed, "tanh").state_dict() for seed in (31, 32)]
+        stepped = self.reference.TorchGLE(checkpoints, device=self.device)
+        graphed = self.reference.TorchGLE(checkpoints, device=self.device)
+        inputs, targets = (self.tensor(chunk(seed, 2, width, scale))
+                           for seed, width, scale in ((33, WIDTHS[0], 1.), (34, WIDTHS[-1], .5)))
+        settings = self.reference.Settings(**DYNAMICS, **OPTIMIZERS["adam"])
+        replay = graphed.graphed(inputs, targets, settings)
+        # Memory freed after the capture is handed out again; the graph must own every buffer it reads.
+        self.reference.TorchGLE(checkpoints, device=self.device)
+        for _ in range(3):
+            expected, graph_loss = stepped.train(inputs, targets, settings).tolist(), replay().tolist()
+            self.assert_close(graph_loss, expected, "loss")
+        for index in range(2):
+            for (weights, bias), (wanted, wanted_bias) in zip(graphed.weights(index), stepped.weights(index)):
+                self.assert_close(weights + bias, wanted + wanted_bias, (index, "parameters"))
+
 
 if __name__ == "__main__":
     unittest.main()

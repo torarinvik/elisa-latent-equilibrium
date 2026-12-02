@@ -200,10 +200,55 @@ class TorchGLE:
         counts = torch.arange(first + 1, first + steps + 1, dtype=torch.float32, device=self.device)
         total = None
         for position in range(steps):
-            if compile_mode == "reduce-overhead":
-                # Each step's graph replay reads the outputs of the one before, which are its inputs now.
-                torch.compiler.cudagraph_mark_step_begin()
             self.layers, loss = step(self.layers, inputs[:, position], targets[:, position], counts[position])
             total = loss if total is None or loss is None else total + loss
         self.adam_steps += steps if settings.optimizer == "adam" else 0
         return None if total is None else total / steps
+
+    def graphed(self, inputs, targets, settings, *, compile_mode=None):
+        """A CUDA graph of one whole chunk, which trains these networks each time it is called.
+
+        The graph reads `inputs` and `targets` where they are, so new data is
+        copied into them, and updates the layers in place. Capturing it leaves
+        the networks as they were. Calling it returns the loss tensor it overwrites.
+        """
+        self._start_moments(settings)
+        step = self.step_function(settings, True, compile_mode)
+        steps, adam = inputs.shape[1], settings.optimizer == "adam"
+        first = self.adam_steps if adam else 0
+        # Each step's Adam step number, which every replay moves on by a chunk.
+        counts = torch.arange(first + 1, first + steps + 1, dtype=torch.float32, device=self.device)
+        loss = torch.zeros(inputs.shape[0], device=self.device)
+
+        def chunk():
+            loss.zero_()
+            for position in range(steps):
+                stepped, step_loss = step(self.layers, inputs[:, position], targets[:, position], counts[position])
+                for layer, new in zip(self.layers, stepped):
+                    for name, value in new.items():
+                        layer[name].copy_(value)
+                loss.add_(step_loss)
+            loss.div_(steps)
+            counts.add_(steps if adam else 0)
+
+        saved = [{name: value.clone() for name, value in layer.items()} for layer in self.layers]
+        side = torch.cuda.Stream(self.device)
+        side.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                chunk()
+        torch.cuda.current_stream(self.device).wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            chunk()
+        for layer, kept in zip(self.layers, saved):
+            for name, value in kept.items():
+                layer[name].copy_(value)
+        counts.copy_(torch.arange(first + 1, first + steps + 1, dtype=torch.float32, device=self.device))
+
+        # The graph reads and writes every buffer it captured, so the replay keeps each of them alive.
+        def replay(captured=(graph, counts, loss, inputs, targets)):
+            captured[0].replay()
+            self.adam_steps += steps if adam else 0
+            return loss
+        return replay
