@@ -29,7 +29,7 @@ def _kernel_source(device, library):
     """The kernels' text, shipped beside the backend library, which the device compiles."""
     if device == "metal":
         folder = library.with_name("_metal_sources")
-        return (folder / "layout.h").read_bytes() + b"\n" + (folder / "training.h").read_bytes()
+        return b"\n".join((folder / name).read_bytes() for name in ("layout.h", "training.h", "kernels.h"))
     return library.with_name("_cuda_kernels.ptx").read_bytes()
 
 

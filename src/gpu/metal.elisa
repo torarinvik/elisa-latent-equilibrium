@@ -18,11 +18,13 @@ module Kernels:
                 settle: pipeline(device, library, "settle", failure),
                 learn_backward: pipeline(device, library, "learn_backward", failure),
                 reduce: pipeline(device, library, "reduce_loss", failure),
-                mixed: pipeline(device, library, "mixed", failure)
+                mixed: pipeline(device, library, "mixed", failure),
+                sweep: sweep_pipeline(device, library, failure)
             })
 
         # The pipeline for a slot of `segment_count` segments, the first of which does `kind` of work.
         def for_slot(pipelines: Pipelines, kind: u32, segment_count: u32) -> Pipeline:
+            return pipelines.sweep if Schedule::sweeps(kind)
             return pipelines.mixed if segment_count != 1
             return pipelines.forward if kind == FORWARD_WORK
             return pipelines.feedback if kind == FEEDBACK_WORK
@@ -32,7 +34,7 @@ module Kernels:
 
         def are_built(pipelines: Pipelines) -> bool:
             built: bool = pipelines.forward.state != 0 and pipelines.feedback.state != 0 and pipelines.learn.state != 0 and pipelines.settle.state != 0
-            built and pipelines.learn_backward.state != 0 and pipelines.reduce.state != 0 and pipelines.mixed.state != 0
+            built and pipelines.learn_backward.state != 0 and pipelines.reduce.state != 0 and pipelines.mixed.state != 0 and pipelines.sweep.state != 0
 
         # The same pipelines, each with one more owner.
         def retained(pipelines: Pipelines) -> Pipelines:
@@ -43,9 +45,11 @@ module Kernels:
             _ = Objc::retained(pipelines.learn_backward.state)
             _ = Objc::retained(pipelines.reduce.state)
             _ = Objc::retained(pipelines.mixed.state)
+            _ = Objc::retained(pipelines.sweep.state)
             pipelines
 
         def release(pipelines: Pipelines) -> void:
+            Objc::release(pipelines.sweep.state)
             Objc::release(pipelines.mixed.state)
             Objc::release(pipelines.reduce.state)
             Objc::release(pipelines.learn_backward.state)
@@ -69,6 +73,11 @@ module Kernels:
                 # Metal stops the process when asked for a pipeline of a kernel that does not exist.
                 Objc::release_after[uintptr](kernel, Objc::send_two(device, Objc::selector("newComputePipelineStateWithFunction:error:"), kernel, address_of_failure(failure)) if kernel != 0 else 0)
             Pipeline{state: state, width: Objc::call(state, "threadExecutionWidth").u32()}
+
+        # The sweep's pipeline, whose threadgroups take SWEEP_THREADS threads where the device allows that many, else one SIMD group.
+        def sweep_pipeline(device: uintptr, library: uintptr, failure: mutable uintptr&) -> Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            built: Pipeline = pipeline(device, library, "sweep", failure)
+            Pipeline{state: built.state, width: SWEEP_THREADS if Objc::call(built.state, "maxTotalThreadsPerThreadgroup").u32() >= SWEEP_THREADS else built.width}
 
         def address_of_failure(failure: mutable uintptr&) -> uintptr can[Unsafe.PointerCast]:
             failure.cast[uintptr]
@@ -251,15 +260,24 @@ module Chunk:
                 segments: Segment& = Objc::call(trainer.schedule, "contents").cast[Segment&] can Unsafe.PointerCast
                 for slot in 1..<table.count + 1 |slots, segments|:
                     first: Segment = segments[slots[slot].first]
-                    submit(trainer, encoder, Kernels::for_slot(trainer.pipelines, first.kind, slots[slot].count), settings_of(table, segments, slot, slots[slot]), settings_length(slots[slot], first.kind), Schedule::threads_in(segments, slots[slot]), first.timed_slot, timed)
+                    pipeline: Pipeline = Kernels::for_slot(trainer.pipelines, first.kind, slots[slot].count)
+                    submit(trainer, encoder, pipeline, settings_of(table, segments, slot, slots[slot]), settings_length(slots[slot], first.kind), threads_of(segments, slots[slot], pipeline), first.timed_slot, timed)
 
-        # Where the kernel of slot number `slot` finds its settings: its segment's own where `run` has one segment, else the slot.
+        # The threads of a slot's dispatch. Each of a sweep's threadgroups is as wide as its pipeline's.
+        def threads_of(segments: Segment&, slot: Slot, pipeline: Pipeline) -> u32:
+            segments[slot.first].threads * pipeline.width if Schedule::sweeps(segments[slot.first].kind) else Schedule::threads_in(segments, slot)
+
+        """
+        Where the kernel of slot number `slot` finds its settings: its
+        segment's own where `run` has one segment, else the slot. A sweep reads
+        the slot however many layers it has.
+        """
         def settings_of(table: SlotTable, segments: Segment&, slot: u32, run: Slot) -> uintptr can[Unsafe.PointerCast]:
-            return table.slots + slot.usize() * size_of(Slot) if run.count != 1
+            return table.slots + slot.usize() * size_of(Slot) if run.count != 1 or Schedule::sweeps(segments[run.first].kind)
             address_of_reduction(&segments[run.first].reduction) if segments[run.first].kind == REDUCE_WORK else address_of_dispatch(&segments[run.first].every)
 
         def settings_length(slot: Slot, kind: u32) -> usize:
-            return size_of(Slot) if slot.count != 1
+            return size_of(Slot) if slot.count != 1 or Schedule::sweeps(kind)
             size_of(LossReduction) if kind == REDUCE_WORK else size_of(PopulationDispatch)
 
         def address_of_dispatch(every: PopulationDispatch&) -> uintptr can[Unsafe.PointerCast]:

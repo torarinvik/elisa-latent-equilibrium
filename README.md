@@ -491,6 +491,7 @@ The Metal host is written in Elisa
 ([`src/gpu/metal.elisa`](src/gpu/metal.elisa)). It calls Metal through the
 Objective-C runtime
 ([`src/gpu/objc_runtime.elisa`](src/gpu/objc_runtime.elisa)). The kernels
+([`src/gpu/kernels.h`](src/gpu/kernels.h)) and the work they share
 ([`src/gpu/training.h`](src/gpu/training.h)) are Metal Shading Language,
 which the device compiles when the first Metal model of a process is
 created. Every later model, copy and population reuses those compiled
@@ -506,6 +507,18 @@ later layers of one step beside the first layers of the next, and the result
 is the same as running them in order. A chunk with a layer large enough to
 fill the GPU alone gains nothing from sharing, so each of its segments gets a
 dispatch of its own, as does every segment under phase timing.
+
+A lone network of layers of at most 64 neurons, with little work in a
+step, sweeps instead. Each step's forward passes and feedback, through every layer, take
+a single dispatch, in which each threadgroup takes a few samples through
+the layers in order, its threads sharing out each layer's outputs and then
+its inputs. A sample's neurons need nothing of another sample's, so the
+threadgroups never wait on each other, and a step costs one dispatch for all
+its layers rather than one or more for each. The updates, which sum over the
+batch, follow in a dispatch of their own. A population, or a network with
+more work in a step, keeps the GPU busier when the later layers of one step
+run beside the first layers of the next, so it does not sweep, and phase
+timing takes the layers one at a time.
 
 In a large segment each Metal thread takes a group of up to sixteen
 samples, or of up to sixteen outputs while the weights learn, so every

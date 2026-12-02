@@ -22,11 +22,11 @@ build/metal_host.o: $(METAL_HOST_SOURCES)
 	mkdir -p build
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
 
-# The kernels stay in Metal Shading Language and are compiled on the device from these two files.
-src/elisa_latent_equilibrium/_metal.dylib: build/metal_host.o src/gpu/layout.h src/gpu/training.h
+# The kernels stay in Metal Shading Language and are compiled on the device from these files.
+src/elisa_latent_equilibrium/_metal.dylib: build/metal_host.o src/gpu/layout.h src/gpu/training.h src/gpu/kernels.h
 	$(CC) -dynamiclib -o "$@" "$<" -framework Foundation -framework Metal
 	mkdir -p src/elisa_latent_equilibrium/_metal_sources
-	cp src/gpu/layout.h src/gpu/training.h src/elisa_latent_equilibrium/_metal_sources/
+	cp src/gpu/layout.h src/gpu/training.h src/gpu/kernels.h src/elisa_latent_equilibrium/_metal_sources/
 
 # Where the CUDA toolkit keeps cuBLAS.
 CUDA_LIBRARIES ?= /usr/local/cuda/lib64

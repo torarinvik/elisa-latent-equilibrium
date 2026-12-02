@@ -7,15 +7,16 @@ from elisa_latent_equilibrium import DenseGLE, GLEPopulation, MultilayerGLE
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
-# Alone, no segment is large enough to group. Sixty-four networks together take groups of sixteen,
-# with a short group at the end of the samples and of the outputs.
-WIDTHS = (30, 40, 7)
+# The first layer is too large to sweep. Alone, most segments take groups of four or none. Sixty-four
+# networks together take groups of sixteen, with a short group at the end of the samples and of the outputs.
+WIDTHS = (30, 600, 7)
 BATCH, STEPS, NETWORKS = 10, 3, 64
-OPTIONS = dict(dt=.25, tau_m=2., tau_r=1., eta=.05, eta_backward=.01, weight_decay=.1)
+OPTIONS = dict(dt=.1, tau_m=.4, tau_r=.3, eta=.05, eta_backward=.01, weight_decay=.1)
 
 
 def matrix(random, rows, columns):
-    return [random.uniform(-.5, .5) for _ in range(rows * columns)]
+    """Weights small enough that a row of `columns` of them keeps its sum near one."""
+    return [random.uniform(-1., 1.) / columns ** .5 for _ in range(rows * columns)]
 
 
 def network(seed, device):

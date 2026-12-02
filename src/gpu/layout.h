@@ -80,6 +80,14 @@ struct LossReduction {
 #define SETTLE_WORK 3u
 #define LEARN_BACKWARD_WORK 4u
 #define REDUCE_WORK 5u
+// One layer of a sweep, with its feedback or without.
+#define SWEEP_WORK 6u
+#define SWEEP_SILENT_WORK 7u
+
+// A sweep's threadgroups each advance as many samples through every layer of a step as give
+// each of the widest layer's neurons a thread of SWEEP_THREADS, and at least one sample. A
+// threadgroup has SWEEP_THREADS threads where the device allows that many.
+#define SWEEP_THREADS 64u
 
 // A thread of a forward or feedback segment takes a group of samples, and one of a learning
 // segment a group of outputs, so every weight or input it loads serves each item of its group.
@@ -89,8 +97,8 @@ struct LossReduction {
 #define LARGEST_GROUP 16u
 #define THREADS_TO_KEEP 1024u
 
-// One piece of work for `threads` threads. A reducing segment reads `reduction` and the
-// others read `every`. `timed_slot` is the host's.
+// One piece of work for `threads` threads, or for `threads` threadgroups in a sweep. A reducing
+// segment reads `reduction` and the others read `every`. `timed_slot` is the host's.
 struct Segment {
     unsigned int kind, threads, timed_slot;
     PopulationDispatch every;
