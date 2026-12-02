@@ -7,6 +7,9 @@ include "./cuda_host.elisa"
 
 extern calloc(count: usize, size: usize) -> uintptr
 
+# How many networks' summed squared errors one copy from the device brings.
+const LOSS_GROUP: u32 = 16
+
 module Phases:
     public:
         # Allocates and creates `count` events. Returns zero if either step fails.
@@ -254,16 +257,17 @@ module Session:
 
         # Each loss is the mean squared error over every output of every step of one network.
         def read_losses(trainer: Trainer&, plan: ChunkPlan, losses: mutable f32&) -> i32 can[Unsafe.PointerCast]:
-            status: mutable i32 = 0
-            for network in 0..<plan.network_count |status, losses|:
-                squared_error: (status: i32, total: f64) = read_squared_error(trainer, network)
-                losses[network] <- (squared_error.total / (plan.signal_stride.f64() * plan.steps.f64())).f32()
-                status <- squared_error.status if status == 0
-            status
+            for group in 0..<(plan.network_count + LOSS_GROUP - 1) / LOSS_GROUP |status: i32 = 0, losses| -> status:
+                group_status: i32 = read_loss_group(trainer, plan, losses, group * LOSS_GROUP)
+                status <- group_status if status == 0
 
-        def read_squared_error(trainer: Trainer&, network: u32) -> (status: i32, total: f64):
-            total: mutable f64 = 0.0
-            (status: cuMemcpyDtoH_v2((&total).cast[uintptr], trainer.workspace.losses.address + network.usize() * size_of(f64), size_of(f64)), total: total)
+        # Brings the summed squared errors of up to `LOSS_GROUP` networks from network `first` in one copy, and writes their losses.
+        def read_loss_group(trainer: Trainer&, plan: ChunkPlan, losses: mutable f32&, first: u32) -> i32 can[Unsafe.PointerCast]:
+            totals: mutable f64[16] = zeroed
+            count: u32 = plan.network_count - first if plan.network_count - first < LOSS_GROUP else LOSS_GROUP
+            for offset in 0..<count |status: i32 = cuMemcpyDtoH_v2((&totals[0]).cast[uintptr], trainer.workspace.losses.address + first.usize() * size_of(f64), count.usize() * size_of(f64)), losses| -> status:
+                if status == 0:
+                    losses[first + offset] <- (totals[offset] / (plan.signal_stride.f64() * plan.steps.f64())).f32()
 
 export fn elisa_gpu_create(kernel_ptx: uintptr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr = Session::create
 export fn elisa_gpu_destroy(handle: uintptr) -> void = Session::destroy

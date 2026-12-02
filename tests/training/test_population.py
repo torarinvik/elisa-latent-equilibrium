@@ -53,6 +53,23 @@ class PopulationTests(unittest.TestCase):
                     for x, y in zip(actual[field], expected[field]):
                         self.assertTrue(isclose(x, y, rel_tol=1e-4, abs_tol=1e-6), (field, x, y))
 
+    def test_a_large_population_reports_each_networks_own_loss(self):
+        """A backend may bring the losses from its device several networks at a time."""
+        count, steps = 35, 2
+        random = Random(11)
+        inputs = [[[[random.uniform(-1., 1.) for _ in range(WIDTHS[0])] for _ in range(BATCH)]
+                   for _ in range(steps)] for _ in range(count)]
+        targets = [[[[random.uniform(-1., 1.) for _ in range(WIDTHS[-1])] for _ in range(BATCH)]
+                    for _ in range(steps)] for _ in range(count)]
+        together = GLEPopulation((network(seed) for seed in range(count)), device=DEVICE).train(inputs, targets,
+                                                                                                **OPTIONS)
+        apart = [network(seed).train(chunk, target, **OPTIONS)
+                 for seed, (chunk, target) in enumerate(zip(inputs, targets))]
+        self.assertEqual(len(together), count)
+        self.assertEqual(len(set(apart)), count)
+        for position, (actual, expected) in enumerate(zip(together, apart)):
+            self.assertTrue(isclose(actual, expected, rel_tol=1e-5, abs_tol=1e-7), (position, actual, expected))
+
     def test_packed_buffers_and_checkpoints(self):
         inputs, targets = chunks(3, WIDTHS[0]), chunks(4, WIDTHS[-1])
         def packed(values, width):
