@@ -64,10 +64,32 @@ extend DenseLayer:
                 note_curvature(work.layer.error_state, work.model.error_slope, work.scratch.corrected_m, work.scratch.corrected_r, position, instantaneous, work.rule.dt, time_of(work.model.tau_m, output, work.rule.tau_m), time_of(work.model.tau_r, output, work.rule.tau_r))
             advance_trace(work.layer.error_state, work.layer.errors, position, instantaneous, work.rule.dt, time_of(work.model.tau_r, output, work.rule.tau_r), time_of(work.model.tau_m, output, work.rule.tau_m))
 
-        # Writes one sample's drives into `drives`, each summed over its own row of the weights.
+        # Writes one sample's drives into `drives`, each summed over its own row of the weights, four rows together where they round each product.
         def project_each(weights: view[f32], bias: view[f32], inputs: view[f32], drives: mutable view[f32], sample: usize, input_count: usize, output_count: usize, vectorized: bool) -> void:
-            for output in 0..<output_count:
+            grouped: usize = 0 if vectorized and input_count >= 64 else grouped_count(output_count)
+            for group in 0..<grouped / BLOCK_RUNS:
+                project_four(weights, bias, inputs, drives, sample, input_count, output_count, BLOCK_RUNS * group)
+            for output in grouped..<output_count:
                 drives[sample * output_count + output] <- project_rate(weights, inputs, bias[output], output * input_count, sample * input_count, input_count, vectorized)
+
+        """
+        Writes the drives of outputs `output` to `output + 3` of one sample,
+        each summed over its own row as `project` sums it. The four sums go
+        side by side, so none waits on another.
+        """
+        def project_four(weights: view[f32], bias: view[f32], inputs: view[f32], drives: mutable view[f32], sample: usize, input_count: usize, output_count: usize, output: usize) -> void:
+            requires output + BLOCK_RUNS <= output_count
+            sums: f32[BLOCK_RUNS] =
+                first_row: usize = output * input_count
+                input_offset: usize = sample * input_count
+                for feature in 0..<input_count |totals: f32[BLOCK_RUNS] = [bias[output], bias[output + 1], bias[output + 2], bias[output + 3]]| -> totals:
+                    value: f32 = inputs[input_offset + feature]
+                    totals[0] <- with_rounded_product(totals[0], weights[first_row + feature], value)
+                    totals[1] <- with_rounded_product(totals[1], weights[first_row + input_count + feature], value)
+                    totals[2] <- with_rounded_product(totals[2], weights[first_row + 2 * input_count + feature], value)
+                    totals[3] <- with_rounded_product(totals[3], weights[first_row + 3 * input_count + feature], value)
+            for lane in 0..<BLOCK_RUNS:
+                drives[sample * output_count + output + lane] <- sums[lane]
 
         def activate(rates: mutable view[f32], position: usize, kind: usize) -> void:
             rates[position] <- Activation::rate(kind, rates[position])
