@@ -48,12 +48,14 @@ struct AdamLayout:
 Where a layer keeps each forward weight's velocity and then each bias's, and
 Adam's second moments in the same order, or ABSENT where it keeps none. Each
 velocity is multiplied by `momentum` before a step's gradient is added to
-it, or decays by it under Adam.
+it, or decays by it under Adam. Where `nesterov` is one, a step moves along
+the velocity times momentum plus the gradient instead of the velocity.
 """
 struct DescentLayout:
     velocity: u32
     second_moment: u32
     momentum: f32
+    nesterov: u32
     adam: AdamLayout
     # What the layer multiplies the chunk's learning rate and weight decay by; one leaves them as they are.
     eta_scale: f32
@@ -312,7 +314,7 @@ module Layout:
                 corrected_r: moved(layer.corrected_r, offset),
                 pull: moved(layer.pull, offset),
                 alignment: AlignmentLayout{aligned: moved(layer.alignment.aligned, offset), rate_change: moved(layer.alignment.rate_change, offset), input_noise: moved(layer.alignment.input_noise, offset)},
-                descent: DescentLayout{velocity: moved(layer.descent.velocity, offset), second_moment: moved(layer.descent.second_moment, offset), momentum: layer.descent.momentum, adam: layer.descent.adam, eta_scale: layer.descent.eta_scale}
+                descent: DescentLayout{velocity: moved(layer.descent.velocity, offset), second_moment: moved(layer.descent.second_moment, offset), momentum: layer.descent.momentum, nesterov: layer.descent.nesterov, adam: layer.descent.adam, eta_scale: layer.descent.eta_scale}
             }
 
         # A part's offset `offset` values on, or ABSENT where the layer has no such part.

@@ -90,7 +90,8 @@ struct AdamStep:
 How a step moves each weight: scaled by `keep` first, which is one without
 weight decay, then along its gradient at `learning_rate`. Where the layer
 keeps velocities, the gradient adds to the weight's velocity, which
-`momentum` carries on from the step before, and the weight moves along that.
+`momentum` carries on from the step before, and the weight moves along that,
+or with `nesterov` along the velocity times momentum plus the gradient.
 Where the chunk runs Adam, the velocity is the gradient's first moment, and
 `adam` says how it and the second moment become the step.
 """
@@ -98,6 +99,7 @@ struct Descent:
     learning_rate: f32
     keep: f32
     momentum: f32
+    nesterov: bool
     adam: AdamStep
 
 # How a chunk integrates and learns.
@@ -113,6 +115,8 @@ struct Rule:
     weight_keep: f32
     # What each velocity is multiplied by before a step's gradient is added to it, in layers that keep velocities.
     momentum: f32
+    # Whether a step moves along the velocity times momentum plus the gradient, which looks one step ahead.
+    nesterov: bool
     adam: AdamRule
     vectorized: bool
     # Whether the last layer is trained on targets instead of driven by error signals.

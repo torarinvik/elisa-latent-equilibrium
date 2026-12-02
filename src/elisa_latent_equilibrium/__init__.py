@@ -307,8 +307,8 @@ class MultilayerGLE(NetworkWorkflow):
         return states
 
     def run(self, inputs, signals, *, dt, tau_m, tau_r, eta, eta_backward=0.0, weight_decay=0.0, momentum=0.0,
-            optimizer="sgd", betas=None, epsilon=None, pal_noise=0.0, pal_rate=0.0, pal_decay=None, pal_seed=0,
-            record_layer=None, threads=None):
+            nesterov=False, optimizer="sgd", betas=None, epsilon=None, pal_noise=0.0, pal_rate=0.0, pal_decay=None,
+            pal_seed=0, record_layer=None, threads=None):
         """Train on paired sequences of batch matrices, taking one step per pair.
 
         With record_layer set, return a read-only FP32 snapshot with shape
@@ -325,7 +325,9 @@ class MultilayerGLE(NetworkWorkflow):
         gradient, and the parameter moves along the velocity instead of the
         gradient. The velocities start at zero, stay with the network from
         call to call, and are kept in checkpoints. Backward and aligned
-        weights learn without momentum.
+        weights learn without momentum. nesterov=True looks one step ahead:
+        the parameter moves along the new velocity times momentum plus the
+        gradient.
 
         optimizer="adam" moves every forward weight and bias by Adam instead:
         its velocity becomes the average of its batch-mean gradients, decaying
@@ -348,12 +350,12 @@ class MultilayerGLE(NetworkWorkflow):
         """
         return self._run(inputs, signals, "signals", dt, tau_m, tau_r, eta, record_layer,
                          threads=threads, eta_backward=eta_backward, weight_decay=weight_decay,
-                         descent=(optimizer, momentum, betas, epsilon),
+                         descent=(optimizer, momentum, nesterov, betas, epsilon),
                          alignment=(pal_noise, pal_rate, pal_decay, pal_seed))
 
     def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, eta_backward=0.0, weight_decay=0.0, momentum=0.0,
-              optimizer="sgd", betas=None, epsilon=None, pal_noise=0.0, pal_rate=0.0, pal_decay=None, pal_seed=0,
-              record_layer=None, vectorized=False, threads=None):
+              nesterov=False, optimizer="sgd", betas=None, epsilon=None, pal_noise=0.0, pal_rate=0.0,
+              pal_decay=None, pal_seed=0, record_layer=None, vectorized=False, threads=None):
         """Train on targets and return pre-update mean squared error.
 
         With record_layer set, return (mean_loss, trajectory). An empty
@@ -363,14 +365,14 @@ class MultilayerGLE(NetworkWorkflow):
         On the CPU, threads caps how many threads wide layers spread over;
         the result does not depend on it. eta_backward is the learning rate
         of the layers' backward weights, weight_decay shrinks the forward
-        weights, momentum carries their steps on and optimizer="adam" moves
-        them by Adam as run() describes, and the pal_ settings turn on
+        weights, momentum and nesterov carry their steps on and
+        optimizer="adam" moves them by Adam as run() describes, and the pal_ settings turn on
         Phaseless Alignment Learning as run() describes. The loss is the mean
         squared distance between rates and targets for every activation.
         """
         return self._run(inputs, targets, "targets", dt, tau_m, tau_r, eta, record_layer,
                          vectorized=vectorized, threads=threads, eta_backward=eta_backward,
-                         weight_decay=weight_decay, descent=(optimizer, momentum, betas, epsilon),
+                         weight_decay=weight_decay, descent=(optimizer, momentum, nesterov, betas, epsilon),
                          alignment=(pal_noise, pal_rate, pal_decay, pal_seed))
 
     def _models(self, dt):
@@ -378,13 +380,13 @@ class MultilayerGLE(NetworkWorkflow):
         return [] if all(layer.is_plain for layer in self._layers) else [layer._model(dt) for layer in self._layers]
 
     def _run(self, inputs, values, values_name, dt, tau_m, tau_r, eta, record_layer, *, vectorized=False,
-             threads=None, eta_backward=0.0, weight_decay=0.0, descent=("sgd", 0.0, None, None),
+             threads=None, eta_backward=0.0, weight_decay=0.0, descent=("sgd", 0.0, False, None, None),
              alignment=(0.0, 0.0, None, 0)):
         supervised = values_name == "targets"
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
         integration.append(_finite_fp32(eta_backward, "eta_backward"))
         integration.append(_weight_keep(integration[3], weight_decay))
-        momentum, adam = _descent(*descent, self._adam_steps)
+        momentum, nesterov, adam = _descent(*descent, self._adam_steps)
         alignment = _alignment(*alignment, self._steps)
         self._start_moments(_wanted_moments(momentum, adam))
         if self._gpu is not None:
@@ -416,12 +418,12 @@ class MultilayerGLE(NetworkWorkflow):
         trajectory = array("f", [0]) * (steps * stride)
         if self._gpu is not None:
             loss = self._gpu.run(frames, incoming, trajectory, recorded_index, batch, steps,
-                                 supervised, integration, alignment, (momentum, adam))
+                                 supervised, integration, alignment, (momentum, nesterov, adam))
         else:
             _cpu = _cpu_backend()
             records = [_record(layer, state) for layer, state in zip(self._layers, states)]
             arguments = (records, self._models(integration[0]), frames, incoming, trajectory, recorded_index,
-                         batch, steps, *integration, momentum, adam, alignment)
+                         batch, steps, *integration, momentum, nesterov, adam, alignment)
             if supervised:
                 loss = _cpu.train_sequence(*arguments, vectorized, _thread_count(threads))
                 valid = loss != -1.0

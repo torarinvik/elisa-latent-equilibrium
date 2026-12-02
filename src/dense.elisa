@@ -264,7 +264,7 @@ module DenseLayer:
         """
         def scaled_rule(rule: Rule, scale: f32) -> Rule:
             return rule if scale == 1.0
-            Rule{dt: rule.dt, tau_m: rule.tau_m, tau_r: rule.tau_r, eta: rule.eta * scale, eta_backward: rule.eta_backward, weight_keep: 1.0 - (1.0 - rule.weight_keep) * scale, momentum: rule.momentum, adam: rule.adam, vectorized: rule.vectorized, supervised: rule.supervised, alignment: rule.alignment}
+            Rule{dt: rule.dt, tau_m: rule.tau_m, tau_r: rule.tau_r, eta: rule.eta * scale, eta_backward: rule.eta_backward, weight_keep: 1.0 - (1.0 - rule.weight_keep) * scale, momentum: rule.momentum, nesterov: rule.nesterov, adam: rule.adam, vectorized: rule.vectorized, supervised: rule.supervised, alignment: rule.alignment}
 
         def sequence_shape_valid(layers: darray[LayerBuffers], inputs: view[f32], signals: view[f32], batch: Dimension) -> bool:
             for position in 0..<layers.count:
@@ -277,7 +277,7 @@ module DenseLayer:
         # One step of a single plain layer on the calling thread.
         def single_step(layer: LayerBuffers, inputs: view[f32], signals: view[f32], batch: Dimension, width: usize, outputs: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32) -> void can[Unsafe.PointerCast]:
             unused: mutable darray[f64] = []
-            work: LayerStep = LayerStep{layer: layer, model: plain_model(layer), scratch: no_backward_scratch(layer), transposed: layer.weights[0:0], drives: layer.weights[0:0], inputs: inputs, signals: signals, squared_errors: unused[0:0], batch: batch, width: width, outputs: outputs, rule: Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: 0.0, weight_keep: 1.0, momentum: 0.0, adam: quiet_adam(), vectorized: false, supervised: false, alignment: quiet_alignment()}, descent: Descent{learning_rate: eta, keep: 1.0, momentum: 0.0, adam: quiet_adam_step()}, supervised: false, feeds_back: true, sweeps: false, alignment: quiet_step()}
+            work: LayerStep = LayerStep{layer: layer, model: plain_model(layer), scratch: no_backward_scratch(layer), transposed: layer.weights[0:0], drives: layer.weights[0:0], inputs: inputs, signals: signals, squared_errors: unused[0:0], batch: batch, width: width, outputs: outputs, rule: Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: 0.0, weight_keep: 1.0, momentum: 0.0, nesterov: false, adam: quiet_adam(), vectorized: false, supervised: false, alignment: quiet_alignment()}, descent: Descent{learning_rate: eta, keep: 1.0, momentum: 0.0, nesterov: false, adam: quiet_adam_step()}, supervised: false, feeds_back: true, sweeps: false, alignment: quiet_step()}
             _ = step_layer(work, 0.0)
 
         def no_backward_scratch(layer: LayerBuffers) -> BackwardScratch:
@@ -434,12 +434,12 @@ module DenseLayer:
         `models` is empty for plain layers, or names one model per layer.
         `alignment` says how Phaseless Alignment Learning runs.
         """
-        def advance_sequence(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], signals: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, momentum: f32, adam: AdamRule, alignment: Alignment, threads: usize) -> bool can[Unsafe.PointerCast]:
-            sequence(layers, models, inputs, signals, trajectory, record_layer, batch, steps, Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, weight_keep: weight_keep, momentum: momentum, adam: adam, vectorized: false, supervised: false, alignment: alignment}, threads) >= 0.0
+        def advance_sequence(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], signals: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, momentum: f32, nesterov: bool, adam: AdamRule, alignment: Alignment, threads: usize) -> bool can[Unsafe.PointerCast]:
+            sequence(layers, models, inputs, signals, trajectory, record_layer, batch, steps, Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, weight_keep: weight_keep, momentum: momentum, nesterov: nesterov, adam: adam, vectorized: false, supervised: false, alignment: alignment}, threads) >= 0.0
 
         # As `advance_sequence`, with the last layer trained on `targets`; returns the mean squared error.
-        def train_sequence(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], targets: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, momentum: f32, adam: AdamRule, alignment: Alignment, vectorized: bool, threads: usize) -> f64 can[Unsafe.PointerCast]:
-            sequence(layers, models, inputs, targets, trajectory, record_layer, batch, steps, Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, weight_keep: weight_keep, momentum: momentum, adam: adam, vectorized: vectorized, supervised: true, alignment: alignment}, threads)
+        def train_sequence(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], targets: view[f32], trajectory: mutable view[f32], record_layer: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, momentum: f32, nesterov: bool, adam: AdamRule, alignment: Alignment, vectorized: bool, threads: usize) -> f64 can[Unsafe.PointerCast]:
+            sequence(layers, models, inputs, targets, trajectory, record_layer, batch, steps, Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, weight_keep: weight_keep, momentum: momentum, nesterov: nesterov, adam: adam, vectorized: vectorized, supervised: true, alignment: alignment}, threads)
 
         """
         Trains `network_count` networks of one shape, each on its own equal
@@ -448,12 +448,12 @@ module DenseLayer:
         `layers` lists the first network's layers, then the second's, and
         `models` does the same or is empty.
         """
-        def train_population(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], targets: view[f32], losses: mutable view[f64], network_count: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, momentum: f32, adam: AdamRule, alignment: Alignment, vectorized: bool, threads: usize) -> bool can[Unsafe.PointerCast]:
+        def train_population(layers: darray[LayerBuffers], models: darray[LayerModel], inputs: view[f32], targets: view[f32], losses: mutable view[f64], network_count: usize, batch: usize, steps: usize, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, momentum: f32, nesterov: bool, adam: AdamRule, alignment: Alignment, vectorized: bool, threads: usize) -> bool can[Unsafe.PointerCast]:
             return false if network_count == 0 or losses.len != network_count
             return false if layers.count % network_count != 0 or inputs.len % network_count != 0 or targets.len % network_count != 0
             return false if models.count != 0 and models.count != layers.count
             region population_scope:
-                run: PopulationRun = PopulationRun{layers: address_of_layers(&layers), models: address_of_models(&models), layer_count: layers.count / network_count, network_count: network_count, inputs: inputs, targets: targets, losses: losses, batch: batch, steps: steps, rule: Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, weight_keep: weight_keep, momentum: momentum, adam: adam, vectorized: vectorized, supervised: true, alignment: alignment}}
+                run: PopulationRun = PopulationRun{layers: address_of_layers(&layers), models: address_of_models(&models), layer_count: layers.count / network_count, network_count: network_count, inputs: inputs, targets: targets, losses: losses, batch: batch, steps: steps, rule: Rule{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, weight_keep: weight_keep, momentum: momentum, nesterov: nesterov, adam: adam, vectorized: vectorized, supervised: true, alignment: alignment}}
                 if threads > 1 and network_count > 1:
                     train_networks_in_pieces(&run, threads if threads < network_count else network_count)
                 else:

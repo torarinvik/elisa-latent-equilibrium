@@ -363,12 +363,13 @@ static inline void feedback_samples(device float *state, Dispatch call, unsigned
 
 
 // The gradient parameter `position` steps along: its own where the layer keeps no velocities, else
-// its velocity multiplied by the momentum with the gradient added, which is stored back.
+// its velocity multiplied by the momentum with the gradient added, which is stored back. Nesterov's
+// rule looks ahead: the parameter steps along that velocity times the momentum plus the gradient.
 static inline float carried(device float *state, LayerLayout layer, unsigned int position, float gradient) {
     if (layer.descent.velocity == ABSENT) return gradient;
     const unsigned int velocity = layer.descent.velocity + position;
     state[velocity] = fma(layer.descent.momentum, state[velocity], gradient);
-    return state[velocity];
+    return layer.descent.nesterov ? fma(layer.descent.momentum, state[velocity], gradient) : state[velocity];
 }
 
 // Adam's step for parameter `position`, before the learning rate, from its batch's mean gradient:

@@ -20,27 +20,32 @@ _ADAM_STEP_LIMIT = 2**31
 _QUIET_ADAM = {"stepping": False, "second_decay": 0.0, "epsilon": 0.0, "first_step": 0}
 
 
-def _descent(optimizer, momentum, betas, epsilon, adam_steps):
-    """The momentum and the Adam settings every backend takes for one chunk.
+def _descent(optimizer, momentum, nesterov, betas, epsilon, adam_steps):
+    """The momentum, Nesterov's flag and the Adam settings every backend takes for one chunk.
 
     Under Adam the momentum is what the first moments decay by, betas[0],
     and `adam_steps` the Adam steps the network took before the chunk.
     """
     momentum = _momentum(momentum)
+    if type(nesterov) is not bool:
+        raise TypeError("nesterov expects True or False")
     if optimizer == "sgd":
         if betas is not None or epsilon is not None:
             raise ValueError("betas and epsilon belong to optimizer='adam'")
-        return momentum, _QUIET_ADAM
+        if nesterov and momentum == 0.0:
+            raise ValueError("nesterov looks ahead along a velocity, so it needs a momentum")
+        return momentum, nesterov, _QUIET_ADAM
     if optimizer != "adam":
         raise ValueError(f"unknown optimizer {optimizer!r}; choose sgd or adam")
-    if momentum != 0.0:
-        raise ValueError("momentum belongs to optimizer='sgd'; under Adam the first moments decay by betas[0]")
+    if momentum != 0.0 or nesterov:
+        raise ValueError("momentum and nesterov belong to optimizer='sgd'; under Adam the first moments decay by "
+                         "betas[0]")
     first_decay, second_decay = _betas(_DEFAULT_BETAS if betas is None else betas)
     epsilon = _finite_fp32(_DEFAULT_EPSILON if epsilon is None else epsilon, "epsilon")
     if not epsilon > 0:
         raise ValueError("epsilon must be positive")
-    return first_decay, {"stepping": True, "second_decay": second_decay, "epsilon": epsilon,
-                         "first_step": min(adam_steps, _ADAM_STEP_LIMIT)}
+    return first_decay, False, {"stepping": True, "second_decay": second_decay, "epsilon": epsilon,
+                                "first_step": min(adam_steps, _ADAM_STEP_LIMIT)}
 
 
 def _betas(betas):

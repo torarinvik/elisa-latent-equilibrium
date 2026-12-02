@@ -30,11 +30,13 @@ struct AdamLayout {
 
 // Where a layer keeps each forward weight's velocity and then each bias's, and Adam's second
 // moments in the same order, or ABSENT where it keeps none; what multiplies each velocity before a
-// step's gradient is added to it, or decays it under Adam; how the chunk runs Adam; and what the
-// layer multiplies the chunk's learning rate and weight decay by.
+// step's gradient is added to it, or decays it under Adam; whether a step looks ahead by Nesterov's
+// rule; how the chunk runs Adam; and what the layer multiplies the chunk's learning rate and weight
+// decay by.
 struct DescentLayout {
     unsigned int velocity, second_moment;
     float momentum;
+    unsigned int nesterov;
     AdamLayout adam;
     float eta_scale;
 };

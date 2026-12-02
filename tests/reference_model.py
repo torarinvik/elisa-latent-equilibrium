@@ -110,14 +110,15 @@ def advance_potentials(layer, sample, inputs, dt, noise=()):
 
 
 def step_layer(layer, inputs, signals, supervised, dt, eta, eta_backward, alignment=None, weight_decay=0.,
-               momentum=0., adam=None):
+               momentum=0., adam=None, nesterov=False):
     """Step one layer on a batch; return the squared distance from the targets when supervised.
 
     `alignment` is None without Phaseless Alignment Learning, else what
     `layer_alignment` gives for this layer. Each forward weight is scaled
     by one less eta times weight_decay before its gradient is added. With
     momentum, each forward weight and bias moves along its velocity: the
-    velocity times momentum plus the batch's summed gradient. `adam`, a
+    velocity times momentum plus the batch's summed gradient, or with
+    nesterov along that velocity times momentum plus the gradient. `adam`, a
     dict of betas, epsilon and the Adam step number counted from one, moves
     them by Adam instead, as `adam_direction` describes.
     """
@@ -172,7 +173,8 @@ def step_layer(layer, inputs, signals, supervised, dt, eta, eta_backward, alignm
                 continue
             if "velocity" in layer:
                 layer["velocity"][neuron][feature] = momentum * layer["velocity"][neuron][feature] + gradient
-                gradient = layer["velocity"][neuron][feature]
+                gradient = momentum * layer["velocity"][neuron][feature] + gradient if nesterov else \
+                    layer["velocity"][neuron][feature]
             layer["weights"][neuron][feature] = layer["weights"][neuron][feature] * keep + eta / batch * gradient
         gradient = sum(layer["errors"][sample][neuron] for sample in range(batch))
         if adam:
@@ -181,7 +183,8 @@ def step_layer(layer, inputs, signals, supervised, dt, eta, eta_backward, alignm
             continue
         if "bias_velocity" in layer:
             layer["bias_velocity"][neuron] = momentum * layer["bias_velocity"][neuron] + gradient
-            gradient = layer["bias_velocity"][neuron]
+            velocity = layer["bias_velocity"][neuron]
+            gradient = momentum * velocity + gradient if nesterov else velocity
         layer["bias"][neuron] += eta / batch * gradient
     if layer["backward"] is not None:
         for feature in range(width):
@@ -227,7 +230,7 @@ def layer_alignment(layers, position, deviation, rate, decay, seed, step):
 
 
 def step_network(layers, inputs, signals, supervised, dt, eta, eta_backward, alignment=None, weight_decay=0.,
-                 momentum=0., adam=None):
+                 momentum=0., adam=None, nesterov=False):
     """Step every layer in turn; return the mean squared error when the last one is supervised.
 
     `alignment` is None, or a dict of deviation, rate, decay, seed and the
@@ -240,5 +243,5 @@ def step_network(layers, inputs, signals, supervised, dt, eta, eta_backward, ali
         downstream = signals if is_last else [row[:] for row in layers[position + 1]["feedback"]]
         settings = None if alignment is None else layer_alignment(layers, position, **alignment)
         squared = step_layer(layer, upstream, downstream, supervised and is_last, dt, eta, eta_backward, settings,
-                             weight_decay, momentum, adam)
+                             weight_decay, momentum, adam, nesterov)
     return squared / (len(inputs) * len(layers[-1]["weights"]))

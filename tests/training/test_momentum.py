@@ -62,16 +62,19 @@ class MomentumTests(unittest.TestCase):
             self.assertTrue(isclose(x, y, rel_tol=2e-3, abs_tol=2e-5), (label, position, x, y))
 
     def test_momentum_matches_the_reference(self):
-        network, reference = build(31)
-        for frame, target in zip(frames(32, WIDTHS[0]), frames(33, WIDTHS[-1], .5)):
-            network.train([frame], [target], momentum=MOMENTUM, eta_backward=.001, **OPTIONS)
-            reference_model.step_network(reference, frame, target, True, DT, OPTIONS["eta"], .001,
-                                         momentum=MOMENTUM)
-        for position, (layer, wanted) in enumerate(zip(network.state_dict()["layers"], reference)):
-            self.assert_close(layer["weights"], flat(wanted["weights"]), (position, "weights"))
-            self.assert_close(layer["bias"], wanted["bias"], (position, "bias"))
-            self.assert_close(layer["velocity"], flat(wanted["velocity"]) + wanted["bias_velocity"],
-                              (position, "velocity"))
+        # Nesterov's rule looks one step ahead along the same velocities.
+        for nesterov in (False, True):
+            network, reference = build(31)
+            for frame, target in zip(frames(32, WIDTHS[0]), frames(33, WIDTHS[-1], .5)):
+                network.train([frame], [target], momentum=MOMENTUM, nesterov=nesterov, eta_backward=.001, **OPTIONS)
+                reference_model.step_network(reference, frame, target, True, DT, OPTIONS["eta"], .001,
+                                             momentum=MOMENTUM, nesterov=nesterov)
+            for position, (layer, wanted) in enumerate(zip(network.state_dict()["layers"], reference)):
+                label = (nesterov, position)
+                self.assert_close(layer["weights"], flat(wanted["weights"]), (label, "weights"))
+                self.assert_close(layer["bias"], wanted["bias"], (label, "bias"))
+                self.assert_close(layer["velocity"], flat(wanted["velocity"]) + wanted["bias_velocity"],
+                                  (label, "velocity"))
 
     def test_without_momentum_velocities_change_no_bits(self):
         plain, _ = build(34)
@@ -126,19 +129,22 @@ class MomentumTests(unittest.TestCase):
                          (before["weights"], before["bias"], before["velocity"]))
 
     def test_population_networks_with_momentum_train_as_they_would_alone(self):
-        alone = [build(47 + network, device="cpu", backward=False)[0] for network in range(3)]
-        population = GLEPopulation([network.copy() for network in alone], device=DEVICE)
-        inputs = [frames(50 + network, WIDTHS[0]) for network in range(3)]
-        targets = [frames(53 + network, WIDTHS[-1], .5) for network in range(3)]
-        for half in (slice(0, STEPS // 2), slice(STEPS // 2, STEPS)):
-            losses = population.train([chunk[half] for chunk in inputs], [chunk[half] for chunk in targets],
-                                      momentum=MOMENTUM, **OPTIONS)
-        moved = [network.copy(device=DEVICE) for network in alone]
-        for network, chunk, wanted in zip(moved, inputs, targets):
-            for half in (slice(0, STEPS // 2), slice(STEPS // 2, STEPS)):
-                loss = network.train(chunk[half], wanted[half], momentum=MOMENTUM, **OPTIONS)
-        self.assertEqual(losses[-1], loss)
-        self.assertEqual(population.state_dicts(), [network.state_dict() for network in moved])
+        for nesterov in (False, True):
+            with self.subTest(nesterov=nesterov):
+                learning = dict(OPTIONS, momentum=MOMENTUM, nesterov=nesterov)
+                alone = [build(47 + network, device="cpu", backward=False)[0] for network in range(3)]
+                population = GLEPopulation([network.copy() for network in alone], device=DEVICE)
+                inputs = [frames(50 + network, WIDTHS[0]) for network in range(3)]
+                targets = [frames(53 + network, WIDTHS[-1], .5) for network in range(3)]
+                for half in (slice(0, STEPS // 2), slice(STEPS // 2, STEPS)):
+                    losses = population.train([chunk[half] for chunk in inputs], [chunk[half] for chunk in targets],
+                                              **learning)
+                moved = [network.copy(device=DEVICE) for network in alone]
+                for network, chunk, wanted in zip(moved, inputs, targets):
+                    for half in (slice(0, STEPS // 2), slice(STEPS // 2, STEPS)):
+                        loss = network.train(chunk[half], wanted[half], **learning)
+                self.assertEqual(losses[-1], loss)
+                self.assertEqual(population.state_dicts(), [network.state_dict() for network in moved])
 
     def test_momentum_gives_the_same_bits_on_any_number_of_threads(self):
         # A network of small layers is swept by the threads together; a wide one is shared layer by layer.
@@ -176,6 +182,15 @@ class MomentumTests(unittest.TestCase):
         for momentum in (-.1, 1., float("nan")):
             with self.subTest(momentum=momentum), self.assertRaises(ValueError):
                 network.train(inputs, targets, momentum=momentum, **OPTIONS)
+
+    def test_nesterov_needs_a_momentum_and_plain_descent(self):
+        network, _ = build(62)
+        inputs, targets = frames(63, WIDTHS[0])[:1], frames(64, WIDTHS[-1])[:1]
+        for settings in (dict(nesterov=True), dict(nesterov=True, optimizer="adam")):
+            with self.subTest(**settings), self.assertRaises(ValueError):
+                network.train(inputs, targets, **settings, **OPTIONS)
+        with self.assertRaises(TypeError):
+            network.train(inputs, targets, momentum=MOMENTUM, nesterov="yes", **OPTIONS)
 
 
 if __name__ == "__main__":

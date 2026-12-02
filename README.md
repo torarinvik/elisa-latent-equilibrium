@@ -94,7 +94,9 @@ with the network from call to call and through `fit()`'s passes, and are
 kept by `state_dict()`, `save()`, `copy()` and `with_batch()`; each layer
 holds them in `velocity`, its weights' first. Weight decay still scales the
 weights directly, and backward and aligned weights learn without momentum.
-A call without momentum leaves training as it was.
+A call without momentum leaves training as it was. `nesterov=True` with a
+momentum looks one step ahead, as Nesterov's method does: the parameter
+moves along the new velocity times `momentum` plus the gradient.
 
 `optimizer="adam"` on the same calls moves every forward weight and bias
 by Adam instead. Its velocity becomes the average of its batch-mean
@@ -112,8 +114,8 @@ history = network.fit(inputs, targets, epochs=20, eta=0.001, optimizer="adam",
 
 Weight decay stays apart from the gradient, as in AdamW. The network counts
 its Adam steps for the corrections, and checkpoints keep the count, as
-`adam_steps`, with both moments. `momentum=` belongs to the default
-`optimizer="sgd"`.
+`adam_steps`, with both moments. `momentum=` and `nesterov=` belong to the
+default `optimizer="sgd"`.
 
 `eta_scale=` on `DenseGLE` multiplies the learning rate and the weight
 decay of that layer's forward weights and bias, and `0` freezes them.

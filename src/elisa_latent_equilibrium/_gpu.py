@@ -24,9 +24,9 @@ _DYNAMIC_PARTS = (2, 3, 4, 5, 6, 10)
 _CHECKPOINT_PARTS = (*range(11), 14, 17, 18)
 # Where `device_state` puts each moment.
 _MOMENT_PARTS = {"velocity": 17, "second_moment": 18}
-# Where a layer's layout keeps, counted back from its end, the momentum, Adam's settings and the
-# learning-rate scale, which follow the offsets of its parts.
-_MOMENTUM_FIELD, _ADAM_FIELDS, _ETA_SCALE_FIELD = 6, (5, 4, 3, 2), 1
+# Where a layer's layout keeps, counted back from its end, the momentum, whether it looks ahead by
+# Nesterov's rule, Adam's settings and the learning-rate scale, which follow the offsets of its parts.
+_MOMENTUM_FIELD, _NESTEROV_FIELD, _ADAM_FIELDS, _ETA_SCALE_FIELD = 7, 6, (5, 4, 3, 2), 1
 # Each backend library loaded once, and its kernels compiled once, for every trainer of the process.
 _BACKENDS = {}
 _BACKENDS_LOCK = Lock()
@@ -166,8 +166,9 @@ class GPUTraining:
                         dynamic.extend((len(initial), len(part)))
                     initial.extend(part)
             if described:
-                # The momentum and Adam's settings, which each chunk sets, ahead of the learning-rate scale.
-                offsets.extend((_float_bits(0.0), 0, 0, _float_bits(0.0), _float_bits(0.0),
+                # The momentum, Nesterov's flag and Adam's settings, which each chunk sets, then the
+                # learning-rate scale.
+                offsets.extend((_float_bits(0.0), 0, 0, 0, _float_bits(0.0), _float_bits(0.0),
                                 _float_bits(layers[position].eta_scale)))
         self._count = len(initial)
         if self._count > _UINT_MAX:
@@ -192,13 +193,14 @@ class GPUTraining:
         """Whether the layers keep `moment`, one of the moments `_MOMENT_PARTS` names."""
         return any(counts[_MOMENT_PARTS[moment]] is not None for counts in self._counts)
 
-    def _set_descent(self, momentum, adam):
-        """Give every layer `momentum` and the Adam settings `adam` for the chunks that follow."""
+    def _set_descent(self, momentum, nesterov, adam):
+        """Give every layer `momentum`, Nesterov's flag and the Adam settings `adam` for the chunks that follow."""
         width = len(self._layout) // self._layer_count
         fields = (adam["stepping"], adam["first_step"], _float_bits(adam["second_decay"]), _float_bits(adam["epsilon"]))
         for position in range(self._layer_count):
             end = (position + 1) * width
             self._layout[end - _MOMENTUM_FIELD] = _float_bits(momentum)
+            self._layout[end - _NESTEROV_FIELD] = nesterov
             for back, value in zip(_ADAM_FIELDS, fields):
                 self._layout[end - back] = value
 
@@ -212,14 +214,15 @@ class GPUTraining:
             self._library.elisa_gpu_destroy(self._handle)
 
     def run(self, frames, signals, trajectory, record_layer, batch, steps, supervised, parameters, alignment,
-            descent=(0.0, _QUIET_ADAM)):
+            descent=(0.0, False, _QUIET_ADAM)):
         """Run one chunk per network. Returns one loss per network, or one float for a single network.
 
         `parameters` holds dt, tau_m, tau_r, eta, eta_backward and the factor
         weight decay leaves on the weights each step,
         `alignment` the Phaseless Alignment Learning settings, and
         `descent` the momentum that carries the velocities of layers that
-        keep them and the chunk's Adam settings.
+        keep them, whether steps look ahead by Nesterov's rule, and the
+        chunk's Adam settings.
         """
         losses = (c_float * self._networks)()
         seconds = c_double()
