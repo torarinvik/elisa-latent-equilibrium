@@ -129,7 +129,8 @@ more than one network, and every network with a softmax layer or a layer with
 time constants or backward weights of its own run the whole chunk in a single
 kernel launch. Once any
 other network's largest forward pass reaches about a million
-multiply-accumulates, each phase becomes a cuBLAS or hipBLAS matrix
+multiply-accumulates, or its largest layer has 16,384 weights whatever the
+batch, each phase becomes a cuBLAS or hipBLAS matrix
 multiply, whose
 summation order can differ from the CPU's in the last bits. Phase timing uses
 the matrix path, so it covers those networks. A layer that keeps moments for

@@ -228,7 +228,7 @@ module Session:
         def execute(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, phase_seconds: uintptr) -> i32 can[Unsafe.PointerCast]:
             return Resident::run(trainer, layers, plan) if plan.network_count > 1 or not Plan::all_plain(layers, plan)
             return timed_matrices(trainer, layers, plan, phase_seconds.cast[mutable f64&] can Unsafe.PointerCast) if phase_seconds != 0
-            return Matrices::run(trainer, layers, plan, 0) if Plan::largest_product(layers, plan) >= MATRIX_THRESHOLD
+            return Matrices::run(trainer, layers, plan, 0) if Plan::prefers_matrices(layers, plan)
             Resident::run(trainer, layers, plan)
 
         def timed_matrices(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, phase_seconds: mutable f64&) -> i32 can[Unsafe.PointerCast]:

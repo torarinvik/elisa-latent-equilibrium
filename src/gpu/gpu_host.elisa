@@ -21,8 +21,10 @@ const CHUNK_THREADS: u32 = 256
 const SINGLE_BLOCK_ELEMENTS: usize = 256
 # Threads per block of the other kernels.
 const GROUP_THREADS: u32 = 128
-# Matrix multiplies take over once a layer's forward pass reaches this many multiply-accumulates.
+# Matrix multiplies take over once a layer's forward pass reaches this many multiply-accumulates,
 const MATRIX_THRESHOLD: usize = 1048576
+# or once a layer has this many weights, whose update alone outlasts the launches the matrix path makes.
+const MATRIX_WEIGHT_THRESHOLD: usize = 16384
 # The size of the caller's error message buffer.
 const MESSAGE_CAPACITY: usize = 1024
 # The status this host reports when a matrix multiply, whose library has its own status codes, fails.
@@ -230,10 +232,22 @@ module Plan:
         def capture_count(plan: ChunkPlan) -> usize:
             plan.network_count.usize() * plan.steps.usize() * plan.capture_stride.usize()
 
+        """
+        Whether one network of layers `all_plain` accepts trains faster as
+        matrix multiplies than in one launch: once a layer's forward pass or
+        its weights alone outweigh the matrix path's launches.
+        """
+        def prefers_matrices(layers: LayerLayout&, plan: ChunkPlan) -> bool:
+            largest_product(layers, plan) >= MATRIX_THRESHOLD or largest_layer(layers, plan) >= MATRIX_WEIGHT_THRESHOLD
+
         # The multiply-accumulate count of the largest layer's forward pass.
         def largest_product(layers: LayerLayout&, plan: ChunkPlan) -> usize:
+            plan.batch.usize() * largest_layer(layers, plan)
+
+        # The most weights any layer has.
+        def largest_layer(layers: LayerLayout&, plan: ChunkPlan) -> usize:
             for index in 0..<plan.layer_count |largest: usize = 0| -> largest:
-                largest <- larger(largest, plan.batch.usize() * layers[index].inputs.usize() * layers[index].outputs.usize())
+                largest <- larger(largest, layers[index].inputs.usize() * layers[index].outputs.usize())
 
         def widest_output(layers: LayerLayout&, plan: ChunkPlan) -> usize:
             for index in 0..<plan.layer_count |widest: usize = 0| -> widest:
