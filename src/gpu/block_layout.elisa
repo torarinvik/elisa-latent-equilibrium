@@ -6,6 +6,19 @@ is 32 bits wide.
 """
 include "./layout.elisa"
 
+# The outputs and inputs one tile of a layer's gradient covers; the biases count as one more input.
+const GRADIENT_TILE: u32 = 16
+
+module GradientTiles:
+    public:
+        # How many tiles across a layer with `inputs` inputs has.
+        def columns(inputs: u32) -> u32:
+            (inputs + 1 + GRADIENT_TILE - 1) / GRADIENT_TILE
+
+        # How many tiles the gradient of a layer with `outputs` neurons and `inputs` inputs has.
+        def count(outputs: u32, inputs: u32) -> u32:
+            ((outputs + GRADIENT_TILE - 1) / GRADIENT_TILE) * columns(inputs)
+
 # What the reverse starts from after a block's last step: nothing, or each error neuron's estimate of what later steps owe its membrane, scaled by a fitted gain.
 const ZERO_BOUNDARY: u32 = 0
 const CALIBRATED_BOUNDARY: u32 = 1

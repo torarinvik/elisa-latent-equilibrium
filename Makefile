@@ -18,7 +18,7 @@ metal: src/elisa_latent_equilibrium/_metal.dylib
 
 METAL_HOST_SOURCES := src/gpu/metal.elisa src/gpu/metal_host.elisa src/gpu/metal_schedule.elisa src/gpu/metal_blocks.elisa src/gpu/block_layout.elisa src/gpu/objc_runtime.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 # The kernels of block learning, which every GPU backend compiles from the same source.
-BLOCK_KERNEL_SOURCES := src/gpu/block_kernels.elisa src/gpu/block_layout.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+BLOCK_KERNEL_SOURCES := src/gpu/block_kernels.elisa src/gpu/block_activity.elisa src/gpu/block_gradient.elisa src/gpu/block_scratch.elisa src/gpu/block_layout.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 
 build/metal_host.o: $(METAL_HOST_SOURCES)
 	mkdir -p build

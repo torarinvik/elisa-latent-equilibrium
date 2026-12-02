@@ -42,17 +42,18 @@ struct BlockPlan:
     forgetting: f32
     whitening: Whitening
 
-# How many neurons and parameters one network has, its batch, and the steps of a full block.
+# How many neurons and parameters one network has, its batch, the steps of a full block, and the tiles of its gradient.
 struct BlockSizes:
     neurons: u32
     parameters: u32
     batch: u32
     steps: u32
+    tiles: u32
 
 module BlockBuffer:
     public:
         def sizes(layers: LayerLayout&, shape: ChunkShape, plan: BlockPlan) -> BlockSizes:
-            BlockSizes{neurons: neurons_below(layers, shape.layer_count), parameters: parameters_below(layers, shape.layer_count), batch: shape.batch, steps: plan.length}
+            BlockSizes{neurons: neurons_below(layers, shape.layer_count), parameters: parameters_below(layers, shape.layer_count), batch: shape.batch, steps: plan.length, tiles: tiles_below(layers, shape.layer_count)}
 
         # How many values the buffer keeps from call to call, which lie first.
         def kept_count(sizes: BlockSizes) -> u32:
@@ -86,6 +87,11 @@ module BlockBuffer:
         def neurons_below(layers: LayerLayout&, index: u32) -> u32:
             for layer in 0..<index |total: u32 = 0| -> total:
                 total <- total + layers[layer].outputs
+
+        # How many tiles the gradients of the layers below layer `index` have.
+        def tiles_below(layers: LayerLayout&, index: u32) -> u32:
+            for layer in 0..<index |total: u32 = 0| -> total:
+                total <- total + GradientTiles::count(layers[layer].outputs, layers[layer].inputs)
 
         # How many weights and biases the layers below layer `index` have.
         def parameters_below(layers: LayerLayout&, index: u32) -> u32:
@@ -164,7 +170,8 @@ module Blocks:
         """
         Encodes one block's phases. The forward pass and the reverse take a
         threadgroup per sample; the gains a thread per neuron; whitening one
-        per sample and neuron; the gradient and the step one per parameter.
+        per sample and neuron; the gradient a threadgroup per tile; the step
+        one thread per parameter.
         """
         def encode_block(trainer: Trainer&, encoder: uintptr, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: BlockPipelines = trainer.pipelines.blocks
@@ -177,7 +184,7 @@ module Blocks:
             if asks(plan, WHITEN_PHASE):
                 dispatch(trainer, encoder, kernels.whiten, &call, sizes.batch * sizes.neurons)
             if asks(plan, GRADIENT_PHASE):
-                dispatch(trainer, encoder, kernels.gradient, &call, sizes.parameters)
+                dispatch(trainer, encoder, kernels.gradient, &call, sizes.tiles * kernels.gradient.width)
             if asks(plan, STEP_PHASE):
                 dispatch(trainer, encoder, kernels.step, &call, sizes.parameters)
 

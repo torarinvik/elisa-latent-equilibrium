@@ -1,0 +1,149 @@
+"""
+A block's gradient as a matrix product. For each layer, the gradient of its
+weights and biases is the credits of its neurons, taken over every step and
+sample of the block, times the rates of its inputs with a column of ones for
+the biases, over the batch. A block of threads computes one tile of a
+layer's gradient: the steps and samples pass through shared memory a slice
+at a time, and each thread adds up a square of the tile.
+"""
+include "./block_layout.elisa"
+include "./block_scratch.elisa"
+
+# The outputs and inputs a tile covers, and the steps and samples one slice brings into shared memory.
+const TILE: u32 = GRADIENT_TILE
+const SLICE: u32 = 32
+# How many threads share a tile's squares, each of SQUARE by SQUARE values.
+const TILE_THREADS: u32 = 64
+const SQUARE: u32 = 2
+
+# Where one tile of one layer lies: the layer's place in the table, and the tile's first output and input.
+struct Tile:
+    position: u32
+    first_output: u32
+    first_input: u32
+
+# A thread's square of sums, row by row.
+struct Square:
+    top_left: f32
+    top_right: f32
+    bottom_left: f32
+    bottom_right: f32
+
+module BlockGradient:
+    public:
+        """
+        Leaves the tile of this block of threads its gradient. Every thread
+        takes part in loading each slice, so all of them reach every barrier;
+        with fewer threads than TILE_THREADS each takes several squares.
+        """
+        def run(chunk: f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void can[Global.Read, Global.Write]:
+            source: Source =
+                tile: Tile = tile_of(block, layers, Gpu::block_in_grid())
+                return if tile.position >= block.first_layer + block.layer_count
+                source_of(block, layers, tile)
+            for round in 0..<(TILE_THREADS + Gpu::threads_per_block() - 1) / Gpu::threads_per_block() |tape|:
+                square: u32 = Gpu::thread_in_block() + round * Gpu::threads_per_block()
+                summed: Square = (sums(chunk, source, tape, square) can Global{Read, Write})
+                if square < TILE_THREADS:
+                    store(source, tape, square, summed)
+
+    private:
+        """
+        What one tile reads and writes, taken from its layer's table entry
+        once: where the layer's credits and gradient lie, where its inputs'
+        rates lie and whether they are the chunk's frames, its widths and
+        batch, the rows of the block, and the tile's first output and input.
+        """
+        struct Source:
+            credits: u32
+            gradient: u32
+            rates: u32
+            external: bool
+            outputs: u32
+            inputs: u32
+            batch: u32
+            rows: u32
+            first_output: u32
+            first_input: u32
+
+        def source_of(block: BlockCall, layers: BlockLayer&, tile: Tile) -> Source:
+            layer: BlockLayer = layers[tile.position]
+            external: bool = layer.call.external_input != 0
+            Source{credits: layer.parts.credits, gradient: layer.parts.gradient, rates: layer.call.input if external else layers[tile.position - 1].parts.rates, external: external, outputs: layer.call.layer.outputs, inputs: layer.call.layer.inputs, batch: layer.call.batch, rows: block.steps * layer.call.batch, first_output: tile.first_output, first_input: tile.first_input}
+
+        # The tile the block of threads at `group` computes, counting the tiles of each layer in turn.
+        def tile_of(block: BlockCall, layers: BlockLayer&, group: u32) -> Tile:
+            for position in block.first_layer..<block.first_layer + block.layer_count |found: Tile = Tile{position: block.first_layer + block.layer_count, first_output: 0, first_input: 0}, before: u32 = 0| -> found:
+                count: u32 = GradientTiles::count(layers[position].call.layer.outputs, layers[position].call.layer.inputs)
+                if group >= before and group < before + count:
+                    found <- Tile{position: position, first_output: (group - before) / GradientTiles::columns(layers[position].call.layer.inputs) * TILE, first_input: (group - before) % GradientTiles::columns(layers[position].call.layer.inputs) * TILE}
+                before <- before + count
+
+        # One thread's square of sums over every step and sample of the block, a slice at a time.
+        def sums(chunk: f32&, source: Source, tape: f32&, square: u32) -> Square can[Global.Read, Global.Write]:
+            for slice in 0..<(source.rows + SLICE - 1) / SLICE |total: Square = Square{top_left: 0.0, top_right: 0.0, bottom_left: 0.0, bottom_right: 0.0}| -> total:
+                can Global.Write:
+                    load(chunk, source, tape, slice * SLICE)
+                Gpu::block_barrier()
+                can Global.Read:
+                    total <- added(total, square)
+                Gpu::block_barrier()
+
+        """
+        Loads the slice that starts at row `first`: credits of the tile's
+        outputs to the first half of shared memory and rates of its inputs,
+        with ones for the biases, to the second. Rows and columns past the
+        block's or layer's end hold zero.
+        """
+        def load(chunk: f32&, source: Source, tape: f32&, first: u32) -> void can[Global.Write]:
+            for place in 0..<(SLICE * TILE + Gpu::threads_per_block() - 1) / Gpu::threads_per_block():
+                within: u32 = Gpu::thread_in_block() + place * Gpu::threads_per_block()
+                if within < SLICE * TILE:
+                    can Global.Write:
+                        BlockScratch::write(within, credit(source, tape, first + within / TILE, source.first_output + within % TILE))
+                        BlockScratch::write(SLICE * TILE + within, input(chunk, source, tape, first + within / TILE, source.first_input + within % TILE))
+
+        def credit(source: Source, tape: f32&, row: u32, output: u32) -> f32:
+            return 0.0 if row >= source.rows or output >= source.outputs
+            tape[source.credits + row * source.outputs + output]
+
+        # The rate of one input at one row, one past the last input for the biases.
+        def input(chunk: f32&, source: Source, tape: f32&, row: u32, column: u32) -> f32:
+            return 0.0 if row >= source.rows or column > source.inputs
+            return 1.0 if column == source.inputs
+            chunk[source.rates + row * source.inputs + column] if source.external else tape[source.rates + row * source.inputs + column]
+
+        # Adds one slice's products to the square of this thread.
+        def added(total: Square, square: u32) -> Square can[Global.Read]:
+            down: u32 = square / (TILE / SQUARE) * SQUARE
+            across: u32 = square % (TILE / SQUARE) * SQUARE
+            can Global.Read:
+                summed: Square = for row in 0..<SLICE |sum: Square = total| -> sum:
+                    sum <- with_products(sum, Products4{up: BlockScratch::read(row * TILE + down), low: BlockScratch::read(row * TILE + down + 1), left: BlockScratch::read(SLICE * TILE + row * TILE + across), right: BlockScratch::read(SLICE * TILE + row * TILE + across + 1)})
+                return summed
+
+        # Two credits, of the square's upper and lower output, and two rates, of its left and right input.
+        struct Products4:
+            up: f32
+            low: f32
+            left: f32
+            right: f32
+
+        def with_products(sum: Square, values: Products4) -> Square:
+            Square{top_left: sum.top_left + values.up * values.left, top_right: sum.top_right + values.up * values.right, bottom_left: sum.bottom_left + values.low * values.left, bottom_right: sum.bottom_right + values.low * values.right}
+
+        # Leaves the square's four sums, over the batch, at their weights or biases.
+        def store(source: Source, tape: mutable f32&, square: u32, summed: Square) -> void:
+            down: u32 = source.first_output + square / (TILE / SQUARE) * SQUARE
+            across: u32 = source.first_input + square % (TILE / SQUARE) * SQUARE
+            keep(source, tape, down, across, summed.top_left)
+            keep(source, tape, down, across + 1, summed.top_right)
+            keep(source, tape, down + 1, across, summed.bottom_left)
+            keep(source, tape, down + 1, across + 1, summed.bottom_right)
+
+        # Stores one sum: a weight's where the column is an input, the bias's where it is one past them.
+        def keep(source: Source, tape: mutable f32&, output: u32, column: u32, sum: f32) -> void:
+            if output < source.outputs and column < source.inputs:
+                tape[source.gradient + output * source.inputs + column] <- sum / source.batch.f32()
+            elif output < source.outputs and column == source.inputs:
+                tape[source.gradient + source.outputs * source.inputs + output] <- sum / source.batch.f32()

@@ -32,7 +32,7 @@ module Kernels:
                 reverse: grouped_pipeline(device, library, "block_reverse", failure),
                 calibrate: pipeline(device, library, "block_calibrate", failure),
                 whiten: pipeline(device, library, "block_whiten", failure),
-                gradient: pipeline(device, library, "block_gradient", failure),
+                gradient: grouped_pipeline(device, library, "block_gradient", failure),
                 step: pipeline(device, library, "block_step", failure)
             })
 

@@ -115,16 +115,24 @@ dispatch per phase:
 1. The forward pass takes every sample through the block's steps and
    tapes each layer's rates. One threadgroup has one sample; its threads
    share out each layer's neurons and meet at a barrier before the next
-   layer reads what they wrote.
+   layer reads what they wrote. A layer leaves its rates in the
+   threadgroup's memory as well as on the tape, and the layer above reads
+   its inputs there; a layer wider than 256 neurons is read from the tape.
 2. The reverse walks the tape backwards, in the same layout, and leaves
    every neuron's credit at every step. It starts from the boundary: zero,
-   or the error neurons' estimate times each neuron's gain.
+   or the error neurons' estimate times each neuron's gain. Each layer's
+   credits reach the layer below through the threadgroup's memory in the
+   same way.
 3. Calibration fits each neuron's gain to what this block's reverse found
    for the last step of the block before.
 4. Whitening filters each neuron's credit along the block, one thread per
    sample and neuron.
-5. The gradient sums credit times input over the block and the batch, one
-   thread per parameter.
+5. The gradient sums credit times input over the block and the batch as a
+   matrix product per layer ([`src/gpu/block_gradient.elisa`](../src/gpu/block_gradient.elisa)),
+   with the biases as one more input that is always one. A threadgroup of
+   64 threads computes a tile of 16 outputs by 16 inputs: the block's
+   steps and samples pass through the threadgroup's memory 32 at a time,
+   and each thread adds up a square of two by two.
 6. The step moves the parameters, plainly, along their velocities or by
    Adam.
 
