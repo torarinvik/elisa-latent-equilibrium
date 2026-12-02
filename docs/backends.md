@@ -104,7 +104,7 @@ taking the items one at a time.
 ### Block learning on Metal
 
 `train_blocks()` runs kernels written in Elisa
-([`src/gpu/block_kernels.elisa`](../src/gpu/block_kernels.elisa)), which
+([`src/gpu/blocks/block_kernels.elisa`](../src/gpu/blocks/block_kernels.elisa)), which
 the compiler writes as Metal Shading Language with `-emit msl`. They
 share the neurons' arithmetic with the CUDA and ROCm kernels
 ([`src/gpu/training.elisa`](../src/gpu/training.elisa)). The host
@@ -134,7 +134,7 @@ and a thread finds its network from its place in the launch.
 4. Whitening filters each neuron's credit along the block, one thread per
    sample and neuron.
 5. The gradient sums credit times input over the block and the batch as a
-   matrix product per layer ([`src/gpu/block_gradient.elisa`](../src/gpu/block_gradient.elisa)),
+   matrix product per layer ([`src/gpu/blocks/block_gradient.elisa`](../src/gpu/blocks/block_gradient.elisa)),
    with the biases as one more input that is always one. A threadgroup of
    64 threads computes one of eight parts of a tile of 16 outputs by 16
    inputs: the part's eighth of the block's steps and samples passes
