@@ -540,7 +540,10 @@ Run `make test` for the CPU suite. Build the GPU backend first, then set
 `ELISA_TEST_DEVICE` to `metal`, `cuda` or `rocm` on the test command to
 check GPU training and checkpoint moves. Set `ELISA_MNIST1D_DATA` to the
 MNIST-1D pickle to also train the sequence example on it and compare the
-selected device with the CPU.
+selected device with the CPU. Where PyTorch is installed, the tests also
+check `benchmarks/torch_reference.py`, the same training step written in
+PyTorch, against the library; elsewhere they skip it. The library itself
+never needs PyTorch.
 
 The tests are grouped by what they hold to account: `tests/dynamics`
 checks layers and networks against references written out step by step,
