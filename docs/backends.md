@@ -112,10 +112,10 @@ model is created. `CUDA_KERNEL_TARGET` on the build command sets the
 oldest GPU generation the kernels support, `sm_70` by default.
 
 CUDA picks one of two paths per chunk. Small layers, every population of
-more than one network, and every network with a layer that is not plain
-or that keeps moments for momentum or Adam run the whole chunk in a single
-kernel launch. Once a plain network's
-largest forward pass reaches about a million multiply-accumulates, each
-phase becomes a cuBLAS matrix multiply, whose summation order can differ
-from the CPU's in the last bits. Phase timing uses the matrix path, so it
-covers plain networks.
+more than one network, and every network with a softmax layer, a layer with
+time constants or backward weights of its own, or a layer that keeps moments
+for momentum or Adam run the whole chunk in a single kernel launch. Once any
+other network's largest forward pass reaches about a million
+multiply-accumulates, each phase becomes a cuBLAS matrix multiply, whose
+summation order can differ from the CPU's in the last bits. Phase timing uses
+the matrix path, so it covers those networks.
