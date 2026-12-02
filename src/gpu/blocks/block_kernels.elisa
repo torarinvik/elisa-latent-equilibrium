@@ -13,7 +13,7 @@ finds its layers, state and share of the block buffer in its own entries of
 the table.
 """
 include "std:gpu.elisa"
-include "./training.elisa"
+include "../training.elisa"
 include "./block_layout.elisa"
 include "./block_activity.elisa"
 include "./block_gradient.elisa"

@@ -5,7 +5,7 @@ rates of the layer it last finished, which the next layer reads its inputs
 from, and of the layer before. Reading them there rather than from device
 memory shortens every layer's wait at every step.
 """
-include "./training.elisa"
+include "../training.elisa"
 include "./block_scratch.elisa"
 
 # The most neurons a layer may have for the layer above to read its rates from shared memory, where two layers' rates of one sample take turns.

@@ -4,7 +4,7 @@ its share of the block buffer, and what one phase of one block is told. The
 hosts pass these structs to kernels by value or in a table, so every field
 is 32 bits wide.
 """
-include "./layout.elisa"
+include "../layout.elisa"
 
 # The outputs and inputs one tile of a layer's gradient covers; the biases count as one more input.
 const GRADIENT_TILE: u32 = 16

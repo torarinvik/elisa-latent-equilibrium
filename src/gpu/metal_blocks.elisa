@@ -12,7 +12,7 @@ within each tape, so that nothing a later call reads moves when a call
 holds fewer tapes.
 """
 include "./metal_host.elisa"
-include "./block_layout.elisa"
+include "./blocks/block_layout.elisa"
 
 # The phases a call may ask of every block, one bit each, in the order a block runs them.
 const TAPES_PHASE: u32 = 1
