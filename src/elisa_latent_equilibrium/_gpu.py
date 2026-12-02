@@ -33,10 +33,13 @@ _BACKENDS_LOCK = Lock()
 
 
 def _kernel_source(device, library):
-    """The kernels' text, shipped beside the backend library, which the device compiles."""
+    """The kernels shipped beside the backend library: source Metal compiles, PTX the CUDA driver
+    compiles, or a code object HIP loads as it is."""
     if device == "metal":
         folder = library.with_name("_metal_sources")
         return b"\n".join((folder / name).read_bytes() for name in ("layout.h", "training.h", "kernels.h"))
+    if device == "rocm":
+        return library.with_name("_rocm_kernels.hsaco").read_bytes()
     return library.with_name("_cuda_kernels.ptx").read_bytes()
 
 
@@ -142,6 +145,8 @@ class GPUTraining:
             raise RuntimeError("Metal requires macOS and a Metal-capable GPU")
         if device == "cuda" and not sys.platform.startswith("linux"):
             raise RuntimeError("CUDA requires Linux with a compatible NVIDIA GPU and CUDA toolkit")
+        if device == "rocm" and not sys.platform.startswith("linux"):
+            raise RuntimeError("ROCm requires Linux with a supported AMD GPU and ROCm's HIP and hipBLAS")
         self._library, library, compiled = _backend(device)
         native = self._library
 

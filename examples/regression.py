@@ -27,7 +27,7 @@ def dataset(seed: int, steps: int):
     return inputs, targets
 
 
-def main(device: Literal["cpu", "metal", "cuda"] = "cpu") -> None:
+def main(device: Literal["cpu", "metal", "cuda", "rocm"] = "cpu") -> None:
     model = MultilayerGLE([
         DenseGLE(BATCH_SIZE, 2, 3, [1., 0., 0., 1., .5, .5]),
         DenseGLE(BATCH_SIZE, 3, 1, [.1, -.1, .1]),
@@ -53,5 +53,5 @@ def main(device: Literal["cpu", "metal", "cuda"] = "cpu") -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", choices=("cpu", "metal", "cuda"), default="cpu")
+    parser.add_argument("--device", choices=("cpu", "metal", "cuda", "rocm"), default="cpu")
     main(parser.parse_args().device)

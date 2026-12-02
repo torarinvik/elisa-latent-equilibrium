@@ -1,0 +1,278 @@
+"""
+The C interface the CUDA and ROCm backends share: create a trainer, run
+chunks on it, read its state back, and destroy it. Every entry point makes
+the trainer's device current first, because Python may call from any
+thread. The backend's entry file includes its `Driver` before this file.
+"""
+include "./gpu_host.elisa"
+
+extern calloc(count: usize, size: usize) -> uintptr
+
+# How many networks' summed squared errors one copy from the device brings.
+const LOSS_GROUP: u32 = 16
+
+module Phases:
+    public:
+        # Allocates and creates `count` events. Returns zero if either step fails.
+        def create(count: usize) -> uintptr can[Unsafe.PointerCast]:
+            events: uintptr = calloc(count, size_of(uintptr))
+            return 0 if events == 0
+            if create_each((events.cast[mutable uintptr&] can Unsafe.PointerCast), count) != 0:
+                destroy(events, count)
+                return 0
+            events
+
+        def destroy(events: uintptr, count: usize) -> void can[Unsafe.PointerCast]:
+            if events != 0:
+                destroy_each((events.cast[uintptr&] can Unsafe.PointerCast), count)
+                free(events)
+
+        # Adds each phase's duration, summed over layers, to `phase_seconds`.
+        def collect(events: uintptr&, plan: ChunkPlan, phase_seconds: mutable f64&) -> i32:
+            status: mutable i32 = 0
+            for index in 0..<plan.layer_count |status, phase_seconds|:
+                for phase in 0..<Matrices::phase_count(plan) |status, phase_seconds|:
+                    status <- add_duration(events, ((index * Matrices::phase_count(plan) + phase) * 2).usize(), phase_seconds, phase.usize()) if status == 0
+            status
+
+        # The time the stream spent between two recorded events.
+        def seconds_between(start: uintptr, end: uintptr) -> (status: i32, seconds: f64):
+            milliseconds: mutable f32 = 0.0
+            (status: Driver::elapsed_milliseconds(&milliseconds, start, end), seconds: milliseconds.f64() / 1000.0)
+
+    private:
+        def create_each(events: mutable uintptr&, count: usize) -> i32:
+            status: mutable i32 = 0
+            for index in 0..<count |status, events|:
+                status <- Driver::create_event(&events[index]) if status == 0
+            status
+
+        def destroy_each(events: uintptr&, count: usize) -> void:
+            for index in 0..<count:
+                if events[index] != 0:
+                    _ = Driver::destroy_event(events[index])
+
+        def add_duration(events: uintptr&, first: usize, phase_seconds: mutable f64&, phase: usize) -> i32:
+            elapsed: (status: i32, seconds: f64) = seconds_between(events[first], events[first + 1])
+            phase_seconds[phase] <- phase_seconds[phase] + elapsed.seconds
+            elapsed.status
+
+module Session:
+    public:
+        # Returns a trainer handle, or zero with `message` describing the failure.
+        def create(kernels: uintptr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr can[Unsafe.PointerCast]:
+            adopt(calloc(1, size_of(Trainer)), kernels, initial_state, count, message)
+
+        def destroy(handle: uintptr) -> void can[Unsafe.PointerCast]:
+            if handle != 0:
+                close(handle.cast[mutable Trainer&] can Unsafe.PointerCast)
+                free(handle)
+
+        # Copies the packed model state to `destination`. Returns one on success.
+        def read(handle: uintptr, destination: uintptr, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            status: i32 = read_state((handle.cast[Trainer&] can Unsafe.PointerCast), destination, count)
+            Message::describe(message, status) if status != 0
+            1 if status == 0 else 0
+
+        """
+        Zeroes `range_count` runs of the packed state. `ranges` holds each
+        run's first value and its length, in turn. Returns one on success.
+        """
+        def zero(handle: uintptr, ranges: u32&, range_count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            status: i32 = zero_ranges((handle.cast[Trainer&] can Unsafe.PointerCast), ranges, range_count)
+            Message::describe(message, status) if status != 0
+            1 if status == 0 else 0
+
+        """
+        Trains `network_count` networks of one shape on one chunk each. Returns
+        one on success, else zero with `message` describing the failure.
+        `losses` receives one mean squared error per network. `trajectory` and
+        `phase_seconds` are host addresses that may be zero. Phase timing is
+        measured for a single network only.
+        """
+        def run(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            status: i32 = run_plan((handle.cast[mutable Trainer&] can Unsafe.PointerCast), layers, planned(handle, layers, layer_count, network_count, batch, steps, record_layer, supervised, dt, tau_m, tau_r, eta, eta_backward, weight_keep, AlignmentPlan{deviation: deviation, rate: alignment_rate, decay: decay, seed: seed, first_step: first_step}), inputs, signals, losses, trajectory, gpu_seconds, memory_bytes, phase_seconds)
+            Message::describe(message, status) if status != 0
+            1 if status == 0 else 0
+
+        # `run` for one network, with the argument order the Metal backend shares.
+        def run_one(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            run(handle, layers, layer_count, 1, inputs, signals, batch, steps, record_layer, supervised, dt, tau_m, tau_r, eta, eta_backward, weight_keep, deviation, alignment_rate, decay, seed, first_step, loss, trajectory, gpu_seconds, memory_bytes, phase_seconds, message)
+
+    private:
+        def adopt(handle: uintptr, kernels: uintptr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr can[Unsafe.PointerCast]:
+            keep_if_open(handle, open((handle.cast[mutable Trainer&] can Unsafe.PointerCast), kernels, initial_state, count) if handle != 0 else MATRIX_FAILURE, message)
+
+        def keep_if_open(handle: uintptr, status: i32, message: mutable u8&) -> uintptr can[Unsafe.PointerCast]:
+            return handle if status == 0
+            Message::describe(message, status)
+            destroy(handle)
+            0
+
+        def planned(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, alignment: AlignmentPlan) -> ChunkPlan can[Unsafe.PointerCast]:
+            Plan::build(layers, layer_count, network_count, (handle.cast[Trainer&] can Unsafe.PointerCast).state_count, batch, steps, record_layer, supervised, dt, tau_m, tau_r, eta, eta_backward, weight_keep, alignment)
+
+        # `kernels` is the address of the compiled kernels: PTX text for CUDA, a code object for ROCm.
+        def open(trainer: mutable Trainer&, kernels: uintptr, initial_state: uintptr, count: u32) -> i32:
+            trainer.state_count <- count
+            status: mutable i32 = Driver::open_device(&trainer.device, &trainer.context)
+            status <- Driver::create_stream(&trainer.stream) if status == 0
+            status <- Driver::create_event(&trainer.start) if status == 0
+            status <- Driver::create_event(&trainer.end) if status == 0
+            status <- load_kernels(&trainer.kernels, kernels) if status == 0
+            status <- read_block_limit(trainer) if status == 0
+            status <- Buffer::reserve[i64](&trainer.workspace.arrivals, 1) if status == 0
+            status <- Buffer::reserve[f32](&trainer.workspace.state, count.usize()) if status == 0
+            status <- Driver::copy_to_device(trainer.workspace.state.address, initial_state, count.usize() * size_of(f32)) if status == 0
+            status <- open_matrices(trainer) if status == 0
+            status
+
+        def load_kernels(kernels: mutable Kernels&, compiled: uintptr) -> i32:
+            status: mutable i32 = Driver::load_module(&kernels.loaded, compiled)
+            status <- Driver::find_kernel(&kernels.train_chunk, kernels.loaded, "train_chunk") if status == 0
+            status <- Driver::find_kernel(&kernels.advance_layer, kernels.loaded, "advance_layer") if status == 0
+            status <- Driver::find_kernel(&kernels.learn_bias, kernels.loaded, "learn_bias") if status == 0
+            status <- Driver::find_kernel(&kernels.step_weights, kernels.loaded, "step_weights") if status == 0
+            status <- Driver::find_kernel(&kernels.add_squares, kernels.loaded, "add_squares") if status == 0
+            status
+
+        # The grid-wide barrier grows too costly beyond one block per multiprocessor or compute unit.
+        def read_block_limit(trainer: mutable Trainer&) -> i32:
+            processors: (status: i32, count: i32) = processor_count(trainer.device)
+            trainer.resident_blocks <- processors.count.u32() if processors.count > 0 else 1
+            processors.status
+
+        def processor_count(device: i32) -> (status: i32, count: i32):
+            count: mutable i32 = 0
+            (status: Driver::processor_count(&count, device), count: count)
+
+        def open_matrices(trainer: mutable Trainer&) -> i32:
+            return MATRIX_FAILURE if Driver::create_matrices(&trainer.matrices) != 0
+            MATRIX_FAILURE if Driver::attach_matrices(trainer.matrices, trainer.stream) != 0 else 0
+
+        # Releases everything `open` acquired. Safe after a partly failed `open`.
+        def close(trainer: mutable Trainer&) -> void:
+            if trainer.context != 0:
+                _ = Driver::make_current(trainer.device, trainer.context)
+                close_device_state(trainer)
+                Driver::close_device(trainer.device)
+
+        def close_device_state(trainer: mutable Trainer&) -> void:
+            if trainer.stream != 0:
+                _ = Driver::synchronize_stream(trainer.stream)
+            if trainer.matrices != 0:
+                _ = Driver::destroy_matrices(trainer.matrices)
+            release_workspace(&trainer.workspace)
+            if trainer.start != 0:
+                _ = Driver::destroy_event(trainer.start)
+            if trainer.end != 0:
+                _ = Driver::destroy_event(trainer.end)
+            if trainer.kernels.loaded != 0:
+                _ = Driver::unload_module(trainer.kernels.loaded)
+            if trainer.stream != 0:
+                _ = Driver::destroy_stream(trainer.stream)
+
+        def release_workspace(workspace: mutable Workspace&) -> void:
+            Buffer::release[f32](&workspace.state)
+            Buffer::release[f32](&workspace.chunk)
+            Buffer::release[f32](&workspace.sums)
+            Buffer::release[f32](&workspace.squares)
+            Buffer::release[f32](&workspace.gradients)
+            Buffer::release[LayerLayout](&workspace.layouts)
+            Buffer::release[f64](&workspace.element_sums)
+            Buffer::release[f64](&workspace.losses)
+            Buffer::release[i64](&workspace.arrivals)
+
+        def workspace_bytes(workspace: Workspace&) -> usize:
+            Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[f32](&workspace.gradients) + Buffer::bytes[LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.element_sums) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals)
+
+        # The stream runs these in order with the chunks around them.
+        def zero_ranges(trainer: Trainer&, ranges: u32&, range_count: u32) -> i32:
+            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+            for index in 0..<range_count |status|:
+                status <- Driver::zero_async(Buffer::float_at(&trainer.workspace.state, ranges[2 * index]), ranges[2 * index + 1].usize() * size_of(f32), trainer.stream) if status == 0
+            status
+
+        def read_state(trainer: Trainer&, destination: uintptr, count: u32) -> i32:
+            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+            status <- Driver::copy_to_host(destination, trainer.workspace.state.address, count.usize() * size_of(f32)) if status == 0
+            status
+
+        def run_plan(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, inputs: uintptr, signals: uintptr, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+            status <- upload(trainer, layers, plan, inputs, signals) if status == 0
+            status <- Driver::record_event(trainer.start, trainer.stream) if status == 0
+            status <- execute(trainer, layers, plan, phase_seconds) if status == 0
+            status <- Driver::record_event(trainer.end, trainer.stream) if status == 0
+            status <- Driver::synchronize_event(trainer.end) if status == 0
+            status <- download(trainer, plan, losses, trajectory, gpu_seconds) if status == 0
+            # A failed chunk may leave work queued. Let it drain before reporting.
+            if status != 0:
+                _ = Driver::synchronize_stream(trainer.stream)
+            memory_bytes[0] <- workspace_bytes(&trainer.workspace).u64()
+            status
+
+        def upload(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, inputs: uintptr, signals: uintptr) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = Buffer::reserve[f32](&trainer.workspace.chunk, plan.capture_offset.usize() + Plan::capture_count(plan))
+            status <- Buffer::reserve[LayerLayout](&trainer.workspace.layouts, plan.layer_count.usize()) if status == 0
+            status <- Driver::copy_to_device_async(trainer.workspace.layouts.address, layers.cast[uintptr], plan.layer_count.usize() * size_of(LayerLayout), trainer.stream) if status == 0
+            status <- Driver::copy_to_device_async(trainer.workspace.chunk.address, inputs, Plan::frame_count(plan) * size_of(f32), trainer.stream) if status == 0
+            status <- Driver::copy_to_device_async(Buffer::float_at(&trainer.workspace.chunk, plan.signal_offset), signals, Plan::signal_count(plan) * size_of(f32), trainer.stream) if status == 0
+            status
+
+        """
+        Phase timing needs separate launches, which only the matrix path has.
+        The matrix path trains one network of layers `Plan::all_plain`
+        accepts, so several networks, and any other layer, always share one
+        launch.
+        """
+        def execute(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, phase_seconds: uintptr) -> i32 can[Unsafe.PointerCast]:
+            return Resident::run(trainer, layers, plan) if plan.network_count > 1 or not Plan::all_plain(layers, plan)
+            return timed_matrices(trainer, layers, plan, phase_seconds.cast[mutable f64&] can Unsafe.PointerCast) if phase_seconds != 0
+            return Matrices::run(trainer, layers, plan, 0) if Plan::largest_product(layers, plan) >= MATRIX_THRESHOLD
+            Resident::run(trainer, layers, plan)
+
+        def timed_matrices(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, phase_seconds: mutable f64&) -> i32 can[Unsafe.PointerCast]:
+            timed_run(trainer, layers, plan, phase_seconds, Phases::create(event_count(plan)))
+
+        def event_count(plan: ChunkPlan) -> usize:
+            (plan.layer_count * Matrices::phase_count(plan) * 2).usize()
+
+        def timed_run(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, phase_seconds: mutable f64&, events: uintptr) -> i32 can[Unsafe.PointerCast]:
+            return MATRIX_FAILURE if events == 0
+            status: mutable i32 = Matrices::run(trainer, layers, plan, events)
+            status <- Phases::collect((events.cast[uintptr&] can Unsafe.PointerCast), plan, phase_seconds) if status == 0
+            Phases::destroy(events, event_count(plan))
+            status
+
+        def download(trainer: Trainer&, plan: ChunkPlan, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = read_seconds(trainer, gpu_seconds)
+            status <- read_losses(trainer, plan, losses) if status == 0 and plan.supervised != 0
+            status <- Driver::copy_to_host(trajectory, Buffer::float_at(&trainer.workspace.chunk, plan.capture_offset), Plan::capture_count(plan) * size_of(f32)) if status == 0 and plan.capture_stride != 0
+            status
+
+        def read_seconds(trainer: Trainer&, gpu_seconds: mutable f64&) -> i32:
+            elapsed: (status: i32, seconds: f64) = Phases::seconds_between(trainer.start, trainer.end)
+            gpu_seconds[0] <- elapsed.seconds
+            elapsed.status
+
+        # Each loss is the mean squared error over every output of every step of one network.
+        def read_losses(trainer: Trainer&, plan: ChunkPlan, losses: mutable f32&) -> i32 can[Unsafe.PointerCast]:
+            for group in 0..<(plan.network_count + LOSS_GROUP - 1) / LOSS_GROUP |status: i32 = 0, losses| -> status:
+                group_status: i32 = read_loss_group(trainer, plan, losses, group * LOSS_GROUP)
+                status <- group_status if status == 0
+
+        # Brings the summed squared errors of up to `LOSS_GROUP` networks from network `first` in one copy, and writes their losses.
+        def read_loss_group(trainer: Trainer&, plan: ChunkPlan, losses: mutable f32&, first: u32) -> i32 can[Unsafe.PointerCast]:
+            totals: mutable f64[16] = zeroed
+            count: u32 = plan.network_count - first if plan.network_count - first < LOSS_GROUP else LOSS_GROUP
+            for offset in 0..<count |status: i32 = Driver::copy_to_host((&totals[0]).cast[uintptr], trainer.workspace.losses.address + first.usize() * size_of(f64), count.usize() * size_of(f64)), losses| -> status:
+                if status == 0:
+                    losses[first + offset] <- (totals[offset] / (plan.signal_stride.f64() * plan.steps.f64())).f32()
+
+export fn elisa_gpu_create(kernels: uintptr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr = Session::create
+export fn elisa_gpu_destroy(handle: uintptr) -> void = Session::destroy
+export fn elisa_gpu_read(handle: uintptr, destination: uintptr, count: u32, message: mutable u8&) -> i32 = Session::read
+export fn elisa_gpu_zero(handle: uintptr, ranges: u32&, range_count: u32, message: mutable u8&) -> i32 = Session::zero
+export fn elisa_gpu_run(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run_one
+export fn elisa_gpu_run_networks(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run

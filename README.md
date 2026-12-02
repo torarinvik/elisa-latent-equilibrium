@@ -1,7 +1,8 @@
 # Elisa Latent Equilibrium
 
 Train dense latent-equilibrium networks from Python on a CPU, an
-Apple Silicon GPU with Metal, or an NVIDIA GPU with CUDA. Train against
+Apple Silicon GPU with Metal, an NVIDIA GPU with CUDA, or an AMD GPU with
+ROCm. Train against
 targets or supply your own error signals. You can record layer rates and
 resume training from a checkpoint on any supported device.
 
@@ -19,6 +20,7 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 | CPU | Elisa Stage1 with Python module support and CPython development headers | `make` | `python3 -m examples.regression --device cpu` |
 | Metal | Apple Silicon Mac with Xcode Command Line Tools and Elisa Stage1 | `make metal` | `python3 -m examples.regression --device metal` |
 | CUDA | Linux with an NVIDIA GPU, the CUDA toolkit's cuBLAS, a C compiler to link, and an Elisa Stage1 that supports `-emit ptx` | `make cuda` | `python3 -m examples.regression --device cuda` |
+| ROCm | Linux with an AMD GPU ROCm supports, ROCm's HIP and hipBLAS, a C compiler to link, and an Elisa Stage1 that supports `-emit hsaco` | `make rocm` | `python3 -m examples.regression --device rocm` |
 
 On Windows, run `make` in an MSYS2 CLANGARM64 or CLANG64 shell, as the
 compiler's Windows guide describes; it builds the extension as `_cpu.pyd`,
@@ -27,7 +29,8 @@ such as `PYTHON=C:/Python313/python.exe`.
 
 Set `ELISAC=/path/to/elisac-stage1` on the build command if the compiler
 is outside your `PATH`, and `CUDA_LIBRARIES=/path/to/cuda/lib64` if cuBLAS
-is not under `/usr/local/cuda/lib64`. Use the same interpreter
+is not under `/usr/local/cuda/lib64`. Set `ROCM_PATH=/path/to/rocm` if ROCm
+is not under `/opt/rocm`. Use the same interpreter
 to build and import the CPU extension. For example, use
 `make -B PYTHON=python3.14` when switching to Python 3.14.
 
@@ -496,13 +499,15 @@ slower core holds a network for a few steps rather than a whole chunk.
    the preceding layer on the next step.
 
 The CPU spreads a chunk over threads, which start once per chunk and meet
-between phases, and Metal and CUDA run the whole update on the GPU, reusing
+between phases, and the GPU backends run the whole update on the GPU, reusing
 model state and workspace across calls. `threads=` on `run()` and `train()`
 caps how many CPU threads a chunk uses, and defaults to the available cores
 up to sixteen; the result is the same bits on any number of threads.
 `CUDA_KERNEL_TARGET` on the build command sets the oldest GPU generation the
-CUDA kernels support, `sm_70` by default. [How the backends share out a
-training step](docs/backends.md) describes each backend's work in detail.
+CUDA kernels support, `sm_70` by default, and `ROCM_KERNEL_TARGET` the AMD
+GPU the ROCm kernels are compiled for, the installed one by default.
+[How the backends share out a training step](docs/backends.md) describes
+each backend's work in detail.
 
 ## Checkpoint and resume
 
@@ -532,7 +537,7 @@ property.
 ## Test and benchmark
 
 Run `make test` for the CPU suite. Build the GPU backend first, then set
-`ELISA_TEST_DEVICE=metal` or `ELISA_TEST_DEVICE=cuda` on the test command to
+`ELISA_TEST_DEVICE` to `metal`, `cuda` or `rocm` on the test command to
 check GPU training and checkpoint moves. Set `ELISA_MNIST1D_DATA` to the
 MNIST-1D pickle to also train the sequence example on it and compare the
 selected device with the CPU.
@@ -544,7 +549,7 @@ what it computes, `tests/training` covers fitting, populations, datasets
 and scores, and `tests/example_scripts` runs the examples end to end.
 
 Use `python3 -m benchmarks.devices cpu metal` or
-`python3 -m benchmarks.devices cpu cuda` to compare backends on your machine.
+`python3 -m benchmarks.devices cpu cuda`, or `rocm`, to compare backends on your machine.
 Use `--sweep` to compare batch sizes and `--phases` to time individual GPU
 training phases. `python3 -m benchmarks.population cpu cuda` times a
 population against the number of networks trained together.

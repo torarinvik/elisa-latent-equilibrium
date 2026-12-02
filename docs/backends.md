@@ -51,7 +51,7 @@ samples sums its own drives by input, which gives the same bits.
 
 ## Metal
 
-Metal and CUDA run the full update
+Metal, CUDA and ROCm run the full update
 on the GPU and reuse model state and workspace across calls. A GPU
 loss-only call returns one scalar. Requesting a trajectory also reads
 back the recorded rates.
@@ -101,22 +101,36 @@ learns a bias or a small layer's weights, loads sixteen values before
 adding any. Each sum still adds its terms in order, so the bits match
 taking the items one at a time.
 
-## CUDA
+## CUDA and ROCm
 
-The CUDA backend is written in Elisa. The host
-([`src/gpu/cuda.elisa`](../src/gpu/cuda.elisa)) calls the CUDA driver API and
-cuBLAS directly. The kernels
-([`src/gpu/cuda_kernels.elisa`](../src/gpu/cuda_kernels.elisa)) are compiled
-to PTX, which the NVIDIA driver compiles for the installed GPU when a
-model is created. `CUDA_KERNEL_TARGET` on the build command sets the
-oldest GPU generation the kernels support, `sm_70` by default.
+The CUDA and ROCm backends are written in Elisa and share their host and
+kernels. The host
+([`src/gpu/gpu_session.elisa`](../src/gpu/gpu_session.elisa) and
+[`src/gpu/gpu_host.elisa`](../src/gpu/gpu_host.elisa)) reaches the GPU
+through a `Driver` module: the CUDA driver API and cuBLAS
+([`src/gpu/cuda_driver.elisa`](../src/gpu/cuda_driver.elisa)) for NVIDIA
+GPUs, HIP and hipBLAS
+([`src/gpu/hip_driver.elisa`](../src/gpu/hip_driver.elisa)) for AMD GPUs.
+[`src/gpu/cuda.elisa`](../src/gpu/cuda.elisa) and
+[`src/gpu/rocm.elisa`](../src/gpu/rocm.elisa) each pair one driver with
+the host.
 
-CUDA picks one of two paths per chunk. Small layers, every population of
+The kernels ([`src/gpu/gpu_kernels.elisa`](../src/gpu/gpu_kernels.elisa))
+use the standard library's GPU module, so the same source compiles for
+both. For CUDA they are compiled to PTX, which the NVIDIA driver compiles
+for the installed GPU when a model is created; `CUDA_KERNEL_TARGET` on the
+build command sets the oldest GPU generation they support, `sm_70` by
+default. For ROCm they are compiled to a code object for one GPU, which
+HIP loads as it is; `ROCM_KERNEL_TARGET` names that GPU, the installed one
+by default.
+
+Both pick one of two paths per chunk. Small layers, every population of
 more than one network, and every network with a softmax layer or a layer with
 time constants or backward weights of its own run the whole chunk in a single
 kernel launch. Once any
 other network's largest forward pass reaches about a million
-multiply-accumulates, each phase becomes a cuBLAS matrix multiply, whose
+multiply-accumulates, each phase becomes a cuBLAS or hipBLAS matrix
+multiply, whose
 summation order can differ from the CPU's in the last bits. Phase timing uses
 the matrix path, so it covers those networks. A layer that keeps moments for
 momentum or Adam has its summed weight gradients written by one multiply, and

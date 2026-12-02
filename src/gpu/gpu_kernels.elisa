@@ -1,23 +1,13 @@
 """
-NVIDIA GPU kernels for training, compiled to PTX with `-emit ptx`.
+GPU kernels for training, shared by the CUDA and ROCm backends: compiled to
+PTX with `-emit ptx` for NVIDIA GPUs and to a code object with `-emit hsaco`
+for AMD GPUs.
 
 `train_chunk` runs a whole chunk in one launch. The remaining kernels serve
 the matrix-multiply path used for wide layers.
 """
-include "std:gpu_nvidia.elisa"
+include "std:gpu.elisa"
 include "./layout.elisa"
-
-@intrinsic("llvm.nvvm.read.ptx.sreg.tid.x")
-extern thread_in_block() -> i32
-@intrinsic("llvm.nvvm.read.ptx.sreg.ntid.x")
-extern threads_per_block() -> i32
-@intrinsic("llvm.nvvm.read.ptx.sreg.ctaid.x")
-extern block_in_grid() -> i32
-@intrinsic("llvm.nvvm.read.ptx.sreg.nctaid.x")
-extern blocks_in_grid() -> i32
-# Holds a block's threads until all of them arrive.
-@intrinsic("llvm.nvvm.barrier.cta.sync.all")
-extern block_barrier(identifier: i32) -> void
 
 # Where a sum starts in a buffer and how far apart its values lie.
 struct Walk:
@@ -312,32 +302,6 @@ module Training:
                 total <- total + state[output_error]
                 output_error <- output_error + call.layer.outputs
 
-module Grid:
-    public:
-        # This thread's index among all threads of the launch.
-        def thread_in_grid() -> u32:
-            block_in_grid().u32() * threads_per_block().u32() + thread_in_block().u32()
-
-        def threads_in_grid() -> u32:
-            blocks_in_grid().u32() * threads_per_block().u32()
-
-        """
-        Holds every thread of the launch until all have arrived. `completed`
-        counts the earlier barriers of this launch, and the host zeroes
-        `arrivals` before it. One thread per block announces its block and
-        waits for the others, so all blocks must be resident at once. A
-        block-local barrier is several times cheaper, so one block uses that.
-        """
-        def barrier(arrivals: mutable AtomicCell[i64]&, completed: u32) -> void can[Atomics.Rmw, Atomics.Load]:
-            block_barrier(0)
-            if blocks_in_grid() > 1:
-                if thread_in_block() == 0:
-                    wanted: i64 = (completed.i64() + 1) * blocks_in_grid().i64()
-                    _ = atomic_fetch_add_acqrel(arrivals, 1)
-                    while atomic_load_acquire(arrivals) < wanted:
-                        pass
-                block_barrier(0)
-
 module Chunk:
     public:
         """
@@ -352,11 +316,11 @@ module Chunk:
         this step's later stages still run, see `step_period`.
         """
         def train(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, sums: SquaredErrors, arrivals: mutable AtomicCell[i64]&) -> void can[Atomics.Rmw, Atomics.Load]:
-            thread: u32 = Grid::thread_in_grid()
-            threads: u32 = Grid::threads_in_grid()
+            thread: u32 = Gpu::thread_in_grid()
+            threads: u32 = Gpu::threads_in_grid()
             for slot in 0..<(plan.steps - 1) * step_period(plan) + stages_per_step(plan):
                 run_slot(state, chunk, layers, plan, sums.elements, slot, thread, threads)
-                Grid::barrier(arrivals, slot)
+                Gpu::grid_barrier(arrivals, slot)
             if plan.supervised != 0:
                 total_networks(sums, plan, thread, threads)
 
@@ -476,7 +440,7 @@ module Matrices:
     public:
         # Finishes a forward pass whose weighted sums a matrix multiply already wrote.
         def advance_layer(state: mutable f32&, chunk: mutable f32&, sums: f32&, squares: mutable f32&, call: Dispatch) -> void:
-            index: u32 = Grid::thread_in_grid()
+            index: u32 = Gpu::thread_in_grid()
             if index < call.batch * call.layer.outputs:
                 square: f32 = Training::advance_neuron(state, chunk, call, index, sums[index] + state[call.layer.bias + index % call.layer.outputs])
                 if call.supervised != 0:
@@ -484,12 +448,12 @@ module Matrices:
 
         # Moves each weight of a layer that keeps moments from its batch's summed gradient, which a matrix multiply already wrote to `gradients`.
         def step_weights(state: mutable f32&, gradients: f32&, call: Dispatch) -> void:
-            index: u32 = Grid::thread_in_grid()
+            index: u32 = Gpu::thread_in_grid()
             if index < call.layer.inputs * call.layer.outputs:
                 state[call.layer.weights + index] <- state[call.layer.weights + index] * call.weight_keep + Training::step_along(state, call, index, gradients[index])
 
         def learn_bias(state: mutable f32&, chunk: mutable f32&, call: Dispatch) -> void:
-            output: u32 = Grid::thread_in_grid()
+            output: u32 = Gpu::thread_in_grid()
             if output < call.layer.outputs:
                 Training::learn_element(state, chunk, call, call.layer.inputs * call.layer.outputs + output)
 
@@ -499,10 +463,10 @@ module Matrices:
         which needs one slot per thread.
         """
         def add_squares(squares: f32&, count: u32, total: mutable f64&, partials: mutable f64&) -> void:
-            thread: u32 = thread_in_block().u32()
-            threads: u32 = threads_per_block().u32()
+            thread: u32 = Gpu::thread_in_block()
+            threads: u32 = Gpu::threads_per_block()
             partials[thread] <- strided_sum(squares, count, thread, threads)
-            block_barrier(0)
+            Gpu::block_barrier()
             if thread == 0:
                 total[0] <- total[0] + Chunk::sum(partials, threads)
 
@@ -515,24 +479,24 @@ module Matrices:
                 index <- index + stride
             total
 
-# Kernel entry points. Each exported name is what the host looks up in the PTX.
-@callconv(ptx_kernel)
+# Kernel entry points. Each exported name is what the host looks up in the compiled kernels.
+@callconv(gpu_kernel)
 def train_chunk_entry(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, element_sums: mutable f64&, network_sums: mutable f64&, arrivals: mutable AtomicCell[i64]&) -> void can[Atomics.Rmw, Atomics.Load]:
     Chunk::train(state, chunk, layers, plan, SquaredErrors{elements: element_sums, networks: network_sums}, arrivals)
 
-@callconv(ptx_kernel)
+@callconv(gpu_kernel)
 def advance_layer_entry(state: mutable f32&, chunk: mutable f32&, sums: f32&, squares: mutable f32&, call: Dispatch) -> void:
     Matrices::advance_layer(state, chunk, sums, squares, call)
 
-@callconv(ptx_kernel)
+@callconv(gpu_kernel)
 def learn_bias_entry(state: mutable f32&, chunk: mutable f32&, call: Dispatch) -> void:
     Matrices::learn_bias(state, chunk, call)
 
-@callconv(ptx_kernel)
+@callconv(gpu_kernel)
 def step_weights_entry(state: mutable f32&, gradients: f32&, call: Dispatch) -> void:
     Matrices::step_weights(state, gradients, call)
 
-@callconv(ptx_kernel)
+@callconv(gpu_kernel)
 def add_squares_entry(squares: f32&, count: u32, total: mutable f64&, partials: mutable f64&) -> void:
     Matrices::add_squares(squares, count, total, partials)
 

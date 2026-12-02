@@ -65,7 +65,7 @@ def measure(device, batch, widths, steps, profile=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("devices", nargs="+", choices=("cpu", "metal", "cuda"))
+    parser.add_argument("devices", nargs="+", choices=("cpu", "metal", "cuda", "rocm"))
     parser.add_argument("--phases", action="store_true", help="profile three GPU phases after timing throughput")
     parser.add_argument("--sweep", action="store_true", help="measure the 256 → 384 → 64 model across batch sizes")
     args = parser.parse_args()

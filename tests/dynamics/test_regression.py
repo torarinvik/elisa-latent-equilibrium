@@ -63,7 +63,7 @@ class RegressionTests(unittest.TestCase):
         self.assert_close([loss], [(3 * first + 5 * tail) / 8])
         self.assertEqual(resumed.state_dict(), network.state_dict())
 
-    @unittest.skipUnless(os.environ.get("ELISA_TEST_DEVICE") in ("metal", "cuda"),
+    @unittest.skipUnless(os.environ.get("ELISA_TEST_DEVICE") in ("metal", "cuda", "rocm"),
                          "cross-device resume needs a selected GPU backend")
     def test_portable_checkpoint_and_partial_workgroups(self):
         random = Random(233)

@@ -33,6 +33,7 @@ CMakeCache.txt
 *.ptx
 *.cubin
 *.fatbin
+*.hsaco
 *.air
 *.metallib
 *.spv

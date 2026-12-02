@@ -58,5 +58,5 @@ def main(device: str) -> float:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", choices=("cpu", "metal", "cuda"), default=available_devices()[0])
+    parser.add_argument("--device", choices=("cpu", "metal", "cuda", "rocm"), default=available_devices()[0])
     main(parser.parse_args().device)

@@ -1,0 +1,165 @@
+"""
+The `Driver` module for AMD GPUs: HIP's runtime and module API and hipBLAS,
+under the names the shared GPU host calls. The CUDA backend has the same
+module in `cuda_driver.elisa`.
+
+Streams, events, modules, kernels and device addresses are all
+pointer-sized values in C, so they are `uintptr` here. Every call returns
+zero on success.
+"""
+
+extern hipInit(flags: u32) -> i32
+extern hipGetErrorString(status: i32) -> uintptr
+extern hipDeviceGet(device: mutable i32&, ordinal: i32) -> i32
+extern hipDeviceGetAttribute(value: mutable i32&, attribute: i32, device: i32) -> i32
+extern hipSetDevice(device: i32) -> i32
+
+extern hipModuleLoadData(loaded: mutable uintptr&, image: uintptr) -> i32
+extern hipModuleGetFunction(kernel: mutable uintptr&, loaded: uintptr, name: cstr) -> i32
+extern hipModuleUnload(loaded: uintptr) -> i32
+
+extern hipMalloc(address: mutable uintptr&, bytes: usize) -> i32
+extern hipFree(address: uintptr) -> i32
+extern hipMemcpyHtoD(destination: uintptr, source: uintptr, bytes: usize) -> i32
+extern hipMemcpyHtoDAsync(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32
+extern hipMemcpyDtoH(destination: uintptr, source: uintptr, bytes: usize) -> i32
+extern hipMemsetD8Async(destination: uintptr, value: u8, bytes: usize, stream: uintptr) -> i32
+
+extern hipStreamCreateWithFlags(stream: mutable uintptr&, flags: u32) -> i32
+extern hipStreamSynchronize(stream: uintptr) -> i32
+extern hipStreamDestroy(stream: uintptr) -> i32
+extern hipEventCreate(event: mutable uintptr&) -> i32
+extern hipEventRecord(event: uintptr, stream: uintptr) -> i32
+extern hipEventSynchronize(event: uintptr) -> i32
+extern hipEventElapsedTime(milliseconds: mutable f32&, start: uintptr, end: uintptr) -> i32
+extern hipEventDestroy(event: uintptr) -> i32
+
+# `arguments` is the address of an array holding the address of each kernel argument.
+extern hipModuleLaunchKernel(kernel: uintptr, grid_x: u32, grid_y: u32, grid_z: u32, block_x: u32, block_y: u32, block_z: u32, shared_bytes: u32, stream: uintptr, arguments: uintptr, extra: uintptr) -> i32
+# Fails unless every block of the grid can be resident at once.
+extern hipModuleLaunchCooperativeKernel(kernel: uintptr, grid_x: u32, grid_y: u32, grid_z: u32, block_x: u32, block_y: u32, block_z: u32, shared_bytes: u32, stream: uintptr, arguments: uintptr) -> i32
+
+extern hipblasCreate(handle: mutable uintptr&) -> i32
+extern hipblasDestroy(handle: uintptr) -> i32
+extern hipblasSetStream(handle: uintptr, stream: uintptr) -> i32
+# result <- scale * left * right + keep * result, on column-major device matrices.
+# `scale` and `keep` are host addresses of one 32-bit float each.
+extern hipblasSgemm(handle: uintptr, left_operation: i32, right_operation: i32, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, right: uintptr, right_stride: i32, keep: uintptr, result: uintptr, result_stride: i32) -> i32
+
+module Driver:
+    public:
+        # What failure messages name this driver.
+        def name() -> sview:
+            "HIP"
+
+        """
+        Opens the first GPU in `device`. HIP keeps no context the host must
+        hold, so `context` is set to one to mark the device open.
+        """
+        def open_device(device: mutable i32&, context: mutable uintptr&) -> i32:
+            status: mutable i32 = hipInit(0)
+            status <- hipDeviceGet(device, 0) if status == 0
+            status <- hipSetDevice(device[0]) if status == 0
+            context[0] <- 1 if status == 0
+            status
+
+        # Makes the opened device current on the calling thread.
+        def make_current(device: i32, context: uintptr) -> i32:
+            hipSetDevice(device)
+
+        def close_device(device: i32) -> void:
+            pass
+
+        # The address of the runtime's description of `status`, or zero when it has none.
+        def error_text(status: i32) -> uintptr:
+            hipGetErrorString(status)
+
+        # How many compute units the device has.
+        def processor_count(count: mutable i32&, device: i32) -> i32:
+            hipDeviceGetAttribute(count, MULTIPROCESSOR_COUNT_ATTRIBUTE, device)
+
+        def load_module(loaded: mutable uintptr&, image: uintptr) -> i32:
+            hipModuleLoadData(loaded, image)
+
+        def find_kernel(kernel: mutable uintptr&, loaded: uintptr, name: cstr) -> i32:
+            hipModuleGetFunction(kernel, loaded, name)
+
+        def unload_module(loaded: uintptr) -> i32:
+            hipModuleUnload(loaded)
+
+        def allocate(address: mutable uintptr&, bytes: usize) -> i32:
+            hipMalloc(address, bytes)
+
+        def release(address: uintptr) -> i32:
+            hipFree(address)
+
+        def copy_to_device(destination: uintptr, source: uintptr, bytes: usize) -> i32:
+            hipMemcpyHtoD(destination, source, bytes)
+
+        def copy_to_device_async(destination: uintptr, source: uintptr, bytes: usize, stream: uintptr) -> i32:
+            hipMemcpyHtoDAsync(destination, source, bytes, stream)
+
+        def copy_to_host(destination: uintptr, source: uintptr, bytes: usize) -> i32:
+            hipMemcpyDtoH(destination, source, bytes)
+
+        def zero_async(destination: uintptr, bytes: usize, stream: uintptr) -> i32:
+            hipMemsetD8Async(destination, 0, bytes, stream)
+
+        # A stream that does not wait for work on the default stream.
+        def create_stream(stream: mutable uintptr&) -> i32:
+            hipStreamCreateWithFlags(stream, STREAM_NON_BLOCKING)
+
+        def synchronize_stream(stream: uintptr) -> i32:
+            hipStreamSynchronize(stream)
+
+        def destroy_stream(stream: uintptr) -> i32:
+            hipStreamDestroy(stream)
+
+        def create_event(event: mutable uintptr&) -> i32:
+            hipEventCreate(event)
+
+        def record_event(event: uintptr, stream: uintptr) -> i32:
+            hipEventRecord(event, stream)
+
+        def synchronize_event(event: uintptr) -> i32:
+            hipEventSynchronize(event)
+
+        def elapsed_milliseconds(milliseconds: mutable f32&, start: uintptr, end: uintptr) -> i32:
+            hipEventElapsedTime(milliseconds, start, end)
+
+        def destroy_event(event: uintptr) -> i32:
+            hipEventDestroy(event)
+
+        # Starts `kernel` with one-dimensional blocks. `arguments` holds the address of each kernel argument.
+        def launch(kernel: uintptr, blocks: u32, threads: u32, stream: uintptr, arguments: uintptr) -> i32:
+            hipModuleLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, 0, stream, arguments, 0)
+
+        # As `launch`, for a kernel whose blocks must all be resident at once.
+        def launch_cooperative(kernel: uintptr, blocks: u32, threads: u32, stream: uintptr, arguments: uintptr) -> i32:
+            hipModuleLaunchCooperativeKernel(kernel, blocks, 1, 1, threads, 1, 1, 0, stream, arguments)
+
+        def create_matrices(handle: mutable uintptr&) -> i32:
+            hipblasCreate(handle)
+
+        def attach_matrices(handle: uintptr, stream: uintptr) -> i32:
+            hipblasSetStream(handle, stream)
+
+        def destroy_matrices(handle: uintptr) -> i32:
+            hipblasDestroy(handle)
+
+        """
+        result <- scale * left * right + keep * result, on column-major device
+        matrices, each operand transposed first where asked. `scale` and
+        `keep` are host addresses of one 32-bit float each.
+        """
+        def multiply(handle: uintptr, transpose_left: bool, transpose_right: bool, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, right: uintptr, right_stride: i32, keep: uintptr, result: uintptr, result_stride: i32) -> i32:
+            hipblasSgemm(handle, operation(transpose_left), operation(transpose_right), rows, columns, inner, scale, left, left_stride, right, right_stride, keep, result, result_stride)
+
+    private:
+        const STREAM_NON_BLOCKING: u32 = 1
+        const MULTIPROCESSOR_COUNT_ATTRIBUTE: i32 = 63
+        const KEEP_OPERATION: i32 = 111
+        const TRANSPOSE_OPERATION: i32 = 112
+
+        def operation(transpose: bool) -> i32:
+            TRANSPOSE_OPERATION if transpose else KEEP_OPERATION

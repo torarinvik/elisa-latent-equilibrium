@@ -35,7 +35,7 @@ class DeviceTests(unittest.TestCase):
         devices = available_devices()
         self.assertEqual(devices[0], "cpu")
         self.assertIn(DEVICE, devices)
-        self.assertTrue(set(devices) <= {"cpu", "metal", "cuda"})
+        self.assertTrue(set(devices) <= {"cpu", "metal", "cuda", "rocm"})
         self.assertIs(available_devices(), devices)
 
 

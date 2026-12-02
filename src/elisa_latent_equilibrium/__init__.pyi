@@ -108,7 +108,7 @@ class _DeviceMetrics(TypedDict):
     allocated_bytes: int
     phase_seconds: tuple[float, float, float] | None
 
-_Device = Literal["cpu", "metal", "cuda"]
+_Device = Literal["cpu", "metal", "cuda", "rocm"]
 
 _Loss = TypeVar("_Loss", float, tuple[float, ...])
 

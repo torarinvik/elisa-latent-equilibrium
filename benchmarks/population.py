@@ -43,7 +43,7 @@ def measure(device, networks, batch, widths, steps):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("devices", nargs="+", choices=("cpu", "metal", "cuda"))
+    parser.add_argument("devices", nargs="+", choices=("cpu", "metal", "cuda", "rocm"))
     parser.add_argument("--networks", type=int, nargs="+", default=(1, 4, 16, 64, 256))
     args = parser.parse_args()
     print(platform.platform(), platform.python_version())

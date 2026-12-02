@@ -11,6 +11,7 @@ from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _adam_count, _borrowed
 from ._arguments import (_alignment, _check_time_constants, _eta_scale, _finite_fp32, _step_parameters,
                          _thread_count, _weight_keep)
 from ._descent import _descent, _start_entry_moments, _wanted_moments
+from ._devices import _check_device
 from ._population_fit import PopulationFitting
 from ._workflow import _chunk, _repeat
 
@@ -34,8 +35,7 @@ class GLEPopulation(PopulationFitting):
         members = tuple(networks)
         if not members:
             raise ValueError("networks must contain at least one MultilayerGLE")
-        if device not in ("cpu", "metal", "cuda"):
-            raise ValueError(f"unknown device {device!r}; choose cpu, metal, or cuda")
+        _check_device(device)
         if any(member.device != "cpu" for member in members):
             raise ValueError("networks must be CPU networks; the population moves them to its device")
         shapes = [[(layer.batch, layer.inputs, layer.outputs) for layer in member.layers]

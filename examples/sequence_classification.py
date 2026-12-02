@@ -173,7 +173,7 @@ def parser():
     options.add_argument("--eta-backward", type=float, default=1e-5)
     options.add_argument("--learned-feedback", action="store_true",
                          help="send errors through learned backward weights instead of the transposed forward ones")
-    options.add_argument("--device", default="cpu", choices=("cpu", "metal", "cuda"))
+    options.add_argument("--device", default="cpu", choices=("cpu", "metal", "cuda", "rocm"))
     options.add_argument("--threads", type=int)
     options.add_argument("--seed", type=int, default=7)
     return options

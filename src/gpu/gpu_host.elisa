@@ -1,14 +1,19 @@
 """
-CUDA host: owns the device state of one model and runs chunks on it.
+The GPU host the CUDA and ROCm backends share: owns the device state of one
+model and runs chunks on it, through the `Driver` module of
+`cuda_driver.elisa` or `hip_driver.elisa`, whichever the backend's entry file
+includes.
 
-The kernels arrive as PTX text, which the driver compiles for the installed
-GPU. A chunk runs either as one cooperative launch or, for wide layers, as
-cuBLAS matrix multiplies with small kernels in between. The exported
-functions at the end of the file are the C interface the Python loader calls.
-This file needs no Elisa runtime: it allocates with the C allocator only.
+The kernels arrive compiled from `gpu_kernels.elisa`: as PTX text, which the
+CUDA driver compiles for the installed GPU, or as an AMD code object. A chunk
+runs either as one cooperative launch or, for wide layers, as matrix
+multiplies with small kernels in between. This file needs no Elisa runtime:
+it allocates with the C allocator only.
 """
 include "./layout.elisa"
-include "./cuda_driver.elisa"
+
+extern malloc(size: usize) -> uintptr
+extern free(address: uintptr) -> void
 
 # Threads per block of `train_chunk` and of `add_squares`.
 const CHUNK_THREADS: u32 = 256
@@ -20,7 +25,7 @@ const GROUP_THREADS: u32 = 128
 const MATRIX_THRESHOLD: usize = 1048576
 # The size of the caller's error message buffer.
 const MESSAGE_CAPACITY: usize = 1024
-# The status this host reports when cuBLAS, which has its own status codes, fails.
+# The status this host reports when a matrix multiply, whose library has its own status codes, fails.
 const MATRIX_FAILURE: i32 = -1
 
 # A device allocation that only ever grows.
@@ -28,7 +33,7 @@ struct DeviceBuffer[Element]:
     address: mutable uintptr
     count: mutable usize
 
-# The kernels of `cuda_kernels.elisa`, loaded from its PTX.
+# The kernels of `gpu_kernels.elisa`, loaded from their compiled form.
 struct Kernels:
     loaded: mutable uintptr
     train_chunk: mutable uintptr
@@ -55,12 +60,13 @@ struct Workspace:
 
 struct Trainer:
     device: mutable i32
+    # The driver's context for the device, or one where the driver keeps none; zero until the device is open.
     context: mutable uintptr
     stream: mutable uintptr
     start: mutable uintptr
     end: mutable uintptr
     matrices: mutable uintptr
-    # The widest grid `train_chunk` may use: one block per multiprocessor.
+    # The widest grid `train_chunk` may use: one block per multiprocessor or compute unit.
     resident_blocks: mutable u32
     # The length of the packed state of all networks together.
     state_count: mutable u32
@@ -75,7 +81,7 @@ module Buffer:
             allocation: (status: i32, address: uintptr) = allocate(needed * size_of(Element))
             if allocation.status == 0:
                 if buffer.address != 0:
-                    _ = cuMemFree_v2(buffer.address)
+                    _ = Driver::release(buffer.address)
                 buffer.address <- allocation.address
                 buffer.count <- needed
             allocation.status
@@ -85,7 +91,7 @@ module Buffer:
 
         def release[Element](buffer: mutable DeviceBuffer[Element]&) -> void:
             if buffer.address != 0:
-                _ = cuMemFree_v2(buffer.address)
+                _ = Driver::release(buffer.address)
             buffer.address <- 0
             buffer.count <- 0
 
@@ -96,18 +102,18 @@ module Buffer:
     private:
         def allocate(bytes: usize) -> (status: i32, address: uintptr):
             address: mutable uintptr = 0
-            (status: cuMemAlloc_v2(&address, bytes), address: address)
+            (status: Driver::allocate(&address, bytes), address: address)
 
 module Message:
     public:
-        # Writes "<origin>: <driver's description of status>" for the caller.
+        # Writes "<driver>: <driver's description of status>" for the caller.
         def describe(message: mutable u8&, status: i32) -> void can[Unsafe.PointerCast]:
-            text: mutable uintptr = 0
-            _ = cuGetErrorString(status, &text)
-            if status == MATRIX_FAILURE or text == 0:
-                finish(message, append(message, 0, "CUDA: a matrix multiply or an unknown driver call failed"))
+            text: uintptr = 0 if status == MATRIX_FAILURE else Driver::error_text(status)
+            named: usize = append(message, append(message, 0, Driver::name()), ": ")
+            if text == 0:
+                finish(message, append(message, named, "a matrix multiply or an unknown driver call failed"))
             else:
-                finish(message, append_c_text(message, append(message, 0, "CUDA driver: "), text.cast[u8&] can Unsafe.PointerCast))
+                finish(message, append_c_text(message, named, text.cast[u8&] can Unsafe.PointerCast))
 
     private:
         # Copies `text` to `message` at `offset` and returns the offset after it.
@@ -211,12 +217,12 @@ module Launch:
         """
         def start(trainer: Trainer&, kernel: uintptr, blocks: u32, threads: u32, first: uintptr, second: uintptr, third: uintptr, fourth: uintptr, fifth: uintptr) -> i32 can[Unsafe.PointerCast]:
             arguments: mutable uintptr[5] = [first, second, third, fourth, fifth]
-            cuLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, 0, trainer.stream, (&arguments[0]).cast[uintptr], 0)
+            Driver::launch(kernel, blocks, threads, trainer.stream, (&arguments[0]).cast[uintptr])
 
         # As `start`, for a kernel whose blocks must all be resident at once.
         def start_cooperative(trainer: Trainer&, kernel: uintptr, blocks: u32, threads: u32, first: uintptr, second: uintptr, third: uintptr, fourth: uintptr, fifth: uintptr, sixth: uintptr, seventh: uintptr) -> i32 can[Unsafe.PointerCast]:
             arguments: mutable uintptr[7] = [first, second, third, fourth, fifth, sixth, seventh]
-            cuLaunchCooperativeKernel(kernel, blocks, 1, 1, threads, 1, 1, 0, trainer.stream, (&arguments[0]).cast[uintptr])
+            Driver::launch_cooperative(kernel, blocks, threads, trainer.stream, (&arguments[0]).cast[uintptr])
 
         # The number of `GROUP_THREADS` blocks that cover `count` elements.
         def groups(count: u32) -> u32:
@@ -245,8 +251,8 @@ module Resident:
         def run_blocks(trainer: mutable Trainer&, plan: ChunkPlan, blocks: u32) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = Buffer::reserve[f64](&trainer.workspace.losses, plan.network_count.usize())
             status <- Buffer::reserve[f64](&trainer.workspace.element_sums, plan.network_count.usize() * plan.signal_stride.usize()) if status == 0
-            status <- cuMemsetD8Async(trainer.workspace.element_sums.address, 0, plan.network_count.usize() * plan.signal_stride.usize() * size_of(f64), trainer.stream) if status == 0
-            status <- cuMemsetD8Async(trainer.workspace.arrivals.address, 0, size_of(i64), trainer.stream) if status == 0
+            status <- Driver::zero_async(trainer.workspace.element_sums.address, plan.network_count.usize() * plan.signal_stride.usize() * size_of(f64), trainer.stream) if status == 0
+            status <- Driver::zero_async(trainer.workspace.arrivals.address, size_of(i64), trainer.stream) if status == 0
             status <- launch(trainer, plan, blocks) if status == 0
             status
 
@@ -258,8 +264,8 @@ module Matrices:
     public:
         """
         Runs each layer's forward pass, feedback and parameter update as matrix
-        multiplies. Row-major `(rows, columns)` buffers are passed to cuBLAS as
-        their column-major transposes, so weights are an `inputs x outputs`
+        multiplies. Row-major `(rows, columns)` buffers are passed to the matrix
+        library as their column-major transposes, so weights are an `inputs x outputs`
         matrix and per-sample buffers have one sample per column. `events`
         holds two events per phase of each layer, or is zero when no phase
         timing was asked for.
@@ -269,12 +275,12 @@ module Matrices:
             status <- Buffer::reserve[f32](&trainer.workspace.squares, plan.signal_stride.usize()) if status == 0
             status <- Buffer::reserve[f32](&trainer.workspace.gradients, Plan::widest_moments(layers, plan)) if status == 0
             status <- Buffer::reserve[f64](&trainer.workspace.losses, 1 + CHUNK_THREADS.usize()) if status == 0
-            status <- cuMemsetD8Async(trainer.workspace.losses.address, 0, size_of(f64), trainer.stream) if status == 0
+            status <- Driver::zero_async(trainer.workspace.losses.address, size_of(f64), trainer.stream) if status == 0
             for step in 0..<plan.steps |status|:
                 for index in 0..<plan.layer_count |status|:
                     status <- layer_step(trainer, Layout::dispatch_for(layers, plan, index, step), plan, step + 1 == plan.steps, phase_events(events, plan, index, step)) if status == 0
                 status <- add_squares(trainer, plan) if status == 0 and plan.supervised != 0
-            status <- cuStreamSynchronize(trainer.stream) if status == 0
+            status <- Driver::synchronize_stream(trainer.stream) if status == 0
             status
 
         # How many phases a layer has: forward, feedback and, when learning, the update.
@@ -289,7 +295,7 @@ module Matrices:
         # Records event `offset` of a layer when phase timing is on.
         def mark(trainer: Trainer&, events: uintptr, offset: usize) -> void can[Unsafe.PointerCast]:
             if events != 0:
-                _ = cuEventRecord((events.cast[uintptr&] can Unsafe.PointerCast)[offset], trainer.stream)
+                _ = Driver::record_event((events.cast[uintptr&] can Unsafe.PointerCast)[offset], trainer.stream)
 
         def layer_step(trainer: mutable Trainer&, call: Dispatch, plan: ChunkPlan, final_step: bool, events: uintptr) -> i32 can[Unsafe.PointerCast]:
             mark(trainer, events, 0)
@@ -315,7 +321,7 @@ module Matrices:
         def forward(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
-            status: mutable i32 = multiply_status(cublasSgemm_v2(trainer.matrices, CUBLAS_TRANSPOSE, CUBLAS_KEEP, call.layer.outputs.i32(), call.batch.i32(), call.layer.inputs.i32(), (&one).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32(), presynaptic(trainer, call), call.layer.inputs.i32(), (&zero).cast[uintptr], trainer.workspace.sums.address, call.layer.outputs.i32()))
+            status: mutable i32 = multiply_status(Driver::multiply(trainer.matrices, true, false, call.layer.outputs.i32(), call.batch.i32(), call.layer.inputs.i32(), (&one).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32(), presynaptic(trainer, call), call.layer.inputs.i32(), (&zero).cast[uintptr], trainer.workspace.sums.address, call.layer.outputs.i32()))
             status <- advance_layer(trainer, call) if status == 0
             status
 
@@ -326,7 +332,7 @@ module Matrices:
         def feedback(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
-            multiply_status(cublasSgemm_v2(trainer.matrices, CUBLAS_KEEP, CUBLAS_KEEP, call.layer.inputs.i32(), call.batch.i32(), call.layer.outputs.i32(), (&one).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&zero).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.feedback), call.layer.inputs.i32()))
+            multiply_status(Driver::multiply(trainer.matrices, false, false, call.layer.inputs.i32(), call.batch.i32(), call.layer.outputs.i32(), (&one).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&zero).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.feedback), call.layer.inputs.i32()))
 
         # Biases update first: they read the same errors and are independent of weights.
         def learn(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
@@ -348,7 +354,7 @@ module Matrices:
         def sum_weight_gradients(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
-            multiply_status(cublasSgemm_v2(trainer.matrices, CUBLAS_KEEP, CUBLAS_TRANSPOSE, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&one).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&zero).cast[uintptr], trainer.workspace.gradients.address, call.layer.inputs.i32()))
+            multiply_status(Driver::multiply(trainer.matrices, false, true, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&one).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&zero).cast[uintptr], trainer.workspace.gradients.address, call.layer.inputs.i32()))
 
         def step_weights(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
             launch_call: mutable Dispatch = call
@@ -359,7 +365,7 @@ module Matrices:
             keep: mutable f32 = call.weight_keep
             rate: mutable f32 = call.eta / call.batch.f32()
             status: mutable i32 = learn_bias(trainer, call)
-            status <- multiply_status(cublasSgemm_v2(trainer.matrices, CUBLAS_KEEP, CUBLAS_TRANSPOSE, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&rate).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&keep).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32())) if status == 0
+            status <- multiply_status(Driver::multiply(trainer.matrices, false, true, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&rate).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&keep).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32())) if status == 0
             status
 
         def learn_bias(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:

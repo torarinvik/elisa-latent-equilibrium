@@ -28,16 +28,19 @@ src/elisa_latent_equilibrium/_metal.dylib: build/metal_host.o src/gpu/layout.h s
 	mkdir -p src/elisa_latent_equilibrium/_metal_sources
 	cp src/gpu/layout.h src/gpu/training.h src/gpu/kernels.h src/elisa_latent_equilibrium/_metal_sources/
 
+# The GPU host and kernels the CUDA and ROCm backends share.
+GPU_HOST_SOURCES := src/gpu/gpu_session.elisa src/gpu/gpu_host.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+GPU_KERNEL_SOURCES := src/gpu/gpu_kernels.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+
 # Where the CUDA toolkit keeps cuBLAS.
 CUDA_LIBRARIES ?= /usr/local/cuda/lib64
 # The oldest GPU generation the kernels must run on.
 CUDA_KERNEL_TARGET ?= sm_70
-CUDA_HOST_SOURCES := src/gpu/cuda.elisa src/gpu/cuda_host.elisa src/gpu/cuda_driver.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 
 .PHONY: cuda
 cuda: src/elisa_latent_equilibrium/_cuda.so src/elisa_latent_equilibrium/_cuda_kernels.ptx
 
-build/cuda_host.o: $(CUDA_HOST_SOURCES)
+build/cuda_host.o: src/gpu/cuda.elisa src/gpu/cuda_driver.elisa $(GPU_HOST_SOURCES)
 	mkdir -p build
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
 
@@ -46,5 +49,26 @@ src/elisa_latent_equilibrium/_cuda.so: build/cuda_host.o
 
 # Kernel indices are unsigned and bounded by the 32-bit state size the host checks,
 # so wrapping arithmetic drops overflow traps the GPU has no use for.
-src/elisa_latent_equilibrium/_cuda_kernels.ptx: src/gpu/cuda_kernels.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+src/elisa_latent_equilibrium/_cuda_kernels.ptx: $(GPU_KERNEL_SOURCES)
 	"$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(CUDA_KERNEL_TARGET) -emit ptx -o "$@" "$<"
+
+# Where ROCm is installed, with HIP and hipBLAS in its lib folder.
+ROCM_PATH ?= /opt/rocm
+ROCM_LIBRARIES ?= $(ROCM_PATH)/lib
+# The AMD GPU the kernels are compiled for, as `rocminfo` names it: the installed one where ROCm can tell.
+ROCM_KERNEL_TARGET ?= $(firstword $(shell "$(ROCM_PATH)/bin/offload-arch" 2>/dev/null) gfx1200)
+# The linker that turns the kernels into a code object: ROCm's own, else `ld.lld` on the PATH.
+ROCM_LINKER ?= $(firstword $(wildcard $(ROCM_PATH)/llvm/bin/ld.lld) ld.lld)
+
+.PHONY: rocm
+rocm: src/elisa_latent_equilibrium/_rocm.so src/elisa_latent_equilibrium/_rocm_kernels.hsaco
+
+build/rocm_host.o: src/gpu/rocm.elisa src/gpu/hip_driver.elisa $(GPU_HOST_SOURCES)
+	mkdir -p build
+	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
+
+src/elisa_latent_equilibrium/_rocm.so: build/rocm_host.o
+	$(CC) -shared -o "$@" "$<" -L"$(ROCM_LIBRARIES)" -Wl,-rpath,"$(ROCM_LIBRARIES)" -lhipblas -lamdhip64
+
+src/elisa_latent_equilibrium/_rocm_kernels.hsaco: $(GPU_KERNEL_SOURCES)
+	ELISA_LD_LLD="$(ROCM_LINKER)" "$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(ROCM_KERNEL_TARGET) -emit hsaco -o "$@" "$<"

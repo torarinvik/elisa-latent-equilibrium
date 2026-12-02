@@ -8,6 +8,7 @@ from ._arguments import (_alignment, _buffer, _check_time_constants, _eta_scale,
                          _step_parameters, _thread_count, _time_constants, _weight_keep)
 from ._descent import (_check_moments, _descent, _restore_moments, _start_entry_moments, _start_layer_moments,
                        _wanted_moments)
+from ._devices import _check_device, available_devices
 from ._datasets import (final_rates, folds, mean_rates, present, rescale, sequence_batches, split, standardize,
                         unstandardize)
 from ._initialization import InitializedLayer
@@ -236,8 +237,7 @@ class MultilayerGLE(NetworkWorkflow):
         self._layers = tuple(layers)
         if not self._layers:
             raise ValueError("layers must contain at least one DenseGLE")
-        if device not in ("cpu", "metal", "cuda"):
-            raise ValueError(f"unknown device {device!r}; choose cpu, metal, or cuda")
+        _check_device(device)
         self._device = device
         self._gpu = None
         # How many steps the network has taken, which picks the noise Phaseless Alignment Learning draws.
@@ -493,7 +493,6 @@ def _adam_count(adam_steps):
     return {"adam_steps": adam_steps} if adam_steps else {}
 
 
-from ._devices import available_devices  # noqa: E402  (imports names defined above)
 from ._population import GLEPopulation  # noqa: E402  (imports names defined above)
 from ._two_layer import TwoLayerGLE  # noqa: E402  (imports names defined above)
 
