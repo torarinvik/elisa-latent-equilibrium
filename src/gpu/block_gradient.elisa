@@ -32,13 +32,13 @@ struct Square:
 module BlockGradient:
     public:
         """
-        Leaves the tile of this block of threads its gradient. Every thread
+        Leaves tile `tile_index` of the block's network its gradient. Every thread
         takes part in loading each slice, so all of them reach every barrier;
         with fewer threads than TILE_THREADS each takes several squares.
         """
-        def run(chunk: f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void can[Global.Read, Global.Write]:
+        def run(chunk: f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&, tile_index: u32) -> void can[Global.Read, Global.Write]:
             source: Source =
-                tile: Tile = tile_of(block, layers, Gpu::block_in_grid())
+                tile: Tile = tile_of(block, layers, tile_index)
                 return if tile.position >= block.first_layer + block.layer_count
                 source_of(block, layers, tile)
             for round in 0..<(TILE_THREADS + Gpu::threads_per_block() - 1) / Gpu::threads_per_block() |tape|:

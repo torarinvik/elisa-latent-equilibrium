@@ -346,7 +346,9 @@ neither in time nor in space. See
 
 `train_blocks()` holds the weights still for `block` steps, runs the
 exact reverse of those steps, and then moves the weights once. It runs on
-Metal, for one network whose layers have no backward weights.
+Metal, for networks whose layers have no backward weights; a
+`GLEPopulation` trains all of its networks in the same launches (see
+[Train many networks together](#train-many-networks-together)).
 
 ```python
 from elisa_latent_equilibrium import MultilayerGLE
@@ -464,7 +466,11 @@ options are set. Inputs and targets hold one chunk per network: an FP32 buffer o
 shape `(networks, steps, batch, width)`, or a sequence of the chunks
 `MultilayerGLE.train()` accepts. `train()` returns one loss per network,
 and with `momentum=` or `optimizer="adam"` each network keeps moments of its
-own; the networks share one count of Adam steps.
+own; the networks share one count of Adam steps. On Metal,
+`train_blocks()` trains every network with exact credit over blocks, as
+`MultilayerGLE.train_blocks()` does, with gains and moments of its own,
+and returns one loss per network; Gauss-Newton steps train one network at
+a time.
 `GLEPopulation.from_widths(count, batch, widths, seed=0)` builds `count`
 networks as `MultilayerGLE.from_widths` does, each from its own seeds, for
 an ensemble or a sweep over starting weights. `state_dicts()` and `GLEPopulation.from_state_dicts()` save and restore the
@@ -503,7 +509,7 @@ slower core holds a network for a few steps rather than a whole chunk.
 | --- | --- |
 | `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
 | `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `train_blocks`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
-| `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts`, `load_state_dicts` |
+| `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `train_blocks`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts`, `load_state_dicts` |
 | `FitHistory` | What `fit` returns: each pass's loss, with `validation`, `scores`, `best_epoch` and `seconds` |
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |
 | `available_devices()` | The devices that can train here, `"cpu"` first |

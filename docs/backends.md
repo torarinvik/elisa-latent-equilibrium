@@ -110,7 +110,10 @@ share the neurons' arithmetic with the CUDA and ROCm kernels
 ([`src/gpu/training.elisa`](../src/gpu/training.elisa)). The host
 ([`src/gpu/metal_blocks.elisa`](../src/gpu/metal_blocks.elisa)) encodes a
 whole chunk in one command buffer, and each block takes at most one
-dispatch per phase:
+dispatch per phase. Each dispatch covers every network of a population:
+the table of layers holds each block's layers network by network, each
+entry pointing at its network's state and its share of the block buffer,
+and a thread finds its network from its place in the launch.
 
 1. The forward pass takes every sample through the block's steps and
    tapes each layer's rates. One threadgroup has one sample; its threads
@@ -142,8 +145,9 @@ forward pass, in blocks of 64 steps, with every layer's error neurons
 hearing from the layer above. It ends in the same state as running the
 chunk step by step, with one dispatch per block rather than per step.
 
-Gradient, sums for the gains and the gains themselves stay in a block
-buffer between calls, followed by each sample's loss and the tapes. A call
+Each network's gradient, sums for the gains and the gains themselves stay
+in a block buffer between calls, every network's first, followed by each
+network's samples' losses and tapes. A call
 allocates only the tapes it uses: the rates always, the credits where it
 reverses, whitens or sums a gradient, and the smoothed credits where
 whitening lifts the credits above them. The

@@ -10,6 +10,7 @@ from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _adam_count, _borrowed
                _model_part, _record, _sequence_buffer)
 from ._arguments import (_alignment, _check_time_constants, _eta_scale, _finite_fp32, _step_parameters,
                          _thread_count, _weight_keep)
+from ._blocks import BlockLearner, train_population_blocks
 from ._descent import _descent, _start_entry_moments, _wanted_moments
 from ._devices import _check_device
 from ._population_fit import PopulationFitting
@@ -49,6 +50,7 @@ class GLEPopulation(PopulationFitting):
         self._shape = shapes[0]
         self._members = None
         self._gpu = None
+        self._block_learner = BlockLearner(self)
         if device != "cpu":
             from ._gpu import GPUTraining, device_state
             kinds = [[_kind(layer) for layer in member.layers] for member in members]
@@ -104,6 +106,7 @@ class GLEPopulation(PopulationFitting):
 
     def reset_state(self):
         """Start a new trajectory on every network, keeping the weights and biases."""
+        self._block_learner.continues = False
         if self._gpu is not None:
             self._gpu.reset()
         else:
@@ -149,6 +152,25 @@ class GLEPopulation(PopulationFitting):
         self._steps += steps
         self._adam_steps += steps if adam["stepping"] else 0
         return losses if self._count > 1 else (losses,)
+
+    def train_blocks(self, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary="calibrated", forgetting=0.99,
+                     whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
+                     nesterov=False, betas=None, epsilon=None):
+        """Train every network on its own chunk with exact credit over blocks of `block` steps, on a GPU.
+
+        Every network runs in the same kernel launches and learns as
+        MultilayerGLE.train_blocks describes, with its own gains, moments
+        and block buffer. Inputs and targets hold one sequence per network,
+        as `train` takes them, and every network takes the same number of
+        steps. Returns each network's mean squared error before its blocks'
+        steps. Gauss-Newton steps train one network at a time and are not
+        available here.
+        """
+        return train_population_blocks(self, inputs, targets, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta,
+                                       boundary=boundary, forgetting=forgetting, whiten=whiten, whiten_cut=whiten_cut,
+                                       whiten_band=whiten_band, weight_decay=weight_decay, optimizer=optimizer,
+                                       momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
+                                       damping=1.0, curvature_decay=0.95, trust=True, probe_seed=0)
 
     def _start_moments(self, names):
         """Give every network's layers zero moments `names` where they keep none yet."""

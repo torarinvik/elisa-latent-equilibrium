@@ -122,8 +122,9 @@ def _declare_blocks(native):
     native.elisa_gpu_compile_blocks.argtypes = [c_void_p, c_char_p, c_void_p]
     for name in ("elisa_gpu_write", "elisa_gpu_read_blocks", "elisa_gpu_write_blocks"):
         getattr(native, name).argtypes = [c_void_p, c_void_p, c_uint, c_uint, c_void_p]
+    # Layer count is followed by the network count.
     native.elisa_gpu_run_blocks.argtypes = [
-        c_void_p, c_void_p, c_uint, c_void_p, c_void_p, c_uint, c_uint,
+        c_void_p, c_void_p, c_uint, c_uint, c_void_p, c_void_p, c_uint, c_uint,
         c_float, c_float, c_float, c_float, c_float, c_void_p, c_void_p, c_void_p, c_void_p]
 
 
@@ -295,7 +296,7 @@ class GPUTraining:
         return tuple(losses) if self._networks > 1 else losses[0]
 
     def _leaves_weights_still(self, parameters, alignment, descent):
-        """Whether a chunk changes nothing but the activity, so that one network may run it forward in blocks."""
+        """Whether a chunk changes nothing but the activity, so that the networks may run it forward in blocks."""
         momentum, _, adam = descent
         quiet = parameters[3] == 0.0 and parameters[4] == 0.0 and momentum == 0.0 and not adam["stepping"]
         return quiet and self.learns_blocks and alignment["deviation"] == 0.0 and alignment["rate"] == 0.0
@@ -304,7 +305,7 @@ class GPUTraining:
         """Run a chunk that leaves the weights still with one dispatch per block of steps rather than per step.
 
         Every layer's error neurons hear from the layer above, as in a step
-        by step run, so the network's state ends the same.
+        by step run, so each network's state ends the same.
         """
         started = perf_counter()
         plan = BlockPlan(length=min(steps, _FORWARD_BLOCK), phases=_TAPE_PHASE, feeds_back=1,
@@ -317,7 +318,7 @@ class GPUTraining:
     @property
     def learns_blocks(self):
         """Whether the backend has the kernels of block learning."""
-        return hasattr(self._library, "elisa_gpu_run_blocks") and self._networks == 1
+        return hasattr(self._library, "elisa_gpu_run_blocks")
 
     @property
     def has_backward_weights(self):
@@ -331,33 +332,35 @@ class GPUTraining:
 
     def run_blocks(self, frames, signals, batch, steps, parameters, plan, descent=(0.0, False, _QUIET_ADAM),
                    trajectory=None):
-        """Run the phases `plan` asks of every block of one chunk. Returns the chunk's mean squared failure.
+        """Run the phases `plan` asks of every block of one chunk per network.
 
-        `parameters` holds dt, tau_m, tau_r, eta and the factor weight decay
-        leaves on the weights at each block's step, and `descent` is as `run`
-        takes it. `trajectory`, where given, receives the recorded layer's rates.
+        Returns each network's mean squared failure over its chunk, or one
+        float for a single network. `parameters` holds dt, tau_m, tau_r, eta
+        and the factor weight decay leaves on the weights at each block's
+        step, and `descent` is as `run` takes it. `trajectory`, where given,
+        receives the recorded layer's rates.
         """
-        loss = c_float()
+        losses = (c_float * self._networks)()
         error = create_string_buffer(1024)
         with self._lock:
             self._check_state()
             self._set_descent(*descent)
             if not self._library.elisa_gpu_run_blocks(
-                    self._handle, self._layout, self._layer_count, _pointer(frames), _pointer(signals), batch, steps,
-                    *parameters, byref(plan), byref(loss), None if trajectory is None else _pointer(trajectory),
+                    self._handle, self._layout, self._layer_count, self._networks, _pointer(frames), _pointer(signals),
+                    batch, steps, *parameters, byref(plan), losses, None if trajectory is None else _pointer(trajectory),
                     error):
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))
-        return loss.value
+        return tuple(losses) if self._networks > 1 else losses[0]
 
     def gradient(self):
-        """Each parameter's gradient from the last block: layer by layer, the weights' and then the biases'."""
+        """The first network's gradient from the last block: layer by layer, the weights' and then the biases'."""
         values = array("f", [0.]) * self.parameter_count
         self._copy(self._library.elisa_gpu_read_blocks, values, 0)
         return values
 
     def set_gradient(self, values):
-        """Replace each parameter's gradient, for a block's step to move the parameters along."""
+        """Replace each of the first network's gradients, for a block's step to move its parameters along."""
         self._copy(self._library.elisa_gpu_write_blocks, values, 0)
 
     def raw_state(self):

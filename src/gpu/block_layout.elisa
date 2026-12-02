@@ -68,12 +68,21 @@ struct Whitening:
     band: f32
 
 """
-One phase of one block. `first_layer` is where the block's layers start in
-the table and `losses` where the block buffer keeps each sample's summed
-squared failure. The recorded layer's rates of one step lie `capture_stride`
-after those of the step before. A probe runs the reverse on noise from
-stream `key` in place of the output errors. `forgetting` weighs the gains'
-earlier sums down.
+How many networks of one shape a block's launches train side by side. The
+table holds each block's layers network by network, and each network's
+losses lie `loss_stride` values after the network's before it.
+"""
+struct BlockPopulation:
+    networks: u32
+    loss_stride: u32
+
+"""
+One phase of one block, as the first network sees it. `first_layer` is
+where the block's layers start in the table and `losses` where the block
+buffer keeps each sample's summed squared failure. The recorded layer's
+rates of one step lie `capture_stride` after those of the step before. A
+probe runs the reverse on noise from stream `key` in place of the output
+errors. `forgetting` weighs the gains' earlier sums down.
 """
 struct BlockCall:
     first_layer: u32
@@ -92,3 +101,4 @@ struct BlockCall:
     learns_gains: u32
     forgetting: f32
     whitening: Whitening
+    population: BlockPopulation

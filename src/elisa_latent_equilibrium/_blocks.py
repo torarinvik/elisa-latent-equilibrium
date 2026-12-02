@@ -101,7 +101,7 @@ class Curvature:
 
 
 class BlockLearner:
-    """Runs a network's chunks block by block on its GPU."""
+    """Runs a network's chunks, or a population's, block by block on its GPU."""
 
     def __init__(self, model):
         self._model = model
@@ -112,7 +112,7 @@ class BlockLearner:
         self.accepted = self.rejected = 0
 
     def train(self, frames, targets, batch, steps, integration, settings, descent):
-        """Every block tapes, reverses and steps in one submission. Returns the chunk's mean squared failure."""
+        """Every block tapes, reverses and steps in one submission. Returns each network's mean squared failure."""
         gpu = self._model._gpu
         plan = _plan(settings, _credit_phases(settings) | _STEP, self.continues)
         loss = gpu.run_blocks(frames, targets, batch, steps, integration, plan, descent)
@@ -164,34 +164,54 @@ class BlockLearner:
         return before
 
 
-def train_blocks(model, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary, forgetting, whiten,
-                 whiten_cut, whiten_band, weight_decay, optimizer, momentum, nesterov, betas, epsilon, damping,
-                 curvature_decay, trust, probe_seed):
+def train_blocks(model, inputs, targets, **options):
     """What `MultilayerGLE.train_blocks` does, for the model it is called on."""
     from . import _sequence_buffer
-    gpu = model._gpu
-    if gpu is None or not gpu.learns_blocks:
-        raise RuntimeError("block learning runs one network on a GPU backend that has the block kernels")
-    if gpu.has_backward_weights:
-        raise ValueError("block learning carries credit through the forward weights; the layers must have no "
-                         "backward weights")
-    _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
-    integration.append(_weight_keep(integration[3], weight_decay))
-    settings = _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, integration[0])
     first, last = model._layers[0], model._layers[-1]
     frames = _sequence_buffer(inputs, first.batch, first.inputs, "inputs")
     wanted = _sequence_buffer(targets, first.batch, last.outputs, "targets")
     steps = len(frames) // (first.batch * first.inputs)
     if steps == 0 or len(wanted) != steps * first.batch * last.outputs:
         raise ValueError("inputs and targets must contain the same number of frames, and at least one")
-    learner = model._block_learner
+    return _train(model, frames, wanted, first.batch, steps, **options)
+
+
+def train_population_blocks(population, inputs, targets, **options):
+    """What `GLEPopulation.train_blocks` does: every network in the same launches. Returns one loss per network."""
+    if population._gpu is None:
+        raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
+    if options["optimizer"] == "gauss_newton":
+        raise ValueError("Gauss-Newton steps train one network at a time; use MultilayerGLE.train_blocks")
+    batch, width, outputs = population._shape[0][0], population._shape[0][1], population._shape[-1][2]
+    frames, wanted = population._packed(inputs, width, "inputs"), population._packed(targets, outputs, "targets")
+    steps = len(frames) // (population._count * batch * width)
+    if steps == 0 or len(wanted) != population._count * steps * batch * outputs:
+        raise ValueError("every network's inputs and targets must hold the same number of frames, and at least one")
+    loss = _train(population, frames, wanted, batch, steps, **options)
+    return loss if isinstance(loss, tuple) else (loss,)
+
+
+def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta, boundary, forgetting, whiten,
+           whiten_cut, whiten_band, weight_decay, optimizer, momentum, nesterov, betas, epsilon, damping,
+           curvature_decay, trust, probe_seed):
+    """Trains a network, or every network of a population, on frames and targets packed network by network."""
+    gpu = owner._gpu
+    if gpu is None or not gpu.learns_blocks:
+        raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
+    if gpu.has_backward_weights:
+        raise ValueError("block learning carries credit through the forward weights; the layers must have no "
+                         "backward weights")
+    _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
+    integration.append(_weight_keep(integration[3], weight_decay))
+    settings = _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, integration[0])
+    learner = owner._block_learner
     if optimizer == "gauss_newton":
         newton = {"damping": damping, "curvature_decay": curvature_decay, "trust": trust, "seed": probe_seed}
-        loss = learner.train_gauss_newton(frames, wanted, first.batch, steps, integration, settings, newton)
+        loss = learner.train_gauss_newton(frames, wanted, batch, steps, integration, settings, newton)
     else:
-        descent = _descent(optimizer, momentum, nesterov, betas, epsilon, model._adam_steps)
-        model._start_moments(_wanted_moments(descent[0], descent[2]))
-        loss = learner.train(frames, wanted, first.batch, steps, integration, settings, descent)
-        model._adam_steps += -(-steps // block) if descent[2]["stepping"] else 0
-    model._steps += steps
+        descent = _descent(optimizer, momentum, nesterov, betas, epsilon, owner._adam_steps)
+        owner._start_moments(_wanted_moments(descent[0], descent[2]))
+        loss = learner.train(frames, wanted, batch, steps, integration, settings, descent)
+        owner._adam_steps += -(-steps // block) if descent[2]["stepping"] else 0
+    owner._steps += steps
     return loss

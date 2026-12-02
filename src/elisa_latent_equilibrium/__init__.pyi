@@ -221,6 +221,14 @@ class GLEPopulation:
               betas: tuple[float, float] | None = None, epsilon: float | None = None, pal_noise: float = 0.0,
               pal_rate: float = 0.0, pal_decay: float | None = None,
               pal_seed: SupportsIndex = 0, threads: SupportsIndex | None = None) -> tuple[float, ...]: ...
+    def train_blocks(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
+                     targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *,
+                     block: int, dt: float, tau_m: float, tau_r: float, eta: float,
+                     boundary: Literal["zero", "calibrated"] = "calibrated", forgetting: float = 0.99,
+                     whiten: float = 0.0, whiten_cut: float | None = None, whiten_band: float = 0.0,
+                     weight_decay: float = 0.0, optimizer: Literal["sgd", "adam"] = "sgd",
+                     momentum: float = 0.0, nesterov: bool = False, betas: tuple[float, float] | None = None,
+                     epsilon: float | None = None) -> tuple[float, ...]: ...
     def fit(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
             targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, epochs: SupportsIndex, dt: float,
             tau_m: float, tau_r: float, eta: float, chunk_steps: SupportsIndex | None = None,
