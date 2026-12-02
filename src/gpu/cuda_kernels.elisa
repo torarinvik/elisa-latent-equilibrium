@@ -180,13 +180,30 @@ module Training:
         def reads_aligned(call: Dispatch) -> bool:
             call.layer.backward != ABSENT and call.alignment.scale != 0.0
 
-        # Elements below `inputs * outputs` are weights. The rest are biases, whose velocities follow the weights'.
+        # Elements below `inputs * outputs` are weights. The rest are biases, whose velocities and second moments follow the weights'.
         def learn_element(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> void:
             weight_count: u32 = call.layer.inputs * call.layer.outputs
             if index < weight_count:
-                state[call.layer.weights + index] <- state[call.layer.weights + index] * call.weight_keep + call.eta * carried(state, call.layer, index, weight_gradient(state, chunk, call, index)) / call.batch.f32()
+                state[call.layer.weights + index] <- state[call.layer.weights + index] * call.weight_keep + step_along(state, call, index, weight_gradient(state, chunk, call, index))
             else:
-                state[call.layer.bias + index - weight_count] <- state[call.layer.bias + index - weight_count] + call.eta * carried(state, call.layer, index, bias_gradient(state, call, index - weight_count)) / call.batch.f32()
+                state[call.layer.bias + index - weight_count] <- state[call.layer.bias + index - weight_count] + step_along(state, call, index, bias_gradient(state, call, index - weight_count))
+
+        # How far parameter `position` moves from its batch's summed gradient: by Adam where the step runs it, else along its velocity or its gradient.
+        def step_along(state: mutable f32&, call: Dispatch, position: u32, gradient: f32) -> f32:
+            return call.eta * adam_direction(state, call, position, gradient / call.batch.f32()) if call.adam.stepping != 0
+            call.eta * carried(state, call.layer, position, gradient) / call.batch.f32()
+
+        """
+        Adam's step for parameter `position`, before the learning rate, from
+        its batch's mean gradient: both moments take the gradient, and the
+        corrected first moment is divided by the root of the corrected second.
+        """
+        def adam_direction(state: mutable f32&, call: Dispatch, position: u32, gradient: f32) -> f32:
+            first: u32 = call.layer.descent.velocity + position
+            second: u32 = call.layer.descent.second_moment + position
+            state[first] <- call.layer.descent.momentum * state[first] + (1.0 - call.layer.descent.momentum) * gradient
+            state[second] <- call.adam.second_decay * state[second] + (1.0 - call.adam.second_decay) * (gradient * gradient)
+            state[first] * call.adam.first_correction / (Gpu::square_root(state[second] * call.adam.second_correction) + call.adam.epsilon)
 
         """
         The gradient parameter `position` steps along: its own where the layer

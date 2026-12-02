@@ -16,6 +16,7 @@ else:
 _Matrix = Iterable[float] | Sequence[Sequence[float]] | Buffer
 _Initialization = Literal["glorot", "he", "uniform"]
 _Activation = Literal["linear", "tanh", "logistic", "relu", "softmax", "leaky_relu", "elu", "softplus"]
+_Optimizer = Literal["sgd", "adam"]
 
 class DenseGLE:
     batch: int
@@ -36,6 +37,7 @@ class DenseGLE:
     aligned_weights: array[float] | None
     eta_scale: float
     velocity: array[float]
+    second_moment: array[float]
 
     def __init__(self, batch: SupportsIndex, inputs: SupportsIndex, outputs: SupportsIndex,
                  weights: _Matrix, *, bias: Iterable[float] | None = None,
@@ -92,11 +94,13 @@ class _LayerState(TypedDict):
     error_slope: NotRequired[list[float]]
     aligned_weights: NotRequired[list[float]]
     velocity: NotRequired[list[float]]
+    second_moment: NotRequired[list[float]]
     eta_scale: NotRequired[float]
 
 class _Checkpoint(TypedDict):
     version: int
     steps: NotRequired[int]
+    adam_steps: NotRequired[int]
     layers: list[_LayerState]
 
 class _DeviceMetrics(TypedDict):
@@ -126,24 +130,32 @@ class MultilayerGLE:
     @overload
     def run(self, inputs: Iterable[_Matrix], signals: Iterable[_Matrix], *,
             dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0, weight_decay: float = 0.0,
-            momentum: float = 0.0, pal_noise: float = 0.0, pal_rate: float = 0.0, pal_decay: float | None = None,
+            momentum: float = 0.0, optimizer: _Optimizer = "sgd",
+            betas: tuple[float, float] | None = None, epsilon: float | None = None, pal_noise: float = 0.0,
+            pal_rate: float = 0.0, pal_decay: float | None = None,
             pal_seed: SupportsIndex = 0, record_layer: None = None, threads: SupportsIndex | None = None) -> None: ...
     @overload
     def run(self, inputs: Iterable[_Matrix], signals: Iterable[_Matrix], *,
             dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0, weight_decay: float = 0.0,
-            momentum: float = 0.0, pal_noise: float = 0.0, pal_rate: float = 0.0, pal_decay: float | None = None,
+            momentum: float = 0.0, optimizer: _Optimizer = "sgd",
+            betas: tuple[float, float] | None = None, epsilon: float | None = None, pal_noise: float = 0.0,
+            pal_rate: float = 0.0, pal_decay: float | None = None,
             pal_seed: SupportsIndex = 0, record_layer: SupportsIndex,
             threads: SupportsIndex | None = None) -> memoryview: ...
     @overload
     def train(self, inputs: Iterable[_Matrix] | Buffer, targets: Iterable[_Matrix] | Buffer, *,
               dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0, weight_decay: float = 0.0,
-              momentum: float = 0.0, pal_noise: float = 0.0, pal_rate: float = 0.0, pal_decay: float | None = None,
+              momentum: float = 0.0, optimizer: _Optimizer = "sgd",
+              betas: tuple[float, float] | None = None, epsilon: float | None = None, pal_noise: float = 0.0,
+              pal_rate: float = 0.0, pal_decay: float | None = None,
               pal_seed: SupportsIndex = 0, record_layer: None = None, vectorized: bool = False,
               threads: SupportsIndex | None = None) -> float: ...
     @overload
     def train(self, inputs: Iterable[_Matrix] | Buffer, targets: Iterable[_Matrix] | Buffer, *,
               dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0, weight_decay: float = 0.0,
-              momentum: float = 0.0, pal_noise: float = 0.0, pal_rate: float = 0.0, pal_decay: float | None = None,
+              momentum: float = 0.0, optimizer: _Optimizer = "sgd",
+              betas: tuple[float, float] | None = None, epsilon: float | None = None, pal_noise: float = 0.0,
+              pal_rate: float = 0.0, pal_decay: float | None = None,
               pal_seed: SupportsIndex = 0, record_layer: SupportsIndex, vectorized: bool = False,
               threads: SupportsIndex | None = None) -> tuple[float, memoryview]: ...
     def state_dict(self) -> _Checkpoint: ...
@@ -176,8 +188,8 @@ class MultilayerGLE:
             patience: SupportsIndex | None = None, restore_best: bool = False, min_delta: float = 0.0,
             shuffle: bool = False, hold: SupportsIndex = 1, seed: SupportsIndex = 0, verbose: bool = False,
             checkpoint: str | os.PathLike[str] | None = None, repeat: SupportsIndex = 1,
-            eta_backward: float = 0.0, weight_decay: float = 0.0, momentum: float = 0.0,
-            pal_noise: float = 0.0,
+            eta_backward: float = 0.0, weight_decay: float = 0.0, momentum: float = 0.0, optimizer: _Optimizer = "sgd",
+            betas: tuple[float, float] | None = None, epsilon: float | None = None, pal_noise: float = 0.0,
             pal_rate: float = 0.0, pal_decay: float | None = None, pal_seed: SupportsIndex = 0,
             vectorized: bool = False, threads: SupportsIndex | None = None) -> FitHistory[float]: ...
 
@@ -196,7 +208,9 @@ class GLEPopulation:
     def train(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
               targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *,
               dt: float, tau_m: float, tau_r: float, eta: float, eta_backward: float = 0.0, weight_decay: float = 0.0,
-              momentum: float = 0.0, pal_noise: float = 0.0, pal_rate: float = 0.0, pal_decay: float | None = None,
+              momentum: float = 0.0, optimizer: _Optimizer = "sgd",
+              betas: tuple[float, float] | None = None, epsilon: float | None = None, pal_noise: float = 0.0,
+              pal_rate: float = 0.0, pal_decay: float | None = None,
               pal_seed: SupportsIndex = 0, threads: SupportsIndex | None = None) -> tuple[float, ...]: ...
     def fit(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
             targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, epochs: SupportsIndex, dt: float,
@@ -209,8 +223,8 @@ class GLEPopulation:
             patience: SupportsIndex | None = None, restore_best: bool = False, min_delta: float = 0.0,
             shuffle: bool = False, hold: SupportsIndex = 1, seed: SupportsIndex = 0, verbose: bool = False,
             checkpoint: str | os.PathLike[str] | None = None, repeat: SupportsIndex = 1,
-            eta_backward: float = 0.0, weight_decay: float = 0.0, momentum: float = 0.0,
-            pal_noise: float = 0.0,
+            eta_backward: float = 0.0, weight_decay: float = 0.0, momentum: float = 0.0, optimizer: _Optimizer = "sgd",
+            betas: tuple[float, float] | None = None, epsilon: float | None = None, pal_noise: float = 0.0,
             pal_rate: float = 0.0, pal_decay: float | None = None, pal_seed: SupportsIndex = 0,
             threads: SupportsIndex | None = None) -> FitHistory[tuple[float, ...]]: ...
     def set_eta_scale(self, layer: SupportsIndex, scale: float) -> None: ...

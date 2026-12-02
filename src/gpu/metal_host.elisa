@@ -230,10 +230,11 @@ module Shape:
                     dt: shape.rule.dt,
                     tau_m: shape.rule.tau_m,
                     tau_r: shape.rule.tau_r,
-                    eta: Layout::scaled_eta(shape.rule.eta, layers[index].eta_scale),
+                    eta: Layout::scaled_eta(shape.rule.eta, layers[index].descent.eta_scale),
                     eta_backward: shape.rule.eta_backward,
-                    weight_keep: Layout::scaled_keep(shape.rule.weight_keep, layers[index].eta_scale),
-                    alignment: Layout::alignment_for(layers, shape.layer_count, shape.rule.alignment, index, step)
+                    weight_keep: Layout::scaled_keep(shape.rule.weight_keep, layers[index].descent.eta_scale),
+                    alignment: Layout::alignment_for(layers, shape.layer_count, shape.rule.alignment, index, step),
+                    adam: Layout::adam_for(layers[index].descent, step)
                 },
                 strides: NetworkStrides{
                     count: shape.network_count,

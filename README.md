@@ -96,6 +96,25 @@ holds them in `velocity`, its weights' first. Weight decay still scales the
 weights directly, and backward and aligned weights learn without momentum.
 A call without momentum leaves training as it was.
 
+`optimizer="adam"` on the same calls moves every forward weight and bias
+by Adam instead. Its velocity becomes the average of its batch-mean
+gradients, decaying by `betas[0]`, and its `second_moment` the average of
+their squares, decaying by `betas[1]`. Each step moves the parameter by
+`eta` times the first average over the root of the second, both corrected
+for starting at zero, with `epsilon` added to the root. `betas` default to
+`(0.9, 0.999)` and `epsilon` to `1e-8`, so a first step moves every
+parameter by about `eta`:
+
+```python
+history = network.fit(inputs, targets, epochs=20, eta=0.001, optimizer="adam",
+                      dt=0.1, tau_m=0.4, tau_r=0.4)
+```
+
+Weight decay stays apart from the gradient, as in AdamW. The network counts
+its Adam steps for the corrections, and checkpoints keep the count, as
+`adam_steps`, with both moments. `momentum=` belongs to the default
+`optimizer="sgd"`.
+
 `eta_scale=` on `DenseGLE` multiplies the learning rate and the weight
 decay of that layer's forward weights and bias, and `0` freezes them.
 `network.set_eta_scale(layer, scale)` changes a scale between chunks, for
@@ -349,8 +368,8 @@ from the CPU's in the last bits. `python3 -m examples.sequence_classification` t
 classify sequences that arrive one value per step. Pass `--data` with the
 MNIST-1D pickle its authors publish to train on that instead of the
 built-in shapes, and `--device` to pick where it runs. Every step takes a
-gradient step, carried by momentum when a call sets one; the example takes
-plain steps.
+gradient step, carried by momentum or taken by Adam when a call asks; the
+example takes plain steps.
 
 ### Phaseless Alignment Learning
 
@@ -404,7 +423,8 @@ widths. On a GPU they also share each layer's activation and which of its
 options are set. Inputs and targets hold one chunk per network: an FP32 buffer of
 shape `(networks, steps, batch, width)`, or a sequence of the chunks
 `MultilayerGLE.train()` accepts. `train()` returns one loss per network,
-and with `momentum=` each network keeps velocities of its own.
+and with `momentum=` or `optimizer="adam"` each network keeps moments of its
+own; the networks share one count of Adam steps.
 `GLEPopulation.from_widths(count, batch, widths, seed=0)` builds `count`
 networks as `MultilayerGLE.from_widths` does, each from its own seeds, for
 an ensemble or a sweep over starting weights. `state_dicts()` and `GLEPopulation.from_state_dicts()` save and restore the
@@ -469,7 +489,8 @@ slower core holds a network for a few steps rather than a whole chunk.
    before the output weights update.
 3. Each layer propagates its error through its pre-update weights, then
    applies a batch-averaged update to its weights and bias, along their
-   velocities when a call sets a momentum. Its feedback is available to
+   velocities when a call sets a momentum or by Adam when a call asks for
+   it. Its feedback is available to
    the preceding layer on the next step.
 
 The CPU spreads a chunk over threads, which start once per chunk and meet
@@ -495,8 +516,9 @@ resumed = MultilayerGLE.from_state_dict(
 ```
 
 A checkpoint contains weights, biases, the traces and feedback needed
-for the next step, the velocities of a network trained with momentum, and
-the step count that picks PAL's noise. Resume with
+for the next step, the velocities of a network trained with momentum, the
+moments and step count of one trained by Adam, and the step count that
+picks PAL's noise. Resume with
 the next chunk and the same training settings. Choose another built
 backend in `from_state_dict()` to move the checkpoint to a different
 device.

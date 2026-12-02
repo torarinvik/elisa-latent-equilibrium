@@ -5,6 +5,7 @@ interface, so every field is 32 bits wide and the order matches `layout.h`,
 which the Metal kernels read.
 """
 include "../noise.elisa"
+include "../adam.elisa"
 
 # The offset of a part a layer does not have.
 const ABSENT: u32 = 0xFFFFFFFF
@@ -33,6 +34,31 @@ struct AlignmentLayout:
     input_noise: u32
 
 """
+How a chunk runs Adam, where `stepping` is one: how many Adam steps the
+network took before the chunk, how the second moments decay, and what keeps
+a step finite where a second moment is zero.
+"""
+struct AdamLayout:
+    stepping: u32
+    first_step: u32
+    second_decay: f32
+    epsilon: f32
+
+"""
+Where a layer keeps each forward weight's velocity and then each bias's, and
+Adam's second moments in the same order, or ABSENT where it keeps none. Each
+velocity is multiplied by `momentum` before a step's gradient is added to
+it, or decays by it under Adam.
+"""
+struct DescentLayout:
+    velocity: u32
+    second_moment: u32
+    momentum: f32
+    adam: AdamLayout
+    # What the layer multiplies the chunk's learning rate and weight decay by; one leaves them as they are.
+    eta_scale: f32
+
+"""
 Where one layer's buffers start inside the packed model state. `tau_m` and
 `tau_r` hold one time constant per neuron, or are ABSENT to use the call's.
 `backward` holds weights that carry errors to the inputs, with inputs as
@@ -41,15 +67,6 @@ what learning the backward weights keeps: each error's last slope, the
 errors with their second difference scaled out by each time constant, and
 the pull on each input.
 """
-"""
-Where a layer keeps each forward weight's velocity and then each bias's, or
-ABSENT where it keeps none, and what multiplies each velocity before a
-step's gradient is added to it.
-"""
-struct DescentLayout:
-    velocity: u32
-    momentum: f32
-
 struct LayerLayout:
     inputs: u32
     outputs: u32
@@ -70,8 +87,6 @@ struct LayerLayout:
     pull: u32
     alignment: AlignmentLayout
     descent: DescentLayout
-    # What the layer multiplies the chunk's learning rate and weight decay by; one leaves them as they are.
-    eta_scale: f32
 
 """
 How a chunk runs Phaseless Alignment Learning. Neurons below a layer with
@@ -100,6 +115,14 @@ struct AlignmentCall:
     noisy: u32
     key: u32
     input_key: u32
+
+# What one layer's step needs of Adam: whether it steps by Adam, the decay of the second moments, epsilon, and the bias corrections of both moments at this step.
+struct AdamCall:
+    stepping: u32
+    second_decay: f32
+    epsilon: f32
+    first_correction: f32
+    second_correction: f32
 
 """
 Everything a kernel needs to find one chunk's data and settings. A chunk
@@ -150,6 +173,7 @@ struct Dispatch:
     # What each update multiplies the weights by first: one less eta times the weight decay.
     weight_keep: f32
     alignment: AlignmentCall
+    adam: AdamCall
 
 """
 One sum per network over `count` values, written to that network's `loss`.
@@ -185,10 +209,11 @@ module Layout:
                 dt: plan.dt,
                 tau_m: plan.tau_m,
                 tau_r: plan.tau_r,
-                eta: scaled_eta(plan.eta, layers[index].eta_scale),
+                eta: scaled_eta(plan.eta, layers[index].descent.eta_scale),
                 eta_backward: plan.eta_backward,
-                weight_keep: scaled_keep(plan.weight_keep, layers[index].eta_scale),
-                alignment: alignment_for(layers, plan.layer_count, plan.alignment, index, step)
+                weight_keep: scaled_keep(plan.weight_keep, layers[index].descent.eta_scale),
+                alignment: alignment_for(layers, plan.layer_count, plan.alignment, index, step),
+                adam: adam_for(layers[index].descent, step)
             }
 
         # A layer's learning rate: the chunk's `eta` times the layer's `scale`.
@@ -215,6 +240,16 @@ module Layout:
                 key: Noise::key(plan.seed, absolute, index),
                 input_key: Noise::key(plan.seed, absolute, index - 1) if index > 0 else 0
             }
+
+        """
+        What Adam gives a layer that descends as `descent` at step `step` of a
+        chunk: the bias corrections of the network's Adam step count by then.
+        A layer steps by Adam only where it keeps both moments.
+        """
+        def adam_for(descent: DescentLayout, step: u32) -> AdamCall:
+            return AdamCall{stepping: 0, second_decay: 0.0, epsilon: 0.0, first_correction: 1.0, second_correction: 1.0} if descent.adam.stepping == 0 or descent.velocity == ABSENT or descent.second_moment == ABSENT
+            taken: u32 = descent.adam.first_step + step + 1
+            AdamCall{stepping: 1, second_decay: descent.adam.second_decay, epsilon: descent.adam.epsilon, first_correction: Adam::correction(descent.momentum, taken), second_correction: Adam::correction(descent.adam.second_decay, taken)}
 
         # Whether a step learns the layer's backward weights, its aligned weights, or both.
         def learns_backward_weights(call: Dispatch) -> bool:
@@ -252,7 +287,8 @@ module Layout:
                 eta: call.eta,
                 eta_backward: call.eta_backward,
                 weight_keep: call.weight_keep,
-                alignment: call.alignment
+                alignment: call.alignment,
+                adam: call.adam
             }
 
     private:
@@ -276,8 +312,7 @@ module Layout:
                 corrected_r: moved(layer.corrected_r, offset),
                 pull: moved(layer.pull, offset),
                 alignment: AlignmentLayout{aligned: moved(layer.alignment.aligned, offset), rate_change: moved(layer.alignment.rate_change, offset), input_noise: moved(layer.alignment.input_noise, offset)},
-                descent: DescentLayout{velocity: moved(layer.descent.velocity, offset), momentum: layer.descent.momentum},
-                eta_scale: layer.eta_scale
+                descent: DescentLayout{velocity: moved(layer.descent.velocity, offset), second_moment: moved(layer.descent.second_moment, offset), momentum: layer.descent.momentum, adam: layer.descent.adam, eta_scale: layer.descent.eta_scale}
             }
 
         # A part's offset `offset` values on, or ABSENT where the layer has no such part.

@@ -1,0 +1,120 @@
+"""
+How a step moves a layer's forward weights and biases once their gradients
+are summed over the batch. A layer descends in one of three ways, and each
+learning loop is compiled once for each so that none tests the way per
+weight: plainly along the gradient, through velocities that momentum
+carries from step to step, or by Adam, which divides each parameter's first
+moment by the root of its second. The learning loops take the way as their
+`Carries` argument: zero, one or two.
+"""
+
+extern sqrtf(value: f32) -> f32
+
+# Where a layer keeps what carries its steps from one to the next. Each is empty where the layer keeps none.
+struct Moments:
+    # The velocities, which are the gradients' first moments under Adam.
+    velocity: mutable view[f32]
+    # Adam's average squared gradients.
+    second: mutable view[f32]
+
+extend DenseLayer:
+    private:
+        const PLAIN_DESCENT: usize = 0
+        const MOMENTUM_DESCENT: usize = 1
+        const ADAM_DESCENT: usize = 2
+
+        # How the step moves the layer's parameters: plainly where it keeps no velocities, by Adam where the chunk runs it, else by momentum.
+        def descent_mode(work: LayerStep&) -> usize:
+            return PLAIN_DESCENT if work.layer.velocity.len == 0
+            ADAM_DESCENT if work.rule.adam.stepping and work.layer.second_moment.len != 0 else MOMENTUM_DESCENT
+
+        # How `rule` moves a layer's forward weights and biases at step `step` of a chunk.
+        def descent_at(rule: Rule, step: usize) -> Descent:
+            Descent{learning_rate: rule.eta, keep: rule.weight_keep, momentum: rule.momentum, adam: adam_step(rule, step)}
+
+        # Adam's settings at step `step` of a chunk, with the bias corrections of the network's Adam step count by then.
+        def adam_step(rule: Rule, step: usize) -> AdamStep:
+            return quiet_adam_step() if not rule.adam.stepping
+            taken: u32 = rule.adam.first_step + step.u32() + 1
+            AdamStep{second_decay: rule.adam.second_decay, epsilon: rule.adam.epsilon, first_correction: Adam::correction(rule.momentum, taken), second_correction: Adam::correction(rule.adam.second_decay, taken)}
+
+        def quiet_adam_step() -> AdamStep:
+            AdamStep{second_decay: 0.0, epsilon: 0.0, first_correction: 1.0, second_correction: 1.0}
+
+        def quiet_adam() -> AdamRule:
+            AdamRule{stepping: false, second_decay: 0.0, epsilon: 0.0, first_step: 0}
+
+        # The moments of the layer's forward weights, none where it keeps none.
+        def weight_moments(layer: LayerBuffers) -> Moments:
+            Moments{velocity: layer.velocity[0:(layer.weights.len if layer.velocity.len != 0 else 0)], second: layer.second_moment[0:(layer.weights.len if layer.second_moment.len != 0 else 0)]}
+
+        # The moments of the layer's biases, which follow the weights', none where it keeps none.
+        def bias_moments(layer: LayerBuffers) -> Moments:
+            Moments{velocity: layer.velocity[(layer.weights.len if layer.velocity.len != 0 else 0):layer.velocity.len], second: layer.second_moment[(layer.weights.len if layer.second_moment.len != 0 else 0):layer.second_moment.len]}
+
+        # A weight after one update: scaled by `descent.keep`, which is one without weight decay, plus its step along the gradient.
+        def learned_weight(weight: f32, gradient: f32, descent: Descent, batch_size: Dimension) -> f32:
+            requires batch_size > 0
+            weight * descent.keep + descent.learning_rate * gradient / batch_size.f32()
+
+        """
+        The velocity at `position` multiplied by `momentum` with the gradient
+        added, which is stored back and is what the parameter steps along. A
+        momentum of zero leaves the velocity equal to the gradient.
+        """
+        def carried_gradient(velocity: mutable view[f32], position: usize, gradient: f32, momentum: f32) -> f32:
+            velocity[position] <- momentum * velocity[position] + gradient
+            velocity[position]
+
+        """
+        Adam's step for the parameter at `position`, before the learning rate:
+        both moments take the batch's mean gradient, and the corrected first
+        moment is divided by the root of the corrected second.
+        """
+        def adam_direction(moments: Moments, position: usize, gradient: f32, descent: Descent) -> f32:
+            first: f32 = descent.momentum * moments.velocity[position] + (1.0 - descent.momentum) * gradient
+            second: f32 = descent.adam.second_decay * moments.second[position] + (1.0 - descent.adam.second_decay) * (gradient * gradient)
+            moments.velocity[position] <- first
+            moments.second[position] <- second
+            first * descent.adam.first_correction / (sqrtf(second * descent.adam.second_correction) + descent.adam.epsilon)
+
+        # Weight `position` after one update from its batch gradient, the way `Carries` names.
+        def moved_weight[Carries: usize](weight: f32, moments: Moments, position: usize, gradient: f32, descent: Descent, batch_size: Dimension) -> f32:
+            requires batch_size > 0
+            return learned_weight(weight, gradient, descent, batch_size) if Carries == PLAIN_DESCENT
+            return learned_weight(weight, carried_gradient(moments.velocity, position, gradient, descent.momentum), descent, batch_size) if Carries == MOMENTUM_DESCENT
+            weight * descent.keep + descent.learning_rate * adam_direction(moments, position, gradient / batch_size.f32(), descent)
+
+        # Bias `position` after one update from its batch gradient, the way `Carries` names; weight decay leaves biases as they are.
+        def moved_bias[Carries: usize](bias: f32, moments: Moments, position: usize, gradient: f32, descent: Descent, batch_size: Dimension) -> f32:
+            requires batch_size > 0
+            return bias + descent.learning_rate * gradient / batch_size.f32() if Carries == PLAIN_DESCENT
+            return bias + descent.learning_rate * carried_gradient(moments.velocity, position, gradient, descent.momentum) / batch_size.f32() if Carries == MOMENTUM_DESCENT
+            bias + descent.learning_rate * adam_direction(moments, position, gradient / batch_size.f32(), descent)
+
+        # Learns the biases of outputs `first_output` up to `stop_output` the way `mode` names.
+        def learn_bias(bias: mutable view[f32], moments: Moments, errors: view[f32], batch_size: Dimension, output_count: usize, first_output: usize, stop_output: usize, descent: Descent, mode: usize) -> void:
+            if mode == PLAIN_DESCENT:
+                learn_biases[0](bias, moments, errors, batch_size, output_count, first_output, stop_output, descent)
+            elif mode == MOMENTUM_DESCENT:
+                learn_biases[1](bias, moments, errors, batch_size, output_count, first_output, stop_output, descent)
+            else:
+                learn_biases[2](bias, moments, errors, batch_size, output_count, first_output, stop_output, descent)
+
+        # Learns the biases as `learn_bias` describes, the way `Carries` names.
+        def learn_biases[Carries: usize](bias: mutable view[f32], moments: Moments, errors: view[f32], batch_size: Dimension, output_count: usize, first_output: usize, stop_output: usize, descent: Descent) -> void:
+            requires batch_size > 0 and stop_output <= output_count
+            for output in first_output..<stop_output:
+                bias_gradient: f32 = for sample in 0..<batch_size |total: f32 = 0.0| -> total:
+                    total <- total + errors[sample * output_count + output]
+                bias[output] <- moved_bias[Carries](bias[output], moments, output, bias_gradient, descent, batch_size)
+
+        # Learns the weights of outputs `first` up to `stop` in blocks of `BlockWidth` features, compiled for the way the layer descends.
+        def learn_weights_in_mode[BlockWidth: usize](work: LayerStep&, first: usize, stop: usize) -> void:
+            mode: usize = descent_mode(work)
+            if mode == PLAIN_DESCENT:
+                learn_weights[BlockWidth, 0](work.layer.weights, work.transposed, weight_moments(work.layer), work.layer.errors, work.inputs, work.batch, work.width, work.outputs, first, stop, work.descent)
+            elif mode == MOMENTUM_DESCENT:
+                learn_weights[BlockWidth, 1](work.layer.weights, work.transposed, weight_moments(work.layer), work.layer.errors, work.inputs, work.batch, work.width, work.outputs, first, stop, work.descent)
+            else:
+                learn_weights[BlockWidth, 2](work.layer.weights, work.transposed, weight_moments(work.layer), work.layer.errors, work.inputs, work.batch, work.width, work.outputs, first, stop, work.descent)

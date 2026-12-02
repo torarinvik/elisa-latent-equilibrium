@@ -1,0 +1,19 @@
+"""
+Adam's bias corrections, which the CPU backend and the GPU layouts share.
+Adam keeps two averages of each parameter's gradient, its first and its
+second moment, that start at zero and decay by `first_decay` and
+`second_decay` each step. After `steps` steps an average is short by the
+decay raised to `steps`, so it is divided by one less that power.
+"""
+
+module Adam:
+    public:
+        # `base` raised to `exponent`, by repeated squaring, so it needs nothing beyond multiplication.
+        def power(base: f32, exponent: u32) -> f32:
+            for bit in 0..<32 |result: f32 = 1.0, square: f32 = base| -> result:
+                result <- result * square if (exponent >> bit.u32()) & 1 == 1 else result
+                square <- square * square
+
+        # What corrects an average that decays by `decay` and started at zero, once it has taken `steps` steps.
+        def correction(decay: f32, steps: u32) -> f32:
+            1.0 / (1.0 - power(decay, steps))

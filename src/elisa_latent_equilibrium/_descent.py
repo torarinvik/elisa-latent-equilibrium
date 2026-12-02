@@ -1,0 +1,96 @@
+"""How a step moves the forward weights and biases, and the moments a layer keeps for it.
+
+Plain descent keeps nothing. Momentum keeps a velocity for each forward
+weight and bias. Adam keeps the velocities as each parameter's first moment
+and a second moment beside them.
+"""
+from array import array
+
+from ._arguments import _buffer, _finite_fp32, _momentum
+
+# The moments a layer keeps, in the order checkpoints list them.
+_MOMENTS = ("velocity", "second_moment")
+# Adam's decays and epsilon where a call gives none.
+_DEFAULT_BETAS = (0.9, 0.999)
+_DEFAULT_EPSILON = 1e-8
+# Past this many Adam steps every decay below one has vanished from the bias corrections in FP32,
+# so the count the backends take stops there and their 32-bit step counts never overflow.
+_ADAM_STEP_LIMIT = 2**31
+# The Adam settings of a chunk that does not run Adam.
+_QUIET_ADAM = {"stepping": False, "second_decay": 0.0, "epsilon": 0.0, "first_step": 0}
+
+
+def _descent(optimizer, momentum, betas, epsilon, adam_steps):
+    """The momentum and the Adam settings every backend takes for one chunk.
+
+    Under Adam the momentum is what the first moments decay by, betas[0],
+    and `adam_steps` the Adam steps the network took before the chunk.
+    """
+    momentum = _momentum(momentum)
+    if optimizer == "sgd":
+        if betas is not None or epsilon is not None:
+            raise ValueError("betas and epsilon belong to optimizer='adam'")
+        return momentum, _QUIET_ADAM
+    if optimizer != "adam":
+        raise ValueError(f"unknown optimizer {optimizer!r}; choose sgd or adam")
+    if momentum != 0.0:
+        raise ValueError("momentum belongs to optimizer='sgd'; under Adam the first moments decay by betas[0]")
+    first_decay, second_decay = _betas(_DEFAULT_BETAS if betas is None else betas)
+    epsilon = _finite_fp32(_DEFAULT_EPSILON if epsilon is None else epsilon, "epsilon")
+    if not epsilon > 0:
+        raise ValueError("epsilon must be positive")
+    return first_decay, {"stepping": True, "second_decay": second_decay, "epsilon": epsilon,
+                         "first_step": min(adam_steps, _ADAM_STEP_LIMIT)}
+
+
+def _betas(betas):
+    """Adam's two decays: finite FP32 numbers from zero up to one."""
+    try:
+        decays = tuple(betas)
+    except TypeError as error:
+        raise TypeError("betas expects a pair of numbers") from error
+    if len(decays) != 2:
+        raise ValueError("betas expects a pair of numbers")
+    decays = tuple(_finite_fp32(decay, "betas") for decay in decays)
+    if not all(0 <= decay < 1 for decay in decays):
+        raise ValueError("betas must each be at least zero and less than one")
+    return decays
+
+
+def _wanted_moments(momentum, adam):
+    """The moments a chunk needs: velocities under momentum, and second moments too under Adam."""
+    return _MOMENTS if adam["stepping"] else _MOMENTS[:1] if momentum != 0.0 else ()
+
+
+def _moment_count(layer):
+    """How many values each moment of a layer holds: one per forward weight, then one per bias."""
+    return layer.inputs * layer.outputs + layer.outputs
+
+
+def _start_layer_moments(layer, names):
+    """Give a host layer zero moments `names` where it keeps none yet."""
+    for name in names:
+        if not len(getattr(layer, name)):
+            setattr(layer, name, array("f", [0]) * _moment_count(layer))
+
+
+def _start_entry_moments(entry, names):
+    """Give a checkpoint entry zero moments `names` where it keeps none yet."""
+    for name in names:
+        if entry.get(name) is None:
+            entry[name] = array("f", [0]) * (entry["inputs"] * entry["outputs"] + entry["outputs"])
+
+
+def _restore_moments(layer, state, position):
+    """Give a layer built from checkpoint entry `state` the moments the entry keeps."""
+    for name in _MOMENTS:
+        if state.get(name) is not None:
+            setattr(layer, name, _buffer(state[name], _moment_count(layer), f"layers[{position}].{name}"))
+
+
+def _check_moments(layer, position):
+    """Refuse a layer whose moments are neither empty nor one FP32 value per forward weight and bias."""
+    for name in _MOMENTS:
+        part = getattr(layer, name)
+        if type(part) is not array or part.typecode != "f" or len(part) not in (0, _moment_count(layer)):
+            raise ValueError(f"layers[{position}].{name} expects none or {_moment_count(layer)} FP32 values")

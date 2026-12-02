@@ -24,8 +24,8 @@ struct OutputGroup:
     weights: mutable view[f32]
     # Empty where the layer keeps no transposed copy of its weights.
     transposed: mutable view[f32]
-    # The velocities of the layer's weights, or empty where it keeps none.
-    velocity: mutable view[f32]
+    # What carries the steps of the layer's weights, empty where it keeps nothing.
+    moments: Moments
     errors: view[f32]
     inputs: view[f32]
     batch_size: Dimension
@@ -289,12 +289,7 @@ extend DenseLayer:
                 feedback[position] <- 0.0
             add_rows_to_runs(feedback[first:first + BLOCK_RUNS * input_count], weights, errors[sample * output_count:(sample + BLOCK_RUNS) * output_count], FourTotals{total_stride: input_count, row_stride: input_count, row_count: output_count, scale_stride: output_count, scale_step: 1}, input_count)
 
-        """
-        Learns the weights of four outputs, in the widest pieces of sixteen,
-        eight or four features their rows hold. `Carries` is one where the
-        layer keeps velocities and zero where it keeps none, so that each
-        case compiles a loop of its own.
-        """
+        # Learns the weights of four outputs, in the widest pieces of sixteen, eight or four features their rows hold, moved the way `Carries` names.
         def learn_four_outputs[Carries: usize](group: OutputGroup) -> void:
             requires NARROWEST_BLOCK <= group.input_count and group.output + BLOCK_RUNS <= group.output_count
             if group.input_count >= BLOCK_LANES:
@@ -323,7 +318,7 @@ extend DenseLayer:
             gradients: f32[Size] = sums_of_four_runs[Lanes, Size](zeroed, group.inputs[feature:group.inputs.len], group.errors[group.output:group.errors.len], FourTotals{total_stride: Lanes, row_stride: group.input_count, row_count: group.batch_size, scale_stride: 1, scale_step: group.output_count}, 0)
             for lane in 0..<Size:
                 if lane % Lanes >= first_learned:
-                    store_learned_weight[Carries](group.weights, group.transposed, group.velocity, group.output + lane / Lanes, feature + lane % Lanes, gradients[lane], group.descent, group.batch_size, group.input_count, group.output_count)
+                    store_learned_weight[Carries](group.weights, group.transposed, group.moments, group.output + lane / Lanes, feature + lane % Lanes, gradients[lane], group.descent, group.batch_size, group.input_count, group.output_count)
 
         # Whether a layer learns a panel of sixteen outputs at a time, which needs its transposed weights and drive memory.
         def learns_by_panel(work: LayerStep&) -> bool:
@@ -335,23 +330,26 @@ extend DenseLayer:
             if work.rule.eta != 0.0:
                 for panel in first..<stop:
                     first_output: usize = panel * BLOCK_LANES
-                    learn_panel(OutputGroup{weights: work.layer.weights, transposed: work.transposed, velocity: weight_velocities(work.layer), errors: work.layer.errors, inputs: work.inputs, batch_size: work.batch, input_count: work.width, output_count: work.outputs, output: first_output, descent: descent_of(work.rule)}, work.drives[panel * work.batch * BLOCK_LANES:(panel + 1) * work.batch * BLOCK_LANES])
-                    learn_bias(work.layer.bias, bias_velocities(work.layer), work.layer.errors, work.batch, work.outputs, first_output, (first_output + BLOCK_LANES if first_output + BLOCK_LANES < work.outputs else work.outputs), descent_of(work.rule))
+                    learn_panel(OutputGroup{weights: work.layer.weights, transposed: work.transposed, moments: weight_moments(work.layer), errors: work.layer.errors, inputs: work.inputs, batch_size: work.batch, input_count: work.width, output_count: work.outputs, output: first_output, descent: work.descent}, work.drives[panel * work.batch * BLOCK_LANES:(panel + 1) * work.batch * BLOCK_LANES], descent_mode(work))
+                    learn_bias(work.layer.bias, bias_moments(work.layer), work.layer.errors, work.batch, work.outputs, first_output, (first_output + BLOCK_LANES if first_output + BLOCK_LANES < work.outputs else work.outputs), work.descent, descent_mode(work))
 
         """
         Learns the weights of the sixteen outputs from `group.output`, four
         inputs at a time. Their errors are first copied side by side into
         `gathered`, sample after sample, so that every four inputs read them
         from the nearest cache. Each gradient still adds the batch in order,
-        so the bits match learning four outputs at a time.
+        so the bits match learning four outputs at a time. `mode` names the
+        way the layer descends.
         """
-        def learn_panel(group: OutputGroup, gathered: mutable view[f32]) -> void:
-            if group.velocity.len == 0:
+        def learn_panel(group: OutputGroup, gathered: mutable view[f32], mode: usize) -> void:
+            if mode == PLAIN_DESCENT:
                 learn_panel_weights[0](group, gathered)
-            else:
+            elif mode == MOMENTUM_DESCENT:
                 learn_panel_weights[1](group, gathered)
+            else:
+                learn_panel_weights[2](group, gathered)
 
-        # Learns the panel's weights as `learn_panel` describes; `Carries` is one where the layer keeps velocities, as `learn_four_outputs` describes.
+        # Learns the panel's weights as `learn_panel` describes, moved the way `Carries` names.
         def learn_panel_weights[Carries: usize](group: OutputGroup, gathered: mutable view[f32]) -> void:
             requires gathered.len == group.batch_size * BLOCK_LANES and NARROWEST_BLOCK <= group.input_count
             gather_panel_errors(group.errors, gathered, group.batch_size, group.output, group.output_count)
@@ -373,12 +371,12 @@ extend DenseLayer:
             gradients: f32[64] = sums_of_four_runs[16, 64](zeroed, gathered, group.inputs[feature:group.inputs.len], FourTotals{total_stride: BLOCK_LANES, row_stride: BLOCK_LANES, row_count: group.batch_size, scale_stride: 1, scale_step: group.input_count}, 0)
             for lane in 0..<BLOCK_RUNS * BLOCK_LANES:
                 if lane / BLOCK_LANES >= first_learned and group.output + lane % BLOCK_LANES < group.output_count:
-                    store_learned_weight[Carries](group.weights, group.transposed, group.velocity, group.output + lane % BLOCK_LANES, feature + lane / BLOCK_LANES, gradients[lane], group.descent, group.batch_size, group.input_count, group.output_count)
+                    store_learned_weight[Carries](group.weights, group.transposed, group.moments, group.output + lane % BLOCK_LANES, feature + lane / BLOCK_LANES, gradients[lane], group.descent, group.batch_size, group.input_count, group.output_count)
 
-        # Learns one weight from its gradient, through its velocity where `Carries` is one, and copies it into the transposed weights, when the layer keeps them.
-        def store_learned_weight[Carries: usize](weights: mutable view[f32], transposed: mutable view[f32], velocity: mutable view[f32], output: usize, feature: usize, gradient: f32, descent: Descent, batch_size: Dimension, input_count: usize, output_count: usize) -> void:
+        # Learns one weight from its gradient, the way `Carries` names, and copies it into the transposed weights, when the layer keeps them.
+        def store_learned_weight[Carries: usize](weights: mutable view[f32], transposed: mutable view[f32], moments: Moments, output: usize, feature: usize, gradient: f32, descent: Descent, batch_size: Dimension, input_count: usize, output_count: usize) -> void:
             requires batch_size > 0
             position: usize = output * input_count + feature
-            weights[position] <- learned_weight(weights[position], (gradient if Carries == 0 else carried_gradient(velocity, position, gradient, descent.momentum)), descent, batch_size)
+            weights[position] <- moved_weight[Carries](weights[position], moments, position, gradient, descent, batch_size)
             if transposed.len != 0:
                 transposed[packed_position(feature, output, input_count)] <- weights[position]

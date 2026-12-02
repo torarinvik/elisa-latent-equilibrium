@@ -4,8 +4,10 @@ from array import array
 from operator import index
 from types import SimpleNamespace
 
-from ._arguments import (_alignment, _buffer, _check_time_constants, _eta_scale, _finite_fp32, _matrix, _momentum,
+from ._arguments import (_alignment, _buffer, _check_time_constants, _eta_scale, _finite_fp32, _matrix,
                          _step_parameters, _thread_count, _time_constants, _weight_keep)
+from ._descent import (_check_moments, _descent, _restore_moments, _start_entry_moments, _start_layer_moments,
+                       _wanted_moments)
 from ._datasets import (final_rates, folds, mean_rates, present, rescale, sequence_batches, split, standardize,
                         unstandardize)
 from ._initialization import InitializedLayer
@@ -51,6 +53,8 @@ class DenseGLE(InitializedLayer):
     and the weight decay of the layer's forward weights and bias; 0 freezes
     them. A layer trained with momentum keeps a velocity for each forward
     weight and bias in `velocity`, the weights' first; it is empty until then.
+    Under Adam the velocities are the first moments, and `second_moment`
+    holds the second moments in the same order.
     """
 
     def __init__(self, batch, inputs, outputs, weights, *, bias=None, activation="linear",
@@ -82,6 +86,7 @@ class DenseGLE(InitializedLayer):
         self.errors = zeros * (batch * outputs)
         self.feedback = zeros * (batch * inputs)
         self.velocity = array("f")
+        self.second_moment = array("f")
 
     def __repr__(self):
         return (f"DenseGLE(batch={self.batch}, inputs={self.inputs}, outputs={self.outputs}, "
@@ -180,7 +185,7 @@ def _sequence_buffer(values, rows, columns, name):
 
 _MODEL_FIELDS = ("activation", "tau_m", "tau_r", "backward_weights", "aligned_weights", "eta_scale")
 # The parts of a layer's state that only some layers have, in the order checkpoints list them.
-_MODEL_PARTS = ("tau_m", "tau_r", "backward_weights", "error_slope", "aligned_weights", "velocity")
+_MODEL_PARTS = ("tau_m", "tau_r", "backward_weights", "error_slope", "aligned_weights", "velocity", "second_moment")
 
 
 def _borrowed(buffer):
@@ -208,19 +213,15 @@ def _layer_checkpoint(layer, parts, detach=list):
 
 
 def _record(layer, state):
-    """A CPU layer's buffers, learning-rate scale and velocities, as the CPU backend takes them."""
-    return {**dict(zip(_STATE_FIELDS, state)), "eta_scale": layer.eta_scale, "velocity": layer.velocity}
+    """A CPU layer's buffers, learning-rate scale and moments, as the CPU backend takes them."""
+    return {**dict(zip(_STATE_FIELDS, state)), "eta_scale": layer.eta_scale, "velocity": layer.velocity,
+            "second_moment": layer.second_moment}
 
 
 def _model_part(layer, name):
-    """A layer's part `name` of _MODEL_PARTS, or None where it has none, as velocities have until momentum."""
+    """A layer's part `name` of _MODEL_PARTS, or None where it has none, as moments have until used."""
     part = getattr(layer, name)
     return None if part is None or not len(part) else part
-
-
-def _velocity_count(layer):
-    """How many velocities a layer keeps: one per forward weight and one per bias."""
-    return layer.inputs * layer.outputs + layer.outputs
 
 
 def _host_parts(layer, state):
@@ -241,6 +242,8 @@ class MultilayerGLE(NetworkWorkflow):
         self._gpu = None
         # How many steps the network has taken, which picks the noise Phaseless Alignment Learning draws.
         self._steps = 0
+        # How many of them stepped by Adam, which sets Adam's bias corrections.
+        self._adam_steps = 0
         states = self._validated_state()
         if any(layer.activation == "softmax" for layer in self._layers[:-1]):
             raise ValueError("softmax is an activation for the last layer")
@@ -298,15 +301,14 @@ class MultilayerGLE(NetworkWorkflow):
                 if id(buffer) in seen:
                     raise ValueError(f"layers[{position}].{name} must have independent storage")
                 seen.add(id(buffer))
-            if (type(layer.velocity) is not array or layer.velocity.typecode != "f"
-                    or len(layer.velocity) not in (0, _velocity_count(layer))):
-                raise ValueError(f"layers[{position}].velocity expects none or {_velocity_count(layer)} FP32 values")
+            _check_moments(layer, position)
             states.append(state)
             width = layer.outputs
         return states
 
     def run(self, inputs, signals, *, dt, tau_m, tau_r, eta, eta_backward=0.0, weight_decay=0.0, momentum=0.0,
-            pal_noise=0.0, pal_rate=0.0, pal_decay=None, pal_seed=0, record_layer=None, threads=None):
+            optimizer="sgd", betas=None, epsilon=None, pal_noise=0.0, pal_rate=0.0, pal_decay=None, pal_seed=0,
+            record_layer=None, threads=None):
         """Train on paired sequences of batch matrices, taking one step per pair.
 
         With record_layer set, return a read-only FP32 snapshot with shape
@@ -325,6 +327,16 @@ class MultilayerGLE(NetworkWorkflow):
         call to call, and are kept in checkpoints. Backward and aligned
         weights learn without momentum.
 
+        optimizer="adam" moves every forward weight and bias by Adam instead:
+        its velocity becomes the average of its batch-mean gradients, decaying
+        by betas[0], its second moment the average of their squares, decaying
+        by betas[1], and it moves by eta times the first average over the
+        root of the second, both corrected for starting at zero, with epsilon
+        added to the root. betas default to (0.9, 0.999) and epsilon to 1e-8.
+        Weight decay stays decoupled from the gradient, as in AdamW. The
+        network counts its Adam steps for the corrections, and checkpoints
+        keep the count and both moments.
+
         A positive pal_noise turns on Phaseless Alignment Learning: neurons
         below a layer with backward weights receive uniform noise of that
         standard deviation at every step, the layer's aligned weights learn
@@ -336,11 +348,12 @@ class MultilayerGLE(NetworkWorkflow):
         """
         return self._run(inputs, signals, "signals", dt, tau_m, tau_r, eta, record_layer,
                          threads=threads, eta_backward=eta_backward, weight_decay=weight_decay,
-                         momentum=momentum, alignment=(pal_noise, pal_rate, pal_decay, pal_seed))
+                         descent=(optimizer, momentum, betas, epsilon),
+                         alignment=(pal_noise, pal_rate, pal_decay, pal_seed))
 
     def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, eta_backward=0.0, weight_decay=0.0, momentum=0.0,
-              pal_noise=0.0, pal_rate=0.0, pal_decay=None, pal_seed=0, record_layer=None, vectorized=False,
-              threads=None):
+              optimizer="sgd", betas=None, epsilon=None, pal_noise=0.0, pal_rate=0.0, pal_decay=None, pal_seed=0,
+              record_layer=None, vectorized=False, threads=None):
         """Train on targets and return pre-update mean squared error.
 
         With record_layer set, return (mean_loss, trajectory). An empty
@@ -350,13 +363,14 @@ class MultilayerGLE(NetworkWorkflow):
         On the CPU, threads caps how many threads wide layers spread over;
         the result does not depend on it. eta_backward is the learning rate
         of the layers' backward weights, weight_decay shrinks the forward
-        weights and momentum carries their steps on as run() describes, and the pal_ settings turn on Phaseless
-        Alignment Learning as run() describes. The loss is the mean
+        weights, momentum carries their steps on and optimizer="adam" moves
+        them by Adam as run() describes, and the pal_ settings turn on
+        Phaseless Alignment Learning as run() describes. The loss is the mean
         squared distance between rates and targets for every activation.
         """
         return self._run(inputs, targets, "targets", dt, tau_m, tau_r, eta, record_layer,
                          vectorized=vectorized, threads=threads, eta_backward=eta_backward,
-                         weight_decay=weight_decay, momentum=momentum,
+                         weight_decay=weight_decay, descent=(optimizer, momentum, betas, epsilon),
                          alignment=(pal_noise, pal_rate, pal_decay, pal_seed))
 
     def _models(self, dt):
@@ -364,15 +378,15 @@ class MultilayerGLE(NetworkWorkflow):
         return [] if all(layer.is_plain for layer in self._layers) else [layer._model(dt) for layer in self._layers]
 
     def _run(self, inputs, values, values_name, dt, tau_m, tau_r, eta, record_layer, *, vectorized=False,
-             threads=None, eta_backward=0.0, weight_decay=0.0, momentum=0.0, alignment=(0.0, 0.0, None, 0)):
+             threads=None, eta_backward=0.0, weight_decay=0.0, descent=("sgd", 0.0, None, None),
+             alignment=(0.0, 0.0, None, 0)):
         supervised = values_name == "targets"
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
         integration.append(_finite_fp32(eta_backward, "eta_backward"))
         integration.append(_weight_keep(integration[3], weight_decay))
-        momentum = _momentum(momentum)
+        momentum, adam = _descent(*descent, self._adam_steps)
         alignment = _alignment(*alignment, self._steps)
-        if momentum != 0.0:
-            self._start_velocities()
+        self._start_moments(_wanted_moments(momentum, adam))
         if self._gpu is not None:
             for layer in self._layers:
                 _check_time_constants(layer, integration[0])
@@ -402,12 +416,12 @@ class MultilayerGLE(NetworkWorkflow):
         trajectory = array("f", [0]) * (steps * stride)
         if self._gpu is not None:
             loss = self._gpu.run(frames, incoming, trajectory, recorded_index, batch, steps,
-                                 supervised, integration, alignment, momentum)
+                                 supervised, integration, alignment, (momentum, adam))
         else:
             _cpu = _cpu_backend()
             records = [_record(layer, state) for layer, state in zip(self._layers, states)]
             arguments = (records, self._models(integration[0]), frames, incoming, trajectory, recorded_index,
-                         batch, steps, *integration, momentum, alignment)
+                         batch, steps, *integration, momentum, adam, alignment)
             if supervised:
                 loss = _cpu.train_sequence(*arguments, vectorized, _thread_count(threads))
                 valid = loss != -1.0
@@ -417,25 +431,24 @@ class MultilayerGLE(NetworkWorkflow):
             if not valid:
                 raise ValueError("state and sequence buffers must match layer dimensions")
         self._steps += steps
+        self._adam_steps += steps if adam["stepping"] else 0
         if record_layer is None:
             return loss
         captured = memoryview(trajectory).toreadonly().cast("B").cast(
             "f", (steps, batch, recorded_width))
         return (loss, captured) if supervised else captured
 
-    def _start_velocities(self):
-        """Give every layer zero velocities where the network keeps none yet."""
+    def _start_moments(self, names):
+        """Give every layer zero moments `names` where the network keeps none yet."""
         if self._gpu is None:
             for layer in self._layers:
-                if not layer.velocity:
-                    layer.velocity = array("f", [0]) * _velocity_count(layer)
+                _start_layer_moments(layer, names)
             return
-        if self._gpu.keeps_velocities:
+        if all(self._gpu.keeps(name) for name in names):
             return
         checkpoint = self._checkpoint(_borrowed)
         for entry in checkpoint["layers"]:
-            if entry.get("velocity") is None:
-                entry["velocity"] = array("f", [0]) * (entry["inputs"] * entry["outputs"] + entry["outputs"])
+            _start_entry_moments(entry, names)
         restored = type(self).from_state_dict(checkpoint, device=self._device)
         self._layers, self._gpu = restored._layers, restored._gpu
 
@@ -449,7 +462,7 @@ class MultilayerGLE(NetworkWorkflow):
             parts = self._gpu.snapshot()
         else:
             parts = (_host_parts(layer, state) for layer, state in zip(self._layers, self._validated_state()))
-        return {"version": 1, "steps": self._steps,
+        return {"version": 1, "steps": self._steps, **_adam_count(self._adam_steps),
                 "layers": [_layer_checkpoint(layer, state, detach) for layer, state in zip(self._layers, parts)]}
 
     @classmethod
@@ -465,17 +478,17 @@ class MultilayerGLE(NetworkWorkflow):
             for name in (*_STATE_FIELDS[2:], *(("error_slope",) if "error_slope" in state else ())):
                 buffer = getattr(layer, name)
                 buffer[:] = _buffer(state[name], len(buffer), f"layers[{position}].{name}")
-            _restore_velocity(layer, state, position)
+            _restore_moments(layer, state, position)
             layers.append(layer)
         network = cls(layers, device=device)
         network._steps = index(checkpoint.get("steps", 0))
+        network._adam_steps = index(checkpoint.get("adam_steps", 0))
         return network
 
 
-def _restore_velocity(layer, state, position):
-    """Give a layer built from checkpoint entry `state` the velocities the entry keeps, if any."""
-    if state.get("velocity") is not None:
-        layer.velocity = _buffer(state["velocity"], _velocity_count(layer), f"layers[{position}].velocity")
+def _adam_count(adam_steps):
+    """A checkpoint's count of Adam steps, which it lists only once the network has taken some."""
+    return {"adam_steps": adam_steps} if adam_steps else {}
 
 
 from ._devices import available_devices  # noqa: E402  (imports names defined above)

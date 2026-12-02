@@ -17,6 +17,8 @@ struct LayerBuffers:
     eta_scale: f32
     # Each forward weight's velocity and then each bias's, which momentum carries from step to step; empty where the layer keeps none.
     velocity: mutable view[f32]
+    # Each forward weight's and then each bias's average squared gradient, which Adam keeps; empty where the layer keeps none.
+    second_moment: mutable view[f32]
 
 """
 What sets a layer apart from the plain one: linear neurons, the same time
@@ -66,15 +68,37 @@ struct Alignment:
     first_step: u32
 
 """
+How a chunk runs Adam, where `stepping` says it does. Each parameter's first
+moment decays by the rule's momentum and its second moment by
+`second_decay`; `epsilon` keeps a step finite where the second moment is
+zero; and the network took `first_step` Adam steps before the chunk.
+"""
+struct AdamRule:
+    stepping: bool
+    second_decay: f32
+    epsilon: f32
+    first_step: u32
+
+# Adam's settings at one step: the rule's, and the bias corrections of that step.
+struct AdamStep:
+    second_decay: f32
+    epsilon: f32
+    first_correction: f32
+    second_correction: f32
+
+"""
 How a step moves each weight: scaled by `keep` first, which is one without
 weight decay, then along its gradient at `learning_rate`. Where the layer
 keeps velocities, the gradient adds to the weight's velocity, which
 `momentum` carries on from the step before, and the weight moves along that.
+Where the chunk runs Adam, the velocity is the gradient's first moment, and
+`adam` says how it and the second moment become the step.
 """
 struct Descent:
     learning_rate: f32
     keep: f32
     momentum: f32
+    adam: AdamStep
 
 # How a chunk integrates and learns.
 struct Rule:
@@ -89,6 +113,7 @@ struct Rule:
     weight_keep: f32
     # What each velocity is multiplied by before a step's gradient is added to it, in layers that keep velocities.
     momentum: f32
+    adam: AdamRule
     vectorized: bool
     # Whether the last layer is trained on targets instead of driven by error signals.
     supervised: bool
@@ -158,6 +183,8 @@ struct LayerStep:
     width: usize
     outputs: usize
     rule: Rule
+    # How the step moves the layer's forward weights and biases.
+    descent: Descent
     # Whether this layer is trained on targets, which only the last layer of a supervised chunk is.
     supervised: bool
     # False where nothing reads the layer's feedback before the next step overwrites it.

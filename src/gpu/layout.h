@@ -21,11 +21,22 @@ struct AlignmentLayout {
     unsigned int aligned, rate_change, input_noise;
 };
 
-// Where a layer keeps each forward weight's velocity and then each bias's, or ABSENT where it keeps
-// none, and what multiplies each velocity before a step's gradient is added to it.
+// How a chunk runs Adam, where `stepping` is set: how many Adam steps the network took before the
+// chunk, how the second moments decay, and what keeps a step finite where a second moment is zero.
+struct AdamLayout {
+    unsigned int stepping, first_step;
+    float second_decay, epsilon;
+};
+
+// Where a layer keeps each forward weight's velocity and then each bias's, and Adam's second
+// moments in the same order, or ABSENT where it keeps none; what multiplies each velocity before a
+// step's gradient is added to it, or decays it under Adam; how the chunk runs Adam; and what the
+// layer multiplies the chunk's learning rate and weight decay by.
 struct DescentLayout {
-    unsigned int velocity;
+    unsigned int velocity, second_moment;
     float momentum;
+    AdamLayout adam;
+    float eta_scale;
 };
 
 struct LayerLayout {
@@ -41,8 +52,6 @@ struct LayerLayout {
     unsigned int error_slope, corrected_m, corrected_r, pull;
     AlignmentLayout alignment;
     DescentLayout descent;
-    // What the layer multiplies the chunk's learning rate and weight decay by.
-    float eta_scale;
 };
 
 // What one layer's step needs of Phaseless Alignment Learning. `scale` is the noise one count of
@@ -53,6 +62,13 @@ struct AlignmentCall {
     unsigned int noisy, key, input_key;
 };
 
+// What one layer's step needs of Adam: whether it steps by Adam, the decay of the second moments,
+// epsilon, and the bias corrections of the first and second moments at this step.
+struct AdamCall {
+    unsigned int stepping;
+    float second_decay, epsilon, first_correction, second_correction;
+};
+
 struct Dispatch {
     LayerLayout layer;
     unsigned int batch, input, signal, squares, capture;
@@ -60,6 +76,7 @@ struct Dispatch {
     // weight_keep scales the weights before each update: one less eta times the weight decay.
     float dt, tau_m, tau_r, eta, eta_backward, weight_keep;
     AlignmentCall alignment;
+    AdamCall adam;
 };
 
 // How far apart the networks of a population lie. Network `n` keeps each part

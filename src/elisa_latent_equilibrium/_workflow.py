@@ -154,15 +154,17 @@ class NetworkWorkflow:
         Each row of a batch runs on its own, so a network trained on large
         batches can predict one sample at a time, and the other way round.
         """
-        from . import DenseGLE, _MODEL_FIELDS, _borrowed, _restore_velocity
+        from . import DenseGLE, _MODEL_FIELDS, _borrowed
+        from ._descent import _restore_moments
         checkpoint = self._checkpoint(_borrowed)
         layers = [DenseGLE(batch, state["inputs"], state["outputs"], state["weights"], bias=state["bias"],
                            **{name: state[name] for name in _MODEL_FIELDS if name in state})
                   for state in checkpoint["layers"]]
         for position, (layer, state) in enumerate(zip(layers, checkpoint["layers"])):
-            _restore_velocity(layer, state, position)
+            _restore_moments(layer, state, position)
         network = type(self)(layers, device=self.device if device is None else device)
         network._steps = checkpoint["steps"]
+        network._adam_steps = checkpoint.get("adam_steps", 0)
         return network
 
     def save(self, path):
@@ -187,6 +189,7 @@ class NetworkWorkflow:
         if _shape(restored) != _shape(self):
             raise ValueError("the checkpoint's layers differ from this network's in size or activation")
         self._layers, self._gpu, self._steps = restored._layers, restored._gpu, restored._steps
+        self._adam_steps = restored._adam_steps
 
     def set_eta_scale(self, layer, scale):
         """Multiply layer `layer`'s learning rate and weight decay by `scale` from now on; 0 freezes it."""

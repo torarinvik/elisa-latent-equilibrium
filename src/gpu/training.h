@@ -29,6 +29,7 @@ static inline Dispatch for_network(PopulationDispatch every, unsigned int networ
     call.layer.alignment.rate_change = moved(call.layer.alignment.rate_change, offset);
     call.layer.alignment.input_noise = moved(call.layer.alignment.input_noise, offset);
     call.layer.descent.velocity = moved(call.layer.descent.velocity, offset);
+    call.layer.descent.second_moment = moved(call.layer.descent.second_moment, offset);
     call.input += network * every.strides.input;
     call.signal += network * every.strides.signal;
     call.squares += network * every.strides.squares;
@@ -370,8 +371,21 @@ static inline float carried(device float *state, LayerLayout layer, unsigned int
     return state[velocity];
 }
 
+// Adam's step for parameter `position`, before the learning rate, from its batch's mean gradient:
+// both moments take the gradient, and the corrected first moment is divided by the root of the
+// corrected second.
+static inline float adam_direction(device float *state, Dispatch call, unsigned int position, float gradient) {
+    const unsigned int first = call.layer.descent.velocity + position;
+    const unsigned int second = call.layer.descent.second_moment + position;
+    const float momentum = call.layer.descent.momentum;
+    state[first] = momentum * state[first] + (1.0f - momentum) * gradient;
+    state[second] = call.adam.second_decay * state[second] + (1.0f - call.adam.second_decay) * (gradient * gradient);
+    return state[first] * call.adam.first_correction
+           / (sqrt(state[second] * call.adam.second_correction) + call.adam.epsilon);
+}
+
 // Elements below the weight threads take one input for a group of outputs. The rest are biases.
-// A layer's velocities hold its weights' first, then its biases'.
+// A layer's velocities and second moments hold its weights' first, then its biases'.
 // Each gradient adds its samples in order, as it would alone.
 template <unsigned int Size>
 static inline void learn_outputs(device float *state, device float *chunk,
@@ -380,9 +394,12 @@ static inline void learn_outputs(device float *state, device float *chunk,
     const unsigned int weight_threads = groups_of(layer.outputs, Size) * layer.inputs;
     if (index >= weight_threads) {
         const unsigned int output = index - weight_threads;
-        const float gradient = carried(state, layer, layer.outputs * layer.inputs + output,
-                                       add_in_order(0, state, layer.errors + output, call.batch, layer.outputs));
-        state[layer.bias + output] += call.eta * gradient / float(call.batch);
+        const unsigned int position = layer.outputs * layer.inputs + output;
+        const float sum = add_in_order(0, state, layer.errors + output, call.batch, layer.outputs);
+        if (call.adam.stepping)
+            state[layer.bias + output] += call.eta * adam_direction(state, call, position, sum / float(call.batch));
+        else
+            state[layer.bias + output] += call.eta * carried(state, layer, position, sum) / float(call.batch);
         return;
     }
     const device float *inputs = call.external_input ? chunk : state;
@@ -449,8 +466,12 @@ static inline void learn_outputs(device float *state, device float *chunk,
     for (unsigned int item = 0; item < length; ++item) {
         const unsigned int position = (first + item) * layer.inputs + feature;
         const unsigned int weight = layer.weights + position;
-        state[weight] = state[weight] * call.weight_keep
-                        + call.eta * carried(state, layer, position, gradients[item]) / float(call.batch);
+        if (call.adam.stepping)
+            state[weight] = state[weight] * call.weight_keep
+                            + call.eta * adam_direction(state, call, position, gradients[item] / float(call.batch));
+        else
+            state[weight] = state[weight] * call.weight_keep
+                            + call.eta * carried(state, layer, position, gradients[item]) / float(call.batch);
     }
 }
 

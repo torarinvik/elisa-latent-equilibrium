@@ -113,7 +113,7 @@ oldest GPU generation the kernels support, `sm_70` by default.
 
 CUDA picks one of two paths per chunk. Small layers, every population of
 more than one network, and every network with a layer that is not plain
-or that keeps velocities for momentum run the whole chunk in a single
+or that keeps moments for momentum or Adam run the whole chunk in a single
 kernel launch. Once a plain network's
 largest forward pass reaches about a million multiply-accumulates, each
 phase becomes a cuBLAS matrix multiply, whose summation order can differ
