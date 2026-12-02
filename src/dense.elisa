@@ -51,8 +51,15 @@ module DenseLayer:
             for feature in 0..<width |total: f32 = bias| -> total:
                 total <- total + weights[weight_offset + feature] * inputs[input_offset + feature]
 
+        # The narrowest rows whose drives a vectorized step sums in any order.
+        const REASSOCIATED_WIDTH: usize = 64
+
+        # Whether a step sums each drive over rows of `width` weights in any order.
+        def reassociates(vectorized: bool, width: usize) -> bool:
+            vectorized and width >= REASSOCIATED_WIDTH
+
         def project_rate(weights: view[f32], inputs: view[f32], bias: f32, weight_offset: usize, input_offset: usize, width: usize, vectorized: bool) -> f32:
-            if vectorized and width >= 64:
+            if reassociates(vectorized, width):
                 project_vectorized(weights, inputs, bias, weight_offset, input_offset, width)
             else:
                 project(weights, inputs, bias, weight_offset, input_offset, width)
@@ -186,16 +193,16 @@ module DenseLayer:
             for sample in grouped_stop..<stop:
                 if work.transposed.len != 0:
                     project_all(work.transposed, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs)
-                advance_plain_neurons(work, sample)
+                advance_plain_neurons(work, sample, work.transposed.len != 0)
                 if work.feeds_back:
                     propagate_feedback(work.layer.weights, work.layer.errors, work.layer.feedback, sample, work.width, work.outputs)
 
-        # Advances one sample of a plain layer, whose rates hold its drives when the layer sums by input.
-        def advance_plain_neurons(work: LayerStep&, sample: usize) -> void:
+        # Advances one sample of a plain layer, whose rates hold its drives where `drives_written`.
+        def advance_plain_neurons(work: LayerStep&, sample: usize, drives_written: bool) -> void:
             if work.supervised:
-                store(work.squared_errors, sample, target_neurons(work.layer, work.transposed.len != 0, work.inputs, work.signals, sample, work.width, work.outputs, work.rule.dt, work.rule.tau_m, work.rule.tau_r, work.rule.vectorized))
+                store(work.squared_errors, sample, target_neurons(work.layer, drives_written, work.inputs, work.signals, sample, work.width, work.outputs, work.rule.dt, work.rule.tau_m, work.rule.tau_r, work.rule.vectorized))
             else:
-                update_neurons(work.layer.weights, work.transposed.len != 0, work.layer.bias, work.inputs, work.signals, work.layer.soma, work.layer.error_state, work.layer.rates, work.layer.errors, sample, work.width, work.outputs, work.rule.dt, work.rule.tau_m, work.rule.tau_r, work.rule.vectorized)
+                update_neurons(work.layer.weights, drives_written, work.layer.bias, work.inputs, work.signals, work.layer.soma, work.layer.error_state, work.layer.rates, work.layer.errors, sample, work.width, work.outputs, work.rule.dt, work.rule.tau_m, work.rule.tau_r, work.rule.vectorized)
 
         @inline(never)
         def forward_general_samples(work: LayerStep&, first: usize, stop: usize) -> void:

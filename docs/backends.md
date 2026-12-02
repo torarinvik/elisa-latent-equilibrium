@@ -51,6 +51,12 @@ each of those sums would be one long chain of additions, each waiting on
 the one before, so the layer keeps a single panel and each run of four
 samples sums its own drives by input, which gives the same bits.
 
+With `vectorized=True`, a layer of 64 inputs or more sums each drive over
+its own row in any order and keeps no copy. Each run of four samples sums
+the drives of two outputs at a time, so every row of the weights is read
+once for the four samples rather than once for each. Samples past the last
+group of four sum their drives one at a time.
+
 ## Metal
 
 Metal, CUDA and ROCm run the full update

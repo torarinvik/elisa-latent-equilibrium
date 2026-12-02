@@ -59,6 +59,28 @@ class ThreadTests(unittest.TestCase):
                 with self.subTest(method=method, vectorized=vectorized, threads=threads):
                     self.assertEqual(self.trained(method, threads, vectorized), alone)
 
+    def test_drives_summed_four_samples_at_a_time_in_any_order_change_nothing(self):
+        """
+        A vectorized step sums the drives of wide rows four samples and two
+        outputs at a time; a batch four does not divide and an odd number of
+        outputs leave samples and an output to the one-at-a-time sums.
+        """
+        widths, batch = (130, 131, 129), 6
+
+        def trained(threads):
+            model = network(17, batch, widths)
+            inputs = packed(9, (self.STEPS, batch, widths[0]))
+            signals = packed(10, (self.STEPS, batch, widths[-1]))
+            loss, trajectory = model.train(inputs, signals, threads=threads, record_layer=0, vectorized=True,
+                                           **OPTIONS)
+            return loss, trajectory.tobytes(), b"".join(array("f", values).tobytes() for values in state(model))
+
+        alone = trained(1)
+        for threads in (2, 3, 16):
+            for part, shared, lone in zip(("loss", "trajectory", "state"), trained(threads), alone):
+                with self.subTest(threads=threads, part=part):
+                    self.assertEqual(shared, lone)
+
     def test_wide_layers_shared_at_a_small_batch_change_nothing(self):
         """
         A layer of many weights spreads over the threads even for one or two

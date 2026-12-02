@@ -83,7 +83,7 @@ extend DenseLayer:
         before. Reassociated sums over many inputs need no copy.
         """
         def keeps_transposed(input_count: usize, output_count: usize, vectorized: bool) -> bool:
-            (output_count >= BLOCK_LANES or input_count >= NARROW_BY_INPUT) and not (vectorized and input_count >= 64)
+            (output_count >= BLOCK_LANES or input_count >= NARROW_BY_INPUT) and not reassociates(vectorized, input_count)
 
         """
         Whether a layer rounds each product of its drives before adding it,

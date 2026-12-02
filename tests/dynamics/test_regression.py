@@ -87,13 +87,20 @@ class RegressionTests(unittest.TestCase):
                     self.assert_close(getattr(actual, field), getattr(expected, field))
 
     def test_vectorized_projection_with_immutable_chunks_and_tail_features(self):
-        random = Random(177)
-        batch = 4
+        # Six samples leave two past the last group of four; odd widths leave an output past the last pair.
+        # A layer with an activation of its own takes the general path.
+        for batch, activation in ((4, None), (6, None), (6, "tanh")):
+            with self.subTest(batch=batch, activation=activation):
+                self.check_vectorized_projection(Random(177), batch, activation)
+
+    def check_vectorized_projection(self, random, batch, activation):
         widths = (67, 71, 5)
         steps = 9
+        own = {} if activation is None else dict(activation=activation)
         ordered = MultilayerGLE(DenseGLE(batch, width, outputs,
-                                         [random.uniform(-.05, .05) for _ in range(width * outputs)])
-                                for width, outputs in zip(widths, widths[1:]))
+                                         [random.uniform(-.05, .05) for _ in range(width * outputs)],
+                                         **(own if position == 0 else {}))
+                                for position, (width, outputs) in enumerate(zip(widths, widths[1:])))
         fast = MultilayerGLE.from_state_dict(ordered.state_dict())
 
         def chunk(width):

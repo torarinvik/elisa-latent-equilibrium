@@ -66,7 +66,7 @@ extend DenseLayer:
 
         # Writes one sample's drives into `drives`, each summed over its own row of the weights, four rows together where they round each product.
         def project_each(weights: view[f32], bias: view[f32], inputs: view[f32], drives: mutable view[f32], sample: usize, input_count: usize, output_count: usize, vectorized: bool) -> void:
-            grouped: usize = 0 if vectorized and input_count >= 64 else grouped_count(output_count)
+            grouped: usize = 0 if reassociates(vectorized, input_count) else grouped_count(output_count)
             for group in 0..<grouped / BLOCK_RUNS:
                 project_four(weights, bias, inputs, drives, sample, input_count, output_count, BLOCK_RUNS * group)
             for output in grouped..<output_count:
