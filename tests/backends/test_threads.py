@@ -121,6 +121,30 @@ class ThreadTests(unittest.TestCase):
                     with self.subTest(method=method, vectorized=vectorized, threads=threads, part=part):
                         self.assertEqual(swept, lone)
 
+    def test_a_network_with_little_work_is_swept_by_the_threads_it_pays_for(self):
+        """
+        Narrow layers and a small batch leave no layer enough work to share,
+        but the whole network enough for three threads to sweep it. The batch
+        makes six runs of samples, the last of two, and no more threads take
+        part than there are runs.
+        """
+        batch, widths = 22, (5, 24, 24, 24, 3)
+
+        def trained(method, threads):
+            model = network(17, batch, widths)
+            inputs = packed(9, (self.STEPS, batch, widths[0]))
+            signals = packed(10, (self.STEPS, batch, widths[-1]))
+            result = getattr(model, method)(inputs, signals, threads=threads, record_layer=1, **OPTIONS)
+            loss, trajectory = result if method == "train" else (None, result)
+            return loss, trajectory.tobytes(), b"".join(array("f", values).tobytes() for values in state(model))
+
+        for method in ("train", "run"):
+            alone = trained(method, 1)
+            for threads in (2, 3, 7, 16):
+                for part, swept, lone in zip(("loss", "trajectory", "state"), trained(method, threads), alone):
+                    with self.subTest(method=method, threads=threads, part=part):
+                        self.assertEqual(swept, lone)
+
     def test_extended_layers_are_identical_on_any_number_of_threads(self):
         random = Random(9)
 

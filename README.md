@@ -459,7 +459,9 @@ layer of a few dozen neurons is worth sharing; a layer with too little work
 is stepped by one thread while the others wait. A network whose layers are
 all small sweeps the whole network instead: each run of samples advances
 through every layer, then every layer learns at once, so the threads meet
-twice a step rather than after each layer's phases. Backward weights that
+twice a step rather than after each layer's phases. Meeting less often,
+such a network is shared on less work, though never by more threads than
+it has runs of samples. Backward weights that
 learn keep a network layer by layer. `threads=` on `run()`
 and `train()` caps how many are used, and defaults to the available cores
 up to sixteen. The result is the same bits on any number of threads. The
