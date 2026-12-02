@@ -15,6 +15,8 @@ struct LayerBuffers:
     feedback: mutable view[f32]
     # What the layer multiplies the network's learning rate and weight decay by; one leaves them as they are, zero freezes the layer.
     eta_scale: f32
+    # Each forward weight's velocity and then each bias's, which momentum carries from step to step; empty where the layer keeps none.
+    velocity: mutable view[f32]
 
 """
 What sets a layer apart from the plain one: linear neurons, the same time
@@ -63,6 +65,17 @@ struct Alignment:
     seed: u32
     first_step: u32
 
+"""
+How a step moves each weight: scaled by `keep` first, which is one without
+weight decay, then along its gradient at `learning_rate`. Where the layer
+keeps velocities, the gradient adds to the weight's velocity, which
+`momentum` carries on from the step before, and the weight moves along that.
+"""
+struct Descent:
+    learning_rate: f32
+    keep: f32
+    momentum: f32
+
 # How a chunk integrates and learns.
 struct Rule:
     dt: f32
@@ -74,6 +87,8 @@ struct Rule:
     # What each step multiplies the forward weights by before adding their gradient: one less
     # eta times the weight decay, so exactly one without decay.
     weight_keep: f32
+    # What each velocity is multiplied by before a step's gradient is added to it, in layers that keep velocities.
+    momentum: f32
     vectorized: bool
     # Whether the last layer is trained on targets instead of driven by error signals.
     supervised: bool

@@ -21,6 +21,13 @@ struct AlignmentLayout {
     unsigned int aligned, rate_change, input_noise;
 };
 
+// Where a layer keeps each forward weight's velocity and then each bias's, or ABSENT where it keeps
+// none, and what multiplies each velocity before a step's gradient is added to it.
+struct DescentLayout {
+    unsigned int velocity;
+    float momentum;
+};
+
 struct LayerLayout {
     unsigned int inputs, outputs;
     unsigned int weights, bias, soma, error_state, rates, errors, feedback;
@@ -33,6 +40,7 @@ struct LayerLayout {
     // second difference scaled out by each time constant, and the pull on each input.
     unsigned int error_slope, corrected_m, corrected_r, pull;
     AlignmentLayout alignment;
+    DescentLayout descent;
     // What the layer multiplies the chunk's learning rate and weight decay by.
     float eta_scale;
 };

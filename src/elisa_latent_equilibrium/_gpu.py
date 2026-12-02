@@ -18,8 +18,11 @@ _PLAIN_PARTS = 7
 # potentials, rates, errors and feedback, and each error's last slope.
 _DYNAMIC_PARTS = (2, 3, 4, 5, 6, 10)
 # Where `device_state` puts the parts a checkpoint keeps, in the order checkpoints list them:
-# the seven buffers, the time constants, the backward weights, the last slopes, the aligned weights.
-_CHECKPOINT_PARTS = (*range(11), 14)
+# the seven buffers, the time constants, the backward weights, the last slopes, the aligned weights,
+# the velocities.
+_CHECKPOINT_PARTS = (*range(11), 14, 17)
+# Where `device_state` puts the velocities.
+_VELOCITY_PART = 17
 # Each backend library loaded once, and its kernels compiled once, for every trainer of the process.
 _BACKENDS = {}
 _BACKENDS_LOCK = Lock()
@@ -89,14 +92,16 @@ def device_state(layer, state):
     """A layer's device state: its seven buffers, then each further part, or None where it has none.
 
     The further parts are the per-neuron time constants, the backward
-    weights, what learning those keeps between and within steps, and the
-    aligned weights with what learning them keeps within a step.
+    weights, what learning those keeps between and within steps, the
+    aligned weights with what learning them keeps within a step, and the
+    velocities of the forward weights and biases.
     """
     learns = layer.backward_weights is not None
     zeros = lambda count: array("f", [0]) * count if learns else None
     neurons, inputs = layer.batch * layer.outputs, layer.batch * layer.inputs
     return (*state, layer.tau_m, layer.tau_r, layer.backward_weights, layer.error_slope,
-            zeros(neurons), zeros(neurons), zeros(inputs), layer.aligned_weights, zeros(neurons), zeros(inputs))
+            zeros(neurons), zeros(neurons), zeros(inputs), layer.aligned_weights, zeros(neurons), zeros(inputs),
+            layer.velocity or None)
 
 
 def _float_bits(value):
@@ -157,7 +162,8 @@ class GPUTraining:
                         dynamic.extend((len(initial), len(part)))
                     initial.extend(part)
             if described:
-                offsets.append(_float_bits(layers[position].eta_scale))
+                # The momentum, which each chunk sets, ahead of the learning-rate scale.
+                offsets.extend((_float_bits(0.0), _float_bits(layers[position].eta_scale)))
         self._count = len(initial)
         if self._count > _UINT_MAX:
             raise ValueError("model state exceeds the GPU backend's 32-bit indexing limit")
@@ -177,6 +183,17 @@ class GPUTraining:
         self.memory_bytes = 0
         self.phase_seconds = None
 
+    @property
+    def keeps_velocities(self):
+        """Whether the layers keep velocities, which momentum needs."""
+        return any(counts[_VELOCITY_PART] is not None for counts in self._counts)
+
+    def _set_momentum(self, momentum):
+        """Give every layer `momentum` for the chunks that follow."""
+        width = len(self._layout) // self._layer_count
+        for position in range(self._layer_count):
+            self._layout[(position + 1) * width - 2] = _float_bits(momentum)
+
     def set_eta_scale(self, position, scale):
         """Give layer `position` a new learning-rate scale for the chunks that follow."""
         width = len(self._layout) // self._layer_count
@@ -186,12 +203,14 @@ class GPUTraining:
         if self._handle:
             self._library.elisa_gpu_destroy(self._handle)
 
-    def run(self, frames, signals, trajectory, record_layer, batch, steps, supervised, parameters, alignment):
+    def run(self, frames, signals, trajectory, record_layer, batch, steps, supervised, parameters, alignment,
+            momentum=0.0):
         """Run one chunk per network. Returns one loss per network, or one float for a single network.
 
         `parameters` holds dt, tau_m, tau_r, eta, eta_backward and the factor
-        weight decay leaves on the weights each step, and
-        `alignment` the Phaseless Alignment Learning settings.
+        weight decay leaves on the weights each step,
+        `alignment` the Phaseless Alignment Learning settings, and
+        `momentum` what carries the velocities of layers that keep them.
         """
         losses = (c_float * self._networks)()
         seconds = c_double()
@@ -205,6 +224,7 @@ class GPUTraining:
             raise ValueError("chunk exceeds the GPU backend's 32-bit indexing limit")
         with self._lock:
             self._check_state()
+            self._set_momentum(momentum)
             shared = (_pointer(frames), _pointer(signals), batch, steps, record_layer, supervised,
                       *parameters, *(alignment[name] for name in ("deviation", "rate", "decay", "seed", "first_step")),
                       losses, _pointer(trajectory), byref(seconds), byref(memory), phases, error)

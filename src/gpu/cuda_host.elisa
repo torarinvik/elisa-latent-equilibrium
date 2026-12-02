@@ -155,9 +155,10 @@ module Plan:
             }
 
         # Whether every layer is linear, shares the call's time constants, and has no backward weights.
+        # Whether every layer is plain and keeps no velocities, which the matrix path's updates have no room for.
         def all_plain(layers: LayerLayout&, plan: ChunkPlan) -> bool:
             for index in 0..<plan.layer_count:
-                return false if layers[index].activation != 0 or layers[index].tau_m != ABSENT or layers[index].tau_r != ABSENT or layers[index].backward != ABSENT
+                return false if layers[index].activation != 0 or layers[index].tau_m != ABSENT or layers[index].tau_r != ABSENT or layers[index].backward != ABSENT or layers[index].descent.velocity != ABSENT
             true
 
         # The most elements any single task of a step has to cover, over all networks.

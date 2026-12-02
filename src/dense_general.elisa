@@ -257,7 +257,7 @@ extend DenseLayer:
         def learn_backward(work: LayerStep&, first: usize, stop: usize) -> void:
             if learns_backward(work):
                 if work.outputs >= 64:
-                    learn_weights[128](work.model.backward, work.transposed[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, work.rule.eta_backward, 1.0)
+                    learn_weights[128, 0](work.model.backward, work.transposed[0:0], work.scratch.rate_change[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, Descent{learning_rate: work.rule.eta_backward, keep: 1.0, momentum: 0.0})
                 else:
-                    learn_weights[32](work.model.backward, work.transposed[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, work.rule.eta_backward, 1.0)
+                    learn_weights[32, 0](work.model.backward, work.transposed[0:0], work.scratch.rate_change[0:0], work.scratch.pull, work.scratch.corrected_m, work.batch, work.outputs, work.width, first, stop, Descent{learning_rate: work.rule.eta_backward, keep: 1.0, momentum: 0.0})
             learn_aligned(work, first, stop)

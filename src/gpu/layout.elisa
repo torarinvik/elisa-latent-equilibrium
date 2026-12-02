@@ -41,6 +41,15 @@ what learning the backward weights keeps: each error's last slope, the
 errors with their second difference scaled out by each time constant, and
 the pull on each input.
 """
+"""
+Where a layer keeps each forward weight's velocity and then each bias's, or
+ABSENT where it keeps none, and what multiplies each velocity before a
+step's gradient is added to it.
+"""
+struct DescentLayout:
+    velocity: u32
+    momentum: f32
+
 struct LayerLayout:
     inputs: u32
     outputs: u32
@@ -60,6 +69,7 @@ struct LayerLayout:
     corrected_r: u32
     pull: u32
     alignment: AlignmentLayout
+    descent: DescentLayout
     # What the layer multiplies the chunk's learning rate and weight decay by; one leaves them as they are.
     eta_scale: f32
 
@@ -266,6 +276,7 @@ module Layout:
                 corrected_r: moved(layer.corrected_r, offset),
                 pull: moved(layer.pull, offset),
                 alignment: AlignmentLayout{aligned: moved(layer.alignment.aligned, offset), rate_change: moved(layer.alignment.rate_change, offset), input_noise: moved(layer.alignment.input_noise, offset)},
+                descent: DescentLayout{velocity: moved(layer.descent.velocity, offset), momentum: layer.descent.momentum},
                 eta_scale: layer.eta_scale
             }
 

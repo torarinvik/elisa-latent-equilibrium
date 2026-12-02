@@ -120,6 +120,14 @@ def _weight_keep(eta, weight_decay):
     return keep
 
 
+def _momentum(value):
+    """What carries each velocity from one step to the next: a finite FP32 number from zero up to one."""
+    momentum = _finite_fp32(value, "momentum")
+    if not 0 <= momentum < 1:
+        raise ValueError("momentum must be at least zero and less than one")
+    return momentum
+
+
 def _check_time_constants(layer, dt):
     """Refuse a layer whose own time constants are shorter than the step."""
     for name in ("tau_m", "tau_r"):

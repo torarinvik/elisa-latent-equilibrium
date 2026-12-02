@@ -109,12 +109,15 @@ def advance_potentials(layer, sample, inputs, dt, noise=()):
     layer["rates"][sample] = softmax(rates) if layer["activation"] == "softmax" else rates
 
 
-def step_layer(layer, inputs, signals, supervised, dt, eta, eta_backward, alignment=None, weight_decay=0.):
+def step_layer(layer, inputs, signals, supervised, dt, eta, eta_backward, alignment=None, weight_decay=0.,
+               momentum=0.):
     """Step one layer on a batch; return the squared distance from the targets when supervised.
 
     `alignment` is None without Phaseless Alignment Learning, else what
     `layer_alignment` gives for this layer. Each forward weight is scaled
-    by one less eta times weight_decay before its gradient is added.
+    by one less eta times weight_decay before its gradient is added. With
+    momentum, each forward weight and bias moves along its velocity: the
+    velocity times momentum plus the batch's summed gradient.
     """
     batch, outputs, width = len(inputs), len(layer["weights"]), len(layer["weights"][0])
     slope_of = SLOPE[layer["activation"]]
@@ -152,11 +155,21 @@ def step_layer(layer, inputs, signals, supervised, dt, eta, eta_backward, alignm
             pulls.append([wanted - carried for wanted, carried in zip(implied, backward_carry(corrected_m))])
         corrected.append(corrected_m)
     keep = 1. - eta * weight_decay
+    if momentum:
+        layer.setdefault("velocity", [[0.] * width for _ in range(outputs)])
+        layer.setdefault("bias_velocity", [0.] * outputs)
     for neuron in range(outputs):
         for feature in range(width):
-            layer["weights"][neuron][feature] = layer["weights"][neuron][feature] * keep + eta / batch * sum(
-                layer["errors"][sample][neuron] * inputs[sample][feature] for sample in range(batch))
-        layer["bias"][neuron] += eta / batch * sum(layer["errors"][sample][neuron] for sample in range(batch))
+            gradient = sum(layer["errors"][sample][neuron] * inputs[sample][feature] for sample in range(batch))
+            if "velocity" in layer:
+                layer["velocity"][neuron][feature] = momentum * layer["velocity"][neuron][feature] + gradient
+                gradient = layer["velocity"][neuron][feature]
+            layer["weights"][neuron][feature] = layer["weights"][neuron][feature] * keep + eta / batch * gradient
+        gradient = sum(layer["errors"][sample][neuron] for sample in range(batch))
+        if "bias_velocity" in layer:
+            layer["bias_velocity"][neuron] = momentum * layer["bias_velocity"][neuron] + gradient
+            gradient = layer["bias_velocity"][neuron]
+        layer["bias"][neuron] += eta / batch * gradient
     if layer["backward"] is not None:
         for feature in range(width):
             for neuron in range(outputs):
@@ -186,7 +199,8 @@ def layer_alignment(layers, position, deviation, rate, decay, seed, step):
                 input_key=noise_key(seed, step, position - 1) if position else None)
 
 
-def step_network(layers, inputs, signals, supervised, dt, eta, eta_backward, alignment=None, weight_decay=0.):
+def step_network(layers, inputs, signals, supervised, dt, eta, eta_backward, alignment=None, weight_decay=0.,
+                 momentum=0.):
     """Step every layer in turn; return the mean squared error when the last one is supervised.
 
     `alignment` is None, or a dict of deviation, rate, decay, seed and the
@@ -199,5 +213,5 @@ def step_network(layers, inputs, signals, supervised, dt, eta, eta_backward, ali
         downstream = signals if is_last else [row[:] for row in layers[position + 1]["feedback"]]
         settings = None if alignment is None else layer_alignment(layers, position, **alignment)
         squared = step_layer(layer, upstream, downstream, supervised and is_last, dt, eta, eta_backward, settings,
-                             weight_decay)
+                             weight_decay, momentum)
     return squared / (len(inputs) * len(layers[-1]["weights"]))

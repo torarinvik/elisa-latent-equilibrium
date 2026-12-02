@@ -180,13 +180,23 @@ module Training:
         def reads_aligned(call: Dispatch) -> bool:
             call.layer.backward != ABSENT and call.alignment.scale != 0.0
 
-        # Elements below `inputs * outputs` are weights. The rest are biases.
+        # Elements below `inputs * outputs` are weights. The rest are biases, whose velocities follow the weights'.
         def learn_element(state: mutable f32&, chunk: mutable f32&, call: Dispatch, index: u32) -> void:
             weight_count: u32 = call.layer.inputs * call.layer.outputs
             if index < weight_count:
-                state[call.layer.weights + index] <- state[call.layer.weights + index] * call.weight_keep + call.eta * weight_gradient(state, chunk, call, index) / call.batch.f32()
+                state[call.layer.weights + index] <- state[call.layer.weights + index] * call.weight_keep + call.eta * carried(state, call.layer, index, weight_gradient(state, chunk, call, index)) / call.batch.f32()
             else:
-                state[call.layer.bias + index - weight_count] <- state[call.layer.bias + index - weight_count] + call.eta * bias_gradient(state, call, index - weight_count) / call.batch.f32()
+                state[call.layer.bias + index - weight_count] <- state[call.layer.bias + index - weight_count] + call.eta * carried(state, call.layer, index, bias_gradient(state, call, index - weight_count)) / call.batch.f32()
+
+        """
+        The gradient parameter `position` steps along: its own where the layer
+        keeps no velocities, else its velocity multiplied by the momentum with
+        the gradient added, which is stored back.
+        """
+        def carried(state: mutable f32&, layer: LayerLayout, position: u32, gradient: f32) -> f32:
+            return gradient if layer.descent.velocity == ABSENT
+            state[layer.descent.velocity + position] <- layer.descent.momentum * state[layer.descent.velocity + position] + gradient
+            state[layer.descent.velocity + position]
 
     private:
         # The drive of neuron `index`, with its noise where the layer's neurons receive noise.

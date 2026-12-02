@@ -6,9 +6,9 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _borrowed, _cpu_backend, _layer_checkpoint, _record,
-               _sequence_buffer)
-from ._arguments import (_alignment, _check_time_constants, _eta_scale, _finite_fp32, _step_parameters,
+from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _borrowed, _cpu_backend, _layer_checkpoint, _model_part,
+               _record, _sequence_buffer)
+from ._arguments import (_alignment, _check_time_constants, _eta_scale, _finite_fp32, _momentum, _step_parameters,
                          _thread_count, _weight_keep)
 from ._population_fit import PopulationFitting
 from ._workflow import _chunk, _repeat
@@ -16,7 +16,7 @@ from ._workflow import _chunk, _repeat
 
 def _kind(layer):
     """What a layer's device layout depends on beyond its shape."""
-    return (layer.activation, layer.eta_scale, *(getattr(layer, name) is None for name in _MODEL_PARTS))
+    return (layer.activation, layer.eta_scale, *(_model_part(layer, name) is None for name in _MODEL_PARTS))
 
 
 class GLEPopulation(PopulationFitting):
@@ -107,7 +107,7 @@ class GLEPopulation(PopulationFitting):
             for member in self._members:
                 member.reset_state()
 
-    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, eta_backward=0.0, weight_decay=0.0,
+    def train(self, inputs, targets, *, dt, tau_m, tau_r, eta, eta_backward=0.0, weight_decay=0.0, momentum=0.0,
               pal_noise=0.0, pal_rate=0.0, pal_decay=None, pal_seed=0, threads=None):
         """Train every network on its own chunk and return each pre-update mean squared error.
 
@@ -117,16 +117,21 @@ class GLEPopulation(PopulationFitting):
         width. Every network takes the same number of steps. On the CPU,
         threads caps how many threads share the networks; the result does
         not depend on it. eta_backward is the learning rate of the layers'
-        backward weights, and weight_decay and the pal_ settings work as
-        MultilayerGLE.run() describes.
+        backward weights, and weight_decay, momentum and the pal_ settings
+        work as MultilayerGLE.run() describes; each network keeps its own
+        velocities.
         """
         width, outputs = self._shape[0][1], self._shape[-1][2]
         backward_rate = _finite_fp32(eta_backward, "eta_backward")
         alignment = _alignment(pal_noise, pal_rate, pal_decay, pal_seed, self._steps)
         _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
         rates = (backward_rate, _weight_keep(integration[3], weight_decay))
+        momentum = _momentum(momentum)
+        if momentum != 0.0:
+            self._start_velocities()
         if self._device == "cpu":
-            return self._train_on_cpu(inputs, targets, (*integration, *rates), alignment, _thread_count(threads))
+            return self._train_on_cpu(inputs, targets, (*integration, *rates, momentum), alignment,
+                                      _thread_count(threads))
         for layer in self._layers:
             _check_time_constants(layer, integration[0])
         batch = self._shape[0][0]
@@ -137,9 +142,23 @@ class GLEPopulation(PopulationFitting):
         if steps == 0:
             raise ValueError("targets must contain at least one frame")
         losses = self._gpu.run(frames, wanted, array("f"), len(self._shape), batch, steps, True,
-                               (*integration, *rates), alignment)
+                               (*integration, *rates), alignment, momentum)
         self._steps += steps
         return losses if self._count > 1 else (losses,)
+
+    def _start_velocities(self):
+        """Give every network's layers zero velocities where they keep none yet."""
+        if self._gpu is None:
+            for member in self._members:
+                member._start_velocities()
+            return
+        if self._gpu.keeps_velocities:
+            return
+        checkpoints = self._checkpoints(_borrowed)
+        for entry in (entry for checkpoint in checkpoints for entry in checkpoint["layers"]):
+            entry["velocity"] = array("f", [0]) * (entry["inputs"] * entry["outputs"] + entry["outputs"])
+        restored = type(self).from_state_dicts(checkpoints, device=self._device)
+        self._gpu, self._layers = restored._gpu, restored._layers
 
     def _train_on_cpu(self, inputs, targets, integration, alignment, threads):
         batch, width, outputs = *self._shape[0][:2], self._shape[-1][2]
