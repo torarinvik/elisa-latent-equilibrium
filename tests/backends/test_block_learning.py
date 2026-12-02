@@ -1,4 +1,5 @@
 """Block learning on Metal: the block's loss, its exact gradient, the boundary and the optimizers."""
+import importlib.util
 from math import sin
 from pathlib import Path
 import sys
@@ -104,7 +105,8 @@ class BlockLearning(unittest.TestCase):
         try:
             import numpy  # noqa: F401
             choices.extend([dict(optimizer="gauss_newton", eta=1.0),
-                            dict(optimizer="gauss_newton", eta=1.0, damping_floor=.01, step_bound=.5)])
+                            dict(optimizer="gauss_newton", eta=1.0, damping_floor=.01, step_bound=.5),
+                            dict(optimizer="gauss_newton", eta=1.0, damping_floor=.01, step_bound=.5, probe_every=3)])
         except ImportError:
             pass
         for choice in choices:
@@ -113,6 +115,16 @@ class BlockLearning(unittest.TestCase):
                 model.reset_state()
                 losses.append(model.train_blocks(INPUTS, TARGETS, block=4, **choice, **INTEGRATION))
             self.assertLess(losses[-1], .7 * losses[0], msg=str(choice))
+
+    @unittest.skipIf(importlib.util.find_spec("numpy") is None, "Gauss-Newton steps need NumPy")
+    def test_gauss_newton_probes_every_probe_every_blocks(self):
+        """The first block probes, then every probe_every-th, counted across calls."""
+        model = network()
+        for _ in range(3):
+            model.train_blocks(INPUTS, TARGETS, block=4, eta=1.0, optimizer="gauss_newton", probe_every=3,
+                               **INTEGRATION)
+        blocks = 3 * -(-STEPS // 4)
+        self.assertEqual(model._block_learner._probes, -(-blocks // 3))
 
     def test_a_softmax_output_learns_in_blocks(self):
         """Each sample holds its own steady input, and the network learns to name the sample."""
@@ -163,6 +175,9 @@ class BlockLearning(unittest.TestCase):
                                **INTEGRATION)
         with self.assertRaisesRegex(ValueError, "step_bound"):
             model.train_blocks(INPUTS, TARGETS, block=4, eta=1.0, optimizer="gauss_newton", step_bound=0.0,
+                               **INTEGRATION)
+        with self.assertRaisesRegex(ValueError, "probe_every"):
+            model.train_blocks(INPUTS, TARGETS, block=4, eta=1.0, optimizer="gauss_newton", probe_every=0,
                                **INTEGRATION)
         with self.assertRaisesRegex(RuntimeError, "GPU"):
             MultilayerGLE.from_widths(BATCH, WIDTHS).train_blocks(INPUTS, TARGETS, block=4, eta=.01, **INTEGRATION)

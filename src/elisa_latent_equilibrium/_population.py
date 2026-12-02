@@ -156,7 +156,7 @@ class GLEPopulation(PopulationFitting):
     def train_blocks(self, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary="calibrated", forgetting=0.99,
                      whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
                      nesterov=False, betas=None, epsilon=None, damping=1.0, curvature_decay=0.95, trust=True,
-                     probe_seed=0, damping_floor=0.0, step_bound=None):
+                     probe_seed=0, probe_every=1, damping_floor=0.0, step_bound=None):
         """Train every network on its own chunk with exact credit over blocks of `block` steps, on a GPU.
 
         Every network runs in the same kernel launches and learns as
@@ -172,7 +172,8 @@ class GLEPopulation(PopulationFitting):
                                        whiten_band=whiten_band, weight_decay=weight_decay, optimizer=optimizer,
                                        momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
                                        damping=damping, curvature_decay=curvature_decay, trust=trust,
-                                       probe_seed=probe_seed, damping_floor=damping_floor, step_bound=step_bound)
+                                       probe_seed=probe_seed, probe_every=probe_every, damping_floor=damping_floor,
+                                       step_bound=step_bound)
 
     def _start_moments(self, names):
         """Give every network's layers zero moments `names` where they keep none yet."""

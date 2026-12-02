@@ -47,6 +47,13 @@ def _bounds(damping_floor, step_bound):
     return {"damping_floor": floor, "step_bound": step_bound}
 
 
+def _probe_interval(probe_every):
+    """How many blocks apart the Gauss-Newton probes lie, checked."""
+    if type(probe_every) is not int or probe_every < 1:
+        raise ValueError("probe_every expects a positive number of blocks")
+    return probe_every
+
+
 def _plan(settings, phases, continues, probing=0, seed=0):
     """A plan for training blocks: the targets are the signals, nothing is recorded, and the hidden layers'
     error neurons hear from above where the calibrated boundary reads them."""
@@ -141,7 +148,8 @@ class BlockLearner:
         self.continues = False
         # Each network's Gauss-Newton curvature, from its first Gauss-Newton step on.
         self.curvatures = None
-        self._probes = 0
+        # Gauss-Newton blocks run, and probes drawn.
+        self._blocks = self._probes = 0
         self.accepted = self.rejected = 0
 
     def train(self, frames, targets, batch, steps, integration, settings, descent):
@@ -180,15 +188,15 @@ class BlockLearner:
         return losses if gpu.networks > 1 else losses[0]
 
     def _gauss_newton_block(self, gpu, chunk, settings, newton):
-        """One block of every network: its gradient, a probe, a step, and the trust region's verdict per network."""
+        """One block of every network: its gradient, a probe every `probe_every` blocks, a step, and the trust
+        region's verdict per network."""
         start = gpu.raw_state()
         before = _per_network(gpu.run_blocks(*chunk, _plan(settings, _credit_phases(settings), self.continues)))
         self.continues = True
         gradients = [gpu.gradient(network) for network in range(gpu.networks)]
-        self._probes += 1
-        gpu.run_blocks(*chunk, _plan(settings, _REVERSE | _GRADIENT, True, probing=1, seed=newton["seed"] + self._probes))
-        for network, curvature in enumerate(self.curvatures):
-            curvature.probe(gpu.gradient(network))
+        if self._blocks % newton["probe_every"] == 0:
+            self._probe(gpu, chunk, settings, newton["seed"])
+        self._blocks += 1
         kept = gpu.raw_state()
         for network, (curvature, gradient) in enumerate(zip(self.curvatures, gradients)):
             gpu.set_gradient(curvature.precondition(gradient), network)
@@ -200,6 +208,13 @@ class BlockLearner:
         after = _per_network(gpu.run_blocks(*chunk, _plan(settings, _TAPE, True)))
         gpu.set_raw_state(self._judged(gpu.with_trajectory_of(ended, kept), kept, before, after))
         return before
+
+    def _probe(self, gpu, chunk, settings, seed):
+        """Rerun the block's reverse on random output errors, and take each network's gradient into its curvature."""
+        self._probes += 1
+        gpu.run_blocks(*chunk, _plan(settings, _REVERSE | _GRADIENT, True, probing=1, seed=seed + self._probes))
+        for network, curvature in enumerate(self.curvatures):
+            curvature.probe(gpu.gradient(network))
 
     def _judged(self, moved, kept, before, after):
         """The state each network keeps: moved where its step lowered its block's loss, else as it was."""
@@ -267,7 +282,7 @@ def train_population_blocks(population, inputs, targets, **options):
 
 def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta, boundary, forgetting, whiten,
            whiten_cut, whiten_band, weight_decay, optimizer, momentum, nesterov, betas, epsilon, damping,
-           curvature_decay, trust, probe_seed, damping_floor, step_bound):
+           curvature_decay, trust, probe_seed, probe_every, damping_floor, step_bound):
     """Trains a network, or every network of a population, on frames and targets packed network by network."""
     gpu = owner._gpu
     if gpu is None or not gpu.learns_blocks:
@@ -281,7 +296,8 @@ def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta,
     learner = owner._block_learner
     if optimizer == "gauss_newton":
         newton = {"damping": damping, "curvature_decay": curvature_decay, "trust": trust, "seed": probe_seed,
-                  "shapes": _layer_shapes(owner), **_bounds(damping_floor, step_bound)}
+                  "probe_every": _probe_interval(probe_every), "shapes": _layer_shapes(owner),
+                  **_bounds(damping_floor, step_bound)}
         loss = learner.train_gauss_newton(frames, wanted, batch, steps, integration, settings, newton)
     else:
         descent = _descent(optimizer, momentum, nesterov, betas, epsilon, owner._adam_steps)

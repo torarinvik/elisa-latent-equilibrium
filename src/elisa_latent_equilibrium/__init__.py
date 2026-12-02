@@ -381,7 +381,7 @@ class MultilayerGLE(NetworkWorkflow):
     def train_blocks(self, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary="calibrated", forgetting=0.99,
                      whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
                      nesterov=False, betas=None, epsilon=None, damping=1.0, curvature_decay=0.95, trust=True,
-                     probe_seed=0, damping_floor=0.0, step_bound=None):
+                     probe_seed=0, probe_every=1, damping_floor=0.0, step_bound=None):
         """Train on targets with exact credit over blocks of `block` steps, on a GPU. Returns mean squared error.
 
         The weights stay still while a block is taped. The exact reverse of
@@ -406,8 +406,8 @@ class MultilayerGLE(NetworkWorkflow):
 
         optimizer="gauss_newton" divides each layer's gradient by a
         Kronecker-factored Gauss-Newton matrix, estimated from one probe
-        per block with running means that decay by curvature_decay, and
-        damped by damping. With trust, a step is kept only where it lowers
+        every probe_every blocks with running means that decay by
+        curvature_decay, and damped by damping. With trust, a step is kept only where it lowers
         its block's loss; the damping halves after a kept step, down to
         damping_floor, and quadruples after a refused one. Where the root
         mean square of a layer's step, before eta, exceeds step_bound, the
@@ -419,7 +419,7 @@ class MultilayerGLE(NetworkWorkflow):
                             whiten_band=whiten_band, weight_decay=weight_decay, optimizer=optimizer,
                             momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon, damping=damping,
                             curvature_decay=curvature_decay, trust=trust, probe_seed=probe_seed,
-                            damping_floor=damping_floor, step_bound=step_bound)
+                            probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound)
 
     def _models(self, dt):
         """One model per layer for the CPU backend, or none when every layer is plain."""
