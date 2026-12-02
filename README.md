@@ -555,7 +555,11 @@ Use `python3 -m benchmarks.devices cpu metal` or
 `python3 -m benchmarks.devices cpu cuda`, or `rocm`, to compare backends on your machine.
 Use `--sweep` to compare batch sizes and `--phases` to time individual GPU
 training phases. `python3 -m benchmarks.population cpu cuda` times a
-population against the number of networks trained together.
+population against the number of networks trained together. Where PyTorch
+is installed, `python3 -m benchmarks.compare_torch cpu cuda` times the
+library beside the same training step in PyTorch, eager, compiled and, on
+CUDA, as one graph per chunk, and reports how far each one's weights end up
+from the library's.
 
 ## License
 
