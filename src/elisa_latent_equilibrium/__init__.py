@@ -4,6 +4,7 @@ from array import array
 from operator import index
 from types import SimpleNamespace
 
+from ._blocks import BlockLearner, train_blocks
 from ._arguments import (_alignment, _buffer, _check_time_constants, _eta_scale, _finite_fp32, _matrix,
                          _step_parameters, _thread_count, _time_constants, _weight_keep)
 from ._descent import (_check_moments, _descent, _restore_moments, _start_entry_moments, _start_layer_moments,
@@ -244,6 +245,7 @@ class MultilayerGLE(NetworkWorkflow):
         self._steps = 0
         # How many of them stepped by Adam, which sets Adam's bias corrections.
         self._adam_steps = 0
+        self._block_learner = BlockLearner(self)
         states = self._validated_state()
         if any(layer.activation == "softmax" for layer in self._layers[:-1]):
             raise ValueError("softmax is an activation for the last layer")
@@ -279,6 +281,7 @@ class MultilayerGLE(NetworkWorkflow):
 
     def reset_state(self):
         """Start a new trajectory with the current weights and biases."""
+        self._block_learner.continues = False
         if self._gpu is not None:
             self._gpu.reset()
         else:
@@ -375,6 +378,46 @@ class MultilayerGLE(NetworkWorkflow):
                          weight_decay=weight_decay, descent=(optimizer, momentum, nesterov, betas, epsilon),
                          alignment=(pal_noise, pal_rate, pal_decay, pal_seed))
 
+    def train_blocks(self, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary="calibrated", forgetting=0.99,
+                     whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
+                     nesterov=False, betas=None, epsilon=None, damping=1.0, curvature_decay=0.95, trust=True,
+                     probe_seed=0):
+        """Train on targets with exact credit over blocks of `block` steps, on a GPU. Returns mean squared error.
+
+        The weights stay still while a block is taped. The exact reverse of
+        its steps gives every neuron its credit at every step, each
+        parameter's gradient is the sum over the block's steps of its
+        batch-mean gradient, and the parameters move once per block, by
+        eta along that sum or as optimizer, momentum, nesterov, betas and
+        epsilon say in run(). A last block may be shorter.
+
+        boundary says what the steps after a block owe its last step:
+        "zero" leaves it out, and "calibrated" takes the error neurons'
+        estimate, scaled per neuron by a gain fitted to what later blocks
+        found, with earlier blocks weighed down by forgetting per block.
+        The gains stay with the network between calls; the first block
+        after reset_state() does not fit them.
+
+        whiten scales each frequency of a neuron's credit by one plus the
+        square of the frequency times whiten times its membrane time
+        constant, over one plus the square of the frequency times
+        whiten_cut, without shifting it in time; whiten_cut defaults to dt.
+        whiten_band then smooths the credit with that time constant.
+
+        optimizer="gauss_newton" divides each layer's gradient by a
+        Kronecker-factored Gauss-Newton matrix, estimated from one probe
+        per block with running means that decay by curvature_decay, and
+        damped by damping. With trust, a step is kept only where it lowers
+        its block's loss; the damping halves after a kept step and
+        quadruples after a refused one. It needs NumPy. The layers must
+        have no backward weights.
+        """
+        return train_blocks(self, inputs, targets, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta,
+                            boundary=boundary, forgetting=forgetting, whiten=whiten, whiten_cut=whiten_cut,
+                            whiten_band=whiten_band, weight_decay=weight_decay, optimizer=optimizer,
+                            momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon, damping=damping,
+                            curvature_decay=curvature_decay, trust=trust, probe_seed=probe_seed)
+
     def _models(self, dt):
         """One model per layer for the CPU backend, or none when every layer is plain."""
         return [] if all(layer.is_plain for layer in self._layers) else [layer._model(dt) for layer in self._layers]
@@ -434,6 +477,7 @@ class MultilayerGLE(NetworkWorkflow):
                 raise ValueError("state and sequence buffers must match layer dimensions")
         self._steps += steps
         self._adam_steps += steps if adam["stepping"] else 0
+        self._block_learner.continues = False
         if record_layer is None:
             return loss
         captured = memoryview(trajectory).toreadonly().cast("B").cast(

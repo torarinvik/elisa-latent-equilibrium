@@ -23,11 +23,13 @@ const STORAGE_SHARED: usize = 0
 const BARRIER_BUFFERS: usize = 1
 const BUFFER_COMPLETED: usize = 4
 const MATH_SAFE: usize = 0
-# The kernel's argument table: the model state, the chunk, one dispatch's settings, and the chunk's schedule.
+# The kernel's argument table: the model state, the chunk, one dispatch's settings, and the chunk's schedule or its table of block layers.
 const STATE_SLOT: usize = 0
 const CHUNK_SLOT: usize = 1
 const SETTINGS_SLOT: usize = 2
 const SCHEDULE_SLOT: usize = 3
+# The block buffer, which only the block kernels read.
+const BLOCKS_SLOT: usize = 4
 # Forward, feedback and learning are timed apart when a caller asks for phases.
 const FORWARD_PHASE: usize = 0
 const FEEDBACK_PHASE: usize = 1
@@ -50,9 +52,23 @@ struct Pipeline:
     width: mutable u32
 
 """
+One pipeline for each phase of a block. The forward pass and the reverse
+take a threadgroup per sample, whose `width` is their pipeline's. Each
+state is zero until the block kernels are compiled.
+"""
+struct BlockPipelines:
+    forward: mutable Pipeline
+    reverse: mutable Pipeline
+    calibrate: mutable Pipeline
+    whiten: mutable Pipeline
+    gradient: mutable Pipeline
+    step: mutable Pipeline
+
+"""
 One pipeline for each kind of work, for a slot with a single segment,
 `mixed` for a slot with several, and `sweep` for a slot that sweeps. A
-sweep's `width` is the width of each of its threadgroups.
+sweep's `width` is the width of each of its threadgroups. `blocks` holds
+the pipelines of block learning.
 """
 struct Pipelines:
     forward: mutable Pipeline
@@ -63,6 +79,7 @@ struct Pipelines:
     reduce: mutable Pipeline
     mixed: mutable Pipeline
     sweep: mutable Pipeline
+    blocks: mutable BlockPipelines
 
 # The selectors every dispatch sends, looked up once.
 struct EncoderSelectors:
@@ -84,8 +101,10 @@ struct Trainer:
     # How many values the packed state of every network holds.
     state_count: mutable u32
     chunk: mutable uintptr
-    # The segments of the chunk being run, in the order its slots take them.
+    # The segments of the chunk being run, in the order its slots take them, or the table of its blocks' layers.
     schedule: mutable uintptr
+    # What block learning keeps from call to call, and its tapes.
+    blocks: mutable uintptr
     pipelines: mutable Pipelines
     selectors: mutable EncoderSelectors
 
@@ -279,6 +298,7 @@ module Encoder:
             _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.state, 0, STATE_SLOT)
             _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.chunk, 0, CHUNK_SLOT)
             _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.schedule, 0, SCHEDULE_SLOT)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.blocks, 0, BLOCKS_SLOT)
             encoder
 
         """

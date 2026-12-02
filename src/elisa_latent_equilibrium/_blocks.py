@@ -1,0 +1,191 @@
+"""Block learning: exact credit over blocks of steps, on a GPU.
+
+The weights stay still while a block of steps is taped. The exact reverse
+of those steps then gives every neuron its credit at every step, and the
+weights move once per block. What later blocks owe the block's last step
+is left out, or estimated by the layers' error neurons with a gain per
+neuron that later blocks fit.
+"""
+from array import array
+
+from ._arguments import _finite_fp32, _step_parameters, _weight_keep
+from ._descent import _QUIET_ADAM, _descent, _wanted_moments
+from ._gpu import BlockPlan
+
+# The phases a block may run, as the backend numbers them.
+_TAPE, _REVERSE, _CALIBRATE, _WHITEN, _GRADIENT, _STEP = 1, 2, 4, 8, 16, 32
+_BOUNDARIES = {"zero": 0, "calibrated": 1}
+_COUNTER_RANGE = 2**32
+
+
+def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt):
+    """What every block of a call shares, checked: its length, boundary and whitening."""
+    if type(block) is not int or block < 1:
+        raise ValueError("block expects a positive number of steps")
+    if boundary not in _BOUNDARIES:
+        raise ValueError(f"unknown boundary {boundary!r}; choose zero or calibrated")
+    numbers = {"forgetting": forgetting, "whiten": whiten, "whiten_band": whiten_band,
+               "whiten_cut": dt if whiten_cut is None else whiten_cut}
+    numbers = {name: _finite_fp32(value, name) for name, value in numbers.items()}
+    if not 0 <= numbers["forgetting"] <= 1:
+        raise ValueError("forgetting must lie between zero and one")
+    if min(numbers["whiten"], numbers["whiten_band"]) < 0 or numbers["whiten_cut"] <= 0:
+        raise ValueError("whiten and whiten_band must not be negative, and whiten_cut must be positive")
+    return {"length": block, "boundary": _BOUNDARIES[boundary], "forgetting": numbers["forgetting"],
+            "strength": numbers["whiten"], "cut": numbers["whiten_cut"], "band": numbers["whiten_band"]}
+
+
+def _plan(settings, phases, continues, probing=0, seed=0):
+    return BlockPlan(phases=phases, continues=int(continues), probing=probing, seed=seed % _COUNTER_RANGE, **settings)
+
+
+def _credit_phases(settings):
+    """The phases that leave a block's gradient: tape, reverse, fit the gains, whiten, sum."""
+    calibrate = _CALIBRATE if settings["boundary"] else 0
+    whiten = _WHITEN if settings["strength"] or settings["band"] else 0
+    return _TAPE | _REVERSE | calibrate | whiten | _GRADIENT
+
+
+class Curvature:
+    """A Kronecker-factored Gauss-Newton matrix for each layer, estimated from probes.
+
+    A probe is a block's exact reverse run on random unit output errors in
+    place of the real ones. Its gradient G for a layer, with the biases as
+    one more input, satisfies E[vec(G) vec(G)^T] = J^T J, the Gauss-Newton
+    matrix of the block's outputs in that layer's parameters. The factors
+    are running means of G G^T and G^T G.
+    """
+
+    def __init__(self, shapes, damping, decay):
+        import numpy
+        self._numpy = numpy
+        self.shapes = shapes
+        self.damping, self.decay, self.probes = damping, decay, 0
+        self.left = [numpy.zeros((outputs, outputs)) for outputs, _ in shapes]
+        self.right = [numpy.zeros((inputs + 1, inputs + 1)) for _, inputs in shapes]
+
+    def _layers(self, gradient):
+        """Each layer's gradient as a matrix of outputs by inputs and one: the weights', then the biases'."""
+        numpy, first = self._numpy, 0
+        values = numpy.asarray(gradient, dtype=numpy.float64)
+        for outputs, inputs in self.shapes:
+            weights = values[first:first + outputs * inputs].reshape(outputs, inputs)
+            bias = values[first + outputs * inputs:first + outputs * (inputs + 1)]
+            yield numpy.concatenate([weights, bias[:, None]], axis=1)
+            first += outputs * (inputs + 1)
+
+    def probe(self, gradient):
+        """Take one probe's gradient into the factors."""
+        self.probes += 1
+        for layer, matrix in enumerate(self._layers(gradient)):
+            self.left[layer] = self.decay * self.left[layer] + (1 - self.decay) * matrix @ matrix.T
+            self.right[layer] = self.decay * self.right[layer] + (1 - self.decay) * matrix.T @ matrix
+
+    def precondition(self, gradient):
+        """The damped Gauss-Newton step for every parameter, in the order the gradient lists them."""
+        numpy, correction, steps = self._numpy, 1 - self.decay ** self.probes, []
+        for layer, matrix in enumerate(self._layers(gradient)):
+            left, right = self.left[layer] / correction, self.right[layer] / correction
+            scale = numpy.trace(left)
+            left = left + self.damping * scale / len(left) * numpy.eye(len(left))
+            right = right + self.damping * scale / len(right) * numpy.eye(len(right))
+            step = scale * numpy.linalg.solve(right, numpy.linalg.solve(left, matrix).T).T
+            steps.extend((step[:, :-1].ravel(), step[:, -1]))
+        return array("f", numpy.concatenate(steps).astype(numpy.float32).tobytes())
+
+
+class BlockLearner:
+    """Runs a network's chunks block by block on its GPU."""
+
+    def __init__(self, model):
+        self._model = model
+        # Whether the next chunk follows the last block in time, so that its first block may fit the gains.
+        self.continues = False
+        self.curvature = None
+        self._probes = 0
+        self.accepted = self.rejected = 0
+
+    def train(self, frames, targets, batch, steps, integration, settings, descent):
+        """Every block tapes, reverses and steps in one submission. Returns the chunk's mean squared failure."""
+        gpu = self._model._gpu
+        plan = _plan(settings, _credit_phases(settings) | _STEP, self.continues)
+        loss = gpu.run_blocks(frames, targets, batch, steps, integration, plan, descent)
+        self.continues = True
+        return loss
+
+    def train_gauss_newton(self, frames, targets, batch, steps, integration, settings, newton):
+        """A damped Gauss-Newton step per block, kept only where it lowers the block's loss.
+
+        Returns the chunk's mean squared failure before each block's step.
+        """
+        gpu, length, total = self._model._gpu, settings["length"], 0.0
+        layers = self._model._layers
+        if self.curvature is None:
+            self.curvature = Curvature([(layer.outputs, layer.inputs) for layer in layers],
+                                       newton["damping"], newton["curvature_decay"])
+        widths = batch * layers[0].inputs, batch * layers[-1].outputs
+        for first in range(0, steps, length):
+            count = min(length, steps - first)
+            chunk = (frames[first * widths[0]:(first + count) * widths[0]],
+                     targets[first * widths[1]:(first + count) * widths[1]], batch, count, integration)
+            total += count * self._gauss_newton_block(gpu, chunk, settings, newton)
+        return total / steps
+
+    def _gauss_newton_block(self, gpu, chunk, settings, newton):
+        start = gpu.raw_state()
+        before = gpu.run_blocks(*chunk, _plan(settings, _credit_phases(settings), self.continues))
+        self.continues = True
+        gradient = gpu.gradient()
+        self._probes += 1
+        gpu.run_blocks(*chunk, _plan(settings, _REVERSE | _GRADIENT, True, probing=1, seed=newton["seed"] + self._probes))
+        self.curvature.probe(gpu.gradient())
+        kept = gpu.raw_state()
+        gpu.set_gradient(self.curvature.precondition(gradient))
+        gpu.run_blocks(*chunk, _plan(settings, _STEP, True))
+        if not newton["trust"]:
+            return before
+        ended = gpu.raw_state()
+        gpu.set_raw_state(gpu.with_trajectory_of(ended, start))
+        after = gpu.run_blocks(*chunk, _plan(settings, _TAPE, True))
+        if after < before:
+            self.accepted += 1
+            self.curvature.damping = max(self.curvature.damping / 2, 1e-8)
+            gpu.set_raw_state(gpu.with_trajectory_of(ended, kept))
+        else:
+            self.rejected += 1
+            self.curvature.damping = min(self.curvature.damping * 4, 1e4)
+            gpu.set_raw_state(kept)
+        return before
+
+
+def train_blocks(model, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary, forgetting, whiten,
+                 whiten_cut, whiten_band, weight_decay, optimizer, momentum, nesterov, betas, epsilon, damping,
+                 curvature_decay, trust, probe_seed):
+    """What `MultilayerGLE.train_blocks` does, for the model it is called on."""
+    from . import _sequence_buffer
+    gpu = model._gpu
+    if gpu is None or not gpu.learns_blocks:
+        raise RuntimeError("block learning runs one network on a GPU backend that has the block kernels")
+    if gpu.has_backward_weights:
+        raise ValueError("block learning carries credit through the forward weights; the layers must have no "
+                         "backward weights")
+    _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
+    integration.append(_weight_keep(integration[3], weight_decay))
+    settings = _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, integration[0])
+    first, last = model._layers[0], model._layers[-1]
+    frames = _sequence_buffer(inputs, first.batch, first.inputs, "inputs")
+    wanted = _sequence_buffer(targets, first.batch, last.outputs, "targets")
+    steps = len(frames) // (first.batch * first.inputs)
+    if steps == 0 or len(wanted) != steps * first.batch * last.outputs:
+        raise ValueError("inputs and targets must contain the same number of frames, and at least one")
+    learner = model._block_learner
+    if optimizer == "gauss_newton":
+        newton = {"damping": damping, "curvature_decay": curvature_decay, "trust": trust, "seed": probe_seed}
+        loss = learner.train_gauss_newton(frames, wanted, first.batch, steps, integration, settings, newton)
+    else:
+        descent = _descent(optimizer, momentum, nesterov, betas, epsilon, model._adam_steps)
+        model._start_moments(_wanted_moments(descent[0], descent[2]))
+        loss = learner.train(frames, wanted, first.batch, steps, integration, settings, descent)
+        model._adam_steps += -(-steps // block) if descent[2]["stepping"] else 0
+    model._steps += steps
+    return loss

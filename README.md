@@ -18,7 +18,7 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 | Device | Requirements | Build | Run the regression example |
 | --- | --- | --- | --- |
 | CPU | Elisa Stage1 with Python module support and CPython development headers | `make` | `python3 -m examples.regression --device cpu` |
-| Metal | Apple Silicon Mac with Xcode Command Line Tools and Elisa Stage1 | `make metal` | `python3 -m examples.regression --device metal` |
+| Metal | Apple Silicon Mac with Xcode Command Line Tools and an Elisa Stage1 that supports `-emit msl` | `make metal` | `python3 -m examples.regression --device metal` |
 | CUDA | Linux with an NVIDIA GPU, the CUDA toolkit's cuBLAS, a C compiler to link, and an Elisa Stage1 that supports `-emit ptx` | `make cuda` | `python3 -m examples.regression --device cuda` |
 | ROCm | Linux with an AMD GPU ROCm supports, ROCm's HIP and hipBLAS, a C compiler to link, and an Elisa Stage1 that supports `-emit hsaco` | `make rocm` | `python3 -m examples.regression --device rocm` |
 
@@ -336,6 +336,41 @@ so it is not local in space. With PAL it is, as the VLE paper proposes.
 Without `eta_backward`, backward weights stay fixed, which is feedback
 alignment.
 
+Enhanced Variational Latent Equilibrium (EVLE) trains the same layers
+from exact credit over blocks of steps. It keeps a block's activity and
+carries errors through the transposed forward weights, so it is local
+neither in time nor in space. See
+[Learn from exact credit over blocks](#learn-from-exact-credit-over-blocks).
+
+## Learn from exact credit over blocks
+
+`train_blocks()` holds the weights still for `block` steps, runs the
+exact reverse of those steps, and then moves the weights once. It runs on
+Metal, for one network whose layers have no backward weights.
+
+```python
+from elisa_latent_equilibrium import MultilayerGLE
+
+model = MultilayerGLE.from_widths(32, (1, 53, 53, 10), output_activation="softmax", device="metal")
+model.reset_state()
+loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=0.05, eta=0.002,
+                          optimizer="adam")
+```
+
+| Setting | What it does |
+| --- | --- |
+| `boundary="calibrated"` | What later steps owe a block's last step is the error neurons' estimate, scaled by a gain per neuron that the next block's exact reverse fits. `forgetting` weighs earlier blocks down. `"zero"` leaves that credit out, which is truncated backpropagation through time. |
+| `whiten=`, `whiten_cut=` | Scales each frequency of a neuron's credit as GLE's error neurons would, without shifting it in time. `whiten=1.0` with `whiten_cut` at the layer's `tau_r` gives GLE's gain. |
+| `whiten_band=` | Smooths the credit with this time constant, forwards and backwards, so the whitening does not amplify what lies above the signal. |
+| `optimizer=` | `"sgd"` with `momentum=` and `nesterov=`, `"adam"`, or `"gauss_newton"`. |
+| `damping=`, `curvature_decay=`, `trust=` | For `"gauss_newton"`: each layer's gradient is divided by a Kronecker-factored Gauss-Newton matrix estimated from one random probe of the block's reverse per block. With `trust`, a step is kept only where replaying the block shows a lower loss. It needs NumPy. |
+
+A chunk longer than `block` is a run of blocks, each stepping in turn;
+the last may be shorter. The gains of the calibrated boundary stay with
+the network between calls, and the first block after `reset_state()` does
+not fit them. `train_blocks()` returns the mean squared error of the
+chunk, each block measured before its own step.
+
 ## Activations, time constants and learned feedback
 
 A layer is linear by default, takes its time constants from each call, and
@@ -467,7 +502,7 @@ slower core holds a network for a few steps rather than a whole chunk.
 | Name | What it does |
 | --- | --- |
 | `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
-| `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
+| `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `train_blocks`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
 | `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts`, `load_state_dicts` |
 | `FitHistory` | What `fit` returns: each pass's loss, with `validation`, `scores`, `best_epoch` and `seconds` |
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |

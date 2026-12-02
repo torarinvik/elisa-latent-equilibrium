@@ -1,0 +1,78 @@
+"""
+What the hosts and the kernels of block learning share: where a layer keeps
+its share of the block buffer, and what one phase of one block is told. The
+hosts pass these structs to kernels by value or in a table, so every field
+is 32 bits wide.
+"""
+include "./layout.elisa"
+
+# What the reverse starts from after a block's last step: nothing, or each error neuron's estimate of what later steps owe its membrane, scaled by a fitted gain.
+const ZERO_BOUNDARY: u32 = 0
+const CALIBRATED_BOUNDARY: u32 = 1
+
+"""
+Where a layer keeps its share of the block buffer. The tapes hold one value
+per step, sample and neuron: the rates, the credits, and the credits
+smoothed. The adjoint is what later steps owe each membrane. The feature is
+the error neurons' estimate of the adjoint after the block, and the earlier
+feature that of the block before. Each neuron's gain is its sum of products
+of feature and adjoint over its sum of squared features. The gradient holds
+one value for each weight, then one for each bias.
+"""
+struct BlockParts:
+    rates: u32
+    credits: u32
+    smooth: u32
+    adjoint: u32
+    feature: u32
+    earlier_feature: u32
+    products: u32
+    squares: u32
+    gains: u32
+    gradient: u32
+
+"""
+One layer's part in one block: its work on the block's first step, the
+block's Adam step, its parts of the block buffer, and how many neurons and
+parameters the layers below it have.
+"""
+struct BlockLayer:
+    call: Dispatch
+    adam: AdamCall
+    parts: BlockParts
+    first_neuron: u32
+    first_parameter: u32
+
+"""
+How a block's credits are whitened. Each frequency of a credit is scaled by
+one plus the square of frequency times `strength` times the membrane time
+constant, over one plus the square of frequency times `cut`; a positive
+`band` then smooths the result with that time constant.
+"""
+struct Whitening:
+    strength: f32
+    cut: f32
+    band: f32
+
+"""
+One phase of one block. `first_layer` is where the block's layers start in
+the table and `losses` where the block buffer keeps each sample's summed
+squared failure. A probe runs the reverse on noise from stream `key` in
+place of the output errors. `forgetting` weighs the gains' earlier sums down.
+"""
+struct BlockCall:
+    first_layer: u32
+    layer_count: u32
+    steps: u32
+    input_stride: u32
+    signal_stride: u32
+    neurons: u32
+    parameters: u32
+    losses: u32
+    boundary: u32
+    feeds_back: u32
+    probing: u32
+    key: u32
+    learns_gains: u32
+    forgetting: f32
+    whitening: Whitening

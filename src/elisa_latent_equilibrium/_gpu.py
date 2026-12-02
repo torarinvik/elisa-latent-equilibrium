@@ -1,7 +1,7 @@
 """Native GPU command submission and packed model state."""
 from array import array
 import atexit
-from ctypes import (CDLL, byref, c_char_p, c_double, c_float, c_uint, c_ulonglong,
+from ctypes import (CDLL, Structure, byref, c_char_p, c_double, c_float, c_uint, c_ulonglong,
                     c_void_p, create_string_buffer)
 import os
 from pathlib import Path
@@ -22,6 +22,8 @@ _DYNAMIC_PARTS = (2, 3, 4, 5, 6, 10)
 # the seven buffers, the time constants, the backward weights, the last slopes, the aligned weights,
 # the velocities and the second moments.
 _CHECKPOINT_PARTS = (*range(11), 14, 17, 18)
+# Where `device_state` puts a layer's backward weights.
+_BACKWARD_PART = 9
 # Where `device_state` puts each moment.
 _MOMENT_PARTS = {"velocity": 17, "second_moment": 18}
 # Where a layer's layout keeps, counted back from its end, the momentum, whether it looks ahead by
@@ -30,6 +32,13 @@ _MOMENTUM_FIELD, _NESTEROV_FIELD, _ADAM_FIELDS, _ETA_SCALE_FIELD = 7, 6, (5, 4, 
 # Each backend library loaded once, and its kernels compiled once, for every trainer of the process.
 _BACKENDS = {}
 _BACKENDS_LOCK = Lock()
+
+
+class BlockPlan(Structure):
+    """What a call asks of a chunk's blocks, as the backend's `BlockPlan` lays it out."""
+    _fields_ = [("length", c_uint), ("phases", c_uint), ("boundary", c_uint), ("probing", c_uint),
+                ("seed", c_uint), ("continues", c_uint), ("forgetting", c_float), ("strength", c_float),
+                ("cut", c_float), ("band", c_float)]
 
 
 def _kernel_source(device, library):
@@ -70,6 +79,11 @@ def _backend(device):
             compiled = native.elisa_gpu_compile(_kernel_source(device, library), error)
             if not compiled:
                 raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
+            blocks = library.with_name("_metal_sources") / "block_kernels.metal"
+            if hasattr(native, "elisa_gpu_compile_blocks") and blocks.exists():
+                _declare_blocks(native)
+                if not native.elisa_gpu_compile_blocks(compiled, blocks.read_bytes(), error):
+                    raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
             # Trainers hold their own references, so the shared kernels can go first at exit.
             atexit.register(native.elisa_gpu_release_compiled, compiled)
         _BACKENDS[device] = (native, library, compiled)
@@ -93,6 +107,16 @@ def _declare(native):
     # Layer count is followed by the network count. The rest matches elisa_gpu_run.
     native.elisa_gpu_run_networks.argtypes = [
         c_void_p, c_void_p, c_uint, c_uint, *native.elisa_gpu_run.argtypes[3:]]
+
+
+def _declare_blocks(native):
+    """Give the entry points of block learning their C signatures."""
+    native.elisa_gpu_compile_blocks.argtypes = [c_void_p, c_char_p, c_void_p]
+    for name in ("elisa_gpu_write", "elisa_gpu_read_blocks", "elisa_gpu_write_blocks"):
+        getattr(native, name).argtypes = [c_void_p, c_void_p, c_uint, c_uint, c_void_p]
+    native.elisa_gpu_run_blocks.argtypes = [
+        c_void_p, c_void_p, c_uint, c_void_p, c_void_p, c_uint, c_uint,
+        c_float, c_float, c_float, c_float, c_float, c_void_p, c_void_p, c_void_p]
 
 
 def device_state(layer, state):
@@ -259,6 +283,75 @@ class GPUTraining:
         if not supervised:
             return None
         return tuple(losses) if self._networks > 1 else losses[0]
+
+    @property
+    def learns_blocks(self):
+        """Whether the backend has the kernels of block learning."""
+        return hasattr(self._library, "elisa_gpu_run_blocks") and self._networks == 1
+
+    @property
+    def has_backward_weights(self):
+        """Whether a layer carries errors to its inputs through weights of its own."""
+        return any(counts[_BACKWARD_PART] is not None for counts in self._counts)
+
+    @property
+    def parameter_count(self):
+        """How many forward weights and biases the network has."""
+        return sum(counts[0] + counts[1] for counts in self._counts)
+
+    def run_blocks(self, frames, signals, batch, steps, parameters, plan, descent=(0.0, False, _QUIET_ADAM)):
+        """Run the phases `plan` asks of every block of one chunk. Returns the chunk's mean squared failure.
+
+        `parameters` holds dt, tau_m, tau_r, eta and the factor weight decay
+        leaves on the weights at each block's step, and `descent` is as `run` takes it.
+        """
+        loss = c_float()
+        error = create_string_buffer(1024)
+        with self._lock:
+            self._check_state()
+            self._set_descent(*descent)
+            if not self._library.elisa_gpu_run_blocks(
+                    self._handle, self._layout, self._layer_count, _pointer(frames), _pointer(signals), batch, steps,
+                    *parameters, byref(plan), byref(loss), error):
+                self._failed = True
+                raise RuntimeError(error.value.decode(errors="replace"))
+        return loss.value
+
+    def gradient(self):
+        """Each parameter's gradient from the last block: layer by layer, the weights' and then the biases'."""
+        values = array("f", [0.]) * self.parameter_count
+        self._copy(self._library.elisa_gpu_read_blocks, values, 0)
+        return values
+
+    def set_gradient(self, values):
+        """Replace each parameter's gradient, for a block's step to move the parameters along."""
+        self._copy(self._library.elisa_gpu_write_blocks, values, 0)
+
+    def raw_state(self):
+        """The packed model state of the device."""
+        values = array("f", [0.]) * self._count
+        self._copy(self._library.elisa_gpu_read, values, None)
+        return values
+
+    def set_raw_state(self, values):
+        """Replace the packed model state of the device."""
+        self._copy(self._library.elisa_gpu_write, values, 0)
+
+    def with_trajectory_of(self, state, other):
+        """`state` with what a trajectory keeps between steps taken from `other`; both are packed model states."""
+        merged = array("f", state)
+        for position in range(0, len(self._dynamic), 2):
+            first, count = self._dynamic[position], self._dynamic[position + 1]
+            merged[first:first + count] = other[first:first + count]
+        return merged
+
+    def _copy(self, entry, values, first):
+        error = create_string_buffer(1024)
+        where = (len(values),) if first is None else (first, len(values))
+        with self._lock:
+            self._check_state()
+            if not entry(self._handle, _pointer(values), *where, error):
+                raise RuntimeError(error.value.decode(errors="replace"))
 
     def reset(self):
         """Start a new trajectory on every network, keeping the weights and biases."""

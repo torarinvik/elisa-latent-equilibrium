@@ -1,0 +1,398 @@
+"""
+GPU kernels for block learning, shared by every GPU backend. The weights
+stay still while a block of steps is taped, the exact reverse of those
+steps gives every neuron its credit at every step, and the weights then
+move once. Each kernel does one phase for a whole block in a single launch.
+
+A launch of `forward` or `reverse` has one block of threads per sample:
+the block's threads share each layer's neurons out among themselves and
+meet at a barrier before the next layer reads what they wrote. The other
+kernels take one thread per neuron, per sample and neuron, or per parameter.
+"""
+include "std:gpu.elisa"
+include "./training.elisa"
+include "./block_layout.elisa"
+
+# Where a thread of a launch with one block per sample sits: its sample, its place among the block's threads, and how many they are.
+struct Lane:
+    sample: u32
+    index: u32
+    width: u32
+
+module BlockTape:
+    public:
+        # A layer's work `step` steps into its block.
+        def at_step(layer: BlockLayer, block: BlockCall, step: u32) -> Dispatch:
+            call: Dispatch = layer.call
+            Dispatch{
+                layer: call.layer,
+                batch: call.batch,
+                input: call.input + step * block.input_stride if call.external_input != 0 else call.input,
+                signal: call.signal + step * block.signal_stride if call.external_signal != 0 else call.signal,
+                squares: call.squares,
+                capture: call.capture,
+                external_input: call.external_input,
+                external_signal: call.external_signal,
+                supervised: call.supervised,
+                recording: 0,
+                dt: call.dt,
+                tau_m: call.tau_m,
+                tau_r: call.tau_r,
+                eta: call.eta,
+                eta_backward: call.eta_backward,
+                weight_keep: call.weight_keep,
+                alignment: call.alignment,
+                adam: layer.adam
+            }
+
+        # Where a tape that starts at `part` keeps the first neuron of `sample` at `step`.
+        def taped(part: u32, call: Dispatch, step: u32, sample: u32) -> u32:
+            part + (step * call.batch + sample) * call.layer.outputs
+
+        # Where in the table the layer of neuron `index` of the network lies.
+        def layer_of_neuron(layers: BlockLayer&, block: BlockCall, index: u32) -> u32:
+            for position in block.first_layer..<block.first_layer + block.layer_count |found: u32 = block.first_layer| -> found:
+                found <- position if layers[position].first_neuron <= index else found
+
+        # Where in the table the layer of parameter `index` of the network lies.
+        def layer_of_parameter(layers: BlockLayer&, block: BlockCall, index: u32) -> u32:
+            for position in block.first_layer..<block.first_layer + block.layer_count |found: u32 = block.first_layer| -> found:
+                found <- position if layers[position].first_parameter <= index else found
+
+        # This thread's lane in a launch with one block of threads per sample.
+        def lane() -> Lane:
+            Lane{sample: Gpu::block_in_grid(), index: Gpu::thread_in_block(), width: Gpu::threads_per_block()}
+
+module BlockForward:
+    public:
+        """
+        Advances one sample through the block's steps and tapes every
+        layer's rates. The error neurons run where the boundary needs them.
+        """
+        def run(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+            lane: Lane = BlockTape::lane()
+            for step in 0..<block.steps:
+                for position in block.first_layer..<block.first_layer + block.layer_count:
+                    advance_layer(state, chunk, block, layers[position], tape, lane, step)
+                    Gpu::block_barrier()
+
+    private:
+        def advance_layer(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layer: BlockLayer, tape: mutable f32&, lane: Lane, step: u32) -> void:
+            call: Dispatch = BlockTape::at_step(layer, block, step)
+            advance_neurons(state, chunk, call, lane)
+            if call.layer.activation == SOFTMAX:
+                settle(state, chunk, call, lane)
+            tape_rates(state, call, tape, lane, BlockTape::taped(layer.parts.rates, call, step, lane.sample))
+            if call.supervised != 0 and lane.index == 0:
+                add_loss(chunk, call, tape, block.losses + lane.sample, lane.sample * call.layer.outputs)
+            if block.feeds_back != 0 and call.external_input == 0:
+                feed_back(state, call, lane)
+
+        # This thread's share of the layer's neurons, each supervised one leaving its squared failure in the chunk.
+        def advance_neurons(state: mutable f32&, chunk: mutable f32&, call: Dispatch, lane: Lane) -> void:
+            while output < call.layer.outputs |output: u32 = lane.index, chunk|:
+                keep_square(chunk, call, lane.sample * call.layer.outputs + output, Training::forward_element(state, chunk, call, lane.sample * call.layer.outputs + output))
+                output <- output + lane.width
+            Gpu::block_barrier()
+
+        # Only the supervised layer has room in the chunk for its neurons' squared failures.
+        def keep_square(chunk: mutable f32&, call: Dispatch, index: u32, square: f32) -> void:
+            if call.supervised != 0:
+                chunk[call.squares + index] <- square
+
+        # Finishes a softmax layer: one thread turns the sample's potentials into rates, then every neuron's error moves.
+        def settle(state: mutable f32&, chunk: mutable f32&, call: Dispatch, lane: Lane) -> void:
+            if lane.index == 0:
+                Training::normalise(state, call, lane.sample)
+            Gpu::block_barrier()
+            while output < call.layer.outputs |output: u32 = lane.index, chunk|:
+                keep_square(chunk, call, lane.sample * call.layer.outputs + output, Training::settle_element(state, chunk, call, lane.sample * call.layer.outputs + output))
+                output <- output + lane.width
+            Gpu::block_barrier()
+
+        # Copies this thread's share of the sample's rates to the tape, whose rates for this step start at `taped`.
+        def tape_rates(state: mutable f32&, call: Dispatch, tape: mutable f32&, lane: Lane, taped: u32) -> void:
+            while output < call.layer.outputs |output: u32 = lane.index, tape|:
+                tape[taped + output] <- state[call.layer.rates + lane.sample * call.layer.outputs + output]
+                output <- output + lane.width
+
+        # Adds the squared failures of the sample's outputs, which start at `first`, to its loss at `loss`.
+        def add_loss(chunk: mutable f32&, call: Dispatch, tape: mutable f32&, loss: u32, first: u32) -> void:
+            tape[loss] <- for output in 0..<call.layer.outputs |total: f32 = tape[loss]| -> total:
+                total <- total + chunk[call.squares + first + output]
+
+        # Carries this thread's share of the sample's errors back to the layer's inputs.
+        def feed_back(state: mutable f32&, call: Dispatch, lane: Lane) -> void:
+            while feature < call.layer.inputs |feature: u32 = lane.index|:
+                Training::feedback_element(state, call, lane.sample * call.layer.inputs + feature)
+                feature <- feature + lane.width
+
+module BlockReverse:
+    public:
+        """
+        The exact reverse of one sample's block. Each step, from the last
+        to the first, takes the layers from the output down: a neuron's
+        prospective error is its slope times the credits of the layer above
+        carried through that layer's weights; its credit joins that error
+        with what later steps owe its membrane, and its adjoint is what it
+        then owes the step before.
+        """
+        def run(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+            lane: Lane = BlockTape::lane()
+            for position in block.first_layer..<block.first_layer + block.layer_count:
+                start_adjoint(state, block, layers[position], tape, lane)
+            Gpu::block_barrier()
+            for taken in 0..<block.steps:
+                for below_last in 0..<block.layer_count:
+                    credit_layer(state, chunk, block, layers, tape, lane, Place{position: block.first_layer + block.layer_count - 1 - below_last, step: block.steps - 1 - taken})
+                    Gpu::block_barrier()
+
+    private:
+        # A layer's place in the table, and a step of its block.
+        struct Place:
+            position: u32
+            step: u32
+
+        """
+        The error neuron's estimate of what the steps after this one owe a
+        membrane. Its error is the error state before the step plus the
+        membrane time constant times the state's slope, and that slope moved
+        the state, so the two give the slope and the error the neuron was shown.
+        """
+        def feature_of(state: mutable f32&, call: Dispatch, index: u32) -> f32:
+            membrane_time: f32 = Training::time_of(state, call.layer.tau_m, index % call.layer.outputs, call.tau_m)
+            return 0.0 if membrane_time <= call.dt
+            rate_time: f32 = Training::time_of(state, call.layer.tau_r, index % call.layer.outputs, call.tau_r)
+            lookahead_error: f32 = state[call.layer.errors + index]
+            shown: f32 =
+                slope: f32 = (lookahead_error - state[call.layer.error_state + index]) / (membrane_time - call.dt)
+                state[call.layer.error_state + index] + (rate_time - call.dt) * slope
+            (lookahead_error - rate_time / membrane_time * shown) / (call.dt / membrane_time)
+
+        # Gives each of the sample's membranes what the steps after the block owe it.
+        def start_adjoint(state: mutable f32&, block: BlockCall, layer: BlockLayer, tape: mutable f32&, lane: Lane) -> void:
+            calibrated: bool = block.probing == 0 and block.boundary == CALIBRATED_BOUNDARY
+            while output < layer.call.layer.outputs |output: u32 = lane.index, tape|:
+                tape[layer.parts.adjoint + lane.sample * layer.call.layer.outputs + output] <- tape[layer.parts.gains + output] * noted_feature(state, layer, tape, lane.sample * layer.call.layer.outputs + output) if calibrated else 0.0
+                output <- output + lane.width
+
+        # The feature of one neuron of one sample, which it also leaves for the gains to learn from.
+        def noted_feature(state: mutable f32&, layer: BlockLayer, tape: mutable f32&, index: u32) -> f32:
+            feature: f32 = feature_of(state, layer.call, index)
+            tape[layer.parts.feature + index] <- feature
+            feature
+
+        # What an output neuron is shown at one step: a probe's noise, the distance to its target, or the error signal the caller gave. Its rate is taped at `taped`.
+        def output_signal(chunk: mutable f32&, call: Dispatch, block: BlockCall, tape: mutable f32&, index: u32, taped: u32) -> f32:
+            return Noise::value(block.key, taped, Noise::scale_for(1.0)) if block.probing != 0
+            chunk[call.signal + index] - tape[taped] if call.supervised != 0 else chunk[call.signal + index]
+
+        # The credits of the layer above one neuron at one step, carried through that layer's weights.
+        def carried_credits(state: mutable f32&, upper: BlockLayer, tape: mutable f32&, lane: Lane, step: u32, output: u32) -> f32:
+            Products::sum(state, Walk{first: upper.call.layer.weights + output, step: upper.call.layer.inputs}, tape, Walk{first: BlockTape::taped(upper.parts.credits, upper.call, step, lane.sample), step: 1}, upper.call.layer.outputs, 0.0)
+
+        # This thread's share of one layer's credits at one step.
+        def credit_layer(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&, lane: Lane, place: Place) -> void:
+            layer: BlockLayer = layers[place.position]
+            call: Dispatch = BlockTape::at_step(layer, block, place.step)
+            is_last: bool = place.position + 1 == block.first_layer + block.layer_count
+            taped: u32 = BlockTape::taped(0, call, place.step, lane.sample)
+            while output < call.layer.outputs |output: u32 = lane.index|:
+                credit_neuron(state, layer, call, tape, Neuron{index: lane.sample * call.layer.outputs + output, taped: taped + output}, output_signal(chunk, call, block, tape, lane.sample * call.layer.outputs + output, layer.parts.rates + taped + output) if is_last else carried_credits(state, layers[place.position + (0 if is_last else 1)], tape, lane, place.step, output))
+                output <- output + lane.width
+
+        # One neuron of one sample: where it lies in its layer's batch, and where on its layer's tapes at one step.
+        struct Neuron:
+            index: u32
+            taped: u32
+
+        # How much of a neuron's prospective error its credit takes, and how much of what its membrane is owed.
+        struct Shares:
+            lookahead: f32
+            leak: f32
+
+        def shares_of(state: mutable f32&, call: Dispatch, output: u32) -> Shares:
+            membrane_time: f32 = Training::time_of(state, call.layer.tau_m, output, call.tau_m)
+            Shares{lookahead: Training::time_of(state, call.layer.tau_r, output, call.tau_r) / membrane_time, leak: call.dt / membrane_time}
+
+        # Joins what one neuron is shown at one step with what its membrane is owed, into its credit and what it owes the step before.
+        def credit_neuron(state: mutable f32&, layer: BlockLayer, call: Dispatch, tape: mutable f32&, neuron: Neuron, signal: f32) -> void:
+            shares: Shares = shares_of(state, call, neuron.index % call.layer.outputs)
+            prospective: f32 = Rates::slope(call.layer.activation, tape[layer.parts.rates + neuron.taped]) * signal
+            adjoint: f32 = tape[layer.parts.adjoint + neuron.index]
+            tape[layer.parts.credits + neuron.taped] <- shares.lookahead * prospective + shares.leak * adjoint
+            tape[layer.parts.adjoint + neuron.index] <- (1.0 - shares.lookahead) * prospective + (1.0 - shares.leak) * adjoint
+
+module BlockCalibration:
+    public:
+        """
+        Fits one neuron's gain. The adjoint the reverse leaves at a block's
+        start is what the feature of the block before should have been
+        scaled to, so the gain is the least squares fit of one on the other
+        over the batch, with earlier blocks weighed down. The block's own
+        feature then waits for the next block.
+        """
+        def run(block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+            index: u32 = Gpu::thread_in_grid()
+            if index < block.neurons:
+                layer: BlockLayer = layers[BlockTape::layer_of_neuron(layers, block, index)]
+                if block.learns_gains != 0:
+                    fit(block, layer, tape, index - layer.first_neuron)
+                keep_feature(layer, tape, index - layer.first_neuron)
+
+    private:
+        def fit(block: BlockCall, layer: BlockLayer, tape: mutable f32&, output: u32) -> void:
+            products: f32 = Products::sum(tape, Walk{first: layer.parts.earlier_feature + output, step: layer.call.layer.outputs}, tape, Walk{first: layer.parts.adjoint + output, step: layer.call.layer.outputs}, layer.call.batch, 0.0) + block.forgetting * tape[layer.parts.products + output]
+            squares: f32 = Products::sum(tape, Walk{first: layer.parts.earlier_feature + output, step: layer.call.layer.outputs}, tape, Walk{first: layer.parts.earlier_feature + output, step: layer.call.layer.outputs}, layer.call.batch, 0.0) + block.forgetting * tape[layer.parts.squares + output]
+            tape[layer.parts.products + output] <- products
+            tape[layer.parts.squares + output] <- squares
+            tape[layer.parts.gains + output] <- products / squares if squares > 0.0 else 0.0
+
+        def keep_feature(layer: BlockLayer, tape: mutable f32&, output: u32) -> void:
+            for sample in 0..<layer.call.batch |tape|:
+                tape[layer.parts.earlier_feature + sample * layer.call.layer.outputs + output] <- tape[layer.parts.feature + sample * layer.call.layer.outputs + output]
+
+module BlockWhitening:
+    public:
+        """
+        Whitens one neuron's credit for one sample over the block. Where the
+        cut is no longer than a step there is no smoothing to share the gain
+        with, and the credit loses its second difference in time, scaled.
+        """
+        def run(state: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+            index: u32 = Gpu::thread_in_grid()
+            if index < block.neurons * layers[block.first_layer].call.batch:
+                layer: BlockLayer = layers[BlockTape::layer_of_neuron(layers, block, index % block.neurons)]
+                whiten(state, block, layer, tape, Walk{first: (index / block.neurons) * layer.call.layer.outputs + index % block.neurons - layer.first_neuron, step: layer.call.batch * layer.call.layer.outputs})
+
+    private:
+        # `along` is where one neuron of one sample lies in a tape's first step, and how far apart its steps lie.
+        def whiten(state: mutable f32&, block: BlockCall, layer: BlockLayer, tape: mutable f32&, along: Walk) -> void:
+            credits: Walk = Walk{first: layer.parts.credits + along.first, step: along.step}
+            raise_fast_changes(block, layer, tape, along, block.whitening.strength * Training::time_of(state, layer.call.layer.tau_m, along.first % layer.call.layer.outputs, layer.call.tau_m))
+            if block.whitening.band > 0.0:
+                smooth_both_ways(tape, credits, block.steps, smoothing_rate(layer.call.dt, block.whitening.band))
+
+        # `reach` is the whitening's strength times the neuron's membrane time constant.
+        def raise_fast_changes(block: BlockCall, layer: BlockLayer, tape: mutable f32&, along: Walk, reach: f32) -> void:
+            if block.whitening.strength != 0.0 and block.whitening.cut <= layer.call.dt:
+                sharpen(tape, Walk{first: layer.parts.credits + along.first, step: along.step}, block.steps, (reach / layer.call.dt) * (reach / layer.call.dt))
+            elif block.whitening.strength != 0.0 and reach > block.whitening.cut:
+                lift(tape, Walk{first: layer.parts.credits + along.first, step: along.step}, Walk{first: layer.parts.smooth + along.first, step: along.step}, block.steps, Lift{gain: (reach / block.whitening.cut) * (reach / block.whitening.cut), rate: smoothing_rate(layer.call.dt, block.whitening.cut)})
+
+        # How much a smoothed value gains on a new one each step, and how far the credit is lifted above its smoothed self.
+        struct Lift:
+            gain: f32
+            rate: f32
+
+        # The share of the way a value smoothed with time constant `time` moves toward each new value.
+        def smoothing_rate(dt: f32, time: f32) -> f32:
+            dt / time if dt < time else 1.0
+
+        # Takes `scale` times each value's second difference in time away from it, with the ends repeated.
+        def sharpen(tape: mutable f32&, values: Walk, count: u32, scale: f32) -> void:
+            for step in 0..<count |earlier: f32 = tape[values.first], tape|:
+                current: f32 = tape[values.first + step * values.step]
+                tape[values.first + step * values.step] <- current - scale * ((tape[values.first + (step + 1) * values.step] if step + 1 < count else current) - 2.0 * current + earlier)
+                earlier <- current
+
+        # Replaces each credit by `gain` times itself less `gain - 1` times its smoothed self.
+        def lift(tape: mutable f32&, credits: Walk, smooth: Walk, count: u32, how: Lift) -> void:
+            for step in 0..<count |tape|:
+                tape[smooth.first + step * smooth.step] <- tape[credits.first + step * credits.step]
+            smooth_both_ways(tape, smooth, count, how.rate)
+            for step in 0..<count |tape|:
+                tape[credits.first + step * credits.step] <- how.gain * tape[credits.first + step * credits.step] - (how.gain - 1.0) * tape[smooth.first + step * smooth.step]
+
+        # Smooths the values forward and then backward, so that no frequency is shifted in time.
+        def smooth_both_ways(tape: mutable f32&, values: Walk, count: u32, rate: f32) -> void:
+            for step in 1..<count |tape|:
+                tape[values.first + step * values.step] <- tape[values.first + (step - 1) * values.step] + rate * (tape[values.first + step * values.step] - tape[values.first + (step - 1) * values.step])
+            for taken in 1..<count |tape|:
+                tape[values.first + (count - 1 - taken) * values.step] <- tape[values.first + (count - taken) * values.step] + rate * (tape[values.first + (count - 1 - taken) * values.step] - tape[values.first + (count - taken) * values.step])
+
+module BlockDescent:
+    public:
+        """
+        Sums one parameter's gradient over the block: for a weight, its
+        output's credit times its input's rate at every step of every sample;
+        for a bias, its neuron's credit. The total is a sum over the steps
+        of the batch's mean.
+        """
+        def gradient(chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+            if Gpu::thread_in_grid() < block.parameters:
+                store_gradient(chunk, block, layers, tape, BlockTape::layer_of_parameter(layers, block, Gpu::thread_in_grid()))
+
+        # Moves one parameter along its gradient, by Adam or through its velocity as the per-step update does.
+        def step(state: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+            if Gpu::thread_in_grid() < block.parameters:
+                layer: BlockLayer = layers[BlockTape::layer_of_parameter(layers, block, Gpu::thread_in_grid())]
+                move_parameter(state, BlockTape::at_step(layer, block, 0), tape, layer.parts.gradient, Gpu::thread_in_grid() - layer.first_parameter)
+
+    private:
+        # Leaves this thread's parameter, which belongs to the layer at `position`, its gradient.
+        def store_gradient(chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&, position: u32) -> void:
+            layer: BlockLayer = layers[position]
+            local: u32 = Gpu::thread_in_grid() - layer.first_parameter
+            tape[layer.parts.gradient + local] <- (weight_gradient(chunk, block, layers, tape, position, local) if local < layer.call.layer.outputs * layer.call.layer.inputs else bias_gradient(block, layer, tape, local - layer.call.layer.outputs * layer.call.layer.inputs)) / layer.call.batch.f32()
+
+        # Moves parameter `local` of a layer whose gradients start at `gradients`: a weight, or past the weights a bias.
+        def move_parameter(state: mutable f32&, call: Dispatch, tape: mutable f32&, gradients: u32, local: u32) -> void:
+            distance: f32 = call.eta * direction(state, call, local, tape[gradients + local])
+            if local < call.layer.outputs * call.layer.inputs:
+                state[call.layer.weights + local] <- state[call.layer.weights + local] * call.weight_keep + distance
+            else:
+                state[call.layer.bias + local - call.layer.outputs * call.layer.inputs] <- state[call.layer.bias + local - call.layer.outputs * call.layer.inputs] + distance
+
+        def direction(state: mutable f32&, call: Dispatch, position: u32, gradient: f32) -> f32:
+            Training::adam_direction(state, call, position, gradient) if call.adam.stepping != 0 else Training::carried(state, call.layer, position, gradient)
+
+        # One weight's credit times rate, summed over the batch within each step and then over the steps.
+        def weight_gradient(chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&, position: u32, local: u32) -> f32:
+            call: Dispatch = layers[position].call
+            credits: u32 = layers[position].parts.credits + local / call.layer.inputs
+            feature: u32 = local % call.layer.inputs
+            if call.external_input != 0:
+                for step in 0..<block.steps |total: f32 = 0.0| -> total:
+                    total <- total + Products::sum(tape, Walk{first: BlockTape::taped(credits, call, step, 0), step: call.layer.outputs}, chunk, Walk{first: call.input + step * block.input_stride + feature, step: call.layer.inputs}, call.batch, 0.0)
+            else:
+                rates: u32 = layers[position - 1].parts.rates + feature
+                for step in 0..<block.steps |total: f32 = 0.0| -> total:
+                    total <- total + Products::sum(tape, Walk{first: BlockTape::taped(credits, call, step, 0), step: call.layer.outputs}, tape, Walk{first: rates + step * call.batch * call.layer.inputs, step: call.layer.inputs}, call.batch, 0.0)
+
+        # One neuron's credit, summed over the batch and the steps.
+        def bias_gradient(block: BlockCall, layer: BlockLayer, tape: mutable f32&, output: u32) -> f32:
+            for element in 0..<block.steps * layer.call.batch |total: f32 = 0.0| -> total:
+                total <- total + tape[layer.parts.credits + element * layer.call.layer.outputs + output]
+
+# Kernel entry points. Every kernel takes the model state, the chunk, the block's call, the table of layers and the block buffer, in that order.
+@callconv(gpu_kernel)
+def block_forward_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+    BlockForward::run(state, chunk, block, layers, tape)
+
+@callconv(gpu_kernel)
+def block_reverse_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+    BlockReverse::run(state, chunk, block, layers, tape)
+
+@callconv(gpu_kernel)
+def block_calibrate_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+    BlockCalibration::run(block, layers, tape)
+
+@callconv(gpu_kernel)
+def block_whiten_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+    BlockWhitening::run(state, block, layers, tape)
+
+@callconv(gpu_kernel)
+def block_gradient_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+    BlockDescent::gradient(chunk, block, layers, tape)
+
+@callconv(gpu_kernel)
+def block_step_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+    BlockDescent::step(state, block, layers, tape)
+
+export fn block_forward(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_forward_entry
+export fn block_reverse(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_reverse_entry
+export fn block_calibrate(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_calibrate_entry
+export fn block_whiten(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_whiten_entry
+export fn block_gradient(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_gradient_entry
+export fn block_step(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void = block_step_entry

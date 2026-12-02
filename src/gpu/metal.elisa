@@ -5,6 +5,7 @@ call are returned to it by the autorelease pool each entry point opens.
 """
 include "./metal_host.elisa"
 include "./metal_schedule.elisa"
+include "./metal_blocks.elisa"
 
 module Kernels:
     public:
@@ -19,8 +20,25 @@ module Kernels:
                 learn_backward: pipeline(device, library, "learn_backward", failure),
                 reduce: pipeline(device, library, "reduce_loss", failure),
                 mixed: pipeline(device, library, "mixed", failure),
-                sweep: sweep_pipeline(device, library, failure)
+                sweep: grouped_pipeline(device, library, "sweep", failure),
+                blocks: no_blocks()
             })
+
+        # Compiles the block kernels' source and builds their pipelines. A pipeline's state is zero where that failed.
+        def load_blocks(device: uintptr, source: cstr, failure: mutable uintptr&) -> BlockPipelines can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            library: uintptr = compile(device, source, failure)
+            Objc::release_after[BlockPipelines](library, BlockPipelines{
+                forward: grouped_pipeline(device, library, "block_forward", failure),
+                reverse: grouped_pipeline(device, library, "block_reverse", failure),
+                calibrate: pipeline(device, library, "block_calibrate", failure),
+                whiten: pipeline(device, library, "block_whiten", failure),
+                gradient: pipeline(device, library, "block_gradient", failure),
+                step: pipeline(device, library, "block_step", failure)
+            })
+
+        def blocks_are_built(blocks: BlockPipelines) -> bool:
+            built: bool = blocks.forward.state != 0 and blocks.reverse.state != 0 and blocks.calibrate.state != 0
+            built and blocks.whiten.state != 0 and blocks.gradient.state != 0 and blocks.step.state != 0
 
         # The pipeline for a slot of `segment_count` segments, the first of which does `kind` of work.
         def for_slot(pipelines: Pipelines, kind: u32, segment_count: u32) -> Pipeline:
@@ -46,9 +64,24 @@ module Kernels:
             _ = Objc::retained(pipelines.reduce.state)
             _ = Objc::retained(pipelines.mixed.state)
             _ = Objc::retained(pipelines.sweep.state)
+            _ = Objc::retained(pipelines.blocks.forward.state)
+            _ = Objc::retained(pipelines.blocks.reverse.state)
+            _ = Objc::retained(pipelines.blocks.calibrate.state)
+            _ = Objc::retained(pipelines.blocks.whiten.state)
+            _ = Objc::retained(pipelines.blocks.gradient.state)
+            _ = Objc::retained(pipelines.blocks.step.state)
             pipelines
 
+        def release_blocks(blocks: BlockPipelines) -> void:
+            Objc::release(blocks.step.state)
+            Objc::release(blocks.gradient.state)
+            Objc::release(blocks.whiten.state)
+            Objc::release(blocks.calibrate.state)
+            Objc::release(blocks.reverse.state)
+            Objc::release(blocks.forward.state)
+
         def release(pipelines: Pipelines) -> void:
+            release_blocks(pipelines.blocks)
             Objc::release(pipelines.sweep.state)
             Objc::release(pipelines.mixed.state)
             Objc::release(pipelines.reduce.state)
@@ -74,9 +107,13 @@ module Kernels:
                 Objc::release_after[uintptr](kernel, Objc::send_two(device, Objc::selector("newComputePipelineStateWithFunction:error:"), kernel, address_of_failure(failure)) if kernel != 0 else 0)
             Pipeline{state: state, width: Objc::call(state, "threadExecutionWidth").u32()}
 
-        # The sweep's pipeline, whose threadgroups take SWEEP_THREADS threads where the device allows that many, else one SIMD group.
-        def sweep_pipeline(device: uintptr, library: uintptr, failure: mutable uintptr&) -> Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            built: Pipeline = pipeline(device, library, "sweep", failure)
+        # The pipelines of block learning before its kernels are compiled.
+        def no_blocks() -> BlockPipelines:
+            BlockPipelines{forward: Pipeline{state: 0, width: 0}, reverse: Pipeline{state: 0, width: 0}, calibrate: Pipeline{state: 0, width: 0}, whiten: Pipeline{state: 0, width: 0}, gradient: Pipeline{state: 0, width: 0}, step: Pipeline{state: 0, width: 0}}
+
+        # The pipeline of a kernel whose threadgroups work together: they take SWEEP_THREADS threads where the device allows that many, else one SIMD group.
+        def grouped_pipeline(device: uintptr, library: uintptr, name: cstr, failure: mutable uintptr&) -> Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            built: Pipeline = pipeline(device, library, name, failure)
             Pipeline{state: built.state, width: SWEEP_THREADS if Objc::call(built.state, "maxTotalThreadsPerThreadgroup").u32() >= SWEEP_THREADS else built.width}
 
         def address_of_failure(failure: mutable uintptr&) -> uintptr can[Unsafe.PointerCast]:
@@ -102,6 +139,14 @@ module Session:
             pool: uintptr = objc_autoreleasePoolPush()
             Objc::drained[uintptr](pool, adopt_compiled(calloc(1, size_of(Trainer)), compiled, initial_state, count, message))
 
+        """
+        Compiles the block kernels for the trainers later made from
+        `compiled`. Returns one, or zero with `message` describing the failure.
+        """
+        def compile_blocks(compiled: uintptr, source: cstr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            pool: uintptr = objc_autoreleasePoolPush()
+            Objc::drained[i32](pool, build_blocks((compiled.cast[mutable Compiled&] can Unsafe.PointerCast), source, message))
+
         # Gives up the hold `compile` took; trainers made from it keep theirs.
         def release_compiled(handle: uintptr) -> void can[Unsafe.PointerCast]:
             if handle != 0:
@@ -117,6 +162,34 @@ module Session:
         def read(handle: uintptr, destination: uintptr, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
             _ = memcpy(destination, Objc::call((handle.cast[Trainer&] can Unsafe.PointerCast).state, "contents"), count.usize() * size_of(f32))
             1
+
+        # Copies `count` values from `source` over the packed model state from value `first` on. Returns one.
+        def write(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            _ = memcpy(Objc::call((handle.cast[Trainer&] can Unsafe.PointerCast).state, "contents") + first.usize() * size_of(f32), source, count.usize() * size_of(f32))
+            1
+
+        # Copies `count` values of the block buffer, from value `first` on, to `destination`. Returns one, or zero where the buffer is shorter.
+        def read_blocks(handle: uintptr, destination: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            buffer: uintptr = (handle.cast[Trainer&] can Unsafe.PointerCast).blocks
+            return Message::fail(message, "the block buffer holds fewer values than asked for") if Objc::call(buffer, "length") < (first + count).usize() * size_of(f32)
+            copied(destination, Objc::call(buffer, "contents") + first.usize() * size_of(f32), count)
+
+        # Copies `count` values from `source` over the block buffer from value `first` on. Returns one, or zero where the buffer is shorter.
+        def write_blocks(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            buffer: uintptr = (handle.cast[Trainer&] can Unsafe.PointerCast).blocks
+            return Message::fail(message, "the block buffer holds fewer values than given") if Objc::call(buffer, "length") < (first + count).usize() * size_of(f32)
+            copied(Objc::call(buffer, "contents") + first.usize() * size_of(f32), source, count)
+
+        """
+        Runs the phases `plan` asks of every block of one chunk of one
+        network. Returns one on success, else zero with `message` describing
+        the failure. `loss` receives the chunk's mean squared failure where
+        the blocks were taped.
+        """
+        def run_blocks(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockPlan&, loss: mutable f32&, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            pool: uintptr = objc_autoreleasePoolPush()
+            trainer: mutable Trainer& = handle.cast[mutable Trainer&] can Unsafe.PointerCast
+            Objc::drained[i32](pool, BlockRun::run(trainer, layers, Shape::build(layers, layer_count, 1, trainer.state_count, batch, steps, layer_count, 1, Integration{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: 0.0, weight_keep: weight_keep, alignment: AlignmentPlan{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0}}), plan[0], inputs, signals, loss, message))
 
         """
         Zeroes `range_count` runs of the packed state. `ranges` holds each
@@ -143,6 +216,11 @@ module Session:
             run(handle, layers, layer_count, 1, inputs, signals, batch, steps, record_layer, supervised, dt, tau_m, tau_r, eta, eta_backward, weight_keep, deviation, alignment_rate, decay, seed, first_step, loss, trajectory, gpu_seconds, memory_bytes, phase_seconds, message)
 
     private:
+        # Copies `count` values from `source` to `destination`. Returns one.
+        def copied(destination: uintptr, source: uintptr, count: u32) -> i32:
+            _ = memcpy(destination, source, count.usize() * size_of(f32))
+            1
+
         def adopt(handle: uintptr, source: cstr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             if handle == 0:
                 _ = Message::fail(message, "unable to allocate Metal training resources")
@@ -196,6 +274,13 @@ module Session:
             compiled.pipelines <- Kernels::load(compiled.device, source, &failure)
             1 if Kernels::are_built(compiled.pipelines) else Message::fail_with(message, failure, "unable to compile the Metal kernels")
 
+        # Builds the block pipelines into `compiled`, in place of any it held. Returns one, or zero with `message` describing the failure.
+        def build_blocks(compiled: mutable Compiled&, source: cstr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            failure: mutable uintptr = 0
+            Kernels::release_blocks(compiled.pipelines.blocks)
+            compiled.pipelines.blocks <- Kernels::load_blocks(compiled.device, source, &failure)
+            1 if Kernels::blocks_are_built(compiled.pipelines.blocks) else Message::fail_with(message, failure, "unable to compile the Metal block kernels")
+
         def close_compiled(compiled: Compiled&) -> void:
             Kernels::release(compiled.pipelines)
             Objc::release(compiled.device)
@@ -204,6 +289,7 @@ module Session:
             trainer.queue != 0 and trainer.state != 0 and Kernels::are_built(trainer.pipelines)
 
         def close(trainer: Trainer&) -> void:
+            Objc::release(trainer.blocks)
             Objc::release(trainer.schedule)
             Objc::release(trainer.chunk)
             Objc::release(trainer.state)
@@ -326,6 +412,11 @@ export fn elisa_gpu_destroy(handle: uintptr) -> void = Session::destroy
 export fn elisa_gpu_compile(source: cstr, message: mutable u8&) -> uintptr = Session::compile
 export fn elisa_gpu_create_compiled(compiled: uintptr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr = Session::create_compiled
 export fn elisa_gpu_release_compiled(compiled: uintptr) -> void = Session::release_compiled
+export fn elisa_gpu_compile_blocks(compiled: uintptr, source: cstr, message: mutable u8&) -> i32 = Session::compile_blocks
+export fn elisa_gpu_write(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::write
+export fn elisa_gpu_read_blocks(handle: uintptr, destination: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::read_blocks
+export fn elisa_gpu_write_blocks(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::write_blocks
+export fn elisa_gpu_run_blocks(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockPlan&, loss: mutable f32&, message: mutable u8&) -> i32 = Session::run_blocks
 export fn elisa_gpu_read(handle: uintptr, destination: uintptr, count: u32, message: mutable u8&) -> i32 = Session::read
 export fn elisa_gpu_zero(handle: uintptr, ranges: u32&, range_count: u32, message: mutable u8&) -> i32 = Session::zero
 export fn elisa_gpu_run(handle: uintptr, layers: LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run_one

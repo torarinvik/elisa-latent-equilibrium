@@ -101,6 +101,39 @@ learns a bias or a small layer's weights, loads sixteen values before
 adding any. Each sum still adds its terms in order, so the bits match
 taking the items one at a time.
 
+### Block learning on Metal
+
+`train_blocks()` runs kernels written in Elisa
+([`src/gpu/block_kernels.elisa`](../src/gpu/block_kernels.elisa)), which
+the compiler writes as Metal Shading Language with `-emit msl`. They
+share the neurons' arithmetic with the CUDA and ROCm kernels
+([`src/gpu/training.elisa`](../src/gpu/training.elisa)). The host
+([`src/gpu/metal_blocks.elisa`](../src/gpu/metal_blocks.elisa)) encodes a
+whole chunk in one command buffer, and each block takes at most one
+dispatch per phase:
+
+1. The forward pass takes every sample through the block's steps and
+   tapes each layer's rates. One threadgroup has one sample; its threads
+   share out each layer's neurons and meet at a barrier before the next
+   layer reads what they wrote.
+2. The reverse walks the tape backwards, in the same layout, and leaves
+   every neuron's credit at every step. It starts from the boundary: zero,
+   or the error neurons' estimate times each neuron's gain.
+3. Calibration fits each neuron's gain to what this block's reverse found
+   for the last step of the block before.
+4. Whitening filters each neuron's credit along the block, one thread per
+   sample and neuron.
+5. The gradient sums credit times input over the block and the batch, one
+   thread per parameter.
+6. The step moves the parameters, plainly, along their velocities or by
+   Adam.
+
+Gradient, sums for the gains and the gains themselves stay in a block
+buffer between calls, followed by each sample's loss and the tapes. The
+host reads the gradient out and writes a step back for Gauss-Newton,
+whose matrices it keeps in NumPy; a probe reruns the reverse on random
+output errors over the tape already there.
+
 ## CUDA and ROCm
 
 The CUDA and ROCm backends are written in Elisa and share their host and

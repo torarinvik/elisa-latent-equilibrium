@@ -1,0 +1,142 @@
+"""Block learning on Metal: the block's loss, its exact gradient, the boundary and the optimizers."""
+from math import sin
+from pathlib import Path
+import sys
+import unittest
+
+import elisa_latent_equilibrium
+from elisa_latent_equilibrium import MultilayerGLE
+
+HOST = Path(elisa_latent_equilibrium.__file__).with_name("_metal.dylib")
+KERNELS = HOST.with_name("_metal_sources") / "block_kernels.metal"
+BATCH, WIDTHS, STEPS = 3, (2, 7, 3), 12
+INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
+INPUTS = [[[sin(.7 * step + sample + feature) for feature in range(WIDTHS[0])] for sample in range(BATCH)]
+          for step in range(STEPS)]
+TARGETS = [[[.5 * sin(.3 * step + 2 * sample + output) for output in range(WIDTHS[-1])] for sample in range(BATCH)]
+           for step in range(STEPS)]
+
+
+def network(seed=0, **options):
+    return MultilayerGLE.from_widths(BATCH, WIDTHS, seed=seed, device="metal", **options)
+
+
+def parameters(model):
+    """Every weight and bias of the network, as (layer, name, position, value)."""
+    return [(position, name, place, value) for position, layer in enumerate(model.state_dict()["layers"])
+            for name in ("weights", "bias") for place, value in enumerate(layer[name])]
+
+
+def moved(model, layer, name, place, change):
+    """A copy of the network at rest with one parameter changed."""
+    checkpoint = model.state_dict()
+    checkpoint["layers"][layer][name][place] += change
+    return MultilayerGLE.from_state_dict(checkpoint, device="metal")
+
+
+def block_loss(model, steps=STEPS):
+    """The loss of the first `steps` steps as one block, with the weights left still."""
+    model.reset_state()
+    return model.train_blocks(INPUTS[:steps], TARGETS[:steps], block=steps, eta=0.0, boundary="zero", **INTEGRATION)
+
+
+@unittest.skipUnless(sys.platform == "darwin" and KERNELS.exists(), "needs the Metal host; build it with `make metal`")
+class BlockLearning(unittest.TestCase):
+    def test_a_block_reports_the_loss_its_steps_have_with_still_weights(self):
+        model = network()
+        for steps in (1, 2, STEPS):
+            model.reset_state()
+            stepwise = model.train(INPUTS[:steps], TARGETS[:steps], eta=0.0, **INTEGRATION)
+            self.assertAlmostEqual(block_loss(model, steps), stepwise, places=6)
+
+    def test_a_step_descends_the_blocks_loss_exactly(self):
+        """A plain step moves each parameter down the slope of the block's summed loss, found here by differences."""
+        model, eta, nudge = network(), .01, .01
+        before = parameters(model)
+        model.reset_state()
+        model.train_blocks(INPUTS, TARGETS, block=STEPS, eta=eta, boundary="zero", **INTEGRATION)
+        after = parameters(model)
+        scale = STEPS * WIDTHS[-1] / 2
+        largest = max(abs(new[3] - old[3]) for old, new in zip(before, after))
+        self.assertGreater(largest, 1e-4)
+        start = network()
+        for (layer, name, place, old), (_, _, _, new) in zip(before, after):
+            slope = (block_loss(moved(start, layer, name, place, nudge))
+                     - block_loss(moved(start, layer, name, place, -nudge))) / (2 * nudge)
+            self.assertAlmostEqual(new - old, -eta * scale * slope, delta=.02 * largest,
+                                   msg=f"layer {layer} {name}[{place}]")
+
+    def test_blocks_of_one_chunk_step_one_after_another(self):
+        whole, split = network(), network()
+        whole.reset_state()
+        whole.train_blocks(INPUTS, TARGETS, block=4, eta=.01, boundary="zero", **INTEGRATION)
+        split.reset_state()
+        for first in range(0, STEPS, 4):
+            split.train_blocks(INPUTS[first:first + 4], TARGETS[first:first + 4], block=4, eta=.01, boundary="zero",
+                               **INTEGRATION)
+        for one, other in zip(parameters(whole), parameters(split)):
+            self.assertAlmostEqual(one[3], other[3], places=6)
+
+    def test_the_calibrated_boundary_changes_what_later_blocks_learn(self):
+        results = []
+        for boundary in ("zero", "calibrated"):
+            model = network()
+            model.reset_state()
+            model.train_blocks(INPUTS, TARGETS, block=3, eta=.02, boundary=boundary, **INTEGRATION)
+            results.append([value for *_, value in parameters(model)])
+        self.assertGreater(max(abs(one - other) for one, other in zip(*results)), 1e-5)
+        self.assertTrue(all(value == value for value in results[1]))
+
+    def test_whitening_changes_the_step_and_leaves_it_finite(self):
+        results = []
+        for whitening in ({}, dict(whiten=1.0, whiten_cut=.2), dict(whiten=1.0), dict(whiten_band=.2)):
+            model = network()
+            model.reset_state()
+            model.train_blocks(INPUTS, TARGETS, block=STEPS, eta=.01, boundary="zero", **whitening, **INTEGRATION)
+            results.append([value for *_, value in parameters(model)])
+        for changed in results[1:]:
+            self.assertTrue(all(value == value for value in changed))
+            self.assertGreater(max(abs(one - other) for one, other in zip(results[0], changed)), 1e-6)
+
+    def test_every_optimizer_lowers_the_loss(self):
+        choices = [dict(optimizer="sgd", eta=.02), dict(optimizer="sgd", eta=.01, momentum=.9),
+                   dict(optimizer="adam", eta=.01)]
+        try:
+            import numpy  # noqa: F401
+            choices.append(dict(optimizer="gauss_newton", eta=1.0))
+        except ImportError:
+            pass
+        for choice in choices:
+            model, losses = network(), []
+            for _ in range(40):
+                model.reset_state()
+                losses.append(model.train_blocks(INPUTS, TARGETS, block=4, **choice, **INTEGRATION))
+            self.assertLess(losses[-1], .7 * losses[0], msg=str(choice))
+
+    def test_a_softmax_output_learns_in_blocks(self):
+        """Each sample holds its own steady input, and the network learns to name the sample."""
+        model = MultilayerGLE.from_widths(BATCH, WIDTHS, output_activation="softmax", device="metal")
+        steady = [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]]
+        targets = [[[1.0 if output == sample else 0.0 for output in range(WIDTHS[-1])] for sample in range(BATCH)]
+                   for _ in range(STEPS)]
+        losses = []
+        for _ in range(40):
+            model.reset_state()
+            losses.append(model.train_blocks([steady] * STEPS, targets, block=6, eta=.05, optimizer="adam",
+                                             **INTEGRATION))
+        self.assertLess(losses[-1], .5 * losses[0])
+
+    def test_what_block_learning_cannot_do_is_refused(self):
+        model = network()
+        with self.assertRaisesRegex(ValueError, "boundary"):
+            model.train_blocks(INPUTS, TARGETS, block=4, eta=.01, boundary="open", **INTEGRATION)
+        with self.assertRaisesRegex(ValueError, "block"):
+            model.train_blocks(INPUTS, TARGETS, block=0, eta=.01, **INTEGRATION)
+        with self.assertRaisesRegex(ValueError, "whiten"):
+            model.train_blocks(INPUTS, TARGETS, block=4, eta=.01, whiten=-1.0, **INTEGRATION)
+        with self.assertRaisesRegex(RuntimeError, "GPU"):
+            MultilayerGLE.from_widths(BATCH, WIDTHS).train_blocks(INPUTS, TARGETS, block=4, eta=.01, **INTEGRATION)
+
+
+if __name__ == "__main__":
+    unittest.main()
