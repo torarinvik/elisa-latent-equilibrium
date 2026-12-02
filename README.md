@@ -158,12 +158,28 @@ history = network.fit(inputs, targets, epochs=100, eta=0.05,
 print(history.validation, history.best_epoch)
 ```
 
-The returned list holds the training losses; its `validation`,
-`best_epoch` and `seconds` attributes hold the validation losses, the best
-pass and how long each pass took.
+`score=` takes a function that rates the network after each pass, higher
+being better, such as its accuracy on held-out data. With a score,
+`patience`, `restore_best` and the best pass follow the score instead of
+the validation loss:
+
+```python
+def held_out_accuracy(network):
+    # held_out_inputs = present(held_out_samples, batch, 20)
+    rates = network.predict(held_out_inputs, from_rest=True, dt=0.1, tau_m=0.4, tau_r=0.4)
+    return accuracy(final_rates(rates, 20, len(held_out_labels)), held_out_labels)
+
+history = network.fit(inputs, targets, epochs=100, eta=0.05, score=held_out_accuracy,
+                      patience=5, restore_best=True, dt=0.1, tau_m=0.4, tau_r=0.4)
+print(history.scores, history.best_epoch)
+```
+
+The returned list holds the training losses; its `validation`, `scores`,
+`best_epoch` and `seconds` attributes hold the validation losses, the
+scores, the best pass and how long each pass took.
 `checkpoint=path` saves the network after each pass, or with validation
-data after each pass that sets a new best, so an interrupted fit keeps its
-progress.
+data or a score after each pass that sets a new best, so an interrupted fit
+keeps its progress.
 `load_state_dict(checkpoint)` puts a checkpoint's parameters and state into
 a network of the same shape on its own device, and `summary()` returns a
 table of the layers and their parameter counts. `with_batch(batch)` returns
@@ -370,10 +386,11 @@ a JSON file. `fit(inputs, targets, epochs=..., **settings)` trains
 every network for several passes as `MultilayerGLE.fit()` does and returns
 each pass's losses, one per network; `verbose=True` prints each pass's
 lowest, mean and highest loss, and `shuffle`, `hold`, `seed`, `repeat`,
-`validation`, `patience`, `restore_best` and `checkpoint` work as they do
-for one network. Each validation entry holds one loss per network, and
-patience, `restore_best`, checkpoints and `reduce_on_plateau` follow the
-mean over the networks. `load_state_dicts(checkpoints)` puts checkpoints
+`validation`, `score`, `patience`, `restore_best` and `checkpoint` work as
+they do for one network. Each validation entry holds one loss per network,
+and a score function takes the population and returns one number per
+network; patience, `restore_best`, checkpoints and `reduce_on_plateau`
+follow the mean over the networks. `load_state_dicts(checkpoints)` puts checkpoints
 into a population of the same shape on its own device.
 `predict(inputs, **settings)` returns each network's output rates for its
 own inputs, and `evaluate(inputs, targets, **settings)` returns each
@@ -398,7 +415,7 @@ each thread takes the next network nobody has taken.
 | `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
 | `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
 | `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts`, `load_state_dicts` |
-| `FitHistory` | What `fit` returns: each pass's loss, with `validation`, `best_epoch` and `seconds` |
+| `FitHistory` | What `fit` returns: each pass's loss, with `validation`, `scores`, `best_epoch` and `seconds` |
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |
 | `available_devices()` | The devices that can train here, `"cpu"` first |
 | `present`, `final_rates` | Turn samples into held frames, and read each sample's rates back |

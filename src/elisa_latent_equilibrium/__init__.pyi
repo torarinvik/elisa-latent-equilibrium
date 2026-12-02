@@ -108,6 +108,7 @@ _Loss = TypeVar("_Loss", float, tuple[float, ...])
 
 class FitHistory(list[_Loss], Generic[_Loss]):
     validation: list[_Loss]
+    scores: list[_Loss]
     best_epoch: int | None
     seconds: list[float]
 
@@ -169,6 +170,7 @@ class MultilayerGLE:
             chunk_steps: SupportsIndex | None = None, schedule: Callable[[int], float] | None = None,
             reset_each_epoch: bool = True, callback: Callable[[int, float], bool | None] | None = None,
             validation: tuple[Iterable[_Matrix] | Buffer, Iterable[_Matrix] | Buffer] | None = None,
+            score: Callable[[MultilayerGLE], float] | None = None,
             patience: SupportsIndex | None = None, restore_best: bool = False, shuffle: bool = False,
             hold: SupportsIndex = 1, seed: SupportsIndex = 0, verbose: bool = False,
             checkpoint: str | os.PathLike[str] | None = None, repeat: SupportsIndex = 1,
@@ -200,6 +202,7 @@ class GLEPopulation:
             callback: Callable[[int, tuple[float, ...]], bool | None] | None = None,
             validation: tuple[Iterable[Iterable[_Matrix] | Buffer] | Buffer,
                               Iterable[Iterable[_Matrix] | Buffer] | Buffer] | None = None,
+            score: Callable[[GLEPopulation], Iterable[float]] | None = None,
             patience: SupportsIndex | None = None, restore_best: bool = False, shuffle: bool = False,
             hold: SupportsIndex = 1, seed: SupportsIndex = 0, verbose: bool = False,
             checkpoint: str | os.PathLike[str] | None = None, repeat: SupportsIndex = 1,

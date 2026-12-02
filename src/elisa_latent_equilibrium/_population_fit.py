@@ -4,15 +4,16 @@ from operator import index
 from random import Random
 from time import perf_counter
 
-from ._workflow import FitHistory, _chunk, _reordered, _repeat
+from ._workflow import FitHistory, _chunk, _reordered, _repeat, _sets_best
 
 
 def _spread(epoch, epochs, history):
-    """One line with a pass's lowest, mean and highest loss, its mean validation loss, and its time."""
+    """One line with a pass's lowest, mean and highest loss, its mean validation loss and score, and its time."""
     losses = history[-1]
     line = (f"epoch {epoch + 1}/{epochs}: loss {min(losses):.6g} lowest, {sum(losses) / len(losses):.6g} mean, "
             f"{max(losses):.6g} highest")
     line += f", validation {_mean(history.validation[-1]):.6g} mean" if history.validation else ""
+    line += f", score {_mean(history.scores[-1]):.6g} mean" if history.scores else ""
     return line + f", {history.seconds[-1]:.3g} s"
 
 
@@ -24,7 +25,7 @@ class PopulationFitting:
     """Adds `fit` to `GLEPopulation`, built on `train`, `evaluate` and `state_dicts`."""
 
     def fit(self, inputs, targets, *, epochs, dt, tau_m, tau_r, eta, chunk_steps=None, schedule=None,
-            reset_each_epoch=True, callback=None, validation=None, patience=None, restore_best=False,
+            reset_each_epoch=True, callback=None, validation=None, score=None, patience=None, restore_best=False,
             shuffle=False, hold=1, seed=0, verbose=False, checkpoint=None, repeat=1, **settings):
         """Train every network for `epochs` passes over its sequence and return each pass's mean losses.
 
@@ -41,13 +42,18 @@ class PopulationFitting:
         checkpoint with validation data follow the mean validation loss over
         the networks, and the mean training loss without it. checkpoint, a
         path, is saved after each pass, or after each new best with
-        validation data. With repeat=n each frame lasts n steps.
+        validation data or a score. With repeat=n each frame lasts n steps.
+
+        score, a function, is called as score(population) after each pass
+        and returns one number per network where higher is better. FitHistory
+        keeps them in `scores`, and with a score, patience, restore_best and
+        the best pass follow the mean score instead of the validation loss.
         """
         epochs = index(epochs)
         if epochs < 0:
             raise ValueError("epochs must not be negative")
-        if validation is None and (patience is not None or restore_best):
-            raise ValueError("patience and restore_best need validation data")
+        if validation is None and score is None and (patience is not None or restore_best):
+            raise ValueError("patience and restore_best need validation data or a score")
         if patience is not None and index(patience) < 1:
             raise ValueError("patience must be at least 1")
         sources, wanted, given = self._sequences(inputs, targets)
@@ -75,7 +81,10 @@ class PopulationFitting:
             if validation is not None:
                 history.validation.append(self.evaluate(*validation, dt=dt, tau_m=tau_m, tau_r=tau_r, from_rest=True,
                                                         threads=settings.get("threads"), repeat=repeat))
-                if _mean(history.validation[-1]) < min(map(_mean, history.validation[:-1]), default=inf):
+            if score is not None:
+                history.scores.append(self._scores(score))
+            if validation is not None or score is not None:
+                if _sets_best(history, _mean):
                     history.best_epoch, waited = epoch, 0
                     best_state = self.state_dicts() if restore_best else None
                 else:
@@ -83,7 +92,7 @@ class PopulationFitting:
             history.seconds.append(perf_counter() - started)
             if hasattr(schedule, "observe"):
                 schedule.observe(_mean(history.validation[-1] if validation is not None else history[-1]))
-            if checkpoint is not None and (validation is None or history.best_epoch == epoch):
+            if checkpoint is not None and (history.best_epoch == epoch or (validation is None and score is None)):
                 self.save(checkpoint)
             if verbose:
                 print(_spread(epoch, epochs, history))
@@ -94,6 +103,13 @@ class PopulationFitting:
         if best_state is not None:
             self.load_state_dicts(best_state)
         return history
+
+    def _scores(self, score):
+        """The scores `score` gives this population, one number per network."""
+        scores = tuple(map(float, score(self)))
+        if len(scores) != self._count:
+            raise ValueError(f"score must return one number per network, {self._count}, not {len(scores)}")
+        return scores
 
     def _shuffled(self, sources, wanted, blocks, hold, seed):
         """Every network's inputs and targets in one new order, `hold` frames at a time."""

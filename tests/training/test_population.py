@@ -170,6 +170,27 @@ class PopulationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             population.fit(chunks(20, WIDTHS[0]), chunks(21, WIDTHS[-1]), epochs=1, eta=.05, patience=1, **settings)
 
+    def test_a_score_per_network_picks_the_best_mean_pass(self):
+        population = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        # The mean score peaks at pass 1, though one network scores highest at pass 2.
+        scripted = iter([(.1,) * NETWORKS, (.6,) * NETWORKS, (.9, .1) + (.5,) * (NETWORKS - 2), (.2,) * NETWORKS])
+        states = []
+        settings = {name: OPTIONS[name] for name in ("dt", "tau_m", "tau_r")}
+
+        def record(epoch, losses):
+            states.append(population.state_dicts())
+
+        history = population.fit(chunks(20, WIDTHS[0]), chunks(21, WIDTHS[-1]), epochs=6, eta=.05,
+                                 score=lambda scored: next(scripted), patience=2, restore_best=True, callback=record,
+                                 **settings)
+        self.assertEqual(len(history), 4)
+        self.assertEqual(history.scores[1], (.6,) * NETWORKS)
+        self.assertEqual(history.best_epoch, 1)
+        self.assertEqual(population.state_dicts(), states[1])
+        with self.assertRaises(ValueError):
+            population.fit(chunks(20, WIDTHS[0]), chunks(21, WIDTHS[-1]), epochs=1, eta=.05,
+                           score=lambda scored: [1.] * (NETWORKS + 1), **settings)
+
     def test_load_state_dicts_takes_checkpoints_of_the_same_shape(self):
         source = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
         source.train(chunks(24, WIDTHS[0]), chunks(25, WIDTHS[-1]), **OPTIONS)

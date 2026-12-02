@@ -63,24 +63,38 @@ def _shape(network):
 
 
 def _progress(epoch, epochs, history):
-    """One line with a pass's training loss, its validation loss when `fit` has validation data, and its time."""
+    """One line with a pass's training loss, its validation loss and score when `fit` has them, and its time."""
     line = f"epoch {epoch + 1}/{epochs}: loss {history[-1]:.6g}"
     line += f", validation {history.validation[-1]:.6g}" if history.validation else ""
+    line += f", score {history.scores[-1]:.6g}" if history.scores else ""
     return line + f", {history.seconds[-1]:.3g} s"
+
+
+def _sets_best(history, mean=float):
+    """Whether the latest pass is the best so far: the highest score where `fit` has one, else the lowest validation loss.
+
+    `mean` turns one pass's entry into one number, so a population's
+    entries, one number per network, compare by their mean.
+    """
+    if history.scores:
+        return mean(history.scores[-1]) > max(map(mean, history.scores[:-1]), default=-inf)
+    return mean(history.validation[-1]) < min(map(mean, history.validation[:-1]), default=inf)
 
 
 class FitHistory(list):
     """Each pass's mean training loss, in order, as `fit` returns it.
 
     `validation` holds each pass's validation loss when `fit` had
-    validation data, `best_epoch` the pass whose validation loss was
-    lowest, or None, and `seconds` how long each pass took, validation
-    included.
+    validation data, `scores` each pass's score when `fit` had a score,
+    `best_epoch` the pass with the highest score, or else the lowest
+    validation loss, or None, and `seconds` how long each pass took,
+    validation and score included.
     """
 
     def __init__(self):
         super().__init__()
         self.validation = []
+        self.scores = []
         self.best_epoch = None
         self.seconds = []
 
@@ -226,7 +240,7 @@ class NetworkWorkflow:
         return trial.train(inputs, targets, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=0.0, threads=threads)
 
     def fit(self, inputs, targets, *, epochs, dt, tau_m, tau_r, eta, chunk_steps=None, schedule=None,
-            reset_each_epoch=True, callback=None, validation=None, patience=None, restore_best=False,
+            reset_each_epoch=True, callback=None, validation=None, score=None, patience=None, restore_best=False,
             shuffle=False, hold=1, seed=0, verbose=False, checkpoint=None, repeat=1, **settings):
         """Train for `epochs` passes over a sequence and return each pass's mean loss.
 
@@ -254,16 +268,23 @@ class NetworkWorkflow:
         and state of the pass whose validation loss was lowest. The returned
         list is a FitHistory, which also keeps the validation losses.
 
+        score, a function, is called as score(network) after each pass and
+        returns a number where higher is better, such as the accuracy on
+        held-out data. FitHistory keeps them in `scores`, and with a score,
+        patience, restore_best and the best pass follow the score instead of
+        the validation loss.
+
         A schedule with an observe(loss) method, such as `reduce_on_plateau`
         returns, hears each pass's validation loss, or its training loss
         without validation data. checkpoint, a path, is saved after each
-        pass, or with validation data after each pass that sets a new best.
+        pass, or with validation data or a score after each pass that sets
+        a new best.
         """
         epochs = index(epochs)
         if epochs < 0:
             raise ValueError("epochs must not be negative")
-        if validation is None and (patience is not None or restore_best):
-            raise ValueError("patience and restore_best need validation data")
+        if validation is None and score is None and (patience is not None or restore_best):
+            raise ValueError("patience and restore_best need validation data or a score")
         if patience is not None and index(patience) < 1:
             raise ValueError("patience must be at least 1")
         batch, input_width, output_width = _edges(self)
@@ -300,7 +321,10 @@ class NetworkWorkflow:
             if validation is not None:
                 history.validation.append(self.evaluate(*validation, dt=dt, tau_m=tau_m, tau_r=tau_r, from_rest=True,
                                                         threads=settings.get("threads"), repeat=repeat))
-                if history.validation[-1] < min(history.validation[:-1], default=inf):
+            if score is not None:
+                history.scores.append(float(score(self)))
+            if validation is not None or score is not None:
+                if _sets_best(history):
                     history.best_epoch, waited = epoch, 0
                     best_state = self.state_dict() if restore_best else None
                 else:
@@ -308,7 +332,7 @@ class NetworkWorkflow:
             history.seconds.append(perf_counter() - started)
             if hasattr(schedule, "observe"):
                 schedule.observe(history.validation[-1] if validation is not None else history[-1])
-            if checkpoint is not None and (validation is None or history.best_epoch == epoch):
+            if checkpoint is not None and (history.best_epoch == epoch or (validation is None and score is None)):
                 self.save(checkpoint)
             if verbose:
                 print(_progress(epoch, epochs, history))

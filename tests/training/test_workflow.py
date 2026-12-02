@@ -253,6 +253,45 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(trained.state_dict(), states[1])
         self.assertNotEqual(states[1], states[3])
 
+    def test_a_score_picks_the_best_pass_over_the_validation_loss(self):
+        trained = network()
+        # The scores peak at pass 2 while the validation losses fall throughout.
+        scripted_losses, scripted_scores = iter([.5, .4, .3, .2, .1]), iter([.1, .3, .9, .5, .4])
+        trained.evaluate = lambda inputs, targets, **settings: next(scripted_losses)
+        seen, states = [], []
+
+        def score(scored):
+            seen.append(scored)
+            return next(scripted_scores)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "best.json"
+            history = trained.fit(frames(17, WIDTHS[0]), frames(18, WIDTHS[-1]), epochs=5, eta=.05,
+                                  validation=(frames(19, WIDTHS[0]), frames(20, WIDTHS[-1])), score=score,
+                                  patience=2, restore_best=True, checkpoint=path,
+                                  callback=lambda epoch, loss: states.append(trained.state_dict()), **SETTINGS)
+            saved = MultilayerGLE.load(path, device=DEVICE).state_dict()
+        self.assertEqual(len(history), 5)
+        self.assertEqual(history.validation, [.5, .4, .3, .2, .1])
+        self.assertEqual(history.scores, [.1, .3, .9, .5, .4])
+        self.assertEqual(history.best_epoch, 2)
+        self.assertTrue(all(scored is trained for scored in seen))
+        self.assertEqual(trained.state_dict(), states[2])
+        self.assertEqual(saved, states[2])
+        self.assertNotEqual(states[2], states[4])
+
+    def test_a_score_alone_allows_patience_and_shows_in_verbose_lines(self):
+        trained = network()
+        scripted = iter([.2, .1, .1])
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            history = trained.fit(frames(17, WIDTHS[0]), frames(18, WIDTHS[-1]), epochs=5, eta=.05,
+                                  score=lambda scored: next(scripted), patience=2, verbose=True, **SETTINGS)
+        self.assertEqual(history.scores, [.2, .1, .1])
+        self.assertEqual(history.validation, [])
+        self.assertEqual(history.best_epoch, 0)
+        self.assertIn(", score 0.2,", printed.getvalue().splitlines()[0])
+
     def test_fit_lowers_eta_on_a_plateau_and_saves_each_best_pass(self):
         trained, manual = network(), network()
         # The validation loss improves until pass 1, so pass 3 runs at half the rate.
@@ -315,6 +354,7 @@ class WorkflowTests(unittest.TestCase):
         reference.fit(frames(23, WIDTHS[0]), frames(24, WIDTHS[-1]), epochs=1, eta=.05, **SETTINGS)
         self.assertEqual(history.validation, [reference.evaluate(*validation, from_rest=True, **SETTINGS)])
         self.assertEqual(history.best_epoch, 0)
+        self.assertEqual(history.scores, [])
         for wrong in (dict(patience=2), dict(restore_best=True)):
             with self.assertRaises(ValueError):
                 network().fit(frames(23, WIDTHS[0]), frames(24, WIDTHS[-1]), epochs=1, eta=.05, **wrong, **SETTINGS)
