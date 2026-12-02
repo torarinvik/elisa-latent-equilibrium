@@ -1,0 +1,112 @@
+# How the backends share out a training step
+
+Every backend computes the step the README's "How a training step works"
+describes. This page says how each one spreads that work over threads or
+GPU dispatches, and how it keeps the bits of taking the work in order.
+
+## CPU
+
+The CPU backend runs a chunk in Elisa. A layer with enough work spreads
+over threads: samples are independent while the neurons advance, and
+outputs are independent while the drives are summed and while the weights
+learn. Each phase splits into runs, and every thread takes the next run
+nobody has taken, so a faster core takes more runs. The threads start once
+per chunk and wait for each other at a barrier between phases, so even a
+layer of a few dozen neurons is worth sharing; a layer with too little work
+is stepped by one thread while the others wait. A network whose layers are
+all small sweeps the whole network instead: each run of samples advances
+through every layer, then every layer learns at once, so the threads meet
+twice a step rather than after each layer's phases. Meeting less often,
+such a network is shared on less work, though never by more threads than
+it has runs of samples. Backward weights that
+learn keep a network layer by layer. `threads=` on `run()`
+and `train()` caps how many are used, and defaults to the available cores
+up to sixteen. The result is the same bits on any number of threads. The
+drives, the feedback and the weight gradients each take four samples, or
+four outputs, at a time, so every weight row loaded serves four totals;
+each total still adds its rows in order, so the bits match taking them
+one by one. A layer as narrow as four inputs takes them this way too.
+
+A layer with sixteen outputs or more keeps a copy of its weights with
+inputs as rows, grouped into panels of sixteen outputs whose rows sit side
+by side. A run sums the drives of one panel for every group of four
+samples, a chunk of inputs at a time, so the chunk's rows stay in the
+nearest cache while each group adds them. A run also learns one panel,
+four inputs at a time, from the panel's errors copied side by side. Such a
+layer fuses each product into its sum.
+
+A narrower layer rounds each product before adding it. With fewer than
+64 inputs it sums each drive over its own row of the weights. With more,
+each of those sums would be one long chain of additions, each waiting on
+the one before, so the layer keeps a single panel and each run of four
+samples sums its own drives by input, which gives the same bits.
+
+## Metal
+
+Metal and CUDA run the full update
+on the GPU and reuse model state and workspace across calls. A GPU
+loss-only call returns one scalar. Requesting a trajectory also reads
+back the recorded rates.
+
+The Metal host is written in Elisa
+([`src/gpu/metal.elisa`](../src/gpu/metal.elisa)). It calls Metal through the
+Objective-C runtime
+([`src/gpu/objc_runtime.elisa`](../src/gpu/objc_runtime.elisa)). The kernels
+([`src/gpu/kernels.h`](../src/gpu/kernels.h)) and the work they share
+([`src/gpu/training.h`](../src/gpu/training.h)) are Metal Shading Language,
+which the device compiles when the first Metal model of a process is
+created. Every later model, copy and population reuses those compiled
+kernels, and each holds its own reference to them, so a model stays
+usable however long it outlives the others.
+
+A chunk's work on Metal is a list of segments: each layer's forward pass,
+feedback and updates, step after step. The host
+([`src/gpu/metal_schedule.elisa`](../src/gpu/metal_schedule.elisa)) puts every
+segment in the earliest dispatch that follows all earlier segments it shares
+written state with. Segments in one dispatch therefore run side by side, the
+later layers of one step beside the first layers of the next, and the result
+is the same as running them in order. A chunk with a layer large enough to
+fill the GPU alone gains nothing from sharing, so each of its segments gets a
+dispatch of its own, as does every segment under phase timing.
+
+A lone network of layers of at most 64 neurons, with little work in a
+step, sweeps instead. Each step's forward passes and feedback, through every layer, take
+a single dispatch, in which each threadgroup takes a few samples through
+the layers in order, its threads sharing out each layer's outputs and then
+its inputs. A sample's neurons need nothing of another sample's, so the
+threadgroups never wait on each other, and a step costs one dispatch for all
+its layers rather than one or more for each. The updates, which sum over the
+batch, follow in a dispatch of their own. A population, or a network with
+more work in a step, keeps the GPU busier when the later layers of one step
+run beside the first layers of the next, so it does not sweep, and phase
+timing takes the layers one at a time.
+
+In a large segment each Metal thread takes a group of up to sixteen
+samples, or of up to sixteen outputs while the weights learn, so every
+weight or input it loads serves the whole group. A segment takes the
+largest groups that still leave it enough threads to keep the GPU busy, and
+a small one takes one item per thread. A thread loads the values it sums
+four at a time, and a small group loads several fours before adding any,
+so its loads wait on memory together. A thread that sums alone, such as
+the one that adds up a network's squared errors each step or one that
+learns a bias or a small layer's weights, loads sixteen values before
+adding any. Each sum still adds its terms in order, so the bits match
+taking the items one at a time.
+
+## CUDA
+
+The CUDA backend is written in Elisa. The host
+([`src/gpu/cuda.elisa`](../src/gpu/cuda.elisa)) calls the CUDA driver API and
+cuBLAS directly. The kernels
+([`src/gpu/cuda_kernels.elisa`](../src/gpu/cuda_kernels.elisa)) are compiled
+to PTX, which the NVIDIA driver compiles for the installed GPU when a
+model is created. `CUDA_KERNEL_TARGET` on the build command sets the
+oldest GPU generation the kernels support, `sm_70` by default.
+
+CUDA picks one of two paths per chunk. Small layers, every population of
+more than one network, and every network with a layer that is not plain
+run the whole chunk in a single kernel launch. Once a plain network's
+largest forward pass reaches about a million multiply-accumulates, each
+phase becomes a cuBLAS matrix multiply, whose summation order can differ
+from the CPU's in the last bits. Phase timing uses the matrix path, so it
+covers plain networks.
