@@ -95,6 +95,8 @@ class Curvature:
         self.damping, self.decay, self.probes = max(damping, damping_floor), decay, 0
         self.left = [numpy.zeros((outputs, outputs)) for outputs, _ in shapes]
         self.right = [numpy.zeros((inputs + 1, inputs + 1)) for _, inputs in shapes]
+        # Each layer's scale and inverted damped factors, kept until a probe or a change of the damping.
+        self._inverses = None
 
     def _layers(self, gradient):
         """Each layer's gradient as a matrix of outputs by inputs and one: the weights', then the biases'."""
@@ -112,18 +114,27 @@ class Curvature:
         for layer, matrix in enumerate(self._layers(gradient)):
             self.left[layer] = self.decay * self.left[layer] + (1 - self.decay) * matrix @ matrix.T
             self.right[layer] = self.decay * self.right[layer] + (1 - self.decay) * matrix.T @ matrix
+        self._inverses = None
 
     def precondition(self, gradient):
         """The damped Gauss-Newton step for every parameter, in the order the gradient lists them."""
-        numpy, correction, steps = self._numpy, 1 - self.decay ** self.probes, []
-        for layer, matrix in enumerate(self._layers(gradient)):
-            left, right = self.left[layer] / correction, self.right[layer] / correction
-            scale = numpy.trace(left)
-            left = left + self.damping * scale / len(left) * numpy.eye(len(left))
-            right = right + self.damping * scale / len(right) * numpy.eye(len(right))
-            step = self._bounded(scale * numpy.linalg.solve(right, numpy.linalg.solve(left, matrix).T).T)
+        if self._inverses is None:
+            self._inverses = self._inverted()
+        steps = []
+        for (scale, left, right), matrix in zip(self._inverses, self._layers(gradient)):
+            step = self._bounded(scale * left @ matrix @ right)
             steps.extend((step[:, :-1].ravel(), step[:, -1]))
-        return array("f", numpy.concatenate(steps).astype(numpy.float32).tobytes())
+        return array("f", self._numpy.concatenate(steps).astype(self._numpy.float32).tobytes())
+
+    def _inverted(self):
+        """Each layer's scale, the factors' common trace, and its two damped factors inverted."""
+        numpy, correction, inverses = self._numpy, 1 - self.decay ** self.probes, []
+        for left, right in zip(self.left, self.right):
+            left, right = left / correction, right / correction
+            scale = numpy.trace(left)
+            inverses.append((scale, numpy.linalg.inv(left + self.damping * scale / len(left) * numpy.eye(len(left))),
+                             numpy.linalg.inv(right + self.damping * scale / len(right) * numpy.eye(len(right)))))
+        return inverses
 
     def _bounded(self, step):
         """A layer's step, scaled down to a root mean square of step_bound where it is larger."""
@@ -132,11 +143,16 @@ class Curvature:
 
     def kept(self):
         """A step lowered its block's loss: trust the curvature more, down to the floor."""
-        self.damping = max(self.damping / 2, self.damping_floor, _LEAST_DAMPING)
+        self._damped(max(self.damping / 2, self.damping_floor, _LEAST_DAMPING))
 
     def refused(self):
         """A step raised its block's loss: trust the curvature less."""
-        self.damping = min(self.damping * 4, _MOST_DAMPING)
+        self._damped(min(self.damping * 4, _MOST_DAMPING))
+
+    def _damped(self, damping):
+        """Take a new damping; the inverted factors hold only for the one they were damped by."""
+        if damping != self.damping:
+            self.damping, self._inverses = damping, None
 
 
 class BlockLearner:

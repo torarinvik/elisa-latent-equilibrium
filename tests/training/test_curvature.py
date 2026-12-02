@@ -49,6 +49,20 @@ class CurvatureTests(unittest.TestCase):
             want = scale * numpy.linalg.inv(left) @ matrix @ numpy.linalg.inv(right)
             self.assertLess(numpy.abs(got - want).max(), 1e-5 * numpy.abs(want).max())
 
+    def test_the_step_follows_each_new_probe_and_damping(self):
+        """A curvature that has stepped before takes the step a fresh one with the same probes and damping takes."""
+        used = probed()
+        used.precondition(gradient(7))
+        used.probe(gradient(5))
+        fresh = probed()
+        fresh.probe(gradient(5))
+        self.assertEqual(list(used.precondition(gradient(8))), list(fresh.precondition(gradient(8))))
+        used.kept()
+        fresh = probed()
+        fresh.probe(gradient(5))
+        fresh.damping = used.damping
+        self.assertEqual(list(used.precondition(gradient(8))), list(fresh.precondition(gradient(8))))
+
     def test_a_layer_step_above_the_bound_is_scaled_down_to_it(self):
         free = list(layer_steps(probed().precondition(gradient(7))))
         sizes = [float(numpy.sqrt(numpy.mean(step ** 2))) for step in free]
