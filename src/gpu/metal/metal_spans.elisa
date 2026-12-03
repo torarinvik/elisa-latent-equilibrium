@@ -7,6 +7,9 @@ The kernels are those of `blocks/block_span.elisa`, which the CUDA and ROCm
 host launches the same way (`gpu_spans.elisa`), and a scan shares each
 line's steps out in segments by the rule of `blocks/span_plan.elisa`.
 
+The gradient is summed in parts, a product for each part of each layer of
+each network, and a dispatch sums the biases' share.
+
 A product goes into the command buffer between compute encoders, so a span
 pauses the buffer for each layer's products, one for each network, and
 resumes it for the scan that reads them; the device runs everything in the
@@ -49,22 +52,34 @@ module SpanProducts:
         below, times the layer's weights transposed.
         """
         def drive(trainer: Host::Trainer&, between: Commands::Buffer[Between]&, layer: BlockLayout::Layer, below: BlockLayout::Layer, rows: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            Matrices::multiply(trainer.device, between, Matrices::plain(inputs_of(trainer, layer, below, rows)), Matrices::transposed(weights_of(trainer, layer)), on_tape(trainer, layer.parts.rates, rows, layer.call.layer.outputs))
+            Matrices::multiply(trainer.device, between, Matrices::plain(inputs_of(trainer, layer, below, 0, rows)), Matrices::transposed(weights_of(trainer, layer)), on_tape(trainer, layer.parts.rates, rows, layer.call.layer.outputs))
 
         # Leaves what a layer's neurons are shown for `rows` rows where its credits go on the tape: the taped credits of the layer above times that layer's weights.
         def carry(trainer: Host::Trainer&, between: Commands::Buffer[Between]&, layer: BlockLayout::Layer, upper: BlockLayout::Layer, rows: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires upper.call.layer.inputs == layer.call.layer.outputs
             Matrices::multiply(trainer.device, between, Matrices::plain(on_tape(trainer, upper.parts.credits, rows, upper.call.layer.outputs)), Matrices::plain(weights_of(trainer, upper)), on_tape(trainer, layer.parts.credits, rows, layer.call.layer.outputs))
 
+        """
+        Leaves the partial gradients of a layer's weights over `rows` rows,
+        a product for each part of `split`: the part's credits transposed
+        times its inputs, each part's sums `parameters` values after the
+        part's before. Only the last part may be short.
+        """
+        def partial_gradients(trainer: Host::Trainer&, between: Commands::Buffer[Between]&, layer: BlockLayout::Layer, below: BlockLayout::Layer, split: GradientParts::Split, parameters: u32, rows: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires split.rows > 0 and split.parts == GradientParts::used(rows, split.rows)
+            for part in 0..<split.parts:
+                taken: u32 = split.rows if (part + 1) * split.rows <= rows else rows - part * split.rows
+                Matrices::multiply(trainer.device, between, Matrices::transposed(on_tape(trainer, layer.parts.credits + part * split.rows * layer.call.layer.outputs, taken, layer.call.layer.outputs)), Matrices::plain(inputs_of(trainer, layer, below, part * split.rows, taken)), Matrices::Matrix{buffer: trainer.blocks, first: layer.parts.partials + part * parameters, rows: layer.call.layer.outputs, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs})
+
     private:
         # A layer's weights, a row of its inputs' weights for each of its neurons.
         def weights_of(trainer: Host::Trainer&, layer: BlockLayout::Layer) -> Matrices::Matrix:
             Matrices::Matrix{buffer: trainer.state, first: layer.call.layer.weights, rows: layer.call.layer.outputs, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs}
 
-        # A layer's inputs over `rows` rows: the chunk's frames in the first layer, else the taped rates of the layer below.
-        def inputs_of(trainer: Host::Trainer&, layer: BlockLayout::Layer, below: BlockLayout::Layer, rows: u32) -> Matrices::Matrix:
-            return Matrices::Matrix{buffer: trainer.chunk, first: layer.call.input, rows: rows, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs} if layer.call.external_input != 0
-            on_tape(trainer, below.parts.rates, rows, layer.call.layer.inputs)
+        # A layer's inputs over `rows` rows from row `row` of the block on: the chunk's frames in the first layer, else the taped rates of the layer below.
+        def inputs_of(trainer: Host::Trainer&, layer: BlockLayout::Layer, below: BlockLayout::Layer, row: u32, rows: u32) -> Matrices::Matrix:
+            return Matrices::Matrix{buffer: trainer.chunk, first: layer.call.input + row * layer.call.layer.inputs, rows: rows, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs} if layer.call.external_input != 0
+            on_tape(trainer, below.parts.rates + row * layer.call.layer.inputs, rows, layer.call.layer.inputs)
 
         # `rows` rows of `columns` values each on the block buffer's tapes, from value `first` on.
         def on_tape(trainer: Host::Trainer&, first: u32, rows: u32, columns: u32) -> Matrices::Matrix:
@@ -95,21 +110,38 @@ module SpanPasses:
         the output layer a product per network carries the layer above's
         credits through its weights to where this layer's credits go, and a
         dispatch scans each neuron of each sample through the steps from the
-        last to the first.
+        last to the first. Where the plan takes the gradient inside the
+        reverse, each layer's weights' partial gradients follow the carry of
+        its credits, between the same two encoders, and the first layer's
+        follow the last scan.
         """
         def reverse(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires call.layer_count > 0
             reversed: Commands::Buffer[Recording] = for below_last in 0..<call.layer_count |layered: Commands::Buffer[Recording] = move recording| -> layered:
                 if below_last > 0:
-                    layered <- multiplied(trainer, move layered, sizes, call, call.layer_count - 1 - below_last, Multiply.Carries)
+                    layered <- carried(trainer, move layered, sizes, call, call.layer_count - 1 - below_last, BlockPhases::gradient_in_reverse(plan))
                 scan(trainer, &layered, trainer.pipelines.blocks.spans.reverse, sizes, sizes.batch * width(trainer, call, call.layer_count - 1 - below_last), reverse_call(trainer, plan, sizes, call, call.layer_count - 1 - below_last))
-            (move reversed)
+            multiplied(trainer, move reversed, sizes, call, 0, Multiply.Gradients) if BlockPhases::gradient_in_reverse(plan) else move reversed
+
+        """
+        Every layer's partial gradients for every network: unless the
+        reverse took them, the products of every layer's weights, between
+        one pair of encoders, then a thread per part and neuron for the
+        biases, from the sums the reverse left where it took the weights'.
+        """
+        def gradient(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            summed: Commands::Buffer[Recording] = move recording if BlockPhases::gradient_in_reverse(plan) else every_gradient(trainer, move recording, sizes, call)
+            _ =
+                biases: BlockLayout::Block = BlockLayout::Block{..call, span: ScanGroups::Span{..call.span, leaves: ScanGroups::leaving(false, BlockPhases::gradient_in_reverse(plan))}}
+                BlockLaunch::dispatch(trainer, &summed, trainer.pipelines.blocks.spans.bias, &biases, sizes.networks * call.split.parts * sizes.neurons)
+            (move summed)
 
     private:
         # The products a span takes of one layer of every network between two scans.
         enum Multiply:
             Drives
             Carries
+            Gradients
 
         # Pauses the buffer for the products of kind `kind` of every network's layer `place` places above the block's first, and resumes it.
         def multiplied(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Block, place: u32, kind: Multiply) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -118,11 +150,30 @@ module SpanPasses:
                 multiply(trainer, &between, call.steps * sizes.batch, call, network, place, kind)
             Commands::resume(trainer, move between)
 
+        # Pauses the buffer for the carry of every network's credits down to the layer `place` places above the block's first and, where `with_gradients`, the partial gradients of the layer above it, whose credits are final; then resumes it.
+        def carried(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Block, place: u32, with_gradients: bool) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires place + 1 < call.layer_count
+            between: Commands::Buffer[Between] = Commands::pause(move recording)
+            for network in 0..<sizes.networks:
+                multiply(trainer, &between, call.steps * sizes.batch, call, network, place, Multiply.Carries)
+                if with_gradients:
+                    multiply(trainer, &between, call.steps * sizes.batch, call, network, place + 1, Multiply.Gradients)
+            Commands::resume(trainer, move between)
+
+        # Pauses the buffer for the partial gradients of every layer of every network, and resumes it.
+        def every_gradient(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            between: Commands::Buffer[Between] = Commands::pause(move recording)
+            for place in 0..<call.layer_count:
+                for network in 0..<sizes.networks:
+                    multiply(trainer, &between, call.steps * sizes.batch, call, network, place, Multiply.Gradients)
+            Commands::resume(trainer, move between)
+
         # The product of kind `kind` of `rows` rows for network `network`'s layer `place` places above the block's first, whose neighbours lie beside it in the table.
         def multiply(trainer: Host::Trainer&, between: Commands::Buffer[Between]&, rows: u32, call: BlockLayout::Block, network: u32, place: u32, kind: Multiply) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             match kind:
                 Multiply.Drives: SpanProducts::drive(trainer, between, entry_of(trainer, call, network, place), entry_of(trainer, call, network, place - 1 if place > 0 else place), rows)
                 Multiply.Carries: SpanProducts::carry(trainer, between, entry_of(trainer, call, network, place), entry_of(trainer, call, network, place + 1), rows)
+                Multiply.Gradients: SpanProducts::partial_gradients(trainer, between, entry_of(trainer, call, network, place), entry_of(trainer, call, network, place - 1 if place > 0 else place), call.split, call.parameters, rows)
 
         """
         The call of the reverse scan of the layer `place` places above the

@@ -221,10 +221,13 @@ the kernel itself allows in one block.
 On CUDA and ROCm a block of 64 steps or more with the zero boundary takes
 its forward pass, its reverse and its gradient as spans
 ([`src/gpu/blocks/block_span.elisa`](../src/gpu/blocks/block_span.elisa) and
-[`src/gpu/gpu_spans.elisa`](../src/gpu/gpu_spans.elisa)): each layer in
-turn is taken over the whole span of the block's steps. The weights stay
-still over a block and a layer hears only from the layer below, so cuBLAS
-or hipBLAS multiplies the layer's weights with the taped rates of the
+[`src/gpu/gpu_spans.elisa`](../src/gpu/gpu_spans.elisa)), and on Metal
+such a block does where the passes are set to spans
+([`src/gpu/metal/metal_spans.elisa`](../src/gpu/metal/metal_spans.elisa)):
+each layer in turn is taken over the whole span of the block's steps. The
+weights stay still over a block and a layer hears only from the layer
+below, so cuBLAS, hipBLAS or Metal Performance Shaders multiplies the
+layer's weights with the taped rates of the
 layer below for every step and sample at once, which leaves every neuron's
 weighted inputs where its rates go. A launch then scans each neuron of
 each sample through the steps: its soma follows its weighted inputs by a
@@ -334,21 +337,21 @@ matrix library takes its fastest paths.
 
 Spans take a few launches per layer whatever the block's length, where a
 wavefront's rounds of barriers grow with it. Shorter blocks, and blocks
-whose error neurons hear from the layer above, keep the passes above, as
-every block does on Metal unless told otherwise. The sums of a product are
-not taken in the order of a pass a layer at a time, so spans agree with
-the other passes to rounding and not to the bit.
+whose error neurons hear from the layer above, keep the passes above. The
+sums of a product are not taken in the order of a pass a layer at a time,
+so spans agree with the other passes to rounding and not to the bit.
 
-The Metal host has the forward span and the reverse span so far
-([`src/gpu/metal/metal_spans.elisa`](../src/gpu/metal/metal_spans.elisa)),
-which it takes only where the passes are set to spans and a block asks
-for no gradient. Metal Performance Shaders takes the products. A product goes into the command buffer between compute
-encoders, so for each layer the host pauses the buffer, encodes one
-product for each network, and resumes the buffer for the scan. Metal does
-not tell a host how many threads its device runs at once, so a scan's
-segments are sized for a fixed room of 16,384 threads, and each of its
-threadgroups is as wide as the largest power of two the kernel allows, up
-to 512.
+On Metal a block keeps the passes above unless told to span. A product
+goes into the command buffer between compute encoders, so for each layer
+the host pauses the buffer, encodes one product for each network, and
+resumes the buffer for the scan. Metal Performance Shaders batches
+products only where each matrix of a batch starts a whole number of rows
+after the one before, which the partial gradients do not, so the gradient
+takes one product for each part of each layer. Metal does not tell a host
+how many threads its device runs at once, so a scan's segments are sized
+for a fixed room of 16,384 threads, and each of its threadgroups is as
+wide as the largest power of two the kernel allows, up to 512. The Metal
+host takes every product in single precision.
 
 `run_blocks()` asks for the forward pass alone with a layer recorded. A
 pass a layer at a time and a wavefront write that layer's rates to the

@@ -83,8 +83,8 @@ module Blocks:
         neuron; whitening one per sample and neuron; the gradient a
         threadgroup per part of each tile, and then a thread per parameter
         to add the parts; the step one thread per parameter. Where the
-        settled plan says so, the forward pass and the reverse run as spans
-        instead.
+        settled plan says so, the forward pass, the reverse and the partial
+        gradients run as spans instead.
         """
         def encode_block(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             encoded: mutable Commands::Buffer[Recording] = forward_pass(trainer, move recording, plan, sizes, call) if BlockPhases::asks(plan, BlockPhases::TAPES) else move recording
@@ -95,7 +95,7 @@ module Blocks:
             if BlockPhases::asks(plan, BlockPhases::WHITEN):
                 dispatch(trainer, &encoded, trainer.pipelines.blocks.whiten, &call, sizes.networks * sizes.batch * sizes.neurons)
             if BlockPhases::asks(plan, BlockPhases::GRADIENT):
-                dispatch(trainer, &encoded, trainer.pipelines.blocks.gradient, &call, sizes.networks * sizes.tiles * GradientTiles::PARTS * trainer.pipelines.blocks.gradient.width)
+                encoded <- partial_gradients(trainer, move encoded, plan, sizes, call)
                 dispatch(trainer, &encoded, trainer.pipelines.blocks.gather, &call, sizes.networks * sizes.parameters)
             if BlockPhases::asks(plan, BlockPhases::STEP):
                 dispatch(trainer, &encoded, trainer.pipelines.blocks.step, &call, sizes.networks * sizes.parameters)
@@ -129,6 +129,15 @@ module Blocks:
             match Wavefronts::pass_for(sizes, widest(kernels.reverse_wavefront)) if plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime:
                 Wavefronts::Pass.Wavefront(width): dispatch(trainer, &recording, Host::Pipeline{state: kernels.reverse_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
                 Wavefronts::Pass.LayerAtATime: dispatch(trainer, &recording, kernels.reverse, &call, sizes.networks * sizes.batch * kernels.reverse.width)
+            (move recording)
+
+        # Every parameter's partial gradients: a span's products where the settled plan says so, else a threadgroup per part of each tile.
+        def partial_gradients(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            SpanPasses::gradient(trainer, move recording, plan, sizes, call) if BlockPhases::spans(plan) else tiled_gradients(trainer, move recording, sizes, call)
+
+        # Every parameter's partial gradients, a threadgroup per part of each tile.
+        def tiled_gradients(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            dispatch(trainer, &recording, trainer.pipelines.blocks.gradient, &call, sizes.networks * sizes.tiles * GradientTiles::PARTS * trainer.pipelines.blocks.gradient.width)
             (move recording)
 
         # The most threads a threadgroup of a wavefront's `pipeline` may have: none where the device has no such pipeline.
@@ -165,12 +174,10 @@ module BlockRun:
         """
         `plan` with its passes settled for the trainer: as spans only where
         the plan asks for them, the trainer has their kernels and Metal
-        Performance Shaders takes products on its device, and the spans
-        cover every phase the plan asks of a block, which so far leaves out
-        the gradient.
+        Performance Shaders takes products on its device.
         """
         def settled(trainer: Host::Trainer&, plan: BlockHost::Plan) -> BlockHost::Plan:
-            BlockPhases::settled(plan, plan.passes == BlockHost::Passes.Spans and Kernels::spans_are_built(trainer.device, trainer.pipelines.blocks.spans) and not BlockPhases::asks(plan, BlockPhases::GRADIENT))
+            BlockPhases::settled(plan, plan.passes == BlockHost::Passes.Spans and Kernels::spans_are_built(trainer.device, trainer.pipelines.blocks.spans))
 
     private:
         # Makes the chunk buffer, the table and the block buffer at least as long as the chunk needs. False if the device has no room.

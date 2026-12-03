@@ -9,9 +9,9 @@ from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
 from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
 from elisa_latent_equilibrium._gpu_training import _blocks
 
-HAS_SPANS = BLOCK_DEVICE in ("cuda", "rocm")
-# Metal takes a block's forward pass and its reverse as spans where the block asks for no gradient.
-HAS_PASS_SPANS = HAS_SPANS or BLOCK_DEVICE == "metal"
+HAS_SPANS = BLOCK_DEVICE in ("cuda", "rocm", "metal")
+# Metal takes spans only where told to.
+SPANS_LEFT_TO_THE_HOST = BLOCK_DEVICE in ("cuda", "rocm")
 # Forty steps are enough for a scan to share a neuron's steps out among four segments.
 NETWORKS, BATCH, WIDTHS, STEPS = 2, 3, (2, 7, 5, 3), 40
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
@@ -100,7 +100,7 @@ class BlockSpans(unittest.TestCase):
         for left, right in zip(one, other):
             self.assertAlmostEqual(left, right, places=places, msg=message)
 
-    @unittest.skipUnless(HAS_PASS_SPANS, "spans need the Metal, CUDA or ROCm host")
+    @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
     def test_a_forward_span_runs_as_the_pass_a_layer_at_a_time(self):
         """One block of four segments, blocks of two segments with a short last one, and blocks of one segment, a
         softmax output among them: every layer's rates, and where a second call takes the state on from."""
@@ -111,7 +111,7 @@ class BlockSpans(unittest.TestCase):
                         self.assert_close(recorded(_blocks._SPAN_PASSES, block, record_layer, **options),
                                           recorded(_blocks._LAYER_PASSES, block, record_layer, **options), 5, "rates")
 
-    @unittest.skipUnless(HAS_PASS_SPANS, "spans need the Metal, CUDA or ROCm host")
+    @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
     def test_a_reverse_span_leaves_the_credits_of_a_reverse_a_layer_at_a_time(self):
         """Every network's credits at every step of a population's last block: one block of four segments, and blocks
         of two segments that leave a short last one."""
@@ -121,7 +121,7 @@ class BlockSpans(unittest.TestCase):
                 self.assertTrue(any(credits), "the reverse leaves credits")
                 self.assert_close(credits, reversed_credits(_blocks._LAYER_PASSES, block), 6, "credits")
 
-    @unittest.skipUnless(HAS_SPANS, "spans need the CUDA or ROCm host")
+    @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
     def test_spans_learn_as_the_passes_a_layer_at_a_time(self):
         """One block of four segments, blocks of two segments with a short last one, and blocks of one segment,
         each with every way to step, a softmax output among them."""
@@ -134,20 +134,24 @@ class BlockSpans(unittest.TestCase):
                         self.assert_close(losses, expected_losses, 6, "losses")
                         self.assert_close(weights, expected_weights, 4, "parameters")
 
-    @unittest.skipUnless(HAS_SPANS, "spans need the CUDA or ROCm host")
-    def test_long_blocks_span_unless_told_otherwise(self):
-        """Left to the backend, a block of SPAN_STEPS steps or more takes spans and a shorter one the wavefronts."""
+    def assert_fastest_is(self, widths, cases):
+        """Left to the backend, each block of `cases` runs as its passes say: the same losses and parameters."""
         long_inputs, long_targets = inputs_of() + inputs_of(), targets_of() + targets_of()
-        for block, passes in ((80, _blocks._SPAN_PASSES), (40, _blocks._WAVEFRONT_PASSES)):
+        for block, passes in cases:
             results = []
             for chosen in (_blocks._FASTEST_PASSES, passes):
                 with mock.patch.object(_blocks, "_PASSES", chosen):
-                    model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
+                    model = MultilayerGLE.from_widths(BATCH, widths, seed=0, device=BLOCK_DEVICE)
                     results.append((model.train_blocks(long_inputs, long_targets, block=block, boundary="zero", eta=.05,
                                                        **INTEGRATION), parameters(model.state_dict())))
             self.assertEqual(results[0], results[1], msg=f"block {block}")
 
-    @unittest.skipUnless(HAS_SPANS, "spans need the CUDA or ROCm host")
+    @unittest.skipUnless(SPANS_LEFT_TO_THE_HOST, "spans need the CUDA or ROCm host to take them unasked")
+    def test_long_blocks_span_unless_told_otherwise(self):
+        """Left to the backend, a block of SPAN_STEPS steps or more takes spans and a shorter one the wavefronts."""
+        self.assert_fastest_is(WIDTHS, ((80, _blocks._SPAN_PASSES), (40, _blocks._WAVEFRONT_PASSES)))
+
+    @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
     def test_each_network_of_a_population_spans_as_it_would_alone(self):
         with mock.patch.object(_blocks, "_PASSES", _blocks._SPAN_PASSES):
             members = [MultilayerGLE.from_widths(BATCH, WIDTHS, seed=seed) for seed in range(NETWORKS)]
