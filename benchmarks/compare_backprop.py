@@ -18,12 +18,17 @@ The cases compared, each one weight update on a batch of sequences:
   torch.compile, and compiled with half-precision products (autocast and a
   gradient scaler).
 
-Both sides get each batch from host memory, as a training loop would. After
-warm-up, each round times every case in turn, so a load that comes and goes
-on a shared host falls on all of them alike; the median over rounds is
-reported. Each case first checks that the library's gradient is PyTorch's.
+Both sides get each batch from host memory, as a training loop would. Each
+width first checks that the library's gradient is PyTorch's. Then the
+library's cases are timed, and then PyTorch's, each side on a device the
+other has handed its memory back from, since PyTorch keeps the memory it
+freed for its own later use. Within a side, after warm-up, each round times
+every case in turn, so a load that comes and goes on a shared host falls on
+all of them alike; the median over rounds is reported. The peak memory
+reported is PyTorch's over its own cases.
 """
 import argparse
+import gc
 from math import sqrt
 from statistics import median
 from time import perf_counter
@@ -130,22 +135,8 @@ def gradient_agreement(model, checkpoint, inputs, labels, targets, steps, device
     return cosine, np.linalg.norm(library - reference) / np.linalg.norm(reference)
 
 
-def measure(arguments, width, batch):
-    """Median milliseconds per update of every case at one width and batch, and the gradient agreement."""
-    # The networks of every width share the code of their loss, and torch.compile stops recompiling one piece of code
-    # after a few shapes and falls back to running it uncompiled, so each width starts from no compiled code.
-    torch._dynamo.reset()
-    rng = np.random.default_rng(arguments.seed)
-    model = build(width, arguments.depth, batch, arguments.device, arguments.seed)
-    checkpoint = model.state_dict()
-    data = batch_of(rng, arguments.steps, batch)
-    agreement = gradient_agreement(model, checkpoint, *data, arguments.steps, arguments.device)
-    # The library's cases share one network, whose buffers the widest networks fill the device with once; how long an
-    # update takes does not depend on the values of the weights it starts from.
-    cases = [rule(model, arguments.steps, precision) for precision in ("single", "half")
-             for rule in (LibraryAdam, LibraryGaussNewton)]
-    cases += [TorchAdam(checkpoint, arguments.steps, arguments.device, compiled, half)
-              for compiled, half in ((False, False), (True, False), (True, True)) if compiled or arguments.eager]
+def timed(cases, data, rounds):
+    """Each case's median seconds per update, and how long its warm-up took."""
     warm_up = {}
     for case in cases:
         started = perf_counter()
@@ -153,15 +144,51 @@ def measure(arguments, width, batch):
             case.update(*data)
         warm_up[case.name] = perf_counter() - started
     timings = {case.name: [] for case in cases}
-    for _ in range(arguments.rounds):
+    for _ in range(rounds):
         for case in cases:
             started = perf_counter()
             for _ in range(case.group):
                 case.update(*data)
             timings[case.name].append((perf_counter() - started) / case.group)
-    memory = torch.cuda.max_memory_allocated() / 2**20
+    return {name: median(values) for name, values in timings.items()}, warm_up
+
+
+def released():
+    """Hand the device memory that nothing holds any longer back to the device, and restart PyTorch's peak."""
+    gc.collect()
+    torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
-    return {name: median(values) * 1000 for name, values in timings.items()}, agreement, warm_up, memory
+
+
+def library_side(arguments, width, batch, data):
+    """The network's starting weights, the gradient agreement, and the library's timings and warm-ups. The network
+    and its device memory go when this returns."""
+    model = build(width, arguments.depth, batch, arguments.device, arguments.seed)
+    checkpoint = model.state_dict()
+    agreement = gradient_agreement(model, checkpoint, *data, arguments.steps, arguments.device)
+    released()
+    # The library's cases share one network, whose buffers the widest networks fill the device with once; how long an
+    # update takes does not depend on the values of the weights it starts from.
+    cases = [rule(model, arguments.steps, precision) for precision in ("single", "half")
+             for rule in (LibraryAdam, LibraryGaussNewton)]
+    return checkpoint, agreement, *timed(cases, data, arguments.rounds)
+
+
+def measure(arguments, width, batch):
+    """Median milliseconds per update of every case at one width and batch, the gradient agreement, each case's
+    warm-up, and PyTorch's peak memory."""
+    # The networks of every width share the code of their loss, and torch.compile stops recompiling one piece of code
+    # after a few shapes and falls back to running it uncompiled, so each width starts from no compiled code.
+    torch._dynamo.reset()
+    data = batch_of(np.random.default_rng(arguments.seed), arguments.steps, batch)
+    checkpoint, agreement, timings, warm_up = library_side(arguments, width, batch, data)
+    released()
+    cases = [TorchAdam(checkpoint, arguments.steps, arguments.device, compiled, half)
+             for compiled, half in ((False, False), (True, False), (True, True)) if compiled or arguments.eager]
+    torch_timings, torch_warm_up = timed(cases, data, arguments.rounds)
+    memory = torch.cuda.max_memory_allocated() / 2**20
+    timings = {name: seconds * 1000 for name, seconds in {**timings, **torch_timings}.items()}
+    return timings, agreement, {**warm_up, **torch_warm_up}, memory
 
 
 def main():
