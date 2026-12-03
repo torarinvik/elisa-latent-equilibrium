@@ -409,7 +409,8 @@ classify sequences that arrive one value per step. Pass `--data` with the
 MNIST-1D pickle its authors publish to train on that instead of the
 built-in shapes, and `--device` to pick where it runs. Every step takes a
 gradient step, carried by momentum or taken by Adam when a call asks; the
-example takes plain steps.
+example takes plain steps, or with `--blocks` and `--device metal` learns
+from exact credit over blocks with Gauss-Newton steps.
 
 ### Phaseless Alignment Learning
 

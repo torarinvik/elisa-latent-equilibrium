@@ -8,6 +8,8 @@ follows its input at once, and one whose membrane is slower lags. The
 output layer is a softmax trained on the class at every step. Errors
 travel through the transposed forward weights, or with --learned-feedback
 through backward weights that are learned alongside the forward ones.
+With --blocks the network instead learns from exact credit over blocks of
+that many steps, with Gauss-Newton steps at the rate --block-eta, on Metal.
 
 By default the sequences are synthetic: ten fixed smooth shapes, each
 sample a shifted, scaled and noisy copy. --data reads MNIST-1D instead,
@@ -144,13 +146,21 @@ def main(arguments):
         for inputs, targets, _ in batches([samples[place] for place in order], [labels[place] for place in order],
                                           arguments.batch, arguments.points):
             model.reset_state()
-            losses.append(model.train(inputs, targets, eta=arguments.eta * share,
-                                      eta_backward=arguments.eta_backward * share
-                                      if arguments.learned_feedback else 0., **settings))
+            losses.append(train_batch(model, inputs, targets, share, arguments, settings))
         result = held_out_accuracy(model, held_out, held_out_labels, arguments.batch, arguments.points, settings)
         print(f"epoch {epoch + 1:3d}: loss {sum(losses) / len(losses):.5f}, held-out accuracy {result:.3f}",
               flush=True)
     return result
+
+
+def train_batch(model, inputs, targets, share, arguments, settings):
+    """One batch: a step at every step of the sequence, or with --blocks one Gauss-Newton step per block."""
+    if arguments.blocks:
+        return model.train_blocks(inputs, targets, block=arguments.blocks, eta=arguments.block_eta * share,
+                                  optimizer="gauss_newton", boundary="zero", dt=settings["dt"],
+                                  tau_m=settings["tau_m"], tau_r=settings["tau_r"])
+    return model.train(inputs, targets, eta=arguments.eta * share,
+                       eta_backward=arguments.eta_backward * share if arguments.learned_feedback else 0., **settings)
 
 
 def parser():
@@ -173,6 +183,10 @@ def parser():
     options.add_argument("--eta-backward", type=float, default=1e-5)
     options.add_argument("--learned-feedback", action="store_true",
                          help="send errors through learned backward weights instead of the transposed forward ones")
+    options.add_argument("--blocks", type=int,
+                         help="learn from exact credit over blocks of this many steps, on Metal")
+    options.add_argument("--block-eta", type=float, default=3.,
+                         help="the rate of the Gauss-Newton steps --blocks takes")
     options.add_argument("--device", default="cpu", choices=("cpu", "metal", "cuda", "rocm"))
     options.add_argument("--threads", type=int)
     options.add_argument("--seed", type=int, default=7)

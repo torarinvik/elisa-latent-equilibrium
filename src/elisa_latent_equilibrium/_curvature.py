@@ -26,6 +26,14 @@ def _layer_matrices(shapes, values):
         first += outputs * (inputs + 1)
 
 
+def _products(numpy):
+    """Where matrix products are taken. Some BLAS libraries, Apple's Accelerate among them, leave
+    floating-point flags raised by products of finite matrices, which NumPy would report as overflow or
+    division by zero; the flags are ignored there, and a product that is not finite still shows in the
+    step it gives."""
+    return numpy.errstate(divide="ignore", over="ignore", invalid="ignore")
+
+
 class Curvature:
     """One network's Kronecker-factored Gauss-Newton matrix for each layer, estimated from probes.
 
@@ -53,8 +61,9 @@ class Curvature:
         values = self._numpy.asarray(gradient, dtype=self._numpy.float64)[None]
         for layer, matrix in enumerate(_layer_matrices(self.shapes, values)):
             matrix = matrix[0]
-            self.left[layer] = self.decay * self.left[layer] + (1 - self.decay) * matrix @ matrix.T
-            self.right[layer] = self.decay * self.right[layer] + (1 - self.decay) * matrix.T @ matrix
+            with _products(self._numpy):
+                self.left[layer] = self.decay * self.left[layer] + (1 - self.decay) * matrix @ matrix.T
+                self.right[layer] = self.decay * self.right[layer] + (1 - self.decay) * matrix.T @ matrix
 
     def precondition(self, gradient):
         """The damped Gauss-Newton step for every parameter, in the order the gradient lists them."""
@@ -98,7 +107,8 @@ class Preconditioner:
         values = numpy.stack([numpy.asarray(gradient, dtype=numpy.float64) for gradient in gradients])
         pieces = []
         for (scale, left, right), matrices in zip(self._inverses, _layer_matrices(curvature.shapes, values)):
-            step = self._bounded(scale * left @ matrices @ right, curvature.step_bound)
+            with _products(numpy):
+                step = self._bounded(scale * left @ matrices @ right, curvature.step_bound)
             pieces.extend((step[:, :, :-1].reshape(len(values), -1), step[:, :, -1]))
         return [array("f", row.tobytes()) for row in numpy.concatenate(pieces, axis=1).astype(numpy.float32)]
 
