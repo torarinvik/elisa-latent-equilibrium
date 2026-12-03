@@ -25,6 +25,7 @@ include "./block_wavefront.elisa"
 include "./block_span.elisa"
 include "./block_examples.elisa"
 include "../newton/newton_kernels.elisa"
+include "./block_halves.elisa"
 include "../newton/newton_inverse.elisa"
 
 module BlockForward:

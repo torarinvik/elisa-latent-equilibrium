@@ -65,6 +65,11 @@ module BlockStore:
                 BlockTable::fill((workspace.staged_table.address.cast[mutable BlockLayout::Layer&] can Unsafe.PointerCast), layers, chunk, plan, squares_offset(chunk))
             Driver::copy_to_device_async(workspace.table.address, workspace.staged_table.address, entries * size_of(BlockLayout::Layer), stream) if status == 0 else status
 
+        # Makes room for the narrowed operands of a span's half-precision products, and for their scales, which start as zeroes.
+        def reserve_halves(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes) -> i32:
+            status: i32 = Buffer::reserve[u16](&trainer.workspace.blocks.halves, SpanHalves::value_count(layers, sizes.networks, chunk.layer_count, sizes.steps * sizes.batch).usize())
+            BlockStore::reserve(&trainer.workspace.blocks.scales, trainer.stream, SpanHalves::scale_count(sizes.networks, chunk.layer_count).usize(), 0) if status == 0 else status
+
     private:
         def smaller(left: usize, right: usize) -> usize:
             left if left < right else right
@@ -93,14 +98,14 @@ module BlockLaunch:
         """
         def forward_pass(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
             kernels: KernelSets::Blocks = trainer.kernels.blocks
-            return SpanLaunch::forward(trainer, plan.products, sizes, call) if BlockPhases::spans(plan)
+            return SpanLaunch::forward(trainer, plan, sizes, call) if BlockPhases::spans(plan)
             transposed: i32 = BlockStart::spread(trainer, kernels.transpose, sizes.networks * BlockBuffer::weight_count(sizes), call)
             per_sample(trainer, Wavefronts::pass_for(sizes, kernels.forward_wavefront_limit) if plan.feeds_back == 0 and plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime, kernels.forward_wavefront, kernels.forward, sizes, call) if transposed == 0 else transposed
 
         # The reverse: as a span where the settled plan says so, else with a block of threads per sample, as a wavefront where the network fits one and a layer at a time where not.
         def reverse_pass(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
             kernels: KernelSets::Blocks = trainer.kernels.blocks
-            return SpanLaunch::reverse(trainer, plan.products, sizes, call) if BlockPhases::spans(plan)
+            return SpanLaunch::reverse(trainer, plan, sizes, call) if BlockPhases::spans(plan)
             per_sample(trainer, Wavefronts::pass_for(sizes, kernels.reverse_wavefront_limit) if plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime, kernels.reverse_wavefront, kernels.reverse, sizes, call)
 
         # Launches a pass with a block of threads per sample: the `wavefront` kernel, as wide as `way` says, or the kernel that takes a layer at a time.
@@ -111,7 +116,7 @@ module BlockLaunch:
 
         # Every parameter's partial gradients: a span's multiplies where the settled plan says so, else a block of threads per part of each tile.
         def partial_gradients(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
-            return SpanLaunch::gradient(trainer, plan.products, sizes, call) if BlockPhases::spans(plan)
+            return SpanLaunch::gradient(trainer, plan, sizes, call) if BlockPhases::spans(plan)
             BlockStart::launch(trainer, trainer.kernels.blocks.gradient, sizes.networks * sizes.tiles * GradientTiles::PARTS, BlockThreads::TILE_PART, call)
 
 module BlockRun:
@@ -131,6 +136,7 @@ module BlockRun:
             sizes: BlockHost::Sizes = BlockBuffer::sizes(layers, chunk, plan)
             status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
             status <- BlockStore::reserve(&trainer.workspace.blocks.values, trainer.stream, BlockBuffer::value_count(sizes).usize(), BlockBuffer::tapes_start(sizes).usize()) if status == 0
+            status <- BlockStore::reserve_halves(trainer, layers, chunk, sizes) if status == 0 and plan.products == BlockHost::Products.Half and BlockPhases::spans(plan)
             status <- BlockStore::stage_chunk(trainer, chunk, inputs, signals) if status == 0
             status <- BlockStore::stage_table(&trainer.workspace.blocks, trainer.stream, layers, chunk, plan) if status == 0
             status <- zero_losses(trainer, sizes) if status == 0 and BlockPhases::asks(plan, BlockPhases::TAPES)

@@ -26,9 +26,10 @@ module BlockHost:
 
         """
         How a span's matrix products take their terms: in single precision, or
-        with each operand rounded to half precision and the terms summed in
-        single precision, which a GPU's tensor cores take many times faster. A
-        host without tensor cores for them takes both in single precision.
+        with each operand scaled by a power of two and rounded to half
+        precision and the terms summed in single precision, which a GPU's
+        matrix units take several times faster. The Metal host takes both in
+        single precision.
         """
         const enum Products of u32:
             Single = 0
@@ -159,13 +160,16 @@ module BlockBuffer:
         def weight_count(sizes: BlockHost::Sizes) -> u32:
             sizes.parameters - sizes.neurons
 
-        # How many values one tape of one network holds: one per step, sample and neuron.
+        # How many values one tape of one network holds: one per step, sample and neuron, rounded up to TAPE_ALIGNMENT.
         def tape_length(sizes: BlockHost::Sizes) -> u32:
-            sizes.steps * sizes.batch * sizes.neurons
+            aligned(sizes.steps * sizes.batch * sizes.neurons)
 
-        # Where the tapes start: after what every network keeps and every network's share of the call.
+        # Where the tapes start: after what every network keeps and every network's share of the call, rounded up to TAPE_ALIGNMENT.
         def tapes_start(sizes: BlockHost::Sizes) -> u32:
-            sizes.networks * (kept_count(sizes) + call_count(sizes))
+            aligned(sizes.networks * (kept_count(sizes) + call_count(sizes)))
+
+        # Every tape starts on a multiple of this many values, so that the matrix library reads and writes a span's tapes on its fastest paths.
+        const TAPE_ALIGNMENT: u32 = 64
 
         # How many values the whole buffer holds.
         def value_count(sizes: BlockHost::Sizes) -> u32:
@@ -210,6 +214,9 @@ module BlockBuffer:
                 total <- total + layers[layer].outputs * (layers[layer].inputs + 1)
 
     private:
+        def aligned(count: u32) -> u32:
+            (count + TAPE_ALIGNMENT - 1) / TAPE_ALIGNMENT * TAPE_ALIGNMENT
+
         def tapes_needed(plan: BlockHost::Plan, dt: f32) -> u32:
             credits: bool = BlockPhases::asks(plan, BlockPhases::REVERSE | BlockPhases::WHITEN | BlockPhases::GRADIENT) or BlockPhases::spans(plan)
             lifted: bool = BlockPhases::asks(plan, BlockPhases::WHITEN) and plan.whitening.strength != 0.0 and plan.whitening.cut > dt

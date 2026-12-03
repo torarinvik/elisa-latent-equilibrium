@@ -12,13 +12,17 @@ INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 RELATIVE = 5e-3
 
 
-def inputs_of(network=0):
-    return [[[sin(.7 * step + sample + feature + network) for feature in range(WIDTHS[0])] for sample in range(BATCH)]
-            for step in range(STEPS)]
+# Operands this small are subnormal in half precision, where only a few bits remain, unless scaled up first.
+TINY = 1e-6
 
 
-def targets_of(network=0):
-    return [[[.5 * sin(.3 * step + 2 * sample + output - network) for output in range(WIDTHS[-1])]
+def inputs_of(network=0, size=1.):
+    return [[[size * sin(.7 * step + sample + feature + network) for feature in range(WIDTHS[0])]
+             for sample in range(BATCH)] for step in range(STEPS)]
+
+
+def targets_of(network=0, size=1.):
+    return [[[size * .5 * sin(.3 * step + 2 * sample + output - network) for output in range(WIDTHS[-1])]
              for sample in range(BATCH)] for step in range(STEPS)]
 
 
@@ -27,12 +31,13 @@ def parameters(checkpoint):
     return [value for layer in checkpoint["layers"] for name in ("weights", "bias") for value in layer[name]]
 
 
-def trained(matrix_precision, **choice):
-    """A network's losses and parameters after three whole-sequence updates with products in `matrix_precision`."""
+def trained(matrix_precision, size=1., **choice):
+    """A network's losses and parameters after three whole-sequence updates with products in `matrix_precision`,
+    on inputs and targets `size` times the usual."""
     model, losses = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE), []
     for _ in range(3):
         model.reset_state()
-        losses.append(model.train_blocks(inputs_of(), targets_of(), block=STEPS, boundary="zero",
+        losses.append(model.train_blocks(inputs_of(size=size), targets_of(size=size), block=STEPS, boundary="zero",
                                          matrix_precision=matrix_precision, **choice, **INTEGRATION))
     return losses, parameters(model.state_dict())
 
@@ -54,6 +59,16 @@ class MatrixPrecision(unittest.TestCase):
                 expected_losses, expected_weights = trained("single", **choice)
                 self.assert_close(losses, expected_losses, "losses")
                 self.assert_close(weights, expected_weights, "parameters")
+
+    def test_tiny_operands_keep_their_digits(self):
+        """Each operand is scaled by a power of two before it is narrowed, so tiny rates and credits keep as many
+        bits as larger ones. The gradients are products of two tiny factors, so the learning rate grows by the
+        inverse of their size to take steps of the usual length, each in proportion to its gradient."""
+        choice = dict(optimizer="sgd", eta=.02 / TINY ** 2)
+        losses, weights = trained("half", TINY, **choice)
+        expected_losses, expected_weights = trained("single", TINY, **choice)
+        self.assert_close(losses, expected_losses, "losses")
+        self.assert_close(weights, expected_weights, "parameters")
 
     def test_a_forward_pass_with_half_products_records_the_rates_of_single_products(self):
         recorded = []

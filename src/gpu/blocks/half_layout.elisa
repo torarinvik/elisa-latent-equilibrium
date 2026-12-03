@@ -1,0 +1,37 @@
+"""
+What the host and the kernels of half-precision span products agree on:
+what one narrowing and one pairing of scales take, where the scales buffer
+keeps what, and how many threads each block of threads has.
+"""
+
+module HalfLayout:
+    public:
+        """
+        One narrowing: how many values its operand has, the slot of the scales
+        buffer its power of two and inverse go to, and how many blocks of
+        threads its largest magnitude was found by.
+        """
+        struct Narrowing:
+            count: u32
+            slot: u32
+            blocks: u32
+
+        # Two operands' slots, whose inverses' product goes to slot `product`.
+        struct Pairing:
+            first: u32
+            second: u32
+            product: u32
+
+        """
+        The scales buffer: each block of threads' largest magnitude from value
+        zero on, then the product's scale and a zero the product adds nothing
+        with, then two values for each operand's slot.
+        """
+        const module Slots:
+            LARGEST_BLOCKS: u32 = 1024
+            PRODUCT_SCALE: u32 = 1024
+            ZERO: u32 = 1025
+            FIRST_OPERAND: u32 = 1028
+
+        # Threads in a block of threads of each launch.
+        const THREADS: u32 = 512

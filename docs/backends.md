@@ -226,6 +226,25 @@ says how many of its blocks of threads a multiprocessor runs together,
 and a layer whose neurons and samples fill the GPU alone keeps one thread
 per neuron.
 
+With `matrix_precision="half"` every product of a span reads half-precision
+copies of its operands and sums its terms in single precision into the
+single-precision tapes
+([`src/gpu/gpu_halves.elisa`](../src/gpu/gpu_halves.elisa) and
+[`src/gpu/blocks/block_halves.elisa`](../src/gpu/blocks/block_halves.elisa)).
+Credits late in training are far smaller than half precision's smallest
+normal value, and probes' credits can be far larger than its largest, so
+each operand is first multiplied by a power of two of its own, taken from
+its largest magnitude at that moment, that brings that magnitude between a
+quarter and a half of the largest finite half. Three launches narrow an
+operand: one finds each block of threads' largest magnitude, one folds
+those into the power and its inverse, kept on the device, and one writes
+the narrowed copy. A last launch multiplies the two operands' inverses
+into the scale the product reads, so the host never waits for a power. The
+forward pass narrows each layer's inputs, the reverse the credits it
+carries down, and the gradient only what neither left it; every product
+narrows the weights it reads. Each copy starts on a boundary of 64 values,
+as do the tapes, so the matrix library takes its fastest paths.
+
 Spans take a few launches per layer whatever the block's length, where a
 wavefront's rounds of barriers grow with it. Shorter blocks, and blocks
 whose error neurons hear from the layer above, keep the passes above, as

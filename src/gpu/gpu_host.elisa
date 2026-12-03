@@ -62,6 +62,13 @@ module KernelSets:
             invert: mutable uintptr
             mirror: mutable uintptr
 
+        # The kernels of half-precision span products: an operand's largest magnitude by blocks of threads, its power of two, its narrowing, and a product's scale.
+        struct Halves:
+            largest: mutable uintptr
+            scale: mutable uintptr
+            narrow: mutable uintptr
+            alpha: mutable uintptr
+
         """
         The kernels of block learning, one for each phase of a block, from their
         own module, which is zero until the trainer first learns in blocks, and the
@@ -77,6 +84,7 @@ module KernelSets:
             spans: mutable Spans
             newton: mutable Newton
             inverse: mutable Inverse
+            halves: mutable Halves
             calibrate: mutable uintptr
             whiten: mutable uintptr
             gradient: mutable uintptr
@@ -106,8 +114,10 @@ module Host:
         the curvature buffer, which holds the matrices of the Gauss-Newton step;
         what the solver works in while it inverts one of them; the table of every
         block's layers; the host's page-locked copies of the table, which the
-        host fills, of the samples' losses, and of what the inversions reported;
-        and the numbers of the kept examples a call's sequences are gathered from.
+        host fills, of the samples' losses, and of what the inversions
+        reported; the numbers of the kept examples a call's sequences are
+        gathered from; and, for half-precision span products, the narrowed
+        operands, as 16-bit values the host only places, and their scales.
         """
         struct BlockWorkspace:
             values: mutable Buffers::Device[f32]
@@ -118,6 +128,8 @@ module Host:
             losses: mutable Buffers::Pinned[f32]
             reports: mutable Buffers::Pinned[u32]
             batches: mutable Buffers::Device[u32]
+            halves: mutable Buffers::Device[u16]
+            scales: mutable Buffers::Device[f32]
 
         # What a trainer keeps on the device and in page-locked host memory from chunk to chunk.
         struct Workspace:

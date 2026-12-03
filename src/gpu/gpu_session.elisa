@@ -361,6 +361,10 @@ module Session:
             status <- Driver::find_kernel(&blocks.inverse.damp, blocks.loaded, "newton_damp") if status == 0
             status <- Driver::find_kernel(&blocks.inverse.invert, blocks.loaded, "newton_invert") if status == 0
             status <- Driver::find_kernel(&blocks.inverse.mirror, blocks.loaded, "newton_mirror") if status == 0
+            status <- Driver::find_kernel(&blocks.halves.largest, blocks.loaded, "block_half_largest") if status == 0
+            status <- Driver::find_kernel(&blocks.halves.scale, blocks.loaded, "block_half_scale") if status == 0
+            status <- Driver::find_kernel(&blocks.halves.narrow, blocks.loaded, "block_half_narrow") if status == 0
+            status <- Driver::find_kernel(&blocks.halves.alpha, blocks.loaded, "block_half_alpha") if status == 0
             status <- Driver::find_kernel(&blocks.calibrate, blocks.loaded, "block_calibrate") if status == 0
             status <- Driver::find_kernel(&blocks.whiten, blocks.loaded, "block_whiten") if status == 0
             status <- Driver::find_kernel(&blocks.gradient, blocks.loaded, "block_gradient") if status == 0
@@ -449,6 +453,8 @@ module Session:
             Pinned::release[f32](&workspace.blocks.losses)
             Pinned::release[u32](&workspace.blocks.reports)
             Buffer::release[u32](&workspace.blocks.batches)
+            Buffer::release[u16](&workspace.blocks.halves)
+            Buffer::release[f32](&workspace.blocks.scales)
 
         def workspace_bytes(workspace: Host::Workspace&) -> usize:
             Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[f32](&workspace.gradients) + Buffer::bytes[Layout::LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.element_sums) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals) + Buffer::bytes[f32](&workspace.blocks.values) + Buffer::bytes[f32](&workspace.blocks.curvature) + Buffer::bytes[BlockLayout::Layer](&workspace.blocks.table)
