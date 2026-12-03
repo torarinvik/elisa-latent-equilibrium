@@ -266,11 +266,12 @@ in a block buffer between calls, every network's first. Each network's
 samples' features, adjoints and losses follow, then its transposed
 weights, and the tapes come last,
 tape by tape and network by network within a tape. A call allocates only
-the tapes it uses: the rates always, the credits where it reverses, whitens
-or sums a gradient, and the smoothed credits where whitening lifts the
-credits above them. Since the tapes come last in that order, what a call
-leaves for the next one stays where the next one reads it, whichever tapes
-either holds. A call that needs a longer buffer than the last one gets a
+the tapes it uses: the rates always; the credits where it reverses, whitens
+or sums a gradient, or runs as spans, whose forward pass leaves each
+step's squared failures on the output layer's credits; and the smoothed
+credits where whitening lifts the credits above them. Since the tapes come
+last in that order, what a call leaves for the next one stays where the
+next one reads it, whichever tapes either holds. A call that needs a longer buffer than the last one gets a
 new buffer of zeroes, which takes over everything before the tapes.
 
 For Gauss-Newton a probe reruns the reverse on random output errors over

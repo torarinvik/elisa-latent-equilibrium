@@ -98,6 +98,8 @@ module SpanLaunch:
         samples adds up their losses.
         """
         def forward(trainer: Host::Trainer&, products: BlockHost::Products, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+            # The finish writes each step's squared failures on the output layer's tape of credits.
+            requires sizes.tapes >= 2
             spanned: mutable i32 = for place in 0..<call.layer_count |status: i32 = 0| -> status:
                 status <- multiplied(trainer, products, sizes, spanned_call(trainer, sizes, call, place), Multiply.Drives) if status == 0
                 status <- scan(trainer, trainer.kernels.blocks.spans.forward, sizes, sizes.batch * width(trainer, call, place), spanned_call(trainer, sizes, call, place)) if status == 0

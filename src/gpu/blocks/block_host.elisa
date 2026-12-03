@@ -64,9 +64,10 @@ module BlockHost:
         How many networks train side by side, how many neurons and parameters one
         network has, its batch, the steps of a full block, the tiles of its
         gradient, the most parts a block's gradient is summed in, and how many
-        tapes a call needs: the rates; the credits where it
-        reverses, whitens or sums a gradient; and the smoothed credits where
-        whitening lifts the credits above them.
+        tapes a call needs: the rates; the credits where it reverses, whitens
+        or sums a gradient, or runs as spans, whose forward pass leaves each
+        step's squared failures on the output layer's credits; and the
+        smoothed credits where whitening lifts the credits above them.
         """
         struct Sizes:
             networks: u32
@@ -210,7 +211,7 @@ module BlockBuffer:
 
     private:
         def tapes_needed(plan: BlockHost::Plan, dt: f32) -> u32:
-            credits: bool = BlockPhases::asks(plan, BlockPhases::REVERSE | BlockPhases::WHITEN | BlockPhases::GRADIENT)
+            credits: bool = BlockPhases::asks(plan, BlockPhases::REVERSE | BlockPhases::WHITEN | BlockPhases::GRADIENT) or BlockPhases::spans(plan)
             lifted: bool = BlockPhases::asks(plan, BlockPhases::WHITEN) and plan.whitening.strength != 0.0 and plan.whitening.cut > dt
             3 if lifted else 2 if credits else 1
 
