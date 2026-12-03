@@ -26,6 +26,11 @@ The cases compared, each one weight update on a batch of sequences:
   PyTorch's gradient scaler does not run, only the eager step in single
   precision is timed, and PyTorch keeps no peak memory to report.
 
+--precisions narrows the library's cases to the matrix precisions named, and
+PyTorch's on CUDA and ROCm to those in single precision where single is
+among them and in half precision where a half one is, which keeps the widest
+networks' runs short.
+
 Both sides get each batch from host memory, as a training loop would. Each
 width first checks that the library's gradient is PyTorch's. Then the
 library's cases are timed, and then PyTorch's, each side on a device the
@@ -209,11 +214,17 @@ def library_side(arguments, torch_device, width, batch, data):
     torch_device.release()
     # The library's cases share one network, whose buffers the widest networks fill the device with once; how long an
     # update takes does not depend on the values of the weights it starts from.
-    cases = [case for precision in ("single", "half", "plain_half")
+    cases = [case for precision in arguments.precisions
              for case in (LibraryAdam(model, arguments.steps, precision),
                           LibraryGaussNewton(model, arguments.steps, precision,
                                              (arguments.probe_every, arguments.curvature_block)))]
     return checkpoint, agreement, *timed(cases, data, arguments.rounds)
+
+
+def compared(half, precisions):
+    """Whether PyTorch's case in half precision, or in single where `half` is false, has a library case to be
+    compared with among `precisions`."""
+    return any((precision != "single") == half for precision in precisions)
 
 
 def measure(arguments, torch_device, width, batch):
@@ -226,7 +237,8 @@ def measure(arguments, torch_device, width, batch):
     checkpoint, agreement, timings, warm_up = library_side(arguments, torch_device, width, batch, data)
     torch_device.release()
     cases = [TorchAdam(checkpoint, arguments.steps, torch_device, compiled, half)
-             for compiled, half in torch_device.variants if compiled or arguments.eager or not torch_device.compiles]
+             for compiled, half in torch_device.variants if compiled or arguments.eager or not torch_device.compiles
+             if not torch_device.compiles or compared(half, arguments.precisions)]
     torch_timings, torch_warm_up = timed(cases, data, arguments.rounds)
     memory = torch_device.peak_mebibytes()
     timings = {name: seconds * 1000 for name, seconds in {**timings, **torch_timings}.items()}
@@ -245,6 +257,8 @@ def main():
                         help="Gauss-Newton's updates from one probe and inversion of the curvature to the next")
     parser.add_argument("--curvature-block", type=int, default=0,
                         help="the rows of each diagonal block Gauss-Newton keeps of a factor, or 0 for whole factors")
+    parser.add_argument("--precisions", nargs="+", default=list(PRECISION_NAMES), choices=list(PRECISION_NAMES),
+                        help="the library's matrix precisions to time, and PyTorch's to match")
     parser.add_argument("--eager", action="store_true", help="also time PyTorch without torch.compile")
     parser.add_argument("--seed", type=int, default=0)
     arguments = parser.parse_args()
