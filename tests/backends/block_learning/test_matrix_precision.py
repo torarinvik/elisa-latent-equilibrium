@@ -20,24 +20,24 @@ RELATIVE = 5e-3
 SPLIT_RELATIVE = 2e-6
 # The significant bits of a half.
 HALF_BITS = 11
-# Narrow layers over a short span: a layer of at most sixteen outputs, inputs that are no multiple of four, and a
-# block of eighty rows of steps and samples. Each product's inner sum then has a tail of a few terms past the last
-# multiple of four.
-NARROW_WIDTHS, SHORT_STEPS = (5, 7, 3), 20
+# Narrow layers over a short span: layers of at most sixteen outputs, whose widths are no multiple of eight, and a
+# block of eighty-five rows of five samples over seventeen steps. Every product's inner sum, over a layer's inputs, an
+# upper layer's outputs or the block's rows, then ends a few terms past the last multiple of eight.
+NARROW_BATCH, NARROW_WIDTHS, SHORT_STEPS = 5, (5, 7, 3), 17
 
 
 # Operands this small are subnormal in half precision, where only a few bits remain, unless scaled up first.
 TINY = 1e-6
 
 
-def inputs_of(network=0, size=1., steps=STEPS, width=WIDTHS[0]):
+def inputs_of(network=0, size=1., steps=STEPS, width=WIDTHS[0], batch=BATCH):
     return [[[size * sin(.7 * step + sample + feature + network) for feature in range(width)]
-             for sample in range(BATCH)] for step in range(steps)]
+             for sample in range(batch)] for step in range(steps)]
 
 
-def targets_of(network=0, size=1.):
-    return [[[size * .5 * sin(.3 * step + 2 * sample + output - network) for output in range(WIDTHS[-1])]
-             for sample in range(BATCH)] for step in range(STEPS)]
+def targets_of(network=0, size=1., steps=STEPS, width=WIDTHS[-1], batch=BATCH):
+    return [[[size * .5 * sin(.3 * step + 2 * sample + output - network) for output in range(width)]
+             for sample in range(batch)] for step in range(steps)]
 
 
 def parameters(checkpoint):
@@ -77,12 +77,24 @@ def trained(matrix_precision, size=1., **choice):
 def recorded(checkpoint, matrix_precision, layer, size=1., steps=STEPS):
     """Layer `layer`'s rates over one block of a forward pass from `checkpoint` with products in
     `matrix_precision`, on inputs `size` times the usual over `steps` steps."""
-    model = MultilayerGLE.from_state_dict(checkpoint, device=BLOCK_DEVICE)
-    width = len(checkpoint["layers"][0]["weights"]) // len(checkpoint["layers"][0]["bias"])
-    rates = model.run_blocks(inputs_of(size=size, steps=steps, width=width), block=steps, record_layer=layer,
-                             matrix_precision=matrix_precision, **INTEGRATION)
+    model, first = MultilayerGLE.from_state_dict(checkpoint, device=BLOCK_DEVICE), checkpoint["layers"][0]
+    rates = model.run_blocks(inputs_of(size=size, steps=steps, width=first["inputs"], batch=first["batch"]),
+                             block=steps, record_layer=layer, matrix_precision=matrix_precision, **INTEGRATION)
     spanned(model._gpu)
     return [value for step in rates.tolist() for sample in step for value in sample]
+
+
+def stepped(checkpoint, matrix_precision, steps):
+    """The loss of one whole-sequence update of plain descent from `checkpoint` with products in
+    `matrix_precision`, over `steps` steps, and how far the update moved each parameter."""
+    model = MultilayerGLE.from_state_dict(checkpoint, device=BLOCK_DEVICE)
+    first, last = checkpoint["layers"][0], checkpoint["layers"][-1]
+    loss = model.train_blocks(inputs_of(steps=steps, width=first["inputs"], batch=first["batch"]),
+                              targets_of(steps=steps, width=last["outputs"], batch=first["batch"]), block=steps,
+                              boundary="zero", optimizer="sgd", eta=.02, matrix_precision=matrix_precision,
+                              **INTEGRATION)
+    spanned(model._gpu)
+    return [loss], [after - before for after, before in zip(parameters(model.state_dict()), parameters(checkpoint))]
 
 
 @unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
@@ -152,12 +164,25 @@ class MatrixPrecision(unittest.TestCase):
         take every one in single precision. Layers of few outputs over a short span, whose inputs are no multiple
         of four, leave a few terms past the last multiple of four in each sum; each must come out finite and as
         close to single precision's as the precision allows."""
-        checkpoint = held_by_halves(MultilayerGLE.from_widths(BATCH, NARROW_WIDTHS, seed=3).state_dict())
+        checkpoint = held_by_halves(MultilayerGLE.from_widths(NARROW_BATCH, NARROW_WIDTHS, seed=3).state_dict())
         for precision, relative in (("half", SPLIT_RELATIVE), ("plain_half", RELATIVE)):
             for layer in range(len(NARROW_WIDTHS) - 1):
                 with self.subTest(precision=precision, layer=layer):
                     self.assert_close(recorded(checkpoint, precision, layer, steps=SHORT_STEPS),
                                       recorded(checkpoint, "single", layer, steps=SHORT_STEPS), "rates", relative)
+
+    def test_narrow_layers_over_a_short_span_learn_as_single_products(self):
+        """A block of plain descent through the same narrow layers takes every product a span has: the forward's,
+        the reverse's, which carries the credits of three outputs down through their weights, and the gradient's,
+        which sums over the block's eighty-five rows. Each comes out finite, so the update moves each parameter as
+        single precision's does, to half precision."""
+        checkpoint = held_by_halves(MultilayerGLE.from_widths(NARROW_BATCH, NARROW_WIDTHS, seed=3).state_dict())
+        expected_loss, expected_steps = stepped(checkpoint, "single", SHORT_STEPS)
+        for precision in ("half", "plain_half"):
+            with self.subTest(precision=precision):
+                loss, steps = stepped(checkpoint, precision, SHORT_STEPS)
+                self.assert_close(loss, expected_loss, "loss")
+                self.assert_close(steps, expected_steps, "steps")
 
     def test_each_network_of_a_population_takes_the_precision_it_is_given(self):
         results = []
