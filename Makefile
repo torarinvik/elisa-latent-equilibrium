@@ -92,7 +92,7 @@ build/rocm_host.o: src/gpu/rocm.elisa src/gpu/hip_driver.elisa $(GPU_HOST_SOURCE
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
 
 src/elisa_latent_equilibrium/_rocm.so: build/rocm_host.o
-	$(CC) -shared -o "$@" "$<" -L"$(ROCM_LIBRARIES)" -Wl,-rpath,"$(ROCM_LIBRARIES)" -lhipblas -lhipsolver -lamdhip64
+	$(CC) -shared -o "$@" "$<" -L"$(ROCM_LIBRARIES)" -Wl,-rpath,"$(ROCM_LIBRARIES)" -lhipblas -lrocsolver -lrocblas -lamdhip64
 
 src/elisa_latent_equilibrium/_rocm_kernels.hsaco: $(GPU_KERNEL_SOURCES)
 	ELISA_LD_LLD="$(ROCM_LINKER)" "$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(ROCM_KERNEL_TARGET) -emit hsaco -o "$@" "$<"

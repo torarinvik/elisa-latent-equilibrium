@@ -179,7 +179,7 @@ module NewtonTurns:
         # Whether an inversion's reports say a network's damped factor was not positive definite; the host waits for the reports, and a failed read counts as a refusal, so the caller inverts on the host.
         def any_refused(trainer: mutable Host::Trainer&, turn: Sequences::Turn) -> bool can[Unsafe.PointerCast]:
             call: NewtonLayout::Call = Newton::call_for(trainer, turn.sizes.networks, turn.chunk.layer_count)
-            read_reports(trainer, call) != 0 or reports_refusal(trainer, call)
+            read_reports(trainer, call) != 0 or Newton::refused(trainer, call.networks * NewtonStatuses::A_LAYER * call.layer_count)
 
         # Copies what every network's inversions reported to the host and waits for it; each network's reports lie at the end of its share of the curvature buffer.
         def read_reports(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> i32:
@@ -187,14 +187,8 @@ module NewtonTurns:
                 each: u32 = NewtonStatuses::A_LAYER * call.layer_count
                 reserved: i32 = Pinned::reserve[u32](&trainer.workspace.blocks.reports, (call.networks * each).usize())
                 for network in 0..<call.networks |status: i32 = reserved| -> status:
-                    status <- Driver::copy_to_host_async(trainer.workspace.blocks.reports.address + (network * each).usize() * size_of(u32), Buffer::float_at(&trainer.workspace.blocks.curvature, NewtonLayout::statuses(call, network, 0)), each.usize() * size_of(u32), trainer.stream) if status == 0
+                    status <- Driver::copy_to_host_async(trainer.workspace.blocks.reports.address + (network * each).usize() * size_of(u32), Buffer::float_at(&trainer.workspace.blocks.curvature, NewtonLayout::statuses(call, network)), each.usize() * size_of(u32), trainer.stream) if status == 0
             Driver::synchronize_stream(trainer.stream) if copied == 0 else copied
-
-        # Whether a report the host read says a damped factor was not positive definite.
-        def reports_refusal(trainer: Host::Trainer&, call: NewtonLayout::Call) -> bool can[Unsafe.PointerCast]:
-            reports: u32& = (trainer.workspace.blocks.reports.address.cast[u32&] can Unsafe.PointerCast)
-            for place in 0..<call.networks * NewtonStatuses::A_LAYER * call.layer_count |found: bool = false| -> found:
-                found <- found or reports[place] != 0
 
         # The step's products and its bound, then the block's step.
         def stepped(trainer: mutable Host::Trainer&, turn: Sequences::Turn, schedule: Sequences::Schedule) -> i32 can[Unsafe.PointerCast]:

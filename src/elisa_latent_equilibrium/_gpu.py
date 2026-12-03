@@ -249,7 +249,7 @@ class GPUTraining:
         if device == "cuda" and not sys.platform.startswith("linux"):
             raise RuntimeError("CUDA requires Linux with a compatible NVIDIA GPU and CUDA toolkit")
         if device == "rocm" and not sys.platform.startswith("linux"):
-            raise RuntimeError("ROCm requires Linux with a supported AMD GPU and ROCm's HIP, hipBLAS and hipSOLVER")
+            raise RuntimeError("ROCm requires Linux with a supported AMD GPU and ROCm's HIP, hipBLAS and rocSOLVER")
         self._library, library, compiled = _backend(device)
         native = self._library
         self._forwards_in_blocks = device in self._FORWARDS_IN_BLOCKS

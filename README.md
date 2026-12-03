@@ -20,7 +20,7 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 | CPU | Elisa Stage1 with Python module support and CPython development headers | `make` | `python3 -m examples.regression --device cpu` |
 | Metal | Apple Silicon Mac with Xcode Command Line Tools and an Elisa Stage1 that supports `-emit msl` | `make metal` | `python3 -m examples.regression --device metal` |
 | CUDA | Linux with an NVIDIA GPU, the CUDA toolkit's cuBLAS and cuSOLVER, a C compiler to link, and an Elisa Stage1 that supports `-emit ptx` | `make cuda` | `python3 -m examples.regression --device cuda` |
-| ROCm | Linux with an AMD GPU ROCm supports, ROCm's HIP, hipBLAS and hipSOLVER, a C compiler to link, and an Elisa Stage1 that supports `-emit hsaco` | `make rocm` | `python3 -m examples.regression --device rocm` |
+| ROCm | Linux with an AMD GPU ROCm supports, ROCm's HIP, hipBLAS and rocSOLVER, a C compiler to link, and an Elisa Stage1 that supports `-emit hsaco` | `make rocm` | `python3 -m examples.regression --device rocm` |
 
 On Windows, run `make` in an MSYS2 CLANGARM64 or CLANG64 shell, as the
 compiler's Windows guide describes; it builds the extension as `_cpu.pyd`,

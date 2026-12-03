@@ -321,11 +321,17 @@ Gauss-Jordan elimination, which needs no pivoting since a damped factor is
 positive definite; asking the solver library for so small an inversion
 takes longer than the inversion. The solver takes each larger factor's
 Cholesky decomposition and its inverse in the lower triangle, and a kernel
-mirrors that triangle. Each inversion's reports stay in the curvature
-buffer; where one says a damped factor was not positive definite in single
-precision, the host reads that network's factors, inverts them damped in
-double precision, and writes the inverses back. `learner.curvature` reads the factors from
-the device when it is asked for them.
+mirrors that triangle. Layers in a row that share their sizes keep their
+factors equally far apart, so the solver is asked for all of such a run's
+factors' decompositions at once: ROCm's solver then takes them together,
+which takes less time than one after another, and CUDA's takes them in
+turn; each factor is then inverted from its decomposition on its own. Each
+inversion's reports stay in the curvature buffer, a run of layers' reports
+side by side; where one says a damped factor was not positive definite in
+single precision, the host reads that network's factors, inverts them
+damped in double precision, and writes the inverses back.
+`learner.curvature` reads the factors from the device when it is asked for
+them.
 
 ## CUDA and ROCm
 
@@ -335,7 +341,7 @@ kernels. The host
 [`src/gpu/gpu_host.elisa`](../src/gpu/gpu_host.elisa)) reaches the GPU
 through a `Driver` module: the CUDA driver API, cuBLAS and cuSOLVER
 ([`src/gpu/cuda_driver.elisa`](../src/gpu/cuda_driver.elisa)) for NVIDIA
-GPUs, HIP, hipBLAS and hipSOLVER
+GPUs, HIP, hipBLAS and rocSOLVER
 ([`src/gpu/hip_driver.elisa`](../src/gpu/hip_driver.elisa)) for AMD GPUs.
 [`src/gpu/cuda.elisa`](../src/gpu/cuda.elisa) and
 [`src/gpu/rocm.elisa`](../src/gpu/rocm.elisa) each pair one driver with

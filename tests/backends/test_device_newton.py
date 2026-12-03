@@ -12,6 +12,10 @@ ON_DEVICE = BLOCK_DEVICE in ("cuda", "rocm") and importlib.util.find_spec("numpy
 NETWORKS, BATCH, WIDTHS, STEPS = 2, 3, (2, 7, 5, 3), 40
 # A hidden layer too wide for the kernels that take a narrow layer's products: the matrix library takes them.
 WIDE_WIDTHS = (2, 140, 3)
+# Hidden layers wide enough for the device's solver to invert their factors. Two layers in a row share their
+# sizes, so one call of the solver decomposes both layers' factors, beside the calls for the first
+# layer's and the last one's.
+SOLVED_WIDTHS = (2, 260, 260, 260, 3)
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 NEWTON = dict(optimizer="gauss_newton", eta=1.0, probe_every=2, boundary="zero")
 
@@ -82,6 +86,24 @@ class DeviceNewton(unittest.TestCase):
                     self.assert_close(weights, expected_weights, 4, "parameters")
                     for kept, known in zip(curvature.left + curvature.right, expected.left + expected.right):
                         self.assertLess(float(abs(kept - known).max()), 1e-4 * float(abs(known).max()))
+
+    def test_the_solver_inverts_layers_that_share_their_sizes_as_the_host_does(self):
+        """A damping of one keeps the wide factors well conditioned in single precision, so the device's inverses
+        give the host's step to rounding; every inversion has to be the device's own, none left to the host."""
+        inversions, invert = [], GPUTraining.invert_curvature
+
+        def recorded(training, *arguments):
+            inversions.append(invert(training, *arguments))
+            return inversions[-1]
+
+        with mock.patch.object(GPUTraining, "invert_curvature", recorded):
+            losses, weights, curvature = trained(True, STEPS, SOLVED_WIDTHS, damping=1.0)
+        self.assertTrue(inversions and all(inversions), msg=f"the device's inversions returned {inversions}")
+        expected_losses, expected_weights, expected = trained(False, STEPS, SOLVED_WIDTHS, damping=1.0)
+        self.assert_close(losses, expected_losses, 5, "losses")
+        self.assert_close(weights, expected_weights, 4, "parameters")
+        for kept, known in zip(curvature.left + curvature.right, expected.left + expected.right):
+            self.assertLess(float(abs(kept - known).max()), 1e-4 * float(abs(known).max()))
 
     def test_the_host_inverts_what_the_device_refuses(self):
         with mock.patch.object(GPUTraining, "invert_curvature", return_value=False) as refused:

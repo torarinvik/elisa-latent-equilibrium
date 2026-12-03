@@ -64,10 +64,10 @@ module NewtonInverse:
                         positive <- eliminated(curvature, square, pivot) and positive
                 if Gpu::thread_in_block() == 0:
                     curvature[square.reports] <- 0.0 if positive else 1.0
-                    curvature[square.reports + 1] <- 0.0
+                    curvature[square.reports + call.layer_count] <- 0.0
 
     private:
-        # One of a layer's damped factors as `invert` takes it: where it starts, how many rows it has, and where its two reports lie.
+        # One of a layer's damped factors as `invert` takes it: where it starts, how many rows it has, and where its decomposition's report lies.
         struct Square:
             start: u32
             size: u32
@@ -79,8 +79,8 @@ module NewtonInverse:
         def square_of(layers: BlockLayout::Layer&, call: NewtonLayout::Call, matrix: u32) -> Square:
             parts: NewtonLayout::Parts = NewtonLayout::parts_of(layers, call, call.network, matrix / 2)
             layer: BlockLayout::Layer = layers[NewtonLayout::place(call, call.network, matrix / 2)]
-            statuses: u32 = NewtonLayout::statuses(call, call.network, matrix / 2)
-            Square{start: parts.left_inverse, size: layer.call.layer.outputs, reports: statuses} if matrix % 2 == 0 else Square{start: parts.right_inverse, size: layer.call.layer.inputs + 1, reports: statuses + NewtonStatuses::EACH}
+            return Square{start: parts.left_inverse, size: layer.call.layer.outputs, reports: NewtonLayout::decomposition_report(call, call.network, matrix / 2, NewtonLayout::Factor.OverNeurons)} if matrix % 2 == 0
+            Square{start: parts.right_inverse, size: layer.call.layer.inputs + 1, reports: NewtonLayout::decomposition_report(call, call.network, matrix / 2, NewtonLayout::Factor.OverInputs)}
 
         """
         One round of the elimination about the diagonal place `pivot`, the

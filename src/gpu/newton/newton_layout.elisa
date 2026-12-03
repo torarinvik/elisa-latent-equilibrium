@@ -10,13 +10,19 @@ caller writes in one piece; then each layer's working matrices, which are
 the gradient held for the step, a gradient being worked on, a product of
 one of them with a factor, the sum of the squared step, and the trace of
 the factor over the layer's neurons; and last what the solver reports of
-each layer's inversions.
+the layers' inversions.
 """
 include "../blocks/block_layout.elisa"
 
-# What the solver reports of one layer's inversions, a 32-bit integer each and zero for success: the decomposition and the inversion of the factor over its neurons, then those of the factor over its inputs.
+"""
+What the solver reports of one network's inversions, a 32-bit integer each
+and zero for success, in four runs of one report a layer: the
+decompositions of the factors over the layers' neurons, the inversions of
+those factors, then the same two runs for the factors over the layers'
+inputs. A run keeps its layers' reports side by side, so that one call of
+the solver reports on several layers.
+"""
 const module NewtonStatuses:
-    EACH: u32 = 2
     A_LAYER: u32 = 4
 
 """
@@ -104,10 +110,15 @@ module NewtonLayout:
         def stride_of(layers: BlockLayout::Layer&, first: u32, last: u32) -> u32:
             2 * factors_in(layers, first, last) + work_in(layers, first, last) + NewtonStatuses::A_LAYER * (last - first)
 
-        # Where the curvature buffer holds what the solver reports of the inversions of layer `layer` of network `network`.
-        def statuses(call: Call, network: u32, layer: u32) -> u32:
+        # Where the curvature buffer holds what the solver reports of network `network`'s inversions: at the end of the network's share.
+        def statuses(call: Call, network: u32) -> u32:
+            requires network < call.networks
+            (network + 1) * call.stride - NewtonStatuses::A_LAYER * call.layer_count
+
+        # Where the curvature buffer holds what the decomposition of `factor` of layer `layer` of network `network` reports; what that factor's inversion reports lies `call.layer_count` reports later.
+        def decomposition_report(call: Call, network: u32, layer: u32, factor: Factor) -> u32:
             requires network < call.networks and layer < call.layer_count
-            (network + 1) * call.stride - NewtonStatuses::A_LAYER * (call.layer_count - layer)
+            statuses(call, network) + first_run(factor) * call.layer_count + layer
 
         # Where the table holds layer `layer` of network `network`.
         def place(call: Call, network: u32, layer: u32) -> u32:
@@ -125,6 +136,12 @@ module NewtonLayout:
             local / inputs * (inputs + 1) + local % inputs if local < outputs * inputs else (local - outputs * inputs) * (inputs + 1) + inputs
 
     private:
+        # Which of a network's four runs of reports holds the decompositions of `factor`.
+        def first_run(factor: Factor) -> u32:
+            match factor:
+                Factor.OverNeurons: 0
+                Factor.OverInputs: 2
+
         # The matrices of a layer of `outputs` neurons and `rows` rows of gradient, whose factors start at `factors`, its inverses `apart` after them, and its working matrices at `work`.
         def placed(factors: u32, work: u32, apart: u32, outputs: u32, rows: u32) -> Parts:
             Parts{left: factors, left_inverse: factors + apart, right: factors + outputs * outputs, right_inverse: factors + apart + outputs * outputs, held: work, worked: work + rows * outputs, product: work + 2 * rows * outputs, measure: work + 3 * rows * outputs, trace: work + 3 * rows * outputs + 1}

@@ -242,16 +242,13 @@ module Session:
             Inverted = 1
             Refused = 2
 
-        # What the inversion of the call's network came to, by the solver's reports: the first layer whose reports are not all of success decides.
-        def inverted(trainer: Host::Trainer&, call: NewtonLayout::Call, message: mutable u8&) -> Inversion can[Unsafe.PointerCast]:
-            for layer in 0..<call.layer_count |outcome: Inversion = Inversion.Inverted| -> outcome:
-                outcome <- layer_inverted(trainer, call, layer, message) if outcome == Inversion.Inverted
-
-        # What the solver's reports say of the inversions of layer `layer` of the call's network.
-        def layer_inverted(trainer: Host::Trainer&, call: NewtonLayout::Call, layer: u32, message: mutable u8&) -> Inversion can[Unsafe.PointerCast]:
-            reports: mutable u32[4] = [0, 0, 0, 0]
-            copied: i32 = copied_out(trainer, (&reports[0]).cast[uintptr], Buffer::float_at(&trainer.workspace.blocks.curvature, NewtonLayout::statuses(call, call.network, layer)), NewtonStatuses::A_LAYER)
-            judged(message, copied, (reports[0] | reports[1] | reports[2] | reports[3]) != 0)
+        # What the inversion of the call's network came to, by the solver's reports, which the host reads in one piece: one that is not of success refuses the inverses.
+        def inverted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable u8&) -> Inversion can[Unsafe.PointerCast]:
+            count: u32 = NewtonStatuses::A_LAYER * call.layer_count
+            copied: i32 =
+                reserved: i32 = Pinned::reserve[u32](&trainer.workspace.blocks.reports, count.usize())
+                copied_out(trainer, trainer.workspace.blocks.reports.address, Buffer::float_at(&trainer.workspace.blocks.curvature, NewtonLayout::statuses(call, call.network)), count) if reserved == 0 else reserved
+            judged(message, copied, copied == 0 and Newton::refused(trainer, count))
 
         # A failure, with `message` describing it, where reading the solver's reports gave `status`; else what the reports say: whether one was not of success.
         def judged(message: mutable u8&, status: i32, refused: bool) -> Inversion can[Unsafe.PointerCast]:

@@ -85,6 +85,12 @@ module Driver:
             right: i64
             result: i64
 
+        # The matrices one call of `invert_alike` inverts: `count` of them of `size` rows each, each starting `apart` values after the one before.
+        struct Alike:
+            size: i32
+            count: i32
+            apart: i64
+
         # How a multiply takes an operand: as it stands, or transposed first, numbered as the matrix library numbers the two.
         const enum Operation of i32:
             Keep = 0
@@ -225,23 +231,25 @@ module Driver:
         def destroy_solver(handle: uintptr) -> i32:
             cusolverDnDestroy(handle)
 
-        # Leaves in `count` how many values of work the decomposition in `invert` needs for a matrix of `size` rows at device address `matrix`.
-        def decomposition_work(handle: uintptr, size: i32, matrix: uintptr, count: mutable i32&) -> i32:
-            cusolverDnSpotrf_bufferSize(handle, Triangle::LOWER, size, matrix, size, count)
-
-        # As `decomposition_work`, for the inversion that follows the decomposition.
-        def inversion_work(handle: uintptr, size: i32, matrix: uintptr, count: mutable i32&) -> i32:
-            cusolverDnSpotri_bufferSize(handle, Triangle::LOWER, size, matrix, size, count)
+        # Leaves in `bytes` how many bytes of device memory `invert_alike` works in for the matrices `alike` describes, the first at device address `first`: the more of what one's decomposition and its inversion take.
+        def inversion_work(handle: uintptr, alike: Alike, first: uintptr, bytes: mutable usize&) -> i32:
+            decomposition: mutable i32 = 0
+            inversion: mutable i32 = 0
+            asked: i32 = cusolverDnSpotrf_bufferSize(handle, Triangle::LOWER, alike.size, first, alike.size, &decomposition)
+            noted_larger(bytes, decomposition, inversion) if asked == 0 and cusolverDnSpotri_bufferSize(handle, Triangle::LOWER, alike.size, first, alike.size, &inversion) == 0 else Triangle::QUERY_FAILED
 
         """
-        Replaces the lower triangle of the symmetric positive-definite,
-        column-major device matrix of `size` rows at `matrix` by that of its
-        inverse. `statuses` is the device address of two 32-bit integers,
-        the decomposition's and the inversion's, each zero after a success.
+        Replaces the lower triangle of each of the symmetric
+        positive-definite, column-major device matrices `alike` describes,
+        the first at `first`, by that of its inverse, a matrix at a time.
+        `decompositions` and `inversions` are the device addresses of a
+        32-bit integer for each matrix, zero after a success. `work` is the
+        device address of `work_bytes` bytes the solver works in.
         """
-        def invert(handle: uintptr, size: i32, matrix: uintptr, work: uintptr, work_count: i32, statuses: uintptr) -> i32:
-            status: i32 = cusolverDnSpotrf(handle, Triangle::LOWER, size, matrix, size, work, work_count, statuses)
-            cusolverDnSpotri(handle, Triangle::LOWER, size, matrix, size, work, work_count, statuses + size_of(i32)) if status == 0 else status
+        def invert_alike(handle: uintptr, alike: Alike, first: uintptr, work: uintptr, work_bytes: usize, decompositions: uintptr, inversions: uintptr) -> i32:
+            requires alike.count > 0
+            for matrix in 0..<alike.count.usize() |status: i32 = 0| -> status:
+                status <- invert(handle, alike.size, first + matrix * alike.apart.usize() * size_of(f32), work, (work_bytes / size_of(f32)).i32(), decompositions + matrix * size_of(i32), inversions + matrix * size_of(i32)) if status == 0
 
         def destroy_matrices(handle: uintptr) -> i32:
             cublasDestroy_v2(handle)
@@ -273,9 +281,20 @@ module Driver:
                 Precision.HalfOperands: cublasGemmStridedBatchedEx(handle, Operation.Keep.i32(), Operation.Transpose.i32(), shape.rows, shape.columns, shape.inner, scale, left, DataType::SINGLE, shape.rows, apart.left, right, DataType::SINGLE, shape.columns, apart.right, keep, result, DataType::SINGLE, shape.rows, apart.result, shape.count, ComputeType::HALF_OPERANDS, ComputeType::DEFAULT_ALGORITHM)
 
     private:
-        # The solver's name for a matrix's lower triangle.
+        # Replaces the lower triangle of the device matrix of `size` rows at `matrix` by that of its inverse; `decomposition` and `inversion` are the device addresses of the two reports.
+        def invert(handle: uintptr, size: i32, matrix: uintptr, work: uintptr, work_count: i32, decomposition: uintptr, inversion: uintptr) -> i32:
+            status: i32 = cusolverDnSpotrf(handle, Triangle::LOWER, size, matrix, size, work, work_count, decomposition)
+            cusolverDnSpotri(handle, Triangle::LOWER, size, matrix, size, work, work_count, inversion) if status == 0 else status
+
+        # Writes to `bytes` the bytes of the larger of two counts of single-precision values; zero.
+        def noted_larger(bytes: mutable usize&, one: i32, other: i32) -> i32:
+            bytes[0] <- (one if one > other else other).usize() * size_of(f32)
+            0
+
+        # The solver's name for a matrix's lower triangle, and the status this driver gives where it cannot say how much work an inversion takes.
         const module Triangle:
             LOWER: i32 = 0
+            QUERY_FAILED: i32 = 1
 
         # cuBLAS's number for a matrix of single-precision values.
         const module DataType:
