@@ -44,6 +44,7 @@ module HalfLayout:
         # How many halves a narrowing's threads take: its padded matrix's where it pads, `stride` for each of its rows where it joins its halves, each high half with its partner in the second part, else one for each of its operand's values.
         def written(narrowing: Narrowing) -> u32:
             requires narrowing.stride >= narrowing.run
+            requires narrowing.run > 0 or narrowing.stride == 0
             requires narrowing.run == 0 or narrowing.count % narrowing.run == 0
             return narrowing.padding.padded_rows * narrowing.padding.padded_columns if narrowing.padding.rows > 0
             narrowing.count / narrowing.run * narrowing.stride if narrowing.stride > narrowing.run else narrowing.count
