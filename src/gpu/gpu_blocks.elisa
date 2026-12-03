@@ -68,7 +68,12 @@ module BlockStore:
         # Makes room for the narrowed operands of a span's half-precision products, and for their scales, which start as zeroes.
         def reserve_halves(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes) -> i32:
             status: i32 = Buffer::reserve[u16](&trainer.workspace.blocks.halves, SpanHalves::value_count(layers, sizes.networks, chunk.layer_count, sizes.steps * sizes.batch).usize())
-            BlockStore::reserve(&trainer.workspace.blocks.scales, trainer.stream, SpanHalves::scale_count(sizes.networks, chunk.layer_count).usize(), 0) if status == 0 else status
+            reserve_scales(trainer, SpanHalves::scale_count(sizes.networks, chunk.layer_count).usize()) if status == 0 else status
+
+        # Makes the scales buffer hold `values` values, which start as zeroes; a new one has none of the narrowed inverses' powers, so they are no longer current.
+        def reserve_scales(trainer: mutable Host::Trainer&, values: usize) -> i32:
+            trainer.workspace.blocks.inverses.current <- trainer.workspace.blocks.inverses.current and values <= trainer.workspace.blocks.scales.count
+            reserve(&trainer.workspace.blocks.scales, trainer.stream, values, 0)
 
     private:
         def smaller(left: usize, right: usize) -> usize:

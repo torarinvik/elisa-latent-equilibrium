@@ -415,7 +415,10 @@ operands: each operand is narrowed by a power of two of its own, as a
 span's are, into regions at the start of the half buffer that the
 operands take in turn, and each product sums in single precision. A fold
 narrows the probe's gradient once for both of its products, which add to
-what each factor keeps of itself. The biases make a layer's inputs one
+what each factor keeps of itself. A step's inverted factors stay the same
+until the next inversion, so the first step after an inversion narrows
+them into a buffer of their own, and every step until the next one reads
+them there. The biases make a layer's inputs one
 more than its weights' rows, so the matrices' sizes are seldom multiples
 of the eight halves the matrix library's fastest products need: the
 narrowings pad each matrix with zeroes to such multiples, which leaves

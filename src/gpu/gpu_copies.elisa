@@ -49,7 +49,9 @@ module Copies:
 
         # Copies `source` over the curvature buffer from value `first` on. Returns one on success.
         def write_curvature(handle: uintptr, source: view[f32], first: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
-            trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
+            trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
+            # What the host writes may be the step's inverses.
+            trainer.workspace.blocks.inverses.current <- false
             copied_over(trainer, &trainer.workspace.blocks.curvature, first, source, "the curvature buffer holds fewer values than given", message)
 
         # Copies `count` values from host memory `source` to device address `destination` behind the work queued before, and waits for the copy, so the caller may change `source` once it returns.

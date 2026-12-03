@@ -29,12 +29,13 @@ module Newton:
         def ready(trainer: Host::Trainer&, networks: u32, layer_count: u32) -> bool:
             trainer.kernels.blocks.loaded != 0 and networks > 0 and layer_count > 0 and trainer.workspace.blocks.staged_table.count >= (networks * layer_count).usize()
 
-        # Queues `action` for `networks` networks of `layer_count` layers each on the trainer's stream, the curvature buffer, and for a step in half precision the half buffer, made to hold their matrices first.
+        # Queues `action` for `networks` networks of `layer_count` layers each on the trainer's stream, the curvature buffer, and for a move in half precision the half buffer, made to hold their matrices first, and for such a step the wide layers' inverses narrowed where they changed.
         def take(trainer: mutable Host::Trainer&, networks: u32, layer_count: u32, action: Move) -> i32 can[Unsafe.PointerCast]:
             requires ready(trainer, networks, layer_count)
             shared: NewtonLayout::Call = call_for(trainer, networks, layer_count)
-            reserved: i32 = reserve(trainer, shared, action)
-            taken(trainer, shared, action) if reserved == 0 else reserved
+            status: mutable i32 = reserve(trainer, shared, action)
+            status <- narrowed_inverses(trainer, shared, action) if status == 0
+            taken(trainer, shared, action) if status == 0 else status
 
         # What the kernels are told for `networks` networks of `layer_count` layers each, read from the host's copy of the table: a launch that writes the held gradients, with no bound and no decay.
         def call_for(trainer: Host::Trainer&, networks: u32, layer_count: u32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
@@ -59,6 +60,7 @@ module Newton:
         """
         def invert(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
             requires call.network < call.networks and call.correction > 0.0
+            trainer.workspace.blocks.inverses.current <- false
             status: mutable i32 = prepared_solver(trainer, call)
             status <- launch(trainer, trainer.kernels.blocks.inverse.trace, call.layer_count, Measure::THREADS, call) if status == 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.damp, Launch::groups(call.factors), KernelThreads::GROUP, call) if status == 0
@@ -89,7 +91,45 @@ module Newton:
         # Makes the half buffer hold the moves' two regions for matrices of up to `widest` rows and columns, and the scales buffer the moves' slots, which start as zeroes.
         def reserve_halves(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, widest: u32) -> i32:
             status: i32 = Buffer::reserve[u16](&trainer.workspace.blocks.halves, SpanHalves::newton_values(widest).usize())
-            BlockStore::reserve(&trainer.workspace.blocks.scales, trainer.stream, SpanHalves::scale_count(call.networks, call.layer_count).usize(), 0) if status == 0 else status
+            BlockStore::reserve_scales(trainer, SpanHalves::scale_count(call.networks, call.layer_count).usize()) if status == 0 else status
+
+        """
+        For a step whose wide layers' products take half-precision operands,
+        narrows every such layer's inverses, network by network and layer by
+        layer, into the trainer's narrowed inverses, where they are not those
+        of the inverses the curvature buffer holds.
+        """
+        def narrowed_inverses(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, action: Move) -> i32 can[Unsafe.PointerCast]:
+            return 0 if trainer.workspace.blocks.inverses.current or not stepped_in_halves(action) or halved_width(trainer, call, action) == 0
+            narrowed: i32 =
+                reserved: i32 = Buffer::reserve[u16](&trainer.workspace.blocks.inverses.values, (call.networks * narrowed_before(trainer, call, call.layer_count)).usize())
+                for member in 0..<call.networks * call.layer_count |status: i32 = reserved| -> status:
+                    status <- narrow_layer_inverses(trainer, call, member / call.layer_count, member % call.layer_count) if status == 0 and halved(shape_of(trainer, call, member / call.layer_count, member % call.layer_count), BlockHost::Products.Half)
+            trainer.workspace.blocks.inverses.current <- narrowed == 0
+            narrowed
+
+        # Whether `action` is a step whose wide layers' products take half-precision operands.
+        def stepped_in_halves(action: Move) -> bool:
+            match action:
+                Move.Step(bound, products): products == BlockHost::Products.Half
+                _: false
+
+        # How many half values the narrowed inverses of one network's wide layers before layer `layer` take.
+        def narrowed_before(trainer: Host::Trainer&, call: NewtonLayout::Call, layer: u32) -> u32 can[Unsafe.PointerCast]:
+            requires layer <= call.layer_count
+            for other in 0..<layer |total: u32 = 0| -> total:
+                total <- total + SpanHalves::inverse_values(shape_of(trainer, call, 0, other).inputs.u32(), shape_of(trainer, call, 0, other).outputs.u32()) if halved(shape_of(trainer, call, 0, other), BlockHost::Products.Half)
+
+        # Where layer `layer` of network `network`, a wide one, keeps its narrowed inverses and their powers.
+        def narrowed_of(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> SpanHalves::Narrowed can[Unsafe.PointerCast]:
+            requires network < call.networks and layer < call.layer_count
+            first: u32 = network * narrowed_before(trainer, call, call.layer_count) + narrowed_before(trainer, call, layer)
+            SpanHalves::Narrowed{address: trainer.workspace.blocks.inverses.values.address + first.usize() * size_of(u16), slot: SpanHalves::inverse_slot(call.networks, call.layer_count, network * call.layer_count + layer)}
+
+        # Narrows the inverses of layer `layer` of network `network`, a wide one, where every step until the next inversion reads them.
+        def narrow_layer_inverses(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
+            shape: Shape = shape_of(trainer, call, network, layer)
+            SpanHalves::narrow_inverses(trainer, SpanHalves::Inverses{right: at(trainer, shape.parts.right_inverse), left: at(trainer, shape.parts.left_inverse)}, shape.inputs.u32(), shape.outputs.u32(), narrowed_of(trainer, call, network, layer))
 
         # The most rows or columns of a matrix of a layer whose products take half-precision operands for `action`, or zero where none does.
         def halved_width(trainer: Host::Trainer&, call: NewtonLayout::Call, action: Move) -> u32 can[Unsafe.PointerCast]:
@@ -341,10 +381,10 @@ module Newton:
             for layer in 0..<call.layer_count |most: u32 = 0| -> most:
                 most <- larger(most, larger(shape_of(trainer, call, call.network, layer).outputs.u32(), shape_of(trainer, call, call.network, layer).inputs.u32()))
 
-        # As `step_layer`, each operand narrowed to half precision by a power of two of its own and each product summed in single precision.
+        # As `step_layer`, each operand narrowed to half precision by a power of two of its own, the inverses as `narrowed_inverses` left them, and each product summed in single precision.
         def step_layer_halves(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
             shape: Shape = shape_of(trainer, call, network, layer)
-            SpanHalves::step_products(trainer, SpanHalves::StepMatrices{right_inverse: at(trainer, shape.parts.right_inverse), held: at(trainer, shape.parts.held), product: at(trainer, shape.parts.product), left_inverse: at(trainer, shape.parts.left_inverse), worked: at(trainer, shape.parts.worked)}, shape.inputs.u32(), shape.outputs.u32(), SpanHalves::newton_slots(call.networks, call.layer_count))
+            SpanHalves::step_products(trainer, SpanHalves::StepMatrices{held: at(trainer, shape.parts.held), product: at(trainer, shape.parts.product), worked: at(trainer, shape.parts.worked)}, shape.inputs.u32(), shape.outputs.u32(), SpanHalves::newton_slots(call.networks, call.layer_count), narrowed_of(trainer, call, network, layer))
 
         # A layer's step: the inverted factor over its inputs times its held gradient, times the inverted factor over its neurons, left as the worked gradient.
         def step_layer(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:

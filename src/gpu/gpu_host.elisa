@@ -120,8 +120,9 @@ module Host:
         block's layers; the host's page-locked copies of the table, which the
         host fills, of the samples' losses, and of what the inversions
         reported; the numbers of the kept examples a call's sequences are
-        gathered from; and, for half-precision span products, the narrowed
-        operands, as 16-bit values the host only places, and their scales.
+        gathered from; for half-precision span products, the narrowed
+        operands, as 16-bit values the host only places, and their scales;
+        and the Gauss-Newton step's narrowed inverses.
         """
         struct BlockWorkspace:
             values: mutable Buffers::Device[f32]
@@ -134,6 +135,18 @@ module Host:
             batches: mutable Buffers::Device[u32]
             halves: mutable Buffers::Device[u16]
             scales: mutable Buffers::Device[f32]
+            inverses: mutable NarrowedInverses
+
+        """
+        The Gauss-Newton step's inverted factors of its wide layers, narrowed
+        to half precision for the steps between two inversions, their powers
+        of two in the scales buffer; and whether they are those of the
+        inverses the curvature buffer holds, which an inversion, a write to
+        the curvature buffer and a new scales buffer each end.
+        """
+        struct NarrowedInverses:
+            values: mutable Buffers::Device[u16]
+            current: mutable bool
 
         # What a trainer keeps on the device and in page-locked host memory from chunk to chunk.
         struct Workspace:

@@ -6,7 +6,7 @@ from unittest import mock
 
 from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
 from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
-from elisa_latent_equilibrium._gpu_training import _blocks
+from elisa_latent_equilibrium._gpu_training import _blocks, _curvature
 from elisa_latent_equilibrium._gpu_training._gpu import GPUTraining
 
 ON_DEVICE = BLOCK_DEVICE in ("cuda", "rocm") and importlib.util.find_spec("numpy") is not None
@@ -91,6 +91,29 @@ class DeviceNewton(unittest.TestCase):
         self.assert_relatively_close(losses, expected_losses, "losses")
         self.assert_relatively_close([end - begun for end, begun in zip(weights, start)],
                                      [end - begun for end, begun in zip(expected_weights, start)], "moves")
+
+    def test_half_steps_between_inversions_step_as_steps_that_narrow_the_inverses_anew(self):
+        """A wide layer's inverses are narrowed once after each inversion, and every half-precision step until the
+        next one reads them. A write to the curvature buffer makes the next step narrow them anew, so writing a
+        value back over itself before every step must leave every step as it was. Four blocks a call, a probe every
+        other block, have two steps read inverses an earlier step narrowed."""
+        import numpy
+        options, written, newton = dict(damping=1.0, matrix_precision="half", calls=1), [], GPUTraining.newton
+
+        def narrowed_anew(training, move, *arguments):
+            if move == _curvature._HALF_STEP:
+                value = numpy.empty(1, dtype=numpy.float32)
+                training.read_curvature(value, 0)
+                training.write_curvature(value, 0)
+                written.append(move)
+            return newton(training, move, *arguments)
+
+        with mock.patch.object(GPUTraining, "newton", narrowed_anew):
+            losses, weights, _ = trained(True, STEPS // 4, SOLVED_WIDTHS, **options)
+        self.assertEqual(len(written), 4)
+        expected_losses, expected_weights, _ = trained(True, STEPS // 4, SOLVED_WIDTHS, **options)
+        self.assert_close(losses, expected_losses, 6, "losses")
+        self.assert_close(weights, expected_weights, 6, "parameters")
 
     def assert_relatively_close(self, one, other, message):
         """Each pair of values within HALF_RELATIVE of the larger of the pair's values and the largest value."""
