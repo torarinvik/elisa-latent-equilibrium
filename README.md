@@ -633,7 +633,8 @@ never needs PyTorch.
 The tests are grouped by what they hold to account: `tests/dynamics`
 checks layers and networks against references written out step by step,
 `tests/backends` checks that how a backend splits its work never changes
-what it computes, `tests/training` covers fitting, populations, datasets
+what it computes, that block learning on a GPU matches its references, and
+that the GPU hosts refuse memory that does not fit, `tests/training` covers fitting, populations, datasets
 and scores, and `tests/example_scripts` runs the examples end to end.
 
 Use `python3 -m benchmarks.devices cpu metal` or

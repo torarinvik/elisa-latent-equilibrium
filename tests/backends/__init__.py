@@ -1,1 +1,2 @@
-"""How the backends split and lay out their work, which must never change what they compute."""
+"""The backends: how they split and lay out their work, block learning on a GPU, and the GPU hosts' checks of the
+memory Python lends them."""
