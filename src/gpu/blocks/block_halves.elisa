@@ -7,11 +7,17 @@ magnitude at that moment, so that the largest value lands just below the
 largest finite half and the smallest values keep as many bits as half
 precision allows; a value past the largest finite half is held at it.
 
+An operand may instead be split in two: a high half, as narrowing leaves
+it, and a low half that holds what the high half misses, raised by
+`HalfLayout::Split::RAISE`. A product of split operands sums the high
+halves' product with each operand's low halves times the other's high
+halves, which together come close to the single-precision product.
+
 Narrowing one operand takes three launches: `largest` leaves each block of
 threads' largest magnitude among the scales, `scale` folds those into the
 operand's power of two and its inverse, kept in the operand's slot, and
-`narrow` writes the narrowed values. `alpha` multiplies two operands'
-inverses into the slot a product reads its scale from.
+`narrow` or `split` writes the narrowed values. `alpha` multiplies two
+operands' inverses into the scales a product reads.
 """
 include "std:gpu.elisa"
 include "./block_scratch.elisa"
@@ -76,9 +82,29 @@ module HalfKernels:
             requires index < narrowing.count
             destination[index] <- HalfScaling::held(source[index] * scales[narrowing.slot]).f16()
 
-        # The product of two operands' inverses, where a product reads its scale.
+        """
+        Splits value `index` of the operand, narrowed by its power of two,
+        into a high half at `destination` and a low half at `low`. The high
+        half is what `narrow` writes; the low half is what the high half
+        misses, raised by `Split::RAISE`. A held value is within 16 of its
+        high half, so its low half is finite.
+        """
+        def split(source: f32&, scales: f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, low: mutable f16&, index: u32) -> void can[Global.Read, Global.Write]:
+            requires index < narrowing.count
+            scaled: f32 = HalfScaling::held(source[index] * scales[narrowing.slot])
+            destination[index] <- scaled.f16()
+            low[index] <- ((scaled - scaled.f16().f32()) * HalfLayout::Split::RAISE).f16()
+
+        """
+        The scales a product of two operands reads: their inverses' product,
+        that product lowered by `Split::RAISE` for a product that reads low
+        halves, and the one a product adds its result to what it keeps with.
+        """
         def alpha(scales: mutable f32&, pairing: HalfLayout::Pairing) -> void can[Global.Read, Global.Write]:
-            scales[pairing.product] <- scales[pairing.first + 1] * scales[pairing.second + 1]
+            scales[HalfLayout::Slots::ONE] <- 1.0
+            product: f32 = scales[pairing.first + 1] * scales[pairing.second + 1]
+            scales[HalfLayout::Slots::PRODUCT_SCALE] <- product
+            scales[HalfLayout::Slots::LOW_SCALE] <- product * HalfLayout::Split::LOWER
 
     private:
         def larger(left: f32, right: f32) -> f32:
@@ -115,6 +141,12 @@ def block_half_narrow_entry(source: f32&, scales: mutable f32&, narrowing: HalfL
             HalfKernels::narrow(source, scales, narrowing, destination, Gpu::thread_in_grid())
 
 @callconv(gpu_kernel)
+def block_half_split_entry(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, low: mutable f16&) -> void:
+    if Gpu::thread_in_grid() < narrowing.count:
+        can Global{Read, Write}:
+            HalfKernels::split(source, scales, narrowing, destination, low, Gpu::thread_in_grid())
+
+@callconv(gpu_kernel)
 def block_half_alpha_entry(scales: mutable f32&, pairing: HalfLayout::Pairing) -> void:
     if Gpu::thread_in_grid() == 0:
         can Global{Read, Write}:
@@ -123,4 +155,5 @@ def block_half_alpha_entry(scales: mutable f32&, pairing: HalfLayout::Pairing) -
 export fn block_half_largest(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void = block_half_largest_entry
 export fn block_half_scale(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void = block_half_scale_entry
 export fn block_half_narrow(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void = block_half_narrow_entry
+export fn block_half_split(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, low: mutable f16&) -> void = block_half_split_entry
 export fn block_half_alpha(scales: mutable f32&, pairing: HalfLayout::Pairing) -> void = block_half_alpha_entry

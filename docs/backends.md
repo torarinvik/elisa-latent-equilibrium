@@ -239,11 +239,26 @@ quarter and a half of the largest finite half. Three launches narrow an
 operand: one finds each block of threads' largest magnitude, one folds
 those into the power and its inverse, kept on the device, and one writes
 the narrowed copy. A last launch multiplies the two operands' inverses
-into the scale the product reads, so the host never waits for a power. The
-forward pass narrows each layer's inputs, the reverse the credits it
-carries down, and the gradient only what neither left it; every product
-narrows the weights it reads. Each copy starts on a boundary of 64 values,
-as do the tapes, so the matrix library takes its fastest paths.
+into the scales the product reads, so the host never waits for a power.
+
+A half keeps eleven significant bits. A nearly saturated neuron's rate
+tells what it does by how far it stays from its bound, of which a half
+keeps only a few bits, so the forward pass's products split each operand
+in two: high halves, the narrowed copy, and low halves that hold what the
+high halves missed, multiplied by 2,048 so that they keep all of a half's
+bits. Each such product is three products of the matrix library summed
+into one result: each operand's low halves times the other's high halves,
+at the scale divided by 2,048, then the high halves' product. Only the low
+halves' own product is left out, about a four-millionth of the whole, so
+the rates come close to those of single precision while the matrix units
+still take every term. The reverse's and the gradient's products, whose
+credits and sums learning tolerates rounding in, read the high halves
+alone, at a third of the cost.
+
+The forward pass splits each layer's inputs, the reverse narrows the
+credits it carries down, and the gradient narrows only what neither left
+it; every product narrows or splits the weights it reads. Each copy starts on a boundary of 64
+values, as do the tapes, so the matrix library takes its fastest paths.
 
 Spans take a few launches per layer whatever the block's length, where a
 wavefront's rounds of barriers grow with it. Shorter blocks, and blocks

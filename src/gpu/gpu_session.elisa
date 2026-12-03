@@ -310,6 +310,7 @@ module Session:
             status <- Driver::find_kernel(&blocks.halves.largest, blocks.loaded, "block_half_largest") if status == 0
             status <- Driver::find_kernel(&blocks.halves.scale, blocks.loaded, "block_half_scale") if status == 0
             status <- Driver::find_kernel(&blocks.halves.narrow, blocks.loaded, "block_half_narrow") if status == 0
+            status <- Driver::find_kernel(&blocks.halves.split, blocks.loaded, "block_half_split") if status == 0
             status <- Driver::find_kernel(&blocks.halves.alpha, blocks.loaded, "block_half_alpha") if status == 0
             status <- Driver::find_kernel(&blocks.calibrate, blocks.loaded, "block_calibrate") if status == 0
             status <- Driver::find_kernel(&blocks.whiten, blocks.loaded, "block_whiten") if status == 0

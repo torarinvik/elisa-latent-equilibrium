@@ -1,4 +1,5 @@
-"""Half-precision matrix products in block learning: they learn as single-precision ones do, to half precision."""
+"""Half-precision matrix products in block learning: they learn as single-precision ones do, to half precision, and
+the forward pass's products, which split each operand in two halves, come close to single precision."""
 from math import sin
 import unittest
 
@@ -10,6 +11,9 @@ BATCH, WIDTHS, STEPS = 4, (3, 48, 32, 5), 80
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 # A half-precision operand keeps eleven significant bits, so sums of products agree to about one part in a thousand.
 RELATIVE = 5e-3
+# A split operand's two halves keep twenty-two, so products of split operands differ from single-precision ones by
+# little more than the order in which their terms are summed.
+SPLIT_RELATIVE = 2e-6
 
 
 # Operands this small are subnormal in half precision, where only a few bits remain, unless scaled up first.
@@ -44,12 +48,12 @@ def trained(matrix_precision, size=1., **choice):
 
 @unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
 class MatrixPrecision(unittest.TestCase):
-    def assert_close(self, one, other, message):
-        """Each pair of values within RELATIVE of the larger of the pair's values and the largest value."""
+    def assert_close(self, one, other, message, relative=RELATIVE):
+        """Each pair of values within `relative` of the larger of the pair's values and the largest value."""
         self.assertEqual(len(one), len(other), msg=message)
         largest = max(abs(value) for value in one + other)
         for left, right in zip(one, other):
-            self.assertLessEqual(abs(left - right), RELATIVE * max(abs(left), abs(right), largest), msg=message)
+            self.assertLessEqual(abs(left - right), relative * max(abs(left), abs(right), largest), msg=message)
 
     def test_half_products_learn_as_single_products(self):
         """Plain descent and Adam, whose steps follow the gradient's size and its direction."""
@@ -71,13 +75,17 @@ class MatrixPrecision(unittest.TestCase):
         self.assert_close(weights, expected_weights, "parameters")
 
     def test_a_forward_pass_with_half_products_records_the_rates_of_single_products(self):
-        recorded = []
-        for matrix_precision in ("half", "single"):
-            model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=1, device=BLOCK_DEVICE)
-            rates = model.run_blocks(inputs_of(), block=STEPS, record_layer=1, matrix_precision=matrix_precision,
-                                     **INTEGRATION)
-            recorded.append([value for step in rates.tolist() for sample in step for value in sample])
-        self.assert_close(*recorded, "rates")
+        """Every product of a forward pass splits its operands, so the rates agree far more closely than the
+        eleven bits of one half would allow, for tiny inputs as for usual ones."""
+        for size, layer in ((1., 1), (1., 2), (TINY, 2)):
+            recorded = []
+            for matrix_precision in ("half", "single"):
+                model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=1, device=BLOCK_DEVICE)
+                rates = model.run_blocks(inputs_of(size=size), block=STEPS, record_layer=layer,
+                                         matrix_precision=matrix_precision, **INTEGRATION)
+                recorded.append([value for step in rates.tolist() for sample in step for value in sample])
+            with self.subTest(size=size, layer=layer):
+                self.assert_close(*recorded, "rates", SPLIT_RELATIVE)
 
     def test_each_network_of_a_population_takes_the_precision_it_is_given(self):
         results = []

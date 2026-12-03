@@ -28,8 +28,10 @@ module BlockHost:
         How a span's matrix products take their terms: in single precision, or
         with each operand scaled by a power of two and rounded to half
         precision and the terms summed in single precision, which a GPU's
-        matrix units take several times faster. The Metal host takes both in
-        single precision.
+        matrix units take several times faster. With half precision the
+        forward products also add what each operand's rounding left out, so
+        that the rates come close to those of single precision. The Metal host
+        takes both in single precision.
         """
         const enum Products of u32:
             Single = 0

@@ -1,7 +1,8 @@
 """
 What the host and the kernels of half-precision span products agree on:
 what one narrowing and one pairing of scales take, where the scales buffer
-keeps what, and how many threads each block of threads has.
+keeps what, how far a low half is raised above what it holds, and how many
+threads each block of threads has.
 """
 
 module HalfLayout:
@@ -16,22 +17,34 @@ module HalfLayout:
             slot: u32
             blocks: u32
 
-        # Two operands' slots, whose inverses' product goes to slot `product`.
+        # Two operands' slots, whose inverses' product a product's scales are made from.
         struct Pairing:
             first: u32
             second: u32
-            product: u32
 
         """
         The scales buffer: each block of threads' largest magnitude from value
-        zero on, then the product's scale and a zero the product adds nothing
-        with, then two values for each operand's slot.
+        zero on; then the product's scale, a zero and a one that a product
+        multiplies what it keeps of its result by, and the scale of a product
+        that reads low halves; then two values for each operand's slot.
         """
         const module Slots:
             LARGEST_BLOCKS: u32 = 1024
             PRODUCT_SCALE: u32 = 1024
             ZERO: u32 = 1025
+            ONE: u32 = 1026
+            LOW_SCALE: u32 = 1027
             FIRST_OPERAND: u32 = 1028
+
+        """
+        A split operand's low half holds what its high half misses, raised by
+        `RAISE` so that it keeps all of half precision's digits; a product
+        that reads low halves lowers its sum by `LOWER`, the inverse. Both are
+        powers of two, so raising and lowering are exact.
+        """
+        const module Split:
+            RAISE: f32 = 2048.0
+            LOWER: f32 = 0.00048828125
 
         # Threads in a block of threads of each launch.
         const THREADS: u32 = 512
