@@ -445,17 +445,21 @@ writes the damped factors where the inverses go. One launch then inverts
 every factor of fewer than 256 rows, a block of threads each, by
 Gauss-Jordan elimination, which needs no pivoting since a damped factor is
 positive definite; asking the solver library for so small an inversion
-takes longer than the inversion. The solver takes each larger factor's
-Cholesky decomposition and its inverse in the lower triangle, and a kernel
-mirrors that triangle. Layers in a row that share their sizes keep their
-factors equally far apart, so the solver is asked for all of such a run's
-factors' decompositions at once: ROCm's solver then takes them together,
-which takes less time than one after another, and CUDA's takes them in
-turn; each factor is then inverted from its decomposition on its own. A
-decomposition or an inversion of one factor keeps only part of a GPU busy,
-so on CUDA six solvers take the factors, each on a stream of its own: the
-factors over the layers' neurons start at the first and those over their
-inputs at the fourth, and each run's factors go round the solvers in turn.
+takes longer than the inversion. The solver library takes each larger
+factor's Cholesky decomposition and from it the inverse in the lower
+triangle, and a kernel mirrors that triangle. Layers in a row that share
+their sizes keep their factors equally far apart, so such a run's factors
+are taken in one call. On CUDA the solver takes the run's decompositions
+in turn and then inverts each factor from its decomposition on its own.
+On ROCm three calls take a whole run: the solver decomposes every factor
+into a triangle L, one triangular solve of L W = I inverts every triangle,
+and one batched product writes each inverse, W transposed times W, where
+its factor lay, which takes less time than the solver's own inversion of
+one factor after another. A decomposition or an inversion of one factor
+keeps only part of a GPU busy, so on CUDA six solvers take the factors,
+each on a stream of its own: the factors over the layers' neurons start at
+the first and those over their inputs at the fourth, and each run's
+factors go round the solvers in turn.
 Every solver starts after the work queued before the inversion, and the
 trainer's stream waits for all of them before the inverses are used. Each
 inversion's reports stay in the curvature buffer, a run of layers' reports
