@@ -1,0 +1,187 @@
+"""Time a whole-sequence block update against backpropagation through time in PyTorch, on one GPU.
+
+Run with python -m benchmarks.compare_backprop --device cuda after building
+the library for that device, in an environment that has PyTorch. Every case
+builds one network of the MNIST-1D setup in docs/block_learning.md: one
+input, `depth` hidden tanh layers of `width` neurons whose membrane time
+constants are a third each one step, 0.6 and 1.2, and ten softmax outputs,
+over sequences of `steps` steps.
+
+The cases compared, each one weight update on a batch of sequences:
+
+- library Adam: train_blocks over the whole sequence with Adam;
+- library Gauss-Newton: the same with optimizer="gauss_newton", a probe every
+  fourth update, so a group of four updates is timed and divided by four;
+- library half: each of the two with matrix_precision="half";
+- PyTorch: backprop_reference.ProspectiveNetwork's summed cross-entropy,
+  its gradient by autograd and a fused Adam step, eager, compiled by
+  torch.compile, and compiled with half-precision products (autocast and a
+  gradient scaler).
+
+Both sides get each batch from host memory, as a training loop would. After
+warm-up, each round times every case in turn, so a load that comes and goes
+on a shared host falls on all of them alike; the median over rounds is
+reported. Each case first checks that the library's gradient is PyTorch's.
+"""
+import argparse
+from math import sqrt
+from statistics import median
+from time import perf_counter
+
+import numpy as np
+import torch
+
+from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
+from benchmarks.backprop_reference import ProspectiveNetwork
+
+STEP, CLASSES = 0.05, 10
+MEMBRANE_TIMES = (STEP, 0.6, 1.2)
+
+
+def build(width, depth, batch, device, seed):
+    """A MultilayerGLE of the MNIST-1D setup with Glorot-normal weights."""
+    rng = np.random.default_rng(seed)
+    widths = (1,) + (width,) * depth + (CLASSES,)
+    third = width // 3
+    hidden_times = [MEMBRANE_TIMES[0]] * third + [MEMBRANE_TIMES[1]] * third + [MEMBRANE_TIMES[2]] * (width - 2 * third)
+    layers = []
+    for place, (inputs, outputs) in enumerate(zip(widths, widths[1:])):
+        last = place == depth
+        weights = (rng.standard_normal((outputs, inputs)) * sqrt(2.0 / (inputs + outputs))).astype(np.float32)
+        layers.append(DenseGLE(batch, inputs, outputs, weights.ravel(), activation="softmax" if last else "tanh",
+                               tau_m=[STEP] * outputs if last else hidden_times, tau_r=[STEP] * outputs))
+    return MultilayerGLE(layers, device=device)
+
+
+def batch_of(rng, steps, batch):
+    """Random input sequences, their labels, and the labels as one-hot targets at every step."""
+    inputs = rng.standard_normal((steps, batch, 1)).astype(np.float32)
+    labels = rng.integers(0, CLASSES, batch)
+    targets = np.ascontiguousarray(np.broadcast_to(np.eye(CLASSES, dtype=np.float32)[labels], (steps, batch, CLASSES)))
+    return inputs, labels, targets
+
+
+TIME = dict(dt=STEP, tau_m=STEP, tau_r=STEP)
+
+
+class LibraryAdam:
+    group = 1
+
+    def __init__(self, model, steps, matrix_precision):
+        self.model, self.steps, self.matrix_precision = model, steps, matrix_precision
+        self.name = f"library {self.rule}" + (" half" if matrix_precision == "half" else "")
+
+    rule = "Adam"
+
+    def update(self, inputs, labels, targets):
+        self.model.reset_state()
+        self.model.train_blocks(inputs, targets, block=self.steps, boundary="zero", optimizer="adam", eta=1e-3,
+                                matrix_precision=self.matrix_precision, **TIME)
+
+
+class LibraryGaussNewton(LibraryAdam):
+    rule, group = "Gauss-Newton", 4
+
+    def update(self, inputs, labels, targets):
+        self.model.reset_state()
+        self.model.train_blocks(inputs, targets, block=self.steps, boundary="zero", optimizer="gauss_newton", eta=1.0,
+                                trust=False, damping=0.01, damping_floor=0.01, step_bound=0.001, probe_every=4,
+                                matrix_precision=self.matrix_precision, **TIME)
+
+
+class TorchAdam:
+    """Backpropagation through time and a fused Adam step; compiled and in half precision where asked."""
+    group = 1
+
+    def __init__(self, checkpoint, steps, device, compiled, half):
+        self.name = "PyTorch " + ("compiled" if compiled else "eager") + (" half" if half else "")
+        self.device, self.half = device, half
+        self.network = ProspectiveNetwork(checkpoint, dt=STEP, steps=steps, device=device)
+        self.optimizer = torch.optim.Adam(self.network.parameters(), lr=1e-3, fused=True)
+        self.scaler = torch.amp.GradScaler(device, enabled=half)
+        self.loss = torch.compile(self.network.loss) if compiled else self.network.loss
+
+    def update(self, inputs, labels, targets):
+        frames = torch.from_numpy(inputs).to(self.device)
+        wanted = torch.from_numpy(labels).to(self.device)
+        self.optimizer.zero_grad(set_to_none=True)
+        with torch.autocast(self.device, dtype=torch.float16, enabled=self.half):
+            loss = self.loss(frames, wanted)
+        self.scaler.scale(loss).backward()
+        self.scaler.step(self.optimizer)
+        self.scaler.update()
+        torch.cuda.synchronize()
+
+
+def gradient_agreement(model, checkpoint, inputs, labels, targets, steps, device):
+    """The cosine between the library's plain-descent step and PyTorch's negative gradient, and their relative
+    distance, the library's step scaled back by the batch it averages over."""
+    model.reset_state()
+    model.train_blocks(inputs, targets, block=steps, boundary="zero", optimizer="sgd", eta=1.0, **TIME)
+    after = model.state_dict()["layers"]
+    network = ProspectiveNetwork(checkpoint, dt=STEP, steps=steps, device=device)
+    network.loss(torch.from_numpy(inputs).to(device), torch.from_numpy(labels).to(device)).backward()
+    library, reference = [], []
+    for before, moved, weights, bias in zip(checkpoint["layers"], after, network.weights, network.biases):
+        library += [np.subtract(moved["weights"], before["weights"]), np.subtract(moved["bias"], before["bias"])]
+        reference += [-weights.grad.cpu().numpy().ravel() / inputs.shape[1], -bias.grad.cpu().numpy() / inputs.shape[1]]
+    library, reference = np.concatenate(library).astype(np.float64), np.concatenate(reference).astype(np.float64)
+    cosine = library @ reference / (np.linalg.norm(library) * np.linalg.norm(reference))
+    return cosine, np.linalg.norm(library - reference) / np.linalg.norm(reference)
+
+
+def measure(arguments, width, batch):
+    """Median milliseconds per update of every case at one width and batch, and the gradient agreement."""
+    rng = np.random.default_rng(arguments.seed)
+    model = build(width, arguments.depth, batch, arguments.device, arguments.seed)
+    checkpoint = model.state_dict()
+    data = batch_of(rng, arguments.steps, batch)
+    agreement = gradient_agreement(model, checkpoint, *data, arguments.steps, arguments.device)
+    cases = [rule(MultilayerGLE.from_state_dict(checkpoint, device=arguments.device), arguments.steps, precision)
+             for precision in ("single", "half") for rule in (LibraryAdam, LibraryGaussNewton)]
+    cases += [TorchAdam(checkpoint, arguments.steps, arguments.device, compiled, half)
+              for compiled, half in ((False, False), (True, False), (True, True)) if compiled or arguments.eager]
+    warm_up = {}
+    for case in cases:
+        started = perf_counter()
+        for _ in range(case.group * 2):
+            case.update(*data)
+        warm_up[case.name] = perf_counter() - started
+    timings = {case.name: [] for case in cases}
+    for _ in range(arguments.rounds):
+        for case in cases:
+            started = perf_counter()
+            for _ in range(case.group):
+                case.update(*data)
+            timings[case.name].append((perf_counter() - started) / case.group)
+    memory = torch.cuda.max_memory_allocated() / 2**20
+    torch.cuda.reset_peak_memory_stats()
+    return {name: median(values) * 1000 for name, values in timings.items()}, agreement, warm_up, memory
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--widths", type=int, nargs="+", default=[53, 128, 256, 512, 1024])
+    parser.add_argument("--batches", type=int, nargs="+", default=[10])
+    parser.add_argument("--depth", type=int, default=6, help="hidden layers")
+    parser.add_argument("--steps", type=int, default=1440, help="steps per sequence")
+    parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--eager", action="store_true", help="also time PyTorch without torch.compile")
+    parser.add_argument("--seed", type=int, default=0)
+    arguments = parser.parse_args()
+    print(f"{torch.cuda.get_device_name()}, PyTorch {torch.__version__}, depth {arguments.depth}, "
+          f"{arguments.steps} steps, {arguments.rounds} rounds", flush=True)
+    for batch in arguments.batches:
+        for width in arguments.widths:
+            timings, (cosine, distance), warm_up, memory = measure(arguments, width, batch)
+            print(f"width {width:5d} batch {batch:4d}  gradient cosine {cosine:.7f} distance {distance:.1e}  "
+                  f"PyTorch peak memory {memory:.0f} MiB", flush=True)
+            fastest = min(value for name, value in timings.items() if name.startswith("PyTorch"))
+            for name, value in timings.items():
+                print(f"    {name:24s} {value:9.2f} ms  {value / fastest:5.2f} x fastest PyTorch  "
+                      f"(warm-up {warm_up[name]:.1f} s)", flush=True)
+
+
+if __name__ == "__main__":
+    main()
