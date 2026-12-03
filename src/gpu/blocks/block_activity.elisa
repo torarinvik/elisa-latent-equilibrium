@@ -38,9 +38,14 @@ module BlockActivity:
         every output together.
         """
         def weighted(state: f32&, tape: f32&, transposed: u32, call: Dispatch, half: u32, output: u32) -> f32 can[Global.Read]:
+            can Global.Read:
+                return weighted_from(state, tape, transposed, call, half * SHARED_WIDTH, output)
+
+        # The same sum, of rates that start at `first_rate` in shared memory.
+        def weighted_from(state: f32&, tape: f32&, transposed: u32, call: Dispatch, first_rate: u32, output: u32) -> f32 can[Global.Read]:
             whole: u32 = call.layer.inputs / 4 * 4
             can Global.Read:
-                return rest(tape, Pair{weight: transposed + output + whole * call.layer.outputs, rate: half * SHARED_WIDTH + whole}, Shape{stride: call.layer.outputs, count: call.layer.inputs - whole}, fours(tape, Pair{weight: transposed + output, rate: half * SHARED_WIDTH}, call.layer.outputs, Sum{rounds: whole / 4, start: state[call.layer.bias + output]}))
+                return rest(tape, Pair{weight: transposed + output + whole * call.layer.outputs, rate: first_rate + whole}, Shape{stride: call.layer.outputs, count: call.layer.inputs - whole}, fours(tape, Pair{weight: transposed + output, rate: first_rate}, call.layer.outputs, Sum{rounds: whole / 4, start: state[call.layer.bias + output]}))
 
         # Whether the credits of the layer of `call` pass to the layer below through shared memory.
         def holds_credits(call: Dispatch) -> bool:
@@ -52,10 +57,14 @@ module BlockActivity:
         `Products::sum` sums, four products a round.
         """
         def carried(state: f32&, upper: Dispatch, half: u32, input: u32) -> f32 can[Global.Read]:
-            whole: u32 = upper.layer.outputs / 4 * 4
-            first: u32 = half * SHARED_WIDTH
             can Global.Read:
-                return rest_down(state, upper, Pair{weight: upper.layer.weights + whole * upper.layer.inputs + input, rate: first + whole}, fours_down(state, upper, Pair{weight: upper.layer.weights + input, rate: first}, whole / 4))
+                return carried_from(state, upper, half * SHARED_WIDTH, input)
+
+        # The same sum, of credits that start at `first_credit` in shared memory.
+        def carried_from(state: f32&, upper: Dispatch, first_credit: u32, input: u32) -> f32 can[Global.Read]:
+            whole: u32 = upper.layer.outputs / 4 * 4
+            can Global.Read:
+                return rest_down(state, upper, Pair{weight: upper.layer.weights + whole * upper.layer.inputs + input, rate: first_credit + whole}, fours_down(state, upper, Pair{weight: upper.layer.weights + input, rate: first_credit}, whole / 4))
 
     private:
         # Where a sum's next weight lies in the model state and its next rate in shared memory.

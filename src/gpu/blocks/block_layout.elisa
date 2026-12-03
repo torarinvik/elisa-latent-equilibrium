@@ -22,6 +22,12 @@ module GradientTiles:
         def count(outputs: u32, inputs: u32) -> u32:
             ((outputs + GRADIENT_TILE - 1) / GRADIENT_TILE) * columns(inputs)
 
+# The most neurons a network may have for its forward pass to run as a wavefront: two steps' rates of every neuron fill the memory a block of threads shares.
+const WAVEFRONT_NEURONS: u32 = 512
+
+# The threads a wavefront's block of threads comes in: one SIMD group's worth.
+const WAVEFRONT_GROUP: u32 = 32
+
 # What the reverse starts from after a block's last step: nothing, or each error neuron's estimate of what later steps owe its membrane, scaled by a fitted gain.
 const ZERO_BOUNDARY: u32 = 0
 const CALIBRATED_BOUNDARY: u32 = 1

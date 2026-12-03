@@ -116,19 +116,28 @@ entry pointing at its network's state and its share of the block buffer,
 and a thread finds its network from its place in the launch.
 
 1. The forward pass takes every sample through the block's steps and
-   tapes each layer's rates. One threadgroup has one sample; its threads
-   share out each layer's neurons and meet at a barrier before the next
-   layer reads what they wrote. A layer leaves its rates in the
-   threadgroup's memory as well as on the tape, and the layer above reads
-   its inputs there; a layer wider than 256 neurons is read from the tape.
-   Before the pass a thread per weight copies each layer's weights
-   transposed, input by input, so that the threads summing neighbouring
-   neurons' inputs read neighbouring weights.
-2. The reverse walks the tape backwards, in the same layout, and leaves
-   every neuron's credit at every step. It starts from the boundary: zero,
-   or the error neurons' estimate times each neuron's gain. Each layer's
-   credits reach the layer below through the threadgroup's memory in the
-   same way.
+   tapes each layer's rates. One threadgroup has one sample. Where no
+   error neuron hears from the layer above, as with the zero boundary, and
+   two steps of every neuron's rates fit in the threadgroup's memory, the
+   pass runs as a wavefront
+   ([`src/gpu/blocks/block_wavefront.elisa`](../src/gpu/blocks/block_wavefront.elisa)):
+   a thread per neuron, and every layer advances at once, each a step
+   behind the layer below, reading the rates that layer left in the
+   threadgroup's memory on the tick before. A block of S steps through L
+   layers then takes S + L − 1 rounds of barriers rather than S × L.
+   Otherwise its threads share out each layer's neurons and meet at a
+   barrier before the next layer reads what they wrote, the layer's rates
+   passing up through the threadgroup's memory too; a layer wider than 256
+   neurons is read from the tape. Before the pass a thread per weight
+   copies each layer's weights transposed, input by input, so that the
+   threads summing neighbouring neurons' inputs read neighbouring weights.
+2. The reverse walks the tape backwards and leaves every neuron's credit
+   at every step. It starts from the boundary: zero, or the error
+   neurons' estimate times each neuron's gain. Where the network fits a
+   wavefront it runs as one from the output layer down, each layer a step
+   behind the layer above; otherwise layer by layer. Either way each
+   layer's credits reach the layer below through the threadgroup's
+   memory, and both orders give the same bits.
 3. Calibration fits each neuron's gain to what this block's reverse found
    for the last step of the block before.
 4. Whitening filters each neuron's credit along the block, one thread per

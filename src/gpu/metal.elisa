@@ -30,7 +30,9 @@ module Kernels:
             Objc::release_after[BlockPipelines](library, BlockPipelines{
                 transpose: pipeline(device, library, "block_transpose", failure),
                 forward: grouped_pipeline(device, library, "block_forward", failure),
+                forward_wavefront: widest_pipeline(device, library, "block_forward_wavefront", failure),
                 reverse: grouped_pipeline(device, library, "block_reverse", failure),
+                reverse_wavefront: widest_pipeline(device, library, "block_reverse_wavefront", failure),
                 calibrate: pipeline(device, library, "block_calibrate", failure),
                 whiten: pipeline(device, library, "block_whiten", failure),
                 gradient: grouped_pipeline(device, library, "block_gradient", failure),
@@ -67,6 +69,8 @@ module Kernels:
             _ = Objc::retained(pipelines.mixed.state)
             _ = Objc::retained(pipelines.sweep.state)
             _ = Objc::retained(pipelines.blocks.forward.state)
+            _ = Objc::retained(pipelines.blocks.forward_wavefront.state)
+            _ = Objc::retained(pipelines.blocks.reverse_wavefront.state)
             _ = Objc::retained(pipelines.blocks.reverse.state)
             _ = Objc::retained(pipelines.blocks.calibrate.state)
             _ = Objc::retained(pipelines.blocks.whiten.state)
@@ -80,6 +84,8 @@ module Kernels:
             Objc::release(blocks.whiten.state)
             Objc::release(blocks.calibrate.state)
             Objc::release(blocks.reverse.state)
+            Objc::release(blocks.reverse_wavefront.state)
+            Objc::release(blocks.forward_wavefront.state)
             Objc::release(blocks.forward.state)
 
         def release(pipelines: Pipelines) -> void:
@@ -111,12 +117,17 @@ module Kernels:
 
         # The pipelines of block learning before its kernels are compiled.
         def no_blocks() -> BlockPipelines:
-            BlockPipelines{transpose: Pipeline{state: 0, width: 0}, forward: Pipeline{state: 0, width: 0}, reverse: Pipeline{state: 0, width: 0}, calibrate: Pipeline{state: 0, width: 0}, whiten: Pipeline{state: 0, width: 0}, gradient: Pipeline{state: 0, width: 0}, gather: Pipeline{state: 0, width: 0}, step: Pipeline{state: 0, width: 0}}
+            BlockPipelines{transpose: Pipeline{state: 0, width: 0}, forward: Pipeline{state: 0, width: 0}, forward_wavefront: Pipeline{state: 0, width: 0}, reverse: Pipeline{state: 0, width: 0}, reverse_wavefront: Pipeline{state: 0, width: 0}, calibrate: Pipeline{state: 0, width: 0}, whiten: Pipeline{state: 0, width: 0}, gradient: Pipeline{state: 0, width: 0}, gather: Pipeline{state: 0, width: 0}, step: Pipeline{state: 0, width: 0}}
 
         # The pipeline of a kernel whose threadgroups work together: they take SWEEP_THREADS threads where the device allows that many, else one SIMD group.
         def grouped_pipeline(device: uintptr, library: uintptr, name: cstr, failure: mutable uintptr&) -> Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             built: Pipeline = pipeline(device, library, name, failure)
             Pipeline{state: built.state, width: SWEEP_THREADS if Objc::call(built.state, "maxTotalThreadsPerThreadgroup").u32() >= SWEEP_THREADS else built.width}
+
+        # The pipeline of a kernel whose threadgroups may be as wide as the device allows for it; `width` is that most.
+        def widest_pipeline(device: uintptr, library: uintptr, name: cstr, failure: mutable uintptr&) -> Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            built: Pipeline = pipeline(device, library, name, failure)
+            Pipeline{state: built.state, width: Objc::call(built.state, "maxTotalThreadsPerThreadgroup").u32()}
 
         def address_of_failure(failure: mutable uintptr&) -> uintptr can[Unsafe.PointerCast]:
             failure.cast[uintptr]

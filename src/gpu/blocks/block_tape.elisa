@@ -1,0 +1,92 @@
+"""
+Where a block kernel's thread sits, and what the kernels read the same way:
+each layer's work at a step of the block, each network's own entries of the
+table, and where a tape keeps a sample's values.
+"""
+include "std:gpu.elisa"
+include "../training.elisa"
+include "./block_layout.elisa"
+
+# Where a thread of a launch with one block per sample sits: its sample, its place among the block's threads, and how many they are.
+struct Lane:
+    sample: u32
+    index: u32
+    width: u32
+
+# A thread's network, and its place among the elements of that network the launch covers.
+struct Member:
+    network: u32
+    index: u32
+
+module BlockTape:
+    public:
+        # A layer's work `step` steps into its block.
+        def at_step(layer: BlockLayer, block: BlockCall, step: u32) -> Dispatch:
+            call: Dispatch = layer.call
+            Dispatch{
+                layer: call.layer,
+                batch: call.batch,
+                input: call.input + step * block.input_stride if call.external_input != 0 else call.input,
+                signal: call.signal + step * block.signal_stride if call.external_signal != 0 else call.signal,
+                squares: call.squares,
+                capture: call.capture + step * block.capture_stride,
+                external_input: call.external_input,
+                external_signal: call.external_signal,
+                supervised: call.supervised,
+                recording: call.recording,
+                dt: call.dt,
+                tau_m: call.tau_m,
+                tau_r: call.tau_r,
+                eta: call.eta,
+                eta_backward: call.eta_backward,
+                weight_keep: call.weight_keep,
+                alignment: call.alignment,
+                adam: layer.adam
+            }
+
+        # The block as network `network` sees it: its own entries of the table, its own losses and its own number.
+        def for_network(block: BlockCall, network: u32) -> BlockCall:
+            requires network < block.population.networks
+            BlockCall{..block, first_layer: block.first_layer + network * block.layer_count, losses: block.losses + network * block.population.loss_stride, population: BlockPopulation{..block.population, network: network}}
+
+        # The network and place of element `index` of a launch that covers `count` elements of each network.
+        def member(index: u32, count: u32) -> Member:
+            requires count > 0
+            Member{network: index / count, index: index % count}
+
+        # The batch every network of the block trains on.
+        def batch_of(block: BlockCall, layers: BlockLayer&) -> u32:
+            layers[block.first_layer].call.batch
+
+        # How many tiles one network's gradient has.
+        def tile_count(block: BlockCall, layers: BlockLayer&) -> u32:
+            for position in block.first_layer..<block.first_layer + block.layer_count |total: u32 = 0| -> total:
+                total <- total + GradientTiles::count(layers[position].call.layer.outputs, layers[position].call.layer.inputs)
+
+        # Where a tape that starts at `part` keeps the first neuron of `sample` at `step`.
+        def taped(part: u32, call: Dispatch, step: u32, sample: u32) -> u32:
+            part + (step * call.batch + sample) * call.layer.outputs
+
+        # Where in the table the layer of neuron `index` of the network lies.
+        def layer_of_neuron(layers: BlockLayer&, block: BlockCall, index: u32) -> u32:
+            for position in block.first_layer..<block.first_layer + block.layer_count |found: u32 = block.first_layer| -> found:
+                found <- position if layers[position].first_neuron <= index else found
+
+        # Where in the table the layer of parameter `index` of the network lies.
+        def layer_of_parameter(layers: BlockLayer&, block: BlockCall, index: u32) -> u32:
+            for position in block.first_layer..<block.first_layer + block.layer_count |found: u32 = block.first_layer| -> found:
+                found <- position if layers[position].first_parameter <= index else found
+
+        # This thread's lane in a launch with one block of threads per sample of each network.
+        def lane(batch: u32) -> Lane:
+            Lane{sample: Gpu::block_in_grid() % batch, index: Gpu::thread_in_block(), width: Gpu::threads_per_block()}
+
+        # Leaves a supervised layer's squared failure of neuron `index` in the chunk; only that layer has room for them.
+        def keep_square(chunk: mutable f32&, call: Dispatch, index: u32, square: f32) -> void:
+            if call.supervised != 0:
+                chunk[call.squares + index] <- square
+
+        # Adds the squared failures of the sample's outputs, which start at `first`, to its loss at `loss`.
+        def add_loss(chunk: mutable f32&, call: Dispatch, tape: mutable f32&, loss: u32, first: u32) -> void:
+            tape[loss] <- for output in 0..<call.layer.outputs |total: f32 = tape[loss]| -> total:
+                total <- total + chunk[call.squares + first + output]

@@ -53,13 +53,17 @@ struct Pipeline:
 
 """
 One pipeline for each phase of a block. The forward pass and the reverse
-take a threadgroup per sample, whose `width` is their pipeline's. Each
-state is zero until the block kernels are compiled.
+take a threadgroup per sample, whose `width` is their pipeline's; as
+wavefronts they take as wide a threadgroup as the network needs, up to
+their pipeline's `width`. Each state is zero until the block kernels are
+compiled.
 """
 struct BlockPipelines:
     transpose: mutable Pipeline
     forward: mutable Pipeline
+    forward_wavefront: mutable Pipeline
     reverse: mutable Pipeline
+    reverse_wavefront: mutable Pipeline
     calibrate: mutable Pipeline
     whiten: mutable Pipeline
     gradient: mutable Pipeline
