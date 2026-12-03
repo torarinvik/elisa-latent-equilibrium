@@ -124,6 +124,14 @@ module Session:
             if address != 0 and Driver::make_current(trainer.device, trainer.context) == 0:
                 _ = Driver::release(address)
 
+        """
+        Loads the block kernels, compiled apart as PTX text for CUDA or a
+        code object for ROCm, into the trainer, which learns in blocks from
+        then on. Returns one on success, also where they are loaded already.
+        """
+        def load_blocks(handle: uintptr, compiled: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            reported(message, holding_blocks((handle.cast[mutable Trainer&] can Unsafe.PointerCast), compiled))
+
         # Copies `count` values from `source` over the packed model state from value `first` on. Returns one on success.
         def write(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
             trainer: Trainer& = handle.cast[Trainer&] can Unsafe.PointerCast
@@ -150,10 +158,21 @@ module Session:
         """
         def run_blocks(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockPlan&, losses: mutable f32&, trajectory: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
             return Message::fail(message, "a block needs at least one step") if plan[0].length == 0 or steps == 0
+            return Message::fail(message, "block learning needs the block kernels, which were not loaded") if (handle.cast[Trainer&] can Unsafe.PointerCast).kernels.blocks.loaded == 0
             chunk: ChunkPlan = planned(handle, layers, layer_count, network_count, batch, steps, plan[0].record_layer, plan[0].supervised, dt, tau_m, tau_r, eta, 0.0, weight_keep, AlignmentPlan{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0})
             reported(message, BlockRun::run((handle.cast[mutable Trainer&] can Unsafe.PointerCast), layers, chunk, plan[0], inputs, signals, losses, trajectory))
 
     private:
+        # Zero once the trainer holds the block kernels, loaded before or now; else the failing call's status, with no module left half loaded.
+        def holding_blocks(trainer: mutable Trainer&, compiled: uintptr) -> i32:
+            return 0 if trainer.kernels.blocks.loaded != 0
+            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+            status <- load_block_kernels(&trainer.kernels.blocks, compiled) if status == 0
+            if status != 0 and trainer.kernels.blocks.loaded != 0:
+                _ = Driver::unload_module(trainer.kernels.blocks.loaded)
+                trainer.kernels.blocks.loaded <- 0
+            status
+
         # One where `status` is success, else zero with `message` describing the failure.
         def reported(message: mutable u8&, status: i32) -> i32 can[Unsafe.PointerCast]:
             Message::describe(message, status) if status != 0
@@ -224,21 +243,21 @@ module Session:
             status <- Driver::find_kernel(&kernels.step_weights, kernels.loaded, "step_weights") if status == 0
             status <- Driver::find_kernel(&kernels.sum_step_squares, kernels.loaded, "sum_step_squares") if status == 0
             status <- Driver::find_kernel(&kernels.add_step_sums, kernels.loaded, "add_step_sums") if status == 0
-            status <- load_block_kernels(&kernels.blocks, kernels.loaded) if status == 0
             status
 
-        # The block kernels share the module of the others; a wavefront's widest block depends on the kernel and the device.
-        def load_block_kernels(blocks: mutable BlockKernels&, loaded: uintptr) -> i32:
-            status: mutable i32 = Driver::find_kernel(&blocks.transpose, loaded, "block_transpose")
-            status <- Driver::find_kernel(&blocks.forward, loaded, "block_forward") if status == 0
-            status <- Driver::find_kernel(&blocks.forward_wavefront, loaded, "block_forward_wavefront") if status == 0
-            status <- Driver::find_kernel(&blocks.reverse, loaded, "block_reverse") if status == 0
-            status <- Driver::find_kernel(&blocks.reverse_wavefront, loaded, "block_reverse_wavefront") if status == 0
-            status <- Driver::find_kernel(&blocks.calibrate, loaded, "block_calibrate") if status == 0
-            status <- Driver::find_kernel(&blocks.whiten, loaded, "block_whiten") if status == 0
-            status <- Driver::find_kernel(&blocks.gradient, loaded, "block_gradient") if status == 0
-            status <- Driver::find_kernel(&blocks.gather, loaded, "block_gather") if status == 0
-            status <- Driver::find_kernel(&blocks.step, loaded, "block_step") if status == 0
+        # Loads the block kernels from their own compiled module; a wavefront's widest block depends on the kernel and the device.
+        def load_block_kernels(blocks: mutable BlockKernels&, compiled: uintptr) -> i32:
+            status: mutable i32 = Driver::load_module(&blocks.loaded, compiled)
+            status <- Driver::find_kernel(&blocks.transpose, blocks.loaded, "block_transpose") if status == 0
+            status <- Driver::find_kernel(&blocks.forward, blocks.loaded, "block_forward") if status == 0
+            status <- Driver::find_kernel(&blocks.forward_wavefront, blocks.loaded, "block_forward_wavefront") if status == 0
+            status <- Driver::find_kernel(&blocks.reverse, blocks.loaded, "block_reverse") if status == 0
+            status <- Driver::find_kernel(&blocks.reverse_wavefront, blocks.loaded, "block_reverse_wavefront") if status == 0
+            status <- Driver::find_kernel(&blocks.calibrate, blocks.loaded, "block_calibrate") if status == 0
+            status <- Driver::find_kernel(&blocks.whiten, blocks.loaded, "block_whiten") if status == 0
+            status <- Driver::find_kernel(&blocks.gradient, blocks.loaded, "block_gradient") if status == 0
+            status <- Driver::find_kernel(&blocks.gather, blocks.loaded, "block_gather") if status == 0
+            status <- Driver::find_kernel(&blocks.step, blocks.loaded, "block_step") if status == 0
             status <- thread_limit(&blocks.forward_wavefront_limit, blocks.forward_wavefront) if status == 0
             status <- thread_limit(&blocks.reverse_wavefront_limit, blocks.reverse_wavefront) if status == 0
             status
@@ -283,6 +302,8 @@ module Session:
                 _ = Driver::destroy_event(trainer.end)
             if trainer.kernels.loaded != 0:
                 _ = Driver::unload_module(trainer.kernels.loaded)
+            if trainer.kernels.blocks.loaded != 0:
+                _ = Driver::unload_module(trainer.kernels.blocks.loaded)
             if trainer.stream != 0:
                 _ = Driver::destroy_stream(trainer.stream)
 
@@ -401,6 +422,7 @@ export fn elisa_gpu_run(handle: uintptr, layers: LayerLayout&, layer_count: u32,
 export fn elisa_gpu_run_networks(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run
 export fn elisa_gpu_keep(handle: uintptr, values: uintptr, count: u32, message: mutable u8&) -> uintptr = Session::keep
 export fn elisa_gpu_release_kept(handle: uintptr, address: uintptr) -> void = Session::release_kept
+export fn elisa_gpu_load_blocks(handle: uintptr, compiled: uintptr, message: mutable u8&) -> i32 = Session::load_blocks
 export fn elisa_gpu_write(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::write
 export fn elisa_gpu_read_blocks(handle: uintptr, destination: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::read_blocks
 export fn elisa_gpu_write_blocks(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::write_blocks

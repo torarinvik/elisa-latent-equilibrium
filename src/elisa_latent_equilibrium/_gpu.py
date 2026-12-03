@@ -60,6 +60,16 @@ def _kernel_source(device, library):
     return library.with_name("_cuda_kernels.ptx").read_bytes()
 
 
+# The block kernels CUDA and ROCm compile apart, which a trainer loads the first time it learns in blocks.
+_BLOCK_KERNELS = {"cuda": "_cuda_block_kernels.ptx", "rocm": "_rocm_block_kernels.hsaco"}
+
+
+def _block_kernels(device, library):
+    """The compiled block kernels shipped beside a CUDA or ROCm backend library, or None where they were not built."""
+    path = library.with_name(_BLOCK_KERNELS[device]) if device in _BLOCK_KERNELS else None
+    return path.read_bytes() if path is not None and path.exists() else None
+
+
 def _backend(device):
     """The loaded library for `device`, and its kernels compiled once where the backend can share them.
 
@@ -125,9 +135,12 @@ def _declare(native):
 
 
 def _declare_blocks(native):
-    """Give the entry points of block learning their C signatures. Only Metal compiles the block kernels apart."""
+    """Give the entry points of block learning their C signatures. Metal compiles its block kernels; CUDA and ROCm
+    load theirs."""
     if hasattr(native, "elisa_gpu_compile_blocks"):
         native.elisa_gpu_compile_blocks.argtypes = [c_void_p, c_char_p, c_void_p]
+    if hasattr(native, "elisa_gpu_load_blocks"):
+        native.elisa_gpu_load_blocks.argtypes = [c_void_p, c_char_p, c_void_p]
     for name in ("elisa_gpu_write", "elisa_gpu_read_blocks", "elisa_gpu_write_blocks"):
         getattr(native, name).argtypes = [c_void_p, c_void_p, c_uint, c_uint, c_void_p]
     # Layer count is followed by the network count.
@@ -221,6 +234,11 @@ class GPUTraining:
         self._library, library, compiled = _backend(device)
         native = self._library
         self._forwards_in_blocks = device in self._FORWARDS_IN_BLOCKS
+        # CUDA and ROCm load the block kernels into a trainer the first time it learns in blocks; Metal compiles them
+        # once for every trainer.
+        loads_blocks = hasattr(native, "elisa_gpu_load_blocks")
+        self._block_kernels = _block_kernels(device, library) if loads_blocks else None
+        self._holds_blocks = not loads_blocks
 
         initial = array("f")
         offsets = []
@@ -376,7 +394,16 @@ class GPUTraining:
     @property
     def learns_blocks(self):
         """Whether the backend has the kernels of block learning."""
-        return hasattr(self._library, "elisa_gpu_run_blocks")
+        built = self._holds_blocks or self._block_kernels is not None
+        return built and hasattr(self._library, "elisa_gpu_run_blocks")
+
+    def _hold_blocks(self):
+        """Load the block kernels into the trainer, where its backend loads them apart and it does not hold them yet."""
+        if not self._holds_blocks:
+            error = create_string_buffer(1024)
+            if not self._library.elisa_gpu_load_blocks(self._handle, self._block_kernels, error):
+                raise RuntimeError(error.value.decode(errors="replace"))
+            self._holds_blocks = True
 
     @property
     def has_backward_weights(self):
@@ -407,6 +434,7 @@ class GPUTraining:
         error = create_string_buffer(1024)
         with self._lock:
             self._check_state()
+            self._hold_blocks()
             self._set_descent(*descent)
             if not self._library.elisa_gpu_run_blocks(
                     self._handle, self._layout, self._layer_count, self._networks, _pointer(frames), _pointer(signals),
