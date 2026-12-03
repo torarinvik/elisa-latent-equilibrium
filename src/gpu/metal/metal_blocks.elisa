@@ -77,10 +77,9 @@ module Blocks:
         """
         def kept_taped_rates(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], layers: Layout::LayerLayout&, shape: Shape::ChunkShape, sizes: BlockHost::Sizes, call: BlockLayout::Block, block: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires shape.record_layer < shape.layer_count
-            between: Commands::Buffer[Between] = Commands::pause(move recording)
-            for network in 0..<sizes.networks:
-                Commands::copy(&between, trainer.blocks, bytes_of(BlockBuffer::parts_of(layers, sizes, shape.record_layer, network).rates), trainer.chunk, bytes_of(shape.capture_offset + (network * shape.steps + block * sizes.steps) * shape.capture_stride), bytes_of(call.steps * shape.capture_stride))
-            Commands::resume(trainer, move between)
+            copies: Commands::Buffer[Between] = for network in 0..<sizes.networks |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
+                between <- Commands::copy(move between, trainer.blocks, bytes_of(BlockBuffer::parts_of(layers, sizes, shape.record_layer, network).rates), trainer.chunk, bytes_of(shape.capture_offset + (network * shape.steps + block * sizes.steps) * shape.capture_stride), bytes_of(call.steps * shape.capture_stride))
+            Commands::resume(trainer, move copies)
 
         # How many bytes `count` single-precision values take.
         def bytes_of(count: u32) -> usize:
@@ -233,7 +232,7 @@ module BlockRun:
 
         # Checks that the blocks ran and hands each network's mean squared failure and the recorded rates out. Returns one on success.
         def finish(trainer: Host::Trainer&, shape: Shape::ChunkShape, sizes: BlockHost::Sizes, completed: Commands::Buffer[Completed]&, losses: mutable f32&, trajectory: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            return Message::fail(message, "unable to create a Metal compute command encoder") if not Commands::encoded(completed)
+            return Message::fail(message, Commands::refusal(completed)) if not Commands::recorded(completed)
             return Message::fail_with(message, Commands::failure(completed), "Metal block learning failed") if not Commands::completed(completed)
             for network in 0..<sizes.networks |losses|:
                 losses[network] <- summed((Objc::call(trainer.blocks, "contents").cast[f32&] can Unsafe.PointerCast), BlockBuffer::losses(sizes, network), shape.batch) / (shape.signal_stride * shape.steps).f32()

@@ -152,7 +152,9 @@ private field of the buffer's type, which only the module that encodes
 products, copies and dispatches reaches, so the compiler refuses a product
 encoded while an encoder is open and a dispatch recorded while none is.
 The device runs everything in one command buffer in the order it was
-encoded.
+encoded. Where the device cannot make the command buffer, an encoder, a
+matrix product or a copy, the buffer remembers which, records nothing
+more, and the call fails with that reason once the buffer has completed.
 
 ### Block learning
 

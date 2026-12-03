@@ -304,7 +304,8 @@ module Chunk:
 
         # Checks that the chunk ran and copies its results out. Returns one on success.
         def finish(trainer: Host::Trainer&, shape: Shape::ChunkShape, completed: Commands::Buffer[Completed]&, scheduled: bool, timed: Profile::Slots&, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            return Message::fail(message, "unable to create a Metal compute command encoder") if not (Commands::encoded(completed) and scheduled)
+            return Message::fail(message, Commands::refusal(completed)) if not Commands::recorded(completed)
+            return Message::fail(message, "unable to create a Metal compute command encoder") if not scheduled
             return Message::fail_with(message, Commands::failure(completed), "Metal training failed") if not Commands::completed(completed)
             if Profile::timing(timed):
                 return Message::fail(message, "Metal phase profiling failed") if not Profile::collect(timed, shape, (phase_seconds.cast[mutable f64&] can Unsafe.PointerCast), completed)
