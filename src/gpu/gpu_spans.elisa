@@ -45,13 +45,13 @@ module SpanMatrices:
         def drive(trainer: Trainer&, layer: BlockLayout::Layer, below: BlockLayout::Layer, rows: u32) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
-            status_of(Driver::multiply(trainer.matrices, true, false, layer.call.layer.outputs.i32(), rows.i32(), layer.call.layer.inputs.i32(), (&one).cast[uintptr], weights_of(trainer, layer), layer.call.layer.inputs.i32(), inputs_of(trainer, layer, below, 0), layer.call.layer.inputs.i32(), (&zero).cast[uintptr], Buffer::float_at(&trainer.workspace.blocks.values, layer.parts.rates), layer.call.layer.outputs.i32()))
+            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Transpose, Driver::Operation.Keep, layer.call.layer.outputs.i32(), rows.i32(), layer.call.layer.inputs.i32(), (&one).cast[uintptr], weights_of(trainer, layer), layer.call.layer.inputs.i32(), inputs_of(trainer, layer, below, 0), layer.call.layer.inputs.i32(), (&zero).cast[uintptr], Buffer::float_at(&trainer.workspace.blocks.values, layer.parts.rates), layer.call.layer.outputs.i32()))
 
         # Leaves what a layer's neurons are shown for `rows` rows where its credits go on the tape: the taped credits of the layer above times that layer's weights.
         def carry(trainer: Trainer&, layer: BlockLayout::Layer, upper: BlockLayout::Layer, rows: u32) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
-            status_of(Driver::multiply(trainer.matrices, false, false, upper.call.layer.inputs.i32(), rows.i32(), upper.call.layer.outputs.i32(), (&one).cast[uintptr], weights_of(trainer, upper), upper.call.layer.inputs.i32(), credits_of(trainer, upper, 0), upper.call.layer.outputs.i32(), (&zero).cast[uintptr], credits_of(trainer, layer, 0), upper.call.layer.inputs.i32()))
+            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, upper.call.layer.inputs.i32(), rows.i32(), upper.call.layer.outputs.i32(), (&one).cast[uintptr], weights_of(trainer, upper), upper.call.layer.inputs.i32(), credits_of(trainer, upper, 0), upper.call.layer.outputs.i32(), (&zero).cast[uintptr], credits_of(trainer, layer, 0), upper.call.layer.inputs.i32()))
 
         """
         Leaves the partial gradients of a layer's weights over `rows` rows:
@@ -65,7 +65,7 @@ module SpanMatrices:
             full: u32 = rows / split.rows
             shape: Driver::PartShape = Driver::PartShape{rows: layer.call.layer.inputs.i32(), columns: layer.call.layer.outputs.i32(), inner: split.rows.i32(), count: full.i32()}
             status: i32 = status_of(Driver::multiply_parts(trainer.matrices, shape, (&one).cast[uintptr], inputs_of(trainer, layer, below, 0), credits_of(trainer, layer, 0), (&zero).cast[uintptr], partials_of(trainer, layer, 0), Driver::PartStrides{left: (split.rows * layer.call.layer.inputs).i64(), right: (split.rows * layer.call.layer.outputs).i64(), result: parameters.i64()})) if full > 0 else 0
-            status if status != 0 or full * split.rows == rows else status_of(Driver::multiply(trainer.matrices, false, true, shape.rows, shape.columns, (rows - full * split.rows).i32(), (&one).cast[uintptr], inputs_of(trainer, layer, below, full * split.rows), shape.rows, credits_of(trainer, layer, full * split.rows), shape.columns, (&zero).cast[uintptr], partials_of(trainer, layer, full * parameters), shape.rows))
+            status if status != 0 or full * split.rows == rows else status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Transpose, shape.rows, shape.columns, (rows - full * split.rows).i32(), (&one).cast[uintptr], inputs_of(trainer, layer, below, full * split.rows), shape.rows, credits_of(trainer, layer, full * split.rows), shape.columns, (&zero).cast[uintptr], partials_of(trainer, layer, full * parameters), shape.rows))
 
     private:
         # The matrix library has status codes of its own.

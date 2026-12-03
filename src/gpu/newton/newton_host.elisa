@@ -163,8 +163,8 @@ module Newton:
             shape: Shape = shape_of(trainer, call, network, layer)
             kept: mutable f32 = call.decay
             taken: mutable f32 = 1.0 - call.decay
-            status: i32 = status_of(Driver::multiply(trainer.matrices, true, false, shape.outputs, shape.outputs, shape.inputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs, at(trainer, shape.parts.worked), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.left), shape.outputs))
-            status_of(Driver::multiply(trainer.matrices, false, true, shape.inputs, shape.inputs, shape.outputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs, at(trainer, shape.parts.worked), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.right), shape.inputs)) if status == 0 else status
+            status: i32 = status_of(Driver::multiply(trainer.matrices, Driver::Operation.Transpose, Driver::Operation.Keep, shape.outputs, shape.outputs, shape.inputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs, at(trainer, shape.parts.worked), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.left), shape.outputs))
+            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Transpose, shape.inputs, shape.inputs, shape.outputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs, at(trainer, shape.parts.worked), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.right), shape.inputs)) if status == 0 else status
 
         # Zero once the trainer has a solver on its stream, made now where it had none.
         def solving(trainer: mutable Trainer&) -> i32:
@@ -224,5 +224,5 @@ module Newton:
             shape: Shape = shape_of(trainer, call, network, layer)
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
-            status: i32 = status_of(Driver::multiply(trainer.matrices, false, false, shape.inputs, shape.outputs, shape.inputs, (&one).cast[uintptr], at(trainer, shape.parts.right_inverse), shape.inputs, at(trainer, shape.parts.held), shape.inputs, (&zero).cast[uintptr], at(trainer, shape.parts.product), shape.inputs))
-            status_of(Driver::multiply(trainer.matrices, false, false, shape.inputs, shape.outputs, shape.outputs, (&one).cast[uintptr], at(trainer, shape.parts.product), shape.inputs, at(trainer, shape.parts.left_inverse), shape.outputs, (&zero).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs)) if status == 0 else status
+            status: i32 = status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, shape.inputs, shape.outputs, shape.inputs, (&one).cast[uintptr], at(trainer, shape.parts.right_inverse), shape.inputs, at(trainer, shape.parts.held), shape.inputs, (&zero).cast[uintptr], at(trainer, shape.parts.product), shape.inputs))
+            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, shape.inputs, shape.outputs, shape.outputs, (&one).cast[uintptr], at(trainer, shape.parts.product), shape.inputs, at(trainer, shape.parts.left_inverse), shape.outputs, (&zero).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs)) if status == 0 else status

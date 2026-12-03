@@ -452,7 +452,7 @@ module Matrices:
         def forward(trainer: mutable Trainer&, call: Layout::Dispatch, squares: uintptr) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
-            status: mutable i32 = multiply_status(Driver::multiply(trainer.matrices, true, false, call.layer.outputs.i32(), call.batch.i32(), call.layer.inputs.i32(), (&one).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32(), presynaptic(trainer, call), call.layer.inputs.i32(), (&zero).cast[uintptr], trainer.workspace.sums.address, call.layer.outputs.i32()))
+            status: mutable i32 = multiply_status(Driver::multiply(trainer.matrices, Driver::Operation.Transpose, Driver::Operation.Keep, call.layer.outputs.i32(), call.batch.i32(), call.layer.inputs.i32(), (&one).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32(), presynaptic(trainer, call), call.layer.inputs.i32(), (&zero).cast[uintptr], trainer.workspace.sums.address, call.layer.outputs.i32()))
             status <- advance_layer(trainer, call, squares) if status == 0
             status
 
@@ -465,7 +465,7 @@ module Matrices:
         def feedback(trainer: mutable Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
-            multiply_status(Driver::multiply(trainer.matrices, false, false, call.layer.inputs.i32(), call.batch.i32(), call.layer.outputs.i32(), (&one).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&zero).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.feedback), call.layer.inputs.i32()))
+            multiply_status(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, call.layer.inputs.i32(), call.batch.i32(), call.layer.outputs.i32(), (&one).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&zero).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.feedback), call.layer.inputs.i32()))
 
         # Biases update first: they read the same errors and are independent of weights.
         def learn(trainer: mutable Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
@@ -487,7 +487,7 @@ module Matrices:
         def sum_weight_gradients(trainer: mutable Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
-            multiply_status(Driver::multiply(trainer.matrices, false, true, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&one).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&zero).cast[uintptr], trainer.workspace.gradients.address, call.layer.inputs.i32()))
+            multiply_status(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Transpose, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&one).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&zero).cast[uintptr], trainer.workspace.gradients.address, call.layer.inputs.i32()))
 
         def step_weights(trainer: mutable Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
             launch_call: mutable Layout::Dispatch = call
@@ -498,7 +498,7 @@ module Matrices:
             keep: mutable f32 = call.weight_keep
             rate: mutable f32 = call.eta / call.batch.f32()
             status: mutable i32 = learn_bias(trainer, call)
-            status <- multiply_status(Driver::multiply(trainer.matrices, false, true, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&rate).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&keep).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32())) if status == 0
+            status <- multiply_status(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Transpose, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&rate).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&keep).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32())) if status == 0
             status
 
         def learn_bias(trainer: mutable Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:

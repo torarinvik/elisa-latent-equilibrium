@@ -81,6 +81,11 @@ module Driver:
             right: i64
             result: i64
 
+        # How a multiply takes an operand: as it stands, or transposed first, numbered as the matrix library numbers the two.
+        const enum Operation of i32:
+            Keep = 0
+            Transpose = 1
+
         # What failure messages name this driver.
         def name() -> sview:
             "CUDA"
@@ -226,11 +231,11 @@ module Driver:
 
         """
         result <- scale * left * right + keep * result, on column-major device
-        matrices, each operand transposed first where asked. `scale` and
+        matrices, each operand taken as its operation says. `scale` and
         `keep` are host addresses of one 32-bit float each.
         """
-        def multiply(handle: uintptr, transpose_left: bool, transpose_right: bool, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, right: uintptr, right_stride: i32, keep: uintptr, result: uintptr, result_stride: i32) -> i32:
-            cublasSgemm_v2(handle, operation(transpose_left), operation(transpose_right), rows, columns, inner, scale, left, left_stride, right, right_stride, keep, result, result_stride)
+        def multiply(handle: uintptr, left_operation: Operation, right_operation: Operation, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, right: uintptr, right_stride: i32, keep: uintptr, result: uintptr, result_stride: i32) -> i32:
+            cublasSgemm_v2(handle, left_operation.i32(), right_operation.i32(), rows, columns, inner, scale, left, left_stride, right, right_stride, keep, result, result_stride)
 
         """
         `count` products of one shape in one call: product `p` multiplies the
@@ -239,7 +244,7 @@ module Driver:
         with the left operand as it stands and the right one transposed.
         """
         def multiply_parts(handle: uintptr, shape: PartShape, scale: uintptr, left: uintptr, right: uintptr, keep: uintptr, result: uintptr, apart: PartStrides) -> i32:
-            cublasSgemmStridedBatched(handle, operation(false), operation(true), shape.rows, shape.columns, shape.inner, scale, left, shape.rows, apart.left, right, shape.columns, apart.right, keep, result, shape.rows, apart.result, shape.count)
+            cublasSgemmStridedBatched(handle, Operation.Keep.i32(), Operation.Transpose.i32(), shape.rows, shape.columns, shape.inner, scale, left, shape.rows, apart.left, right, shape.columns, apart.right, keep, result, shape.rows, apart.result, shape.count)
 
     private:
         # The solver's name for a matrix's lower triangle.
@@ -249,8 +254,3 @@ module Driver:
         const STREAM_NON_BLOCKING: u32 = 1
         const MULTIPROCESSOR_COUNT_ATTRIBUTE: i32 = 16
         const MAX_THREADS_PER_BLOCK_ATTRIBUTE: i32 = 0
-        const KEEP_OPERATION: i32 = 0
-        const TRANSPOSE_OPERATION: i32 = 1
-
-        def operation(transpose: bool) -> i32:
-            TRANSPOSE_OPERATION if transpose else KEEP_OPERATION
