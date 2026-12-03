@@ -248,7 +248,8 @@ its largest magnitude at that moment, that brings that magnitude between a
 quarter and a half of the largest finite half. Three launches narrow an
 operand: one finds each block of threads' largest magnitude, one folds
 those into the power and its inverse, kept on the device, and one writes
-the narrowed copy. The rates of a hyperbolic tangent or logistic layer lie
+the narrowed copy, each of its threads loading four values at once so that
+their loads overlap. The rates of a hyperbolic tangent or logistic layer lie
 within one in magnitude, so a layer above one takes its inputs' power as
 the one a magnitude of one gives, and narrows them in a single launch. The
 reverse scan that tapes a layer's credits leaves each block of threads'

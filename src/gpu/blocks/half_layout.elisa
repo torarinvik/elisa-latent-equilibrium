@@ -80,3 +80,6 @@ module HalfLayout:
 
         # Threads in a block of threads of each launch.
         const THREADS: u32 = 512
+
+        # How many values each thread of `narrow` takes, a grid apart, loading them all before it writes any, so that their loads overlap; `split`, which writes three halves for each value it reads, takes one.
+        const LOADS: u32 = 4

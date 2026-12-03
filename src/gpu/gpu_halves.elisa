@@ -146,7 +146,7 @@ module SpanHalves:
             full: u32 = shape.rows / split.rows
             inputs: u32 = place.inputs.high
             credits: u32 = place.credits
-            status: mutable i32 = narrowed(trainer, trainer.kernels.blocks.halves.narrow, sources.inputs, Rows{count: shape.rows * shape.inputs, run: 0}, place.slot + INPUTS, Operand{high: inputs, joined: inputs}, nothing_found()) if missing.inputs else 0
+            status: mutable i32 = narrowed(trainer, trainer.kernels.blocks.halves.narrow, sources.inputs, Rows{count: shape.rows * shape.inputs, run: 0, each: HalfLayout::LOADS}, place.slot + INPUTS, Operand{high: inputs, joined: inputs}, nothing_found()) if missing.inputs else 0
             status <- narrow(trainer, sources.credits.values, shape.rows * shape.outputs, place.slot + CREDITS, credits, sources.credits.found) if status == 0 and missing.credits
             status <- pair(trainer, place.slot + INPUTS, place.slot + CREDITS) if status == 0
             status <- Driver::multiply_half_parts(trainer.matrices, Driver::PartShape{rows: shape.inputs.i32(), columns: shape.outputs.i32(), inner: split.rows.i32(), count: full.i32()}, slot_at(trainer, HalfLayout::Slots::PRODUCT_SCALE), half_at(trainer, inputs), half_at(trainer, credits), slot_at(trainer, HalfLayout::Slots::ZERO), result, Driver::PartStrides{left: (split.rows * shape.inputs).i64(), right: (split.rows * shape.outputs).i64(), result: parameters.i64()}) if status == 0 and full > 0
@@ -197,10 +197,11 @@ module SpanHalves:
             left: Matrix
             right: Matrix
 
-        # How many values a narrowing writes, and how many each row holds where it joins its halves, else zero.
+        # How many values a narrowing writes, how many each row holds where it joins its halves, else zero, and how many each thread of its last launch takes.
         struct Rows:
             count: u32
             run: u32
+            each: u32
 
         def aligned(count: u32) -> u32:
             (count + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT
@@ -228,15 +229,15 @@ module SpanHalves:
 
         # Narrows `count` single-precision values at `source` into high halves from value `destination` of the half buffer on, with the largest magnitudes a scan left as `found` says.
         def narrow(trainer: Host::Trainer&, source: uintptr, count: u32, slot: u32, destination: u32, found: Found) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: source, power: 0.0}, Rows{count: count, run: 0}, slot, Operand{high: destination, joined: destination}, found)
+            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: source, power: 0.0}, Rows{count: count, run: 0, each: HalfLayout::LOADS}, slot, Operand{high: destination, joined: destination}, found)
 
         # Narrows a layer's weights of shape `shape` into joined halves at `destination`: each output's weights' high halves, then those lowered.
         def join(trainer: Host::Trainer&, weights: uintptr, shape: Shape, slot: u32, destination: u32) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: weights, power: 0.0}, Rows{count: shape.outputs * shape.inputs, run: shape.inputs}, slot, Operand{high: destination, joined: destination}, nothing_found())
+            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: weights, power: 0.0}, Rows{count: shape.outputs * shape.inputs, run: shape.inputs, each: HalfLayout::LOADS}, slot, Operand{high: destination, joined: destination}, nothing_found())
 
         # Splits a layer's inputs over `shape.rows` rows into the high halves and the joined halves of `destination`, by their power where it is known.
         def split(trainer: Host::Trainer&, inputs: Inputs, shape: Shape, slot: u32, destination: Operand) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.split, inputs, Rows{count: shape.rows * shape.inputs, run: shape.inputs}, slot, destination, nothing_found())
+            narrowed(trainer, trainer.kernels.blocks.halves.split, inputs, Rows{count: shape.rows * shape.inputs, run: shape.inputs, each: 1}, slot, destination, nothing_found())
 
         """
         Narrows `rows.count` single-precision values into the half buffer with
@@ -252,7 +253,7 @@ module SpanHalves:
             narrowing: HalfLayout::Narrowing = HalfLayout::Narrowing{count: rows.count, slot: slot, blocks: found.blocks if found.blocks > 0 else smaller(groups(rows.count), HalfLayout::Slots::LARGEST_BLOCKS), found: found.first, power: source.power, run: rows.run}
             addresses: Addresses = Addresses{source: source.values, high: half_at(trainer, destination.high), joined: half_at(trainer, destination.joined)}
             status: i32 = 0 if source.power > 0.0 else found_power(trainer, narrowing, addresses, found.blocks == 0)
-            narrowing_launch(trainer, kernel, groups(rows.count), narrowing, addresses) if status == 0 else status
+            narrowing_launch(trainer, kernel, (rows.count + HalfLayout::THREADS * rows.each - 1) / (HalfLayout::THREADS * rows.each), narrowing, addresses) if status == 0 else status
 
         # Folds a narrowing's blocks' largest magnitudes into its power of two and keeps it and its inverse in its slot, where `search` says, finding those magnitudes first.
         def found_power(trainer: Host::Trainer&, narrowing: HalfLayout::Narrowing, addresses: Addresses, search: bool) -> i32 can[Unsafe.PointerCast]:

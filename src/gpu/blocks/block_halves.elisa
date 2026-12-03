@@ -84,10 +84,21 @@ module HalfKernels:
                 scales[narrowing.slot] <- HalfScaling::power_for(folded)
                 scales[narrowing.slot + 1] <- 1.0 / HalfScaling::power_for(folded)
 
-        # Narrows value `index` of the operand by its power of two; where the narrowing joins its halves, its high half is followed in its row by itself lowered.
-        def narrow(source: f32&, scales: f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, index: u32) -> void can[Global.Read, Global.Write]:
+        # The operand's values this thread narrows: HalfLayout::LOADS of them, a grid apart from its own on; zero past the last.
+        def loaded(source: f32&, narrowing: HalfLayout::Narrowing) -> f32[HalfLayout::LOADS] can[Global.Read]:
+            values: mutable f32[HalfLayout::LOADS] = zeroed
+            for each in 0..<HalfLayout::LOADS |values|:
+                values[each] <- source[taken(narrowing, each)] if taken(narrowing, each) < narrowing.count else 0.0
+            values
+
+        # The index of the value this thread takes `each`-th: a grid apart from its own on.
+        def taken(narrowing: HalfLayout::Narrowing, each: u32) -> u32:
+            Gpu::thread_in_grid() + each * Gpu::threads_in_grid()
+
+        # Narrows `value`, value `index` of the operand, by its power of two; where the narrowing joins its halves, its high half is followed in its row by itself lowered.
+        def narrow(value: f32, scales: f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, index: u32) -> void can[Global.Read, Global.Write]:
             requires index < narrowing.count
-            high: f16 = HalfScaling::held(source[index] * (power_of(scales, narrowing) can Global.Read)).f16()
+            high: f16 = HalfScaling::held(value * (power_of(scales, narrowing) can Global.Read)).f16()
             if narrowing.run == 0:
                 destination[index] <- high
             else:
@@ -95,16 +106,16 @@ module HalfKernels:
                 destination[HalfLayout::Joined::high_at(index, narrowing.run) + narrowing.run] <- (high.f32() * HalfLayout::Split::LOWER).f16()
 
         """
-        Splits value `index` of the operand, narrowed by its power of two,
-        into a high half, which `destination` keeps, and a low half, and
+        Splits `value`, value `index` of the operand, narrowed by its power of
+        two, into a high half, which `destination` keeps, and a low half, and
         writes both, joined, at `joined`. The high half is what `narrow`
         writes; the low half is what the high half misses, raised by
         `Split::RAISE`. A held value is within 16 of its high half, so its
         low half is finite.
         """
-        def split(source: f32&, scales: f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, joined: mutable f16&, index: u32) -> void can[Global.Read, Global.Write]:
+        def split(value: f32, scales: f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, joined: mutable f16&, index: u32) -> void can[Global.Read, Global.Write]:
             requires index < narrowing.count and narrowing.run > 0
-            scaled: f32 = HalfScaling::held(source[index] * (power_of(scales, narrowing) can Global.Read))
+            scaled: f32 = HalfScaling::held(value * (power_of(scales, narrowing) can Global.Read))
             destination[index] <- scaled.f16()
             joined[HalfLayout::Joined::high_at(index, narrowing.run)] <- scaled.f16()
             joined[HalfLayout::Joined::high_at(index, narrowing.run) + narrowing.run] <- ((scaled - scaled.f16().f32()) * HalfLayout::Split::RAISE).f16()
@@ -142,9 +153,11 @@ def block_half_narrow_entry(source: f32&, scales: mutable f32&, narrowing: HalfL
     if Gpu::thread_in_grid() == 0:
         can Global.Write:
             HalfKernels::kept(scales, narrowing)
-    if Gpu::thread_in_grid() < narrowing.count:
-        can Global{Read, Write}:
-            HalfKernels::narrow(source, scales, narrowing, destination, Gpu::thread_in_grid())
+    can Global{Read, Write}:
+        values: f32[HalfLayout::LOADS] = HalfKernels::loaded(source, narrowing)
+        for each in 0..<HalfLayout::LOADS |destination|:
+            if HalfKernels::taken(narrowing, each) < narrowing.count:
+                HalfKernels::narrow(values[each], scales, narrowing, destination, HalfKernels::taken(narrowing, each))
 
 @callconv(gpu_kernel)
 def block_half_split_entry(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, joined: mutable f16&) -> void:
@@ -153,7 +166,7 @@ def block_half_split_entry(source: f32&, scales: mutable f32&, narrowing: HalfLa
             HalfKernels::kept(scales, narrowing)
     if Gpu::thread_in_grid() < narrowing.count:
         can Global{Read, Write}:
-            HalfKernels::split(source, scales, narrowing, destination, joined, Gpu::thread_in_grid())
+            HalfKernels::split(source[Gpu::thread_in_grid()], scales, narrowing, destination, joined, Gpu::thread_in_grid())
 
 @callconv(gpu_kernel)
 def block_half_alpha_entry(scales: mutable f32&, pairing: HalfLayout::Pairing) -> void:
