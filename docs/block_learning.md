@@ -37,6 +37,12 @@ loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=
 A population keeps one curvature per network: each network probes with its
 own noise, and the trust region judges each network's step alone.
 
+`step_bound` bounds the root mean square of a layer's step per weight, and
+a step of that size moves a neuron's weighted input by about the bound
+times the root of the neuron's inputs. A bound that suits a network
+therefore moves the neurons of a wider one further: when the layers grow
+`k` times wider, divide the bound by the root of `k`.
+
 On CUDA and ROCm the curvature and the step's products stay on the device
 while `damping_floor` is at least 0.001. After a probe or a change of
 damping the host inverts the factors, or, for layers of 256 neurons or
