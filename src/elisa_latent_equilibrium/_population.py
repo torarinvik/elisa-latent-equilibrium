@@ -210,7 +210,8 @@ class GLEPopulation(PopulationFitting):
     def train_blocks(self, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary="calibrated", forgetting=0.99,
                      whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
                      nesterov=False, betas=None, epsilon=None, damping=0.01, curvature_decay=0.95, trust=False,
-                     probe_seed=0, probe_every=4, damping_floor=0.01, step_bound=0.005, matrix_precision="single"):
+                     probe_seed=0, probe_every=4, damping_floor=0.01, step_bound=0.005, matrix_precision="single",
+                     first_sample=0, whole_batch=None, before_step=None):
         """Train every network on its own chunk with exact credit over blocks of `block` steps, on a GPU.
 
         Every network runs in the same kernel launches and learns as
@@ -219,6 +220,8 @@ class GLEPopulation(PopulationFitting):
         per network, as `train` takes them, and every network takes the
         same number of steps. With Gauss-Newton steps the trust region
         keeps or refuses each network's step by its own block loss.
+        before_step, first_sample and whole_batch work as they do for one
+        network; a BlockPause holds every network's block.
         Returns each network's mean squared error before its blocks' steps.
         """
         return train_population_blocks(self, inputs, targets, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta,
@@ -227,7 +230,8 @@ class GLEPopulation(PopulationFitting):
                                        momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
                                        damping=damping, curvature_decay=curvature_decay, trust=trust,
                                        probe_seed=probe_seed, probe_every=probe_every, damping_floor=damping_floor,
-                                       step_bound=step_bound, matrix_precision=matrix_precision)
+                                       step_bound=step_bound, matrix_precision=matrix_precision,
+                                       first_sample=first_sample, whole_batch=whole_batch, before_step=before_step)
 
     def train_sequences(self, inputs, targets, *, dt, tau_m, tau_r, eta, whiten=0.0, whiten_cut=None, whiten_band=0.0,
                         weight_decay=0.0, optimizer="sgd", momentum=0.0, nesterov=False, betas=None, epsilon=None,

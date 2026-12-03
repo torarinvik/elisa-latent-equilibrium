@@ -124,3 +124,58 @@ with `run()` on silent signals with `record_layer` set, to rounding. The
 network's state moves on over the sequence, so `reset_state()` starts the
 next one afresh.
 
+## Between the gradient and the step
+
+A block's step moves the parameters along the gradient the block summed.
+`before_step=` splits the two: each block's gradient is summed on the
+device, then your function is called with a `BlockPause`, and the step
+follows once it returns. Without it, every block of a call goes to the
+device in one submission; with it, each block is a submission of its own,
+and a function that changes nothing leaves the parameters exactly as they
+would have been.
+
+```python
+def before_step(pause):
+    gradient = pause.gradient()             # FP32, layer by layer: the weights' row by row, then the biases'
+    pause.set_gradient([value * 0.5 for value in gradient])
+
+loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=0.05, eta=0.002,
+                          before_step=before_step)
+```
+
+A pause says what has just happened in `kind`: `"gradient"` before the
+step; with Gauss-Newton steps also `"probe"`, after a probe's gradient and
+before the curvature takes it, and `"replay"`, after the trust region
+replayed the block. `block` counts the call's blocks from zero, `steps`
+is the block's length, `batch` its batch, and `networks` how many networks
+trained in it: one for a network, every network for a `GLEPopulation`.
+
+| Member | What it does |
+| --- | --- |
+| `gradient(network)`, `set_gradient(values, network)` | Read and replace a network's gradient |
+| `calibration(network)`, `set_calibration(values, network)` | Read and replace what the calibrated boundary keeps: for each neuron, layer by layer, the running sum of products its gain is fitted from, then the sum of squares, then the gain the next block starts from |
+| `losses` | Each network's loss over the block; a list you replace changes what the call returns and what the trust region compares |
+| `memory` | A `BlockMemory`: the block buffer's address, its length in FP32 values, the CUDA or HIP stream or Metal command queue that orders work on it, how many values each network keeps there, and how many of those are its gradient |
+
+The address in `memory` lets code that works on the device itself, such as
+a library that adds gradients across GPUs, read and write the gradient
+without copying it to the host. On Metal it is memory the host shares with
+the GPU; on CUDA and ROCm it is device memory, ordered by the stream. It
+holds until the next block runs.
+
+### A batch split among processes
+
+Several processes can train one network together by each taking part of
+every batch: each process sums its part's gradient, the processes add
+their gradients in `before_step`, and every process takes the same step.
+Each gradient is a mean over its own part, so the whole batch's gradient is
+the parts' gradients weighted by their share of the batch. The calibrated
+boundary's sums are sums over the batch too, so they are added in the same
+way, and the gains recomputed from them.
+
+Gauss-Newton's probes draw noise for each sample. `first_sample=` and
+`whole_batch=` say that the call's batch is the samples from `first_sample`
+on of a whole batch of `whole_batch`, so each sample draws the noise it
+would draw in the whole batch, and the parts' probes add up to the whole
+batch's.
+

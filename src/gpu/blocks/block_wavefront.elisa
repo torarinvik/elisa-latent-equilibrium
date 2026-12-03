@@ -203,7 +203,7 @@ module ReverseWavefront:
 
         # What the neuron is shown at this tick's step: its target or a probe at the output layer, else the credits the layer above left in shared memory on the tick before, carried through its weights.
         def shown(state: mutable f32&, chunk: mutable f32&, layer: BlockLayout::Layer, upper: BlockLayout::Layer, call: Layout::Dispatch, tape: mutable f32&, moment: Wavefront::Moment) -> f32 can[Global.Read]:
-            return BlockCredit::output_signal(chunk, call, moment.block, tape, Wavefront::index_of(call, moment.turn.seat), layer.parts.rates + neuron_of(call, moment).taped) if moment.turn.seat.place + 1 == moment.block.layer_count
+            return BlockCredit::output_signal(chunk, call, moment.block, tape, Wavefront::index_of(call, moment.turn.seat), layer.parts.rates, neuron_of(call, moment).taped) if moment.turn.seat.place + 1 == moment.block.layer_count
             (BlockActivity::carried_from(state, upper.call, Wavefront::shared_place(moment.block, moment.turn.tick - 1, upper.first_neuron), moment.turn.seat.output) can Global.Read)
 
         # Leaves the neuron's credit of this tick, as taped, in shared memory, after the tick's first barrier.

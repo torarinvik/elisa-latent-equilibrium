@@ -22,7 +22,26 @@ def _mean(losses):
 
 
 class PopulationFitting:
-    """Adds `fit` to `GLEPopulation`, built on `train`, `evaluate` and `state_dicts`."""
+    """The epoch loop `GLEPopulation.fit` runs, for any class that trains many networks of one shape together.
+
+    `fit` decides everything from what the population's own methods return,
+    so a class that offers them gets `GLEPopulation`'s fit: patience, the
+    best epoch, checkpoints and schedules alike. A subclass provides:
+
+    - `train(inputs, targets, **settings)` and `evaluate(inputs, targets,
+      **settings)`, each returning one loss per network;
+    - `reset_state()`, `state_dicts()`, `load_state_dicts(checkpoints)` and
+      `save(path)`, as GLEPopulation has them;
+    - `_count`, the number of networks, and `_shape`, each layer's batch,
+      inputs and outputs, as `(batch, inputs, outputs)` triples;
+    - `_sequences(inputs, targets)`, each network's packed inputs and
+      targets and the number of frames they hold.
+
+    It may override `_scores(score)`, which turns what `score(self)` returns
+    into one number per network. elisa-le-distributed's
+    DistributedPopulation, whose networks are shared out among processes,
+    is one such class.
+    """
 
     def fit(self, inputs, targets, *, epochs, dt, tau_m, tau_r, eta, chunk_steps=None, schedule=None,
             reset_each_epoch=True, callback=None, validation=None, score=None, patience=None, restore_best=False,

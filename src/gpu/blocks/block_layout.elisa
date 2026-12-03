@@ -176,7 +176,10 @@ module BlockLayout:
         losses lie `loss_stride` values after the network's before it, its tapes
         `tape_stride` after. The first network's tape of rates starts at
         `rates_tape`. `network` is the network a call describes: the first, as the
-        host passes it, until a kernel moves the call to its own network.
+        host passes it, until a kernel moves the call to its own network. The
+        call's samples are those from `first_sample` on of a batch of
+        `whole_batch`, which several calls may share, so that a probe draws the
+        noise each sample would draw were the batch whole.
         """
         struct Population:
             networks: u32
@@ -184,6 +187,8 @@ module BlockLayout:
             tape_stride: u32
             rates_tape: u32
             network: u32
+            first_sample: u32
+            whole_batch: u32
 
         """
         One phase of one block, as the first network sees it. `first_layer` is

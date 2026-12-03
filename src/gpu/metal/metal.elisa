@@ -152,8 +152,34 @@ module Session:
         `create_compiled`, or zero with `message` describing the failure.
         """
         def compile(source: cstr, message: mutable view[u8]) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            compile_on(Devices::DEFAULT, source, message)
+
+        # As `compile`, on the device numbered `ordinal` in the order MTLCopyAllDevices lists the machine's devices.
+        def compile_on(ordinal: u32, source: cstr, message: mutable view[u8]) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             pool: uintptr = objc_autoreleasePoolPush()
-            Objc::drained[uintptr](pool, compiled_in(calloc(1, size_of(Host::Compiled)), source, message))
+            Objc::drained[uintptr](pool, compiled_in(calloc(1, size_of(Host::Compiled)), ordinal, source, message))
+
+        # Writes how many Metal devices this machine has into `count`. Returns one.
+        def device_count(count: mutable u32&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            pool: uintptr = objc_autoreleasePoolPush()
+            count[0] <- Devices::count()
+            Objc::drained[i32](pool, 1)
+
+        """
+        Writes where the block buffer lies into `place`: its address, which
+        the host and the GPU share, how many values it holds, and the command
+        queue that orders the work on it. Returns one, or zero where no block
+        has run yet or `place` has room for fewer than three values.
+        """
+        def block_memory(handle: uintptr, place: mutable view[u64], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return Message::fail(message, "the room given must hold three values: an address, a count and a queue") if place.len < 3
+            place[2] <- |message, place|
+                trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
+                return Message::fail(message, "no block has run yet, so there is no block buffer") if trainer.blocks == 0
+                place[0] <- value_at(trainer.blocks, 0).u64()
+                place[1] <- value_count(trainer.blocks).u64()
+                trainer.queue.u64()
+            1
 
         # As `create`, with the device and kernels `compiled` holds; the trainer keeps its own hold on them.
         def create_compiled(compiled: uintptr, initial: view[f32], message: mutable view[u8]) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -298,18 +324,18 @@ module Session:
             trainer.selectors <- Encoder::selectors()
             1 if is_complete(trainer) else Message::fail_with(message, failure, "unable to allocate Metal training resources")
 
-        def compiled_in(handle: uintptr, source: cstr, message: mutable view[u8]) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def compiled_in(handle: uintptr, ordinal: u32, source: cstr, message: mutable view[u8]) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             if handle == 0:
                 _ = Message::fail(message, "unable to allocate Metal training resources")
                 return 0
-            return handle if build((handle.cast[mutable Host::Compiled&] can Unsafe.PointerCast), source, message) != 0
+            return handle if build((handle.cast[mutable Host::Compiled&] can Unsafe.PointerCast), ordinal, source, message) != 0
             release_compiled(handle)
             0
 
-        # Opens the device and compiles the kernels into `compiled`. Returns one, or zero with `message` describing the failure.
-        def build(compiled: mutable Host::Compiled&, source: cstr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            compiled.device <- MTLCreateSystemDefaultDevice()
-            return Message::fail(message, "no Metal compute device is available") if compiled.device == 0
+        # Opens device `ordinal`, as `Devices::opened` numbers them, and compiles the kernels into `compiled`. Returns one, or zero with `message` describing the failure.
+        def build(compiled: mutable Host::Compiled&, ordinal: u32, source: cstr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            compiled.device <- Devices::opened(ordinal)
+            return Message::fail(message, "no Metal compute device of that number is available") if compiled.device == 0
             failure: mutable uintptr = 0
             compiled.pipelines <- Kernels::load(compiled.device, source, &failure)
             1 if Kernels::are_built(compiled.pipelines) else Message::fail_with(message, failure, "unable to compile the Metal kernels")
@@ -450,6 +476,9 @@ module Chunk:
 export fn elisa_gpu_create(source: cstr, initial: view[f32], message: mutable view[u8]) -> uintptr = Session::create
 export fn elisa_gpu_destroy(handle: uintptr) -> void = Session::destroy
 export fn elisa_gpu_compile(source: cstr, message: mutable view[u8]) -> uintptr = Session::compile
+export fn elisa_gpu_compile_on(ordinal: u32, source: cstr, message: mutable view[u8]) -> uintptr = Session::compile_on
+export fn elisa_gpu_device_count(count: mutable u32&, message: mutable view[u8]) -> i32 = Session::device_count
+export fn elisa_gpu_block_memory(handle: uintptr, place: mutable view[u64], message: mutable view[u8]) -> i32 = Session::block_memory
 export fn elisa_gpu_create_compiled(compiled: uintptr, initial: view[f32], message: mutable view[u8]) -> uintptr = Session::create_compiled
 export fn elisa_gpu_release_compiled(compiled: uintptr) -> void = Session::release_compiled
 export fn elisa_gpu_compile_blocks(compiled: uintptr, source: cstr, message: mutable view[u8]) -> i32 = Session::compile_blocks

@@ -2,7 +2,7 @@ from array import array
 from collections.abc import Callable, Iterable, Sequence
 import os
 import sys
-from typing import Generic, Literal, SupportsIndex, TypedDict, TypeVar, overload
+from typing import Generic, Literal, NamedTuple, SupportsIndex, TypedDict, TypeVar, overload
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
@@ -108,7 +108,8 @@ class _DeviceMetrics(TypedDict):
     allocated_bytes: int
     phase_seconds: tuple[float, float, float] | None
 
-_Device = Literal["cpu", "metal", "cuda", "rocm"]
+# A backend, for its default device, or a GPU backend and the number of one of its devices, such as "cuda:1".
+_Device = Literal["cpu", "metal", "cuda", "rocm"] | str
 
 _Loss = TypeVar("_Loss", float, tuple[float, ...])
 
@@ -117,6 +118,28 @@ class FitHistory(list[_Loss], Generic[_Loss]):
     scores: list[_Loss]
     best_epoch: int | None
     seconds: list[float]
+
+class BlockMemory(NamedTuple):
+    address: int
+    values: int
+    stream: int
+    network_stride: int
+    gradient_values: int
+
+class BlockPause:
+    kind: Literal["gradient", "probe", "replay"]
+    block: int
+    steps: int
+    batch: int
+    losses: list[float]
+    @property
+    def networks(self) -> int: ...
+    def gradient(self, network: int = 0) -> array[float]: ...
+    def set_gradient(self, values: Iterable[float], network: int = 0) -> None: ...
+    def calibration(self, network: int = 0) -> array[float]: ...
+    def set_calibration(self, values: Iterable[float], network: int = 0) -> None: ...
+    @property
+    def memory(self) -> BlockMemory: ...
 
 class MultilayerGLE:
     def __init__(self, layers: Iterable[DenseGLE], *, device: _Device = "cpu") -> None: ...
@@ -167,7 +190,9 @@ class MultilayerGLE:
                      epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
                      trust: bool = False, probe_seed: SupportsIndex = 0, probe_every: int = 4,
                      damping_floor: float = 0.01, step_bound: float | None = 0.005,
-                     matrix_precision: Literal["single", "half"] = "single") -> float: ...
+                     matrix_precision: Literal["single", "half"] = "single", first_sample: int = 0,
+                     whole_batch: int | None = None,
+                     before_step: Callable[[BlockPause], None] | None = None) -> float: ...
     def run_blocks(self, inputs: Iterable[_Matrix] | Buffer, *, block: int, dt: float, tau_m: float, tau_r: float,
                    record_layer: SupportsIndex = -1,
                    matrix_precision: Literal["single", "half"] = "single") -> memoryview: ...
@@ -242,7 +267,21 @@ class DeviceExamples:
     shape: tuple[int, int, int, int]
     def __len__(self) -> int: ...
 
-class GLEPopulation:
+class PopulationFitting:
+    def fit(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
+            targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, epochs: SupportsIndex, dt: float,
+            tau_m: float, tau_r: float, eta: float, chunk_steps: SupportsIndex | None = None,
+            schedule: Callable[[int], float] | None = None, reset_each_epoch: bool = True,
+            callback: Callable[[int, tuple[float, ...]], bool | None] | None = None,
+            validation: tuple[Iterable[Iterable[_Matrix] | Buffer] | Buffer,
+                              Iterable[Iterable[_Matrix] | Buffer] | Buffer] | None = None,
+            score: Callable[[PopulationFitting], Iterable[float]] | None = None,
+            patience: SupportsIndex | None = None, restore_best: bool = False, min_delta: float = 0.0,
+            shuffle: bool = False, hold: SupportsIndex = 1, seed: SupportsIndex = 0, verbose: bool = False,
+            checkpoint: str | os.PathLike[str] | None = None, repeat: SupportsIndex = 1,
+            **settings: object) -> FitHistory[tuple[float, ...]]: ...
+
+class GLEPopulation(PopulationFitting):
     def __init__(self, networks: Iterable[MultilayerGLE], *, device: _Device = "cpu") -> None: ...
     def __len__(self) -> int: ...
     @property
@@ -269,7 +308,9 @@ class GLEPopulation:
                      epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
                      trust: bool = False, probe_seed: SupportsIndex = 0, probe_every: int = 4,
                      damping_floor: float = 0.01, step_bound: float | None = 0.005,
-                     matrix_precision: Literal["single", "half"] = "single") -> tuple[float, ...]: ...
+                     matrix_precision: Literal["single", "half"] = "single", first_sample: int = 0,
+                     whole_batch: int | None = None,
+                     before_step: Callable[[BlockPause], None] | None = None) -> tuple[float, ...]: ...
     def train_sequences(self, inputs: Iterable[Iterable[Iterable[_Matrix] | Buffer] | Buffer] | Buffer,
                         targets: Iterable[Iterable[Iterable[_Matrix] | Buffer] | Buffer] | Buffer, *,
                         dt: float, tau_m: float, tau_r: float, eta: float | Iterable[float],
@@ -321,6 +362,7 @@ class GLEPopulation:
     def load(cls, path: str | os.PathLike[str], *, device: _Device = "cpu") -> GLEPopulation: ...
 
 def available_devices() -> tuple[_Device, ...]: ...
+def device_count(kind: Literal["cpu", "metal", "cuda", "rocm"]) -> int: ...
 
 def one_hot(labels: Iterable[SupportsIndex], classes: SupportsIndex) -> list[list[float]]: ...
 def predicted_labels(rates: memoryview | Sequence[Sequence[float]]) -> list[int]: ...

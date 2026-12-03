@@ -44,8 +44,10 @@ module BlockHost:
         the block before it in time, whether the hidden layers' error neurons hear
         from the layers above, whether the signals are targets, which layer's rates
         are recorded (none past the last), how the forward pass and the reverse
-        run, how the gains forget, how credits are whitened, and how a span's
-        matrix products take their terms. Python fills it through the C
+        run, how the gains forget, how credits are whitened, how a span's
+        matrix products take their terms, and where the chunk's samples lie in
+        a larger batch that several calls share: the first of them, and that
+        batch's size, zero for the chunk's own. Python fills it through the C
         interface, so every field is 32 bits wide.
         """
         struct Plan:
@@ -62,6 +64,8 @@ module BlockHost:
             forgetting: f32
             whitening: BlockLayout::Whitening
             products: Products
+            first_sample: u32
+            whole_batch: u32
 
         """
         How many networks train side by side, how many neurons and parameters one
@@ -297,7 +301,7 @@ module BlockTable:
                 learns_gains: flag(block > 0 or plan.continues != 0),
                 forgetting: plan.forgetting,
                 whitening: plan.whitening,
-                population: BlockLayout::Population{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes), rates_tape: BlockBuffer::tapes_start(sizes), tape_stride: BlockBuffer::tape_length(sizes), network: 0},
+                population: BlockLayout::Population{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes), rates_tape: BlockBuffer::tapes_start(sizes), tape_stride: BlockBuffer::tape_length(sizes), network: 0, first_sample: plan.first_sample, whole_batch: plan.whole_batch if plan.whole_batch != 0 else chunk.batch},
                 span: ScanGroups::Span{layer: 0, segments: 1, leaves: ScanGroups::Leaves.Credits},
                 split: GradientParts::Split{parts: GradientParts::used(steps_in(chunk, plan, block) * chunk.batch, part_rows(plan, sizes)), rows: part_rows(plan, sizes)} if BlockPhases::spans(plan) else GradientParts::Split{parts: GradientTiles::PARTS, rows: 0}
             }

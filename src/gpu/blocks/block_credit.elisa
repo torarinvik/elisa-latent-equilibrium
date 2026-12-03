@@ -22,13 +22,15 @@ module BlockCredit:
         """
         What an output neuron is shown at one step: a probe's noise, the
         distance to its target, or the error signal the caller gave. Its rate
-        is taped at `taped`. The noise is drawn by the rate's place on its
-        network's own tape of rates, so each network of a population probes
-        as it would alone, whatever else the block buffer holds.
+        is taped `within` values past `rates`, where its layer's rates start.
+        The noise is drawn by the rate's place on its network's own tape of
+        rates, laid out for the whole batch the call's samples belong to, so
+        each network of a population probes as it would alone, and a batch
+        split among calls probes as it would whole.
         """
-        def output_signal(chunk: mutable f32&, call: Layout::Dispatch, block: BlockLayout::Block, tape: mutable f32&, index: u32, taped: u32) -> f32:
-            return Noise::value(block.key, taped - block.population.rates_tape - block.population.network * block.population.tape_stride, Noise::scale_for(1.0)) if block.probing != 0
-            chunk[call.signal + index] - tape[taped] if call.supervised != 0 else chunk[call.signal + index]
+        def output_signal(chunk: mutable f32&, call: Layout::Dispatch, block: BlockLayout::Block, tape: mutable f32&, index: u32, rates: u32, within: u32) -> f32:
+            return Noise::value(block.key, probe_place(call, block.population, rates, within), Noise::scale_for(1.0)) if block.probing != 0
+            chunk[call.signal + index] - tape[rates + within] if call.supervised != 0 else chunk[call.signal + index]
 
         # Joins what one neuron is shown at one step with what its membrane is owed, into its credit, which it returns, and what it owes the step before.
         def credit_neuron(state: mutable f32&, layer: BlockLayout::Layer, call: Layout::Dispatch, tape: mutable f32&, neuron: Neuron, signal: f32) -> f32:
@@ -41,6 +43,19 @@ module BlockCredit:
             tape[layer.parts.credits + neuron.taped]
 
     private:
+        """
+        Where the rate taped `within` values past `rates` lies on its
+        network's tape of rates, were that tape laid out for the whole batch:
+        each layer below holds every step of the whole batch, and each step
+        of this layer holds the whole batch, the call's samples from
+        `first_sample` on. For the call's own batch this is the rate's place
+        on the tape as it is.
+        """
+        def probe_place(call: Layout::Dispatch, population: BlockLayout::Population, rates: u32, within: u32) -> u32:
+            below: u32 = rates - population.rates_tape - population.network * population.tape_stride
+            row: u32 = call.batch * call.layer.outputs
+            below / call.batch * population.whole_batch + (within / row * population.whole_batch + population.first_sample) * call.layer.outputs + within % row
+
         """
         The error neuron's estimate of what the steps after this one owe a
         membrane. Its error is the error state before the step plus the

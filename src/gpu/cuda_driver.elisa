@@ -11,6 +11,7 @@ zero on success.
 extern cuInit(flags: u32) -> i32
 extern cuGetErrorString(status: i32, text: mutable uintptr&) -> i32
 extern cuDeviceGet(device: mutable i32&, ordinal: i32) -> i32
+extern cuDeviceGetCount(count: mutable i32&) -> i32
 extern cuDeviceGetAttribute(value: mutable i32&, attribute: i32, device: i32) -> i32
 extern cuDevicePrimaryCtxRetain(context: mutable uintptr&, device: i32) -> i32
 extern cuDevicePrimaryCtxRelease_v2(device: i32) -> i32
@@ -102,10 +103,10 @@ module Driver:
         def name() -> sview:
             "CUDA"
 
-        # Opens the first GPU in `device` and makes its primary context, kept in `context`, current.
-        def open_device(device: mutable i32&, context: mutable uintptr&) -> i32:
+        # Opens GPU `ordinal` in `device` and makes its primary context, kept in `context`, current.
+        def open_device(ordinal: i32, device: mutable i32&, context: mutable uintptr&) -> i32:
             status: mutable i32 = cuInit(0)
-            status <- cuDeviceGet(device, 0) if status == 0
+            status <- cuDeviceGet(device, ordinal) if status == 0
             status <- cuDevicePrimaryCtxRetain(context, device[0]) if status == 0
             status <- cuCtxSetCurrent(context[0]) if status == 0
             status
@@ -113,6 +114,12 @@ module Driver:
         # Makes the opened device current on the calling thread.
         def make_current(device: i32, context: uintptr) -> i32:
             cuCtxSetCurrent(context)
+
+        # Writes how many GPUs the driver sees into `count`.
+        def device_count(count: mutable i32&) -> i32:
+            status: mutable i32 = cuInit(0)
+            status <- cuDeviceGetCount(count) if status == 0
+            status
 
         def close_device(device: i32) -> void:
             _ = cuDevicePrimaryCtxRelease_v2(device)

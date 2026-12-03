@@ -415,7 +415,7 @@ module ReverseSpan:
         # What the neuron is shown at one step: at the output layer a probe's noise, the distance to its target or the caller's error signal, else what lies where its credit goes.
         def shown(chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat, step: u32) -> f32:
             return tape[layer.parts.credits + place_at(layer, seat, step)] if block.span.layer + 1 != block.layer_count
-            BlockCredit::output_signal(chunk, BlockTape::at_step(layer, block, step), block, tape, seat.index, layer.parts.rates + place_at(layer, seat, step))
+            BlockCredit::output_signal(chunk, BlockTape::at_step(layer, block, step), block, tape, seat.index, layer.parts.rates, place_at(layer, seat, step))
 
         # What the neuron's membrane is owed after the seat's last step: what the block's last step is owed, decayed over each later segment, with what that segment alone left.
         def owed_after(block: BlockLayout::Block, seat: SpanScan::Seat, shares: Shares) -> f32 can[Global.Read]:

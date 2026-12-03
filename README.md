@@ -41,6 +41,12 @@ checkpoint, and reports held-out loss alongside a frozen-weight control.
 first. A GPU is listed when its backend is built and it accepts a small
 network, so `available_devices()[-1]` picks a GPU when there is one.
 
+A GPU backend's name alone picks its default device. On a machine with
+several GPUs, add a colon and a number to pick one of them, such as
+`device="cuda:1"`: CUDA and ROCm number their GPUs as their drivers do, and
+Metal in the order macOS lists a Mac's GPUs. `device_count("cuda")` says
+how many devices a backend sees, and a number past the last is refused.
+
 ## Train a model
 
 ```python
@@ -406,6 +412,16 @@ losses = model.train_examples(examples, batches, dt=0.05, tau_m=0.05, tau_r=0.05
 It trains exactly as `train_sequences()` would on the sequences the
 numbers name.
 
+`before_step=` runs a function of yours between each block's gradient and
+its step. It receives a `BlockPause`, which reads and replaces the gradient
+the step will follow, what the calibrated boundary keeps, and the block's
+losses, and says where the block buffer lies on the device. Processes that
+each train on part of a batch use it to add their gradients before any of
+them steps; `first_sample=` and `whole_batch=` then tell Gauss-Newton's
+probes where the part lies, so each sample draws the noise it would in the
+whole batch. [Block learning](docs/block_learning.md#between-the-gradient-and-the-step)
+describes both.
+
 ## Activations, time constants and learned feedback
 
 A layer is linear by default, takes its time constants from each call, and
@@ -541,6 +557,12 @@ each thread takes networks a few steps at a time: the one that has come
 least far that no other thread holds. The networks advance together, and a
 slower core holds a network for a few steps rather than a whole chunk.
 
+`PopulationFitting` is the epoch loop behind `GLEPopulation.fit`. A class
+of your own that trains many networks of one shape, such as one that
+spreads them over several processes, gets the same `fit`, with patience,
+the best epoch, checkpoints and schedules, by subclassing it; its
+docstring lists the methods the loop calls.
+
 ## API at a glance
 
 | Name | What it does |
@@ -551,7 +573,9 @@ slower core holds a network for a few steps rather than a whole chunk.
 | `DeviceExamples` | Examples `keep_examples` copied to a GPU once, which `train_examples` gathers sequences from |
 | `FitHistory` | What `fit` returns: each pass's loss, with `validation`, `scores`, `best_epoch` and `seconds` |
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |
-| `available_devices()` | The devices that can train here, `"cpu"` first |
+| `available_devices()`, `device_count(kind)` | The devices that can train here, `"cpu"` first, and how many devices a backend sees |
+| `BlockPause`, `BlockMemory` | What `train_blocks(before_step=...)` hands its function between a block's gradient and its step, and where the block buffer lies |
+| `PopulationFitting` | The epoch loop behind `GLEPopulation.fit`, for classes of your own that train many networks |
 | `present`, `final_rates` | Turn samples into held frames, and read each sample's rates back |
 | `sequence_batches`, `mean_rates` | Turn sequences into frames, and average each row's rates over time |
 | `split`, `folds` | Hold out samples, by class with `stratify=True`, and make cross-validation folds |

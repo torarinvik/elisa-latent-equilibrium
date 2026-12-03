@@ -13,6 +13,7 @@ from .._arguments import _finite_fp32, _step_parameters, _weight_keep
 from ._curvature import Curvature, preconditioner_for
 from .._descent import _QUIET_ADAM, _descent, _wanted_moments
 from ._gpu import BlockPlan
+from ._pause import paused
 
 # The phases a block may run, as the backend numbers them.
 _TAPE, _REVERSE, _CALIBRATE, _WHITEN, _GRADIENT, _STEP = 1, 2, 4, 8, 16, 32
@@ -24,8 +25,9 @@ _COUNTER_RANGE = 2**32
 _NOTHING_RECORDED = 2**32 - 1
 
 
-def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt, matrix_precision):
-    """What every block of a call shares, checked: its length, boundary, whitening and matrix precision."""
+def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt, matrix_precision, samples=(0, 0)):
+    """What every block of a call shares, checked: its length, boundary, whitening and matrix precision, and where its
+    samples start in the whole batch the probes number, with that batch's size, zero for the call's own."""
     if type(block) is not int or block < 1:
         raise ValueError("block expects a positive number of steps")
     if boundary not in _BOUNDARIES:
@@ -41,7 +43,24 @@ def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt, 
         raise ValueError("whiten and whiten_band must not be negative, and whiten_cut must be positive")
     return {"length": block, "boundary": _BOUNDARIES[boundary], "forgetting": numbers["forgetting"],
             "strength": numbers["whiten"], "cut": numbers["whiten_cut"], "band": numbers["whiten_band"],
-            "products": _MATRIX_PRECISIONS[matrix_precision]}
+            "products": _MATRIX_PRECISIONS[matrix_precision], "first_sample": samples[0], "whole_batch": samples[1]}
+
+
+def _samples(first_sample, whole_batch, batch):
+    """Where a call's `batch` samples start in the whole batch its probes number, and that batch's size, checked;
+    zero for the size where the call's batch is the whole one."""
+    if whole_batch is None:
+        if first_sample != 0:
+            raise ValueError("first_sample places the batch in a whole batch, so it needs whole_batch")
+        return 0, 0
+    if type(first_sample) is not int or type(whole_batch) is not int:
+        raise TypeError("first_sample and whole_batch expect whole numbers")
+    if not 0 <= first_sample <= whole_batch - batch:
+        raise ValueError(f"a batch of {batch} samples from first_sample={first_sample} on must lie inside "
+                         f"whole_batch={whole_batch}")
+    if whole_batch >= _COUNTER_RANGE // batch:
+        raise ValueError("whole_batch is too large for the probes' 32-bit noise counters")
+    return first_sample, whole_batch
 
 
 def _bounds(damping_floor, step_bound):
@@ -98,13 +117,35 @@ class BlockLearner:
         self._blocks = self._probes = 0
         self.accepted = self.rejected = 0
 
-    def train(self, frames, targets, batch, steps, integration, settings, descent):
-        """Every block tapes, reverses and steps in one submission. Returns each network's mean squared failure."""
+    def train(self, frames, targets, batch, steps, integration, settings, descents, before_step=None):
+        """Every block tapes, reverses and steps. Returns each network's mean squared failure.
+
+        `descents(block)` gives the descent settings of the call's block
+        `block`. Without `before_step` every block goes to the device in one
+        submission. With it, each block's gradient waits on the device while
+        `before_step` sees the block paused, and the step follows.
+        """
         gpu = self._model._gpu
+        if before_step is not None:
+            return self._train_paused(frames, targets, batch, steps, integration, settings, descents, before_step)
         plan = _plan(settings, _credit_phases(settings) | _STEP, self.continues)
-        loss = gpu.run_blocks(frames, targets, batch, steps, integration, plan, descent)
+        loss = gpu.run_blocks(frames, targets, batch, steps, integration, plan, descents(0))
         self.continues = True
         return loss
+
+    def _train_paused(self, frames, targets, batch, steps, integration, settings, descents, before_step):
+        """`train`, a block at a time, with `before_step` seeing each block between its gradient and its step."""
+        gpu, length = self._model._gpu, settings["length"]
+        totals = [0.0] * gpu.networks
+        for number, first in enumerate(range(0, steps, length)):
+            count = min(length, steps - first)
+            chunk = _chunk_block(self._model, frames, targets, batch, steps, first, count, integration)
+            losses = gpu.run_blocks(*chunk, _plan(settings, _credit_phases(settings), self.continues))
+            self.continues = True
+            losses = paused(before_step, gpu, "gradient", number, count, batch, _per_network(losses))
+            gpu.run_blocks(*chunk, _plan(settings, _STEP, True), descents(number))
+            totals = [total + count * loss for total, loss in zip(totals, losses)]
+        return _chunk_losses(totals, steps, gpu.networks)
 
     @property
     def curvature(self):
@@ -121,18 +162,14 @@ class BlockLearner:
         mean squared failure before its blocks' steps.
         """
         gpu, length = self._model._gpu, settings["length"]
-        shapes = newton["shapes"]
         self.preconditioner(newton)
-        widths = batch * shapes[0][1], batch * shapes[-1][0]
         totals = [0.0] * gpu.networks
-        for first in range(0, steps, length):
+        for number, first in enumerate(range(0, steps, length)):
             count = min(length, steps - first)
-            chunk = (_block_of(frames, widths[0], steps, first, count), _block_of(targets, widths[1], steps, first, count),
-                     batch, count, integration)
-            for network, loss in enumerate(self._gauss_newton_block(gpu, chunk, settings, newton)):
+            chunk = _chunk_block(self._model, frames, targets, batch, steps, first, count, integration)
+            for network, loss in enumerate(self._gauss_newton_block(gpu, chunk, settings, newton, number)):
                 totals[network] += count * loss
-        losses = tuple(total / steps for total in totals)
-        return losses if gpu.networks > 1 else losses[0]
+        return _chunk_losses(totals, steps, gpu.networks)
 
     def preconditioner(self, newton):
         """The networks' Gauss-Newton steps, with each network's curvature made at the first Gauss-Newton step."""
@@ -153,16 +190,19 @@ class BlockLearner:
         self._blocks += blocks
         self._probes += probes
 
-    def _gauss_newton_block(self, gpu, chunk, settings, newton):
-        """One block of every network: its gradient, a probe every `probe_every` blocks, a step, and the trust
-        region's verdict per network. Only the trust region needs the state copies."""
-        trusting = newton["trust"]
+    def _gauss_newton_block(self, gpu, chunk, settings, newton, number):
+        """Block `number` of the call, for every network: its gradient, a probe every `probe_every` blocks, a step,
+        and the trust region's verdict per network. Only the trust region needs the state copies. `newton`'s
+        `before_step`, where there is one, sees the block after its gradient, its probe and its replay."""
+        trusting, pause = newton["trust"], newton.get("before_step")
         start = gpu.raw_state() if trusting else None
         before = _per_network(gpu.run_blocks(*chunk, _plan(settings, _credit_phases(settings), self.continues)))
         self.continues = True
+        before = paused(pause, gpu, "gradient", number, chunk[3], chunk[2], before)
         self._preconditioner.hold(gpu)
         if self._blocks % newton["probe_every"] == 0:
-            self._probe(gpu, chunk, settings, newton["seed"])
+            self._probe(gpu, chunk, settings, newton["seed"], lambda: paused(pause, gpu, "probe", number, chunk[3],
+                                                                             chunk[2], before))
         self._blocks += 1
         kept = gpu.raw_state() if trusting else None
         self._preconditioner.step(gpu)
@@ -172,13 +212,16 @@ class BlockLearner:
         ended = gpu.raw_state()
         gpu.set_raw_state(gpu.with_trajectory_of(ended, start))
         after = _per_network(gpu.run_blocks(*chunk, _plan(settings, _TAPE, True)))
+        after = paused(pause, gpu, "replay", number, chunk[3], chunk[2], after)
         gpu.set_raw_state(self._judged(gpu.with_trajectory_of(ended, kept), kept, before, after))
         return before
 
-    def _probe(self, gpu, chunk, settings, seed):
-        """Rerun the block's reverse on random output errors, and take each network's gradient into its curvature."""
+    def _probe(self, gpu, chunk, settings, seed, seen):
+        """Rerun the block's reverse on random output errors, let `seen` see the probe's gradient, and take each
+        network's gradient into its curvature."""
         self._probes += 1
         gpu.run_blocks(*chunk, _plan(settings, _REVERSE | _GRADIENT, True, probing=1, seed=seed + self._probes))
+        seen()
         self._preconditioner.probe(gpu)
 
     def _judged(self, moved, kept, before, after):
@@ -206,6 +249,21 @@ def _layer_shapes(owner):
 def _per_network(loss):
     """A block's losses as a list with one per network, whether the GPU gave one float or a tuple."""
     return list(loss) if isinstance(loss, tuple) else [loss]
+
+
+def _chunk_losses(totals, steps, networks):
+    """Each network's mean squared failure over a chunk of `steps` steps, from its blocks' losses summed by their
+    steps: a tuple for a population, one float for a network."""
+    losses = tuple(total / steps for total in totals)
+    return losses if networks > 1 else losses[0]
+
+
+def _chunk_block(owner, frames, targets, batch, steps, first, count, integration):
+    """What `run_blocks` takes for steps `first` to `first + count` of every network's chunk of `steps` steps."""
+    shapes = _layer_shapes(owner)
+    widths = batch * shapes[0][1], batch * shapes[-1][0]
+    return (_block_of(frames, widths[0], steps, first, count), _block_of(targets, widths[1], steps, first, count),
+            batch, count, integration)
 
 
 def _block_of(values, width, steps, first, count):
@@ -294,7 +352,8 @@ def train_population_blocks(population, inputs, targets, **options):
 
 def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta, boundary, forgetting, whiten,
            whiten_cut, whiten_band, weight_decay, optimizer, momentum, nesterov, betas, epsilon, damping,
-           curvature_decay, trust, probe_seed, probe_every, damping_floor, step_bound, matrix_precision):
+           curvature_decay, trust, probe_seed, probe_every, damping_floor, step_bound, matrix_precision, first_sample,
+           whole_batch, before_step):
     """Trains a network, or every network of a population, on frames and targets packed network by network."""
     gpu = owner._gpu
     if gpu is None or not gpu.learns_blocks:
@@ -304,17 +363,22 @@ def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta,
                          "backward weights")
     _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
     integration.append(_weight_keep(integration[3], weight_decay))
-    settings = _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, integration[0], matrix_precision)
+    if before_step is not None and not callable(before_step):
+        raise TypeError("before_step expects a function that takes a BlockPause")
+    settings = _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, integration[0], matrix_precision,
+                         _samples(first_sample, whole_batch, batch))
     learner = owner._block_learner
     if optimizer == "gauss_newton":
         newton = {"damping": damping, "curvature_decay": curvature_decay, "trust": trust, "seed": probe_seed,
                   "probe_every": _probe_interval(probe_every), "shapes": _layer_shapes(owner),
-                  **_bounds(damping_floor, step_bound)}
+                  "before_step": before_step, **_bounds(damping_floor, step_bound)}
         loss = learner.train_gauss_newton(frames, wanted, batch, steps, integration, settings, newton)
     else:
         descent = _descent(optimizer, momentum, nesterov, betas, epsilon, owner._adam_steps)
         owner._start_moments(_wanted_moments(descent[0], descent[2]))
-        loss = learner.train(frames, wanted, batch, steps, integration, settings, descent)
+        # Block `number` of the call takes Adam's step that many steps past the call's first.
+        descents = lambda number: _descent(optimizer, momentum, nesterov, betas, epsilon, owner._adam_steps + number)
+        loss = learner.train(frames, wanted, batch, steps, integration, settings, descents, before_step)
         owner._adam_steps += -(-steps // block) if descent[2]["stepping"] else 0
     owner._steps += steps
     return loss

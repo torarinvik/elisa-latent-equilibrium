@@ -9,7 +9,7 @@ import unittest
 from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
 import elisa_latent_equilibrium
 from elisa_latent_equilibrium import MultilayerGLE
-from elisa_latent_equilibrium._gpu_training import _gpu
+from elisa_latent_equilibrium._gpu_training import _backends, _gpu
 
 HOST = Path(elisa_latent_equilibrium.__file__).with_name("_metal.dylib")
 # A first value so near the end of 32 bits that adding a few values to it wraps.
@@ -117,21 +117,21 @@ TARGETS = [[[.25, -.5]] * 2] * 3
 class SharedKernels(unittest.TestCase):
     def test_every_trainer_of_the_process_shares_one_compiled_set(self):
         first = MultilayerGLE.from_widths(2, (3, 4, 2), device="metal")
-        _, _, compiled = _gpu._backend("metal")
+        _, _, compiled = _backends._backend("metal")
         self.assertIsNotNone(compiled)
         first.copy()
-        self.assertIs(_gpu._backend("metal")[2], compiled)
+        self.assertIs(_backends._backend("metal")[2], compiled)
 
     def test_a_trainer_outlives_the_compiled_set_it_was_made_from(self):
-        native, library, shared = _gpu._backend("metal")
+        native, library, shared = _backends._backend("metal")
         message = create_string_buffer(1024)
-        own = native.elisa_gpu_compile(_gpu._kernel_source("metal", library), message, len(message))
+        own = native.elisa_gpu_compile(_backends._kernel_source("metal", library), message, len(message))
         self.assertTrue(own, message.value)
-        _gpu._BACKENDS["metal"] = (native, library, own)
+        _backends._BACKENDS["metal"] = (native, library, own)
         try:
             kept = MultilayerGLE.from_widths(2, (3, 4, 2), device="metal")
         finally:
-            _gpu._BACKENDS["metal"] = (native, library, shared)
+            _backends._BACKENDS["metal"] = (native, library, shared)
         # The trainer holds its own references, so it trains on after the set is released.
         native.elisa_gpu_release_compiled(own)
         reference = MultilayerGLE.from_widths(2, (3, 4, 2), device="metal")

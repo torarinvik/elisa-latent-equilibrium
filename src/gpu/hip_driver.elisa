@@ -11,6 +11,7 @@ zero on success.
 extern hipInit(flags: u32) -> i32
 extern hipGetErrorString(status: i32) -> uintptr
 extern hipDeviceGet(device: mutable i32&, ordinal: i32) -> i32
+extern hipGetDeviceCount(count: mutable i32&) -> i32
 extern hipDeviceGetAttribute(value: mutable i32&, attribute: i32, device: i32) -> i32
 extern hipSetDevice(device: i32) -> i32
 
@@ -105,12 +106,12 @@ module Driver:
             "HIP"
 
         """
-        Opens the first GPU in `device`. HIP keeps no context the host must
+        Opens GPU `ordinal` in `device`. HIP keeps no context the host must
         hold, so `context` is set to one to mark the device open.
         """
-        def open_device(device: mutable i32&, context: mutable uintptr&) -> i32:
+        def open_device(ordinal: i32, device: mutable i32&, context: mutable uintptr&) -> i32:
             status: mutable i32 = hipInit(0)
-            status <- hipDeviceGet(device, 0) if status == 0
+            status <- hipDeviceGet(device, ordinal) if status == 0
             status <- hipSetDevice(device[0]) if status == 0
             context[0] <- 1 if status == 0
             status
@@ -118,6 +119,12 @@ module Driver:
         # Makes the opened device current on the calling thread.
         def make_current(device: i32, context: uintptr) -> i32:
             hipSetDevice(device)
+
+        # Writes how many GPUs the runtime sees into `count`.
+        def device_count(count: mutable i32&) -> i32:
+            status: mutable i32 = hipInit(0)
+            status <- hipGetDeviceCount(count) if status == 0
+            status
 
         def close_device(device: i32) -> void:
             pass

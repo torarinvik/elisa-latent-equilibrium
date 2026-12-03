@@ -7,11 +7,12 @@ from types import SimpleNamespace
 from ._gpu_training._blocks import BlockLearner
 from ._gpu_training._block_methods import BlockMethods
 from ._gpu_training._examples import DeviceExamples
+from ._gpu_training._pause import BlockMemory, BlockPause
 from ._arguments import (_alignment, _buffer, _check_time_constants, _eta_scale, _finite_fp32, _matrix,
                          _step_parameters, _thread_count, _time_constants, _weight_keep)
 from ._descent import (_check_moments, _descent, _restore_moments, _start_entry_moments, _start_layer_moments,
                        _wanted_moments)
-from ._devices import _check_device, available_devices
+from ._devices import _check_device, available_devices, device_count
 from ._datasets import (final_rates, folds, mean_rates, present, rescale, sequence_batches, split, standardize,
                         unstandardize)
 from ._initialization import InitializedLayer
@@ -500,11 +501,12 @@ def _adam_count(adam_steps):
 
 
 from ._population import DeviceChunk, GLEPopulation  # noqa: E402  (imports names defined above)
+from ._population_fit import PopulationFitting  # noqa: E402  (imports names defined above)
 from ._two_layer import TwoLayerGLE  # noqa: E402  (imports names defined above)
 
-__all__ = ["DenseGLE", "DeviceChunk", "DeviceExamples", "FitHistory", "GLEPopulation", "MultilayerGLE", "TwoLayerGLE",
-           "accuracy", "available_devices", "balanced_accuracy", "class_scores", "confusion_matrix", "cosine_decay", "cosine_restarts",
-           "cross_entropy", "encode_labels", "exponential_decay", "final_rates", "folds", "linear_decay",
+__all__ = ["BlockMemory", "BlockPause", "DenseGLE", "DeviceChunk", "DeviceExamples", "FitHistory", "GLEPopulation",
+           "MultilayerGLE", "PopulationFitting", "TwoLayerGLE", "accuracy", "available_devices", "balanced_accuracy", "class_scores", "confusion_matrix", "cosine_decay", "cosine_restarts",
+           "cross_entropy", "device_count", "encode_labels", "exponential_decay", "final_rates", "folds", "linear_decay",
            "mean_absolute_error", "mean_rates", "mean_squared_error", "one_hot", "predicted_labels", "present",
            "r2_score", "read_csv", "reduce_on_plateau", "rescale", "roc_auc", "sequence_batches", "spirals", "split",
            "standardize", "step_decay", "top_k_accuracy", "two_moons", "unstandardize", "warmup"]

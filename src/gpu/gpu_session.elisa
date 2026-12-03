@@ -63,8 +63,21 @@ module Session:
     public:
         # A trainer of the model state `initial` holds, or zero with `message` describing the failure.
         def create(kernels: uintptr, initial: view[f32], message: mutable view[u8]) -> uintptr can[Unsafe.PointerCast]:
+            create_on(0, kernels, initial, message)
+
+        # As `create`, on the GPU the driver numbers `ordinal`.
+        def create_on(ordinal: u32, kernels: uintptr, initial: view[f32], message: mutable view[u8]) -> uintptr can[Unsafe.PointerCast]:
             return refused(message, "a model state holds at least one value and fewer than 2^32") if not Views::countable(initial)
-            adopt(calloc(1, size_of(Host::Trainer)), kernels, initial, message)
+            adopt(calloc(1, size_of(Host::Trainer)), ordinal, kernels, initial, message)
+
+        # Writes how many GPUs the driver sees into `count`. Returns one on success.
+        def device_count(count: mutable u32&, message: mutable view[u8]) -> i32:
+            status: mutable i32 = 0
+            count[0] <- |status|
+                found: mutable i32 = 0
+                status <- Driver::device_count(&found)
+                found.u32() if status == 0 and found > 0 else 0
+            Message::reported(message, status)
 
         def destroy(handle: uintptr) -> void can[Unsafe.PointerCast]:
             if handle != 0:
@@ -108,8 +121,12 @@ module Session:
         nothing and `message` describes why.
         """
         def keep(values: view[f32], kept: mutable KeptMemory&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            keep_on(0, values, kept, message)
+
+        # As `keep`, on the GPU the driver numbers `ordinal`.
+        def keep_on(ordinal: u32, values: view[f32], kept: mutable KeptMemory&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             return Message::fail(message, "a kept copy holds at least one value and fewer than 2^32") if not Views::countable(values)
-            status: i32 = kept_copy(kept, Views::address(values), values.len)
+            status: i32 = kept_copy(kept, ordinal, Views::address(values), values.len)
             release_kept(kept) if status != 0
             Message::reported(message, status)
 
@@ -235,14 +252,14 @@ module Session:
             1 if status == 0 else 0
 
         # Opens the device for `kept`, which claims its context, and copies the values to memory of their own there; the copy is done when this returns, so the caller may reuse `values`.
-        def kept_copy(kept: mutable KeptMemory&, values: uintptr, count: usize) -> i32:
-            status: mutable i32 = Driver::open_device(&kept.device, &kept.context)
+        def kept_copy(kept: mutable KeptMemory&, ordinal: u32, values: uintptr, count: usize) -> i32:
+            status: mutable i32 = Driver::open_device(ordinal.i32(), &kept.device, &kept.context)
             status <- Driver::allocate(&kept.address, count * size_of(f32)) if status == 0
             status <- Driver::copy_to_device(kept.address, values, count * size_of(f32)) if status == 0
             status
 
-        def adopt(handle: uintptr, kernels: uintptr, initial: view[f32], message: mutable view[u8]) -> uintptr can[Unsafe.PointerCast]:
-            keep_if_open(handle, open((handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast), kernels, initial) if handle != 0 else Message::MATRIX_FAILURE, message)
+        def adopt(handle: uintptr, ordinal: u32, kernels: uintptr, initial: view[f32], message: mutable view[u8]) -> uintptr can[Unsafe.PointerCast]:
+            keep_if_open(handle, open((handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast), ordinal, kernels, initial) if handle != 0 else Message::MATRIX_FAILURE, message)
 
         # Zero, a creation that failed, with `message` saying `text`.
         def refused(message: mutable view[u8], text: sview) -> uintptr:
@@ -258,11 +275,11 @@ module Session:
         def planned(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, alignment: Layout::AlignmentPlan) -> Layout::ChunkPlan can[Unsafe.PointerCast]:
             Plan::build(layers, layer_count, network_count, (handle.cast[Host::Trainer&] can Unsafe.PointerCast).state_count, batch, steps, record_layer, supervised, dt, tau_m, tau_r, eta, eta_backward, weight_keep, alignment)
 
-        # `kernels` is the address of the compiled kernels: PTX text for CUDA, a code object for ROCm.
-        def open(trainer: mutable Host::Trainer&, kernels: uintptr, initial: view[f32]) -> i32 can[Unsafe.PointerCast]:
+        # `kernels` is the address of the compiled kernels: PTX text for CUDA, a code object for ROCm. `ordinal` numbers the GPU as the driver does.
+        def open(trainer: mutable Host::Trainer&, ordinal: u32, kernels: uintptr, initial: view[f32]) -> i32 can[Unsafe.PointerCast]:
             requires Views::countable(initial)
             trainer.state_count <- initial.len.u32()
-            status: mutable i32 = Driver::open_device(&trainer.device, &trainer.context)
+            status: mutable i32 = Driver::open_device(ordinal.i32(), &trainer.device, &trainer.context)
             status <- Driver::create_stream(&trainer.stream) if status == 0
             status <- Driver::create_event(&trainer.start) if status == 0
             status <- Driver::create_event(&trainer.end) if status == 0
@@ -489,10 +506,13 @@ module Session:
             0
 
 export fn elisa_gpu_create(kernels: uintptr, initial: view[f32], message: mutable view[u8]) -> uintptr = Session::create
+export fn elisa_gpu_create_on(ordinal: u32, kernels: uintptr, initial: view[f32], message: mutable view[u8]) -> uintptr = Session::create_on
+export fn elisa_gpu_device_count(count: mutable u32&, message: mutable view[u8]) -> i32 = Session::device_count
 export fn elisa_gpu_destroy(handle: uintptr) -> void = Session::destroy
 export fn elisa_gpu_run(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 = Session::run_one
 export fn elisa_gpu_run_networks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 = Session::run
 export fn elisa_gpu_keep(values: view[f32], kept: mutable Session::KeptMemory&, message: mutable view[u8]) -> i32 = Session::keep
+export fn elisa_gpu_keep_on(ordinal: u32, values: view[f32], kept: mutable Session::KeptMemory&, message: mutable view[u8]) -> i32 = Session::keep_on
 export fn elisa_gpu_release_kept(kept: mutable Session::KeptMemory&) -> void = Session::release_kept
 export fn elisa_gpu_load_blocks(handle: uintptr, compiled: uintptr, message: mutable view[u8]) -> i32 = Session::load_blocks
 export fn elisa_gpu_invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, message: mutable view[u8]) -> i32 = Session::invert_curvature

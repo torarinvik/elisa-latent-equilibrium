@@ -200,7 +200,7 @@ module BlockReverse:
         # What one neuron is shown at one step: from the target or a probe at the last layer, else the credits of the layer above carried down.
         def signal_of(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, credited: Credited) -> f32 can[Global.Read]:
             output: u32 = credited.neuron.index % credited.call.layer.outputs
-            return BlockCredit::output_signal(chunk, credited.call, block, tape, credited.neuron.index, layers[credited.place.position].parts.rates + credited.neuron.taped) if credited.place.position + 1 == block.first_layer + block.layer_count
+            return BlockCredit::output_signal(chunk, credited.call, block, tape, credited.neuron.index, layers[credited.place.position].parts.rates, credited.neuron.taped) if credited.place.position + 1 == block.first_layer + block.layer_count
             upper: BlockLayout::Layer = layers[credited.place.position + 1]
             return carried_credits(state, upper, tape, credited.lane, credited.place.step, output) if not BlockActivity::holds_credits(upper.call)
             (BlockActivity::carried(state, upper.call, BlockActivity::written_half(credited.place.position + 1 - block.first_layer), output) can Global.Read)

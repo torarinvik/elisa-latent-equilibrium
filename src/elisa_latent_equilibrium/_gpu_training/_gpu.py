@@ -1,15 +1,15 @@
 """Native GPU command submission and packed model state."""
 from array import array
-import atexit
-from ctypes import (CDLL, Structure, addressof, byref, c_char_p, c_double, c_float, c_int, c_size_t, c_uint,
+from ctypes import (Structure, addressof, byref, c_char_p, c_double, c_float, c_int, c_size_t, c_uint, c_uint64,
                     c_ulonglong, c_void_p, cast, create_string_buffer)
 import os
-from pathlib import Path
 import sys
 from threading import Lock
 from time import perf_counter
 
 from .._descent import _QUIET_ADAM
+from .._devices import _device_kind, _device_number
+from ._backends import _VIEW, _backend, _block_kernels, _kernel_source
 
 _UINT_MAX = 2**32 - 1
 # The offset the kernels read as "this layer has no such part".
@@ -30,9 +30,6 @@ _MOMENT_PARTS = {"velocity": 17, "second_moment": 18}
 # Where a layer's layout keeps, counted back from its end, the momentum, whether it looks ahead by
 # Nesterov's rule, Adam's settings and the learning-rate scale, which follow the offsets of its parts.
 _MOMENTUM_FIELD, _NESTEROV_FIELD, _ADAM_FIELDS, _ETA_SCALE_FIELD = 7, 6, (5, 4, 3, 2), 1
-# Each backend library loaded once, and its kernels compiled once, for every trainer of the process.
-_BACKENDS = {}
-_BACKENDS_LOCK = Lock()
 
 
 # Steps per block when a chunk that leaves the weights still runs forward in blocks.
@@ -46,124 +43,7 @@ class BlockPlan(Structure):
     _fields_ = [("length", c_uint), ("phases", c_uint), ("boundary", c_uint), ("probing", c_uint),
                 ("seed", c_uint), ("continues", c_uint), ("feeds_back", c_uint), ("supervised", c_uint),
                 ("record_layer", c_uint), ("passes", c_uint), ("forgetting", c_float), ("strength", c_float), ("cut", c_float),
-                ("band", c_float), ("products", c_uint)]
-
-
-def _kernel_source(device, library):
-    """The kernels shipped beside the backend library: source Metal compiles, PTX the CUDA driver
-    compiles, or a code object HIP loads as it is."""
-    if device == "metal":
-        folder = library.with_name("_metal_sources")
-        return b"\n".join((folder / name).read_bytes() for name in ("layout.h", "training.h", "kernels.h"))
-    if device == "rocm":
-        return library.with_name("_rocm_kernels.hsaco").read_bytes()
-    return library.with_name("_cuda_kernels.ptx").read_bytes()
-
-
-# The block kernels CUDA and ROCm compile apart, which a trainer loads the first time it learns in blocks.
-_BLOCK_KERNELS = {"cuda": "_cuda_block_kernels.ptx", "rocm": "_rocm_block_kernels.hsaco"}
-
-
-def _block_kernels(device, library):
-    """The compiled block kernels shipped beside a CUDA or ROCm backend library, or None where they were not built."""
-    path = library.with_name(_BLOCK_KERNELS[device]) if device in _BLOCK_KERNELS else None
-    return path.read_bytes() if path is not None and path.exists() else None
-
-
-def _backend(device):
-    """The loaded library for `device`, and its kernels compiled once where the backend can share them.
-
-    The second value is None where each trainer compiles its own kernels.
-    """
-    with _BACKENDS_LOCK:
-        if device in _BACKENDS:
-            return _BACKENDS[device]
-        extension = ".dylib" if device == "metal" else ".so"
-        # The backend libraries lie in the package beside this subpackage.
-        library = Path(__file__).parent.with_name("_" + device + extension)
-        try:
-            native = CDLL(str(library))
-        except OSError as error:
-            raise RuntimeError(f"unable to load the {device} backend; run make {device}: {error}") from error
-        _declare(native)
-        if hasattr(native, "elisa_gpu_run_blocks"):
-            _declare_blocks(native)
-        compiled = None
-        if hasattr(native, "elisa_gpu_compile"):
-            native.elisa_gpu_compile.argtypes = [c_char_p, *_VIEW]
-            native.elisa_gpu_compile.restype = c_void_p
-            # The compiled kernels, the initial model state as a view, and the message.
-            native.elisa_gpu_create_compiled.argtypes = [c_void_p, *_VIEW, *_VIEW]
-            native.elisa_gpu_create_compiled.restype = c_void_p
-            native.elisa_gpu_release_compiled.argtypes = [c_void_p]
-            native.elisa_gpu_release_compiled.restype = None
-            error = create_string_buffer(1024)
-            compiled = native.elisa_gpu_compile(_kernel_source(device, library), error, len(error))
-            if not compiled:
-                raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
-            blocks = library.with_name("_metal_sources") / "block_kernels.metal"
-            if hasattr(native, "elisa_gpu_compile_blocks") and blocks.exists():
-                if not native.elisa_gpu_compile_blocks(compiled, blocks.read_bytes(), error, len(error)):
-                    raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
-            # Trainers hold their own references, so the shared kernels can go first at exit.
-            atexit.register(native.elisa_gpu_release_compiled, compiled)
-        _BACKENDS[device] = (native, library, compiled)
-        return _BACKENDS[device]
-
-
-def _declare(native):
-    """Give the entry points every backend exports their C signatures. Host memory crosses as a view, a pointer and
-    a length, so the backend checks every copy against the length the view carries; the room for a failure's
-    message, every entry point's last parameter, is a view too."""
-    native.elisa_gpu_create.argtypes = [c_char_p, *_VIEW, *_VIEW]
-    native.elisa_gpu_create.restype = c_void_p
-    native.elisa_gpu_destroy.argtypes = [c_void_p]
-    native.elisa_gpu_destroy.restype = None
-    native.elisa_gpu_read.argtypes = [c_void_p, *_VIEW, *_VIEW]
-    native.elisa_gpu_zero.argtypes = [c_void_p, *_VIEW, *_VIEW]
-    native.elisa_gpu_run.argtypes = [
-        c_void_p, c_void_p, c_uint, c_void_p, c_void_p, c_uint, c_uint,
-        c_uint, c_uint, c_float, c_float, c_float, c_float, c_float, c_float,
-        c_float, c_float, c_float, c_uint, c_uint, c_void_p,
-        c_void_p, c_void_p, c_void_p, c_void_p, *_VIEW,
-    ]
-    # Layer count is followed by the network count. The rest matches elisa_gpu_run.
-    native.elisa_gpu_run_networks.argtypes = [
-        c_void_p, c_void_p, c_uint, c_uint, *native.elisa_gpu_run.argtypes[3:]]
-    if hasattr(native, "elisa_gpu_keep"):
-        native.elisa_gpu_keep.argtypes = [*_VIEW, c_void_p, *_VIEW]
-        native.elisa_gpu_keep.restype = c_int
-        native.elisa_gpu_release_kept.argtypes = [c_void_p]
-        native.elisa_gpu_release_kept.restype = None
-        native.elisa_gpu_run_networks_kept.argtypes = native.elisa_gpu_run_networks.argtypes
-
-
-def _declare_blocks(native):
-    """Give the entry points of block learning their C signatures. Metal compiles its block kernels; CUDA and ROCm
-    load theirs."""
-    if hasattr(native, "elisa_gpu_compile_blocks"):
-        native.elisa_gpu_compile_blocks.argtypes = [c_void_p, c_char_p, *_VIEW]
-    if hasattr(native, "elisa_gpu_load_blocks"):
-        native.elisa_gpu_load_blocks.argtypes = [c_void_p, c_char_p, *_VIEW]
-    # Each copy takes the trainer, a view of the host's values, the first device value and the message.
-    for name in ("elisa_gpu_write", "elisa_gpu_read_blocks", "elisa_gpu_write_blocks"):
-        getattr(native, name).argtypes = [c_void_p, *_VIEW, c_uint, *_VIEW]
-    if hasattr(native, "elisa_gpu_newton"):
-        # The move, then the layer count and the network count, then the move's number.
-        native.elisa_gpu_newton.argtypes = [c_void_p, c_uint, c_uint, c_uint, c_float, *_VIEW]
-        for name in ("elisa_gpu_read_curvature", "elisa_gpu_write_curvature"):
-            getattr(native, name).argtypes = [c_void_p, *_VIEW, c_uint, *_VIEW]
-        # The layer count and the network count, then the network, its damping and its factors' correction.
-        native.elisa_gpu_invert_curvature.argtypes = [c_void_p, c_uint, c_uint, c_uint, c_float, c_float, *_VIEW]
-    if hasattr(native, "elisa_gpu_train_sequences"):
-        # The layer and network counts, the batch and the steps of every sequence together, then the call's time,
-        # plan, inputs and Gauss-Newton schedule, the losses, the outcome and the message.
-        native.elisa_gpu_train_sequences.argtypes = [c_void_p, c_void_p, c_uint, c_uint, c_uint, c_uint, *[c_void_p] * 5,
-                                                     *_VIEW]
-    # Layer count is followed by the network count.
-    native.elisa_gpu_run_blocks.argtypes = [
-        c_void_p, c_void_p, c_uint, c_uint, c_void_p, c_void_p, c_uint, c_uint,
-        c_float, c_float, c_float, c_float, c_float, c_void_p, c_void_p, c_void_p, *_VIEW]
+                ("band", c_float), ("products", c_uint), ("first_sample", c_uint), ("whole_batch", c_uint)]
 
 
 def device_state(layer, state):
@@ -191,10 +71,6 @@ class _View(Structure):
     """Host memory a backend reads or fills, with how many values it holds, as an Elisa `view` lays them out in a
     record."""
     _fields_ = [("data", c_void_p), ("len", c_size_t)]
-
-
-# The C parameters of an exported function's view parameter: where its values start, and how many there are.
-_VIEW = [c_void_p, c_size_t]
 
 
 def _view(values):
@@ -241,10 +117,12 @@ class DeviceFrames:
     trainer that made it, and Python may finalize the two in either order.
     """
 
-    def __init__(self, library, values):
+    def __init__(self, library, values, number=None):
         self._library, self._count, self._kept = library, len(values), _KeptMemory()
         error, (lent, _owner) = create_string_buffer(1024), _view(values)
-        if not library.elisa_gpu_keep(lent.data, lent.len, byref(self._kept), error, len(error)):
+        numbered = () if number is None else (number,)
+        keep = library.elisa_gpu_keep if number is None else library.elisa_gpu_keep_on
+        if not keep(*numbered, lent.data, lent.len, byref(self._kept), error, len(error)):
             raise RuntimeError(error.value.decode(errors="replace"))
 
     @property
@@ -277,19 +155,20 @@ class GPUTraining:
         self._handle = None
         self._failed = False
         self._lock = Lock()
-        if device == "metal" and sys.platform != "darwin":
+        kind, self._number = _device_kind(device), _device_number(device)
+        if kind == "metal" and sys.platform != "darwin":
             raise RuntimeError("Metal requires macOS and a Metal-capable GPU")
-        if device == "cuda" and not sys.platform.startswith("linux"):
+        if kind == "cuda" and not sys.platform.startswith("linux"):
             raise RuntimeError("CUDA requires Linux with a compatible NVIDIA GPU and CUDA toolkit")
-        if device == "rocm" and not sys.platform.startswith("linux"):
+        if kind == "rocm" and not sys.platform.startswith("linux"):
             raise RuntimeError("ROCm requires Linux with a supported AMD GPU and ROCm's HIP, hipBLAS and rocSOLVER")
         self._library, library, compiled = _backend(device)
         native = self._library
-        self._forwards_in_blocks = device in self._FORWARDS_IN_BLOCKS
+        self._forwards_in_blocks = kind in self._FORWARDS_IN_BLOCKS
         # CUDA and ROCm load the block kernels into a trainer the first time it learns in blocks; Metal compiles them
         # once for every trainer.
         loads_blocks = hasattr(native, "elisa_gpu_load_blocks")
-        self._block_kernels = _block_kernels(device, library) if loads_blocks else None
+        self._block_kernels = _block_kernels(kind, library) if loads_blocks else None
         self._holds_blocks = not loads_blocks
 
         initial = array("f")
@@ -329,9 +208,12 @@ class GPUTraining:
         error, (lent, _owner) = create_string_buffer(1024), _view(initial)
         if compiled is not None:
             self._handle = native.elisa_gpu_create_compiled(compiled, lent.data, lent.len, error, len(error))
-        else:
-            self._handle = native.elisa_gpu_create(_kernel_source(device, library), lent.data, lent.len, error,
+        elif self._number is None:
+            self._handle = native.elisa_gpu_create(_kernel_source(kind, library), lent.data, lent.len, error,
                                                    len(error))
+        else:
+            self._handle = native.elisa_gpu_create_on(self._number, _kernel_source(kind, library), lent.data, lent.len,
+                                                      error, len(error))
         if not self._handle:
             raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
         self.seconds = 0.
@@ -344,7 +226,7 @@ class GPUTraining:
 
     def keep_frames(self, values):
         """`values` in device memory that `run` reads as its frames or signals, uploaded once."""
-        return DeviceFrames(self._library, values)
+        return DeviceFrames(self._library, values, self._number)
 
     def keeps(self, moment):
         """Whether the layers keep `moment`, one of the moments `_MOMENT_PARTS` names."""
@@ -505,6 +387,41 @@ class GPUTraining:
     def set_gradient(self, values, network=0):
         """Replace each of a network's gradients, for a block's step to move its parameters along."""
         self._copy(self._library.elisa_gpu_write_blocks, values, network * self._block_kept)
+
+    @property
+    def neuron_count(self):
+        """How many neurons each network has, over all its layers."""
+        return (self._block_kept - self.parameter_count) // 3
+
+    def calibration(self, network=0):
+        """What a network keeps for the calibrated boundary: each neuron's running sum of products, then of squares,
+        then its gain, the neurons layer by layer."""
+        values = array("f", [0.]) * (3 * self.neuron_count)
+        self._copy(self._library.elisa_gpu_read_blocks, values, network * self._block_kept + self.parameter_count)
+        return values
+
+    def set_calibration(self, values, network=0):
+        """Replace what a network keeps for the calibrated boundary, laid out as `calibration` gives it."""
+        self._copy(self._library.elisa_gpu_write_blocks, values, network * self._block_kept + self.parameter_count)
+
+    @property
+    def block_stride(self):
+        """How many values each network keeps in the block buffer from call to call: its gradient, then what
+        `calibration` gives."""
+        return self._block_kept
+
+    def block_memory(self):
+        """Where the block buffer lies: its address, how many FP32 values it holds, and the stream, or on Metal the
+        command queue, that orders the work on it. Each network's values lie `block_stride` after the network's
+        before it. The address holds until the next call that runs blocks."""
+        place, error = (c_uint64 * 3)(), create_string_buffer(1024)
+        with self._lock:
+            self._check_state()
+            if not hasattr(self._library, "elisa_gpu_block_memory"):
+                raise RuntimeError("this backend was built before it reported its block buffer; rebuild it")
+            if not self._library.elisa_gpu_block_memory(self._handle, place, len(place), error, len(error)):
+                raise RuntimeError(error.value.decode(errors="replace"))
+        return tuple(place)
 
     @property
     def keeps_curvature(self):

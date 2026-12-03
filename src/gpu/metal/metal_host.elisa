@@ -11,6 +11,7 @@ include "../host_views.elisa"
 include "./objc_runtime.elisa"
 
 extern MTLCreateSystemDefaultDevice() -> uintptr
+extern MTLCopyAllDevices() -> uintptr
 extern calloc(count: usize, size: usize) -> uintptr
 extern free(address: uintptr) -> void
 extern memcpy(destination: uintptr, source: uintptr, bytes: usize) -> uintptr
@@ -381,3 +382,23 @@ module Profile:
 
         def store(slots: mutable uintptr&, slot: usize, command_buffer: uintptr) -> void:
             slots[slot] <- command_buffer
+
+"""
+The Metal devices a trainer may open: the system's default, or one chosen
+by its number in the order MTLCopyAllDevices lists the machine's devices.
+"""
+module Devices:
+    public:
+        # The number that asks for the system's default device rather than a numbered one.
+        const DEFAULT: u32 = 4294967295
+
+        # How many Metal devices this machine has.
+        def count() -> u32:
+            devices: uintptr = MTLCopyAllDevices()
+            Objc::release_after[u32](devices, Objc::call(devices, "count").u32())
+
+        # Device `ordinal`, or the default where it is DEFAULT, with one ownership for the caller; zero where there is no such device.
+        def opened(ordinal: u32) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return MTLCreateSystemDefaultDevice() if ordinal == DEFAULT
+            devices: uintptr = MTLCopyAllDevices()
+            Objc::release_after[uintptr](devices, Objc::retained(Objc::send_one(devices, Objc::selector("objectAtIndex:"), ordinal.usize())) if ordinal.usize() < Objc::call(devices, "count") else 0)

@@ -89,7 +89,9 @@ Objective-C runtime
 which the device compiles when the first Metal model of a process is
 created. Every later model, copy and population reuses those compiled
 kernels, and each holds its own reference to them, so a model stays
-usable however long it outlives the others.
+usable however long it outlives the others. `"metal"` opens the system's
+default GPU; `"metal:1"` opens the second GPU `MTLCopyAllDevices` lists, and
+each numbered device compiles the kernels once for its own models.
 
 A chunk's work on Metal is a list of segments: each layer's forward pass,
 feedback and updates, step after step. The host
@@ -429,7 +431,9 @@ GPUs, HIP, hipBLAS and rocSOLVER
 ([`src/gpu/hip_driver.elisa`](../src/gpu/hip_driver.elisa)) for AMD GPUs.
 [`src/gpu/cuda.elisa`](../src/gpu/cuda.elisa) and
 [`src/gpu/rocm.elisa`](../src/gpu/rocm.elisa) each pair one driver with
-the host.
+the host. A model opens the GPU its device names, `"cuda:1"` the driver's
+device 1, and `"cuda"` alone device 0; on CUDA it takes that device's
+primary context, which every model on the device shares.
 
 The kernels ([`src/gpu/gpu_kernels.elisa`](../src/gpu/gpu_kernels.elisa))
 use the standard library's GPU module, so the same source compiles for
