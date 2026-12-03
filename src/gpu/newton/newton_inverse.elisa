@@ -129,12 +129,13 @@ module NewtonInverse:
             for taken in 0..<NewtonSums::share(size, thread) |sum: f32 = 0.0| -> sum:
                 sum <- sum + curvature[first + (thread + taken * Gpu::threads_per_block()) * (size + 1)]
 
-        # A factor's value as the solver is given it, with `trace` the trace of the factor over the layer's neurons.
+        # A factor's value as the solver is given it, with `trace` the trace of the factor over the layer's neurons, and on the diagonal raised by the call's cover.
         def damped(value: f32, trace: f32, call: NewtonLayout::Call, entry: Entry) -> f32:
             on_diagonal: f32 = 1.0 if entry.place % (entry.size + 1) == 0 else 0.0
+            raised: f32 = 1.0 + on_diagonal * call.cover * entry.size.f32()
             match entry.factor:
-                NewtonLayout::Factor.OverNeurons: value / trace + on_diagonal * call.damping / entry.size.f32()
-                NewtonLayout::Factor.OverInputs: (value + on_diagonal * call.damping * trace / entry.size.f32()) / call.correction
+                NewtonLayout::Factor.OverNeurons: (value / trace + on_diagonal * call.damping / entry.size.f32()) * raised
+                NewtonLayout::Factor.OverInputs: (value + on_diagonal * call.damping * trace / entry.size.f32()) / call.correction * raised
 
 @callconv(gpu_kernel)
 def newton_trace_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:

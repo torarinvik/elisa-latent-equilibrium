@@ -23,15 +23,21 @@ NEWTON = dict(optimizer="gauss_newton", eta=1.0, probe_every=2, boundary="zero")
 # one step's moves agree with the host's double-precision ones to a few parts in a thousand of the largest move. The
 # check allows one part in a hundred; a misplaced operand or scale would miss by far more.
 HALF_RELATIVE = 1e-2
+# The share of itself by which every diagonal value of a damped factor of n rows is raised, times n, when the device
+# inverts a network's factors anew after its decomposition failed: NewtonCover::SHARE in newton_layout.elisa.
+COVER_SHARE = 2.0 ** -21
+# Layers whose factors are 256 and 257 rows wide, which the solver inverts, and 5 and 8, which the kernels invert:
+# sizes for which factors of ones and their raised diagonals are exact in single precision.
+COVERED_WIDTHS = (4, 256, 8)
 
 
-def inputs_of(network=0):
-    return [[[sin(.7 * step + sample + feature + network) for feature in range(WIDTHS[0])] for sample in range(BATCH)]
+def inputs_of(network=0, widths=WIDTHS):
+    return [[[sin(.7 * step + sample + feature + network) for feature in range(widths[0])] for sample in range(BATCH)]
             for step in range(STEPS)]
 
 
-def targets_of(network=0):
-    return [[[.5 * sin(.3 * step + 2 * sample + output - network) for output in range(WIDTHS[-1])]
+def targets_of(network=0, widths=WIDTHS):
+    return [[[.5 * sin(.3 * step + 2 * sample + output - network) for output in range(widths[-1])]
              for sample in range(BATCH)] for step in range(STEPS)]
 
 
@@ -160,6 +166,30 @@ class DeviceNewton(unittest.TestCase):
         expected_losses, expected_weights, _ = trained(False, STEPS)
         self.assert_close(losses, expected_losses, 5, "losses")
         self.assert_close(weights, expected_weights, 4, "parameters")
+
+    def test_the_device_inverts_anew_with_raised_diagonals_the_factors_it_refused(self):
+        """A factor of ones is singular, so the first decomposition meets a zero pivot and refuses the network's
+        factors. Taken anew, every diagonal value of a damped factor of n rows is multiplied by one plus n times the
+        cover's share, and the device inverts that itself instead of leaving it to the host. Without damping, a
+        factor over a layer's neurons is divided by its trace and one over its inputs is taken as it is."""
+        import numpy
+        model = MultilayerGLE.from_widths(BATCH, COVERED_WIDTHS, seed=0, device=BLOCK_DEVICE)
+        model.train_blocks(inputs_of(widths=COVERED_WIDTHS), targets_of(widths=COVERED_WIDTHS), block=STEPS,
+                           **NEWTON, **INTEGRATION)
+        shapes = list(zip(COVERED_WIDTHS[1:], COVERED_WIDTHS[:-1]))
+        sizes = [size for outputs, inputs in shapes for size in (outputs, inputs + 1)]
+        factors = numpy.concatenate([numpy.full(size * size, 1 / 256, dtype=numpy.float32) for size in sizes])
+        model._gpu.write_curvature(factors, 0)
+        self.assertTrue(model._gpu.invert_curvature(0, 0.0, 1.0))
+        inverses, first = numpy.empty_like(factors), 0
+        model._gpu.read_curvature(inverses, len(factors))
+        for place, size in enumerate(sizes):
+            damped = numpy.full((size, size), 1 / size if place % 2 == 0 else 1 / 256)
+            raised = damped + numpy.diag(numpy.diag(damped)) * COVER_SHARE * size
+            expected = numpy.linalg.inv(raised)
+            inverse = inverses[first:first + size * size].reshape(size, size)
+            self.assertLess(float(abs(inverse - expected).max()), 1e-2 * float(abs(expected).max()), msg=f"{size} rows")
+            first += size * size
 
     def test_the_curvature_shows_the_factors_the_device_keeps(self):
         for widths in (WIDTHS, WIDE_WIDTHS):

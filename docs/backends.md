@@ -386,9 +386,10 @@ Gauss-Newton steps it queues the moves Python would otherwise ask for
 between a block's passes: the hold of the gradient, the probe and its
 fold into the factors, the inversion of every network's damped factors
 and the step's products. After an inversion it waits to read what each
-factor reported, and where one was not positive definite it stops before
-that block's step and says so, for Python to invert that network's
-factors and call again from the step.
+factor reported. Where one was not positive definite it inverts that
+network's factors anew with their diagonals raised, as below, and where
+that fails too it stops before that block's step and says so, for Python
+to invert that network's factors and call again from the step.
 
 Every buffer Python hands the call arrives with its length, as a view,
 and the host checks each against the call before it reads any of them:
@@ -510,9 +511,16 @@ factors go round the solvers in turn.
 Every solver starts after the work queued before the inversion, and the
 trainer's stream waits for all of them before the inverses are used. Each
 inversion's reports stay in the curvature buffer, a run of layers' reports
-side by side; where one says a damped factor was not positive definite in
-single precision, the host reads that network's factors, inverts them
-damped in double precision, and writes the inverses back.
+side by side. Where one says a damped factor was not positive definite in
+single precision, the device inverts that network's factors anew with
+every diagonal value raised by a small share of itself: 2^-21 (about
+4.8e-7) times the factor's rows. A single-precision Cholesky decomposition
+fails where the factor, scaled to a unit diagonal, has an eigenvalue under
+a few times its rows times the precision's rounding, which happens to
+wide factors drawn from few probes; the raise lifts every eigenvalue above
+that. Only where this too fails does the host read the network's factors,
+invert them damped in double precision, and write the inverses back,
+which takes seconds for factors of thousands of rows.
 `learner.curvature` reads the factors from the device when it is asked for
 them.
 

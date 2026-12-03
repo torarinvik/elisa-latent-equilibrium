@@ -246,8 +246,9 @@ def _sequence_at(values, sequence, sequences, networks, shape):
 
 
 def _newton(model, chunk, settings, shares, options):
-    """The sequences with Gauss-Newton steps, on the device. Where an inversion is refused the host inverts that
-    network's factors and the device goes on from the step it stopped before."""
+    """The sequences with Gauss-Newton steps, on the device. Where an inversion is refused even when the device
+    takes it anew with the diagonals raised, the host inverts that network's factors and the device goes on from
+    the step it stopped before."""
     gpu, learner = model._gpu, model._block_learner
     preconditioner = learner.preconditioner(_newton_settings(model, options))
     source, batch, steps, time = chunk

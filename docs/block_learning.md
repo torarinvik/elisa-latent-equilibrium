@@ -98,8 +98,9 @@ neurons' dynamics before each, scales each one's learning rate, counts
 Adam's steps, and runs Gauss-Newton's probes, inversions and steps between
 a sequence's passes. Python's work is the same for one sequence or a
 thousand. Where the device finds a damped curvature factor that is not
-positive definite, Python inverts that factor and the device goes on from
-the step it stopped before. On Metal, and where Gauss-Newton's products
+positive definite, it inverts the factors anew with their diagonals raised
+a little, and only where that fails too does Python invert them and the
+device go on from the step it stopped before. On Metal, and where Gauss-Newton's products
 stay on the host, each sequence is a `train_blocks()` call of its own.
 [The backends' notes](backends.md#block-learning) say how the device runs
 the sequences.

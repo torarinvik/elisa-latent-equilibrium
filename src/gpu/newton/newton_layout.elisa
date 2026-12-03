@@ -35,6 +35,18 @@ const module NewtonInversion:
     SOLVED_FROM: u32 = 256
     THREADS: u32 = 256
 
+"""
+How far a damped factor's diagonal is raised when the device inverts it
+anew after its decomposition failed. A single-precision Cholesky
+decomposition of n rows can fail where the factor, scaled to a unit
+diagonal, has an eigenvalue under a few times n times the precision's unit
+rounding, 2^-24. Taken anew, every diagonal value of a damped factor of n
+rows is multiplied by one plus SHARE times n, which lifts every such
+eigenvalue above eight times n times the unit rounding.
+"""
+const module NewtonCover:
+    SHARE: f32 = 0.000000476837158203125
+
 module NewtonLayout:
     public:
         """
@@ -89,8 +101,11 @@ module NewtonLayout:
         writes, the root mean square a layer's step is bounded to, zero for
         none, and how much of itself a factor keeps when a probe is folded
         into it. An inversion works on one network: `network`, with its
-        damping relative to the mean curvature and the share of their
-        final weight that the factors' running means have reached.
+        damping relative to the mean curvature, the share of their final
+        weight that the factors' running means have reached, and `cover`,
+        zero unless the inversion is taken anew after a failed
+        decomposition: then every diagonal value of a damped factor of n
+        rows is multiplied by one plus `cover` times n.
         """
         struct Call:
             first_layer: u32
@@ -105,6 +120,7 @@ module NewtonLayout:
             network: u32
             damping: f32
             correction: f32
+            cover: f32
 
         # Where the gradient that `target` names starts among a layer's matrices.
         def gradient_of(parts: Parts, target: Target) -> u32:

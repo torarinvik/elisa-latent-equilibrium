@@ -531,8 +531,10 @@ class GPUTraining:
     def invert_curvature(self, network, damping, correction):
         """Invert a network's damped factors on the device, where its Gauss-Newton step reads them: `damping` is
         relative to the mean curvature, and `correction` the share of their final weight that the factors' running
-        means have reached. Returns whether the device's solver found the damped factors positive definite; where
-        it did not, the inverses it left are unfit for a step."""
+        means have reached. Where the device's solver finds a damped factor not positive definite, the device
+        inverts the factors anew with every diagonal value raised by a share of itself that covers single
+        precision's rounding over the factor's rows. Returns whether the last inversion found them positive
+        definite; where it did not, the inverses it left are unfit for a step."""
         error = create_string_buffer(1024)
         with self._lock:
             self._check_state()

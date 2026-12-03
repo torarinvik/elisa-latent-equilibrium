@@ -176,15 +176,37 @@ module NewtonTurns:
             status <- Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Fold(decay: schedule.decay, products: turn.plan.products)) if status == 0
             status
 
-        # Inverts every network's damped factors, under its own damping, their running means at `correction` of their final weight.
+        """
+        Inverts every network's damped factors, under its own damping, their
+        running means at `correction` of their final weight, and reads what
+        the inversions reported to the host. Where the reports refuse a
+        network's factors, it inverts them anew with their diagonals raised
+        by the cover `Newton::covered` names and reads the reports again.
+        """
         def inverted(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, correction: f32) -> i32 can[Unsafe.PointerCast]:
-            for network in 0..<turn.sizes.networks |status: i32 = 0| -> status:
-                status <- Newton::invert(trainer, Newton::inversion_for(trainer, turn.sizes.networks, turn.chunk.layer_count, network, given.dampings[network.usize()], correction)) if status == 0
+            status: mutable i32 = attempted(trainer, turn, given, correction, Attempt.First)
+            status <- attempted(trainer, turn, given, correction, Attempt.Anew) if status == 0 and any_refused(trainer, turn)
+            status
 
-        # Whether an inversion's reports say a network's damped factor was not positive definite; the host waits for the reports, and a failed read counts as a refusal, so the caller inverts on the host.
-        def any_refused(trainer: mutable Host::Trainer&, turn: Sequences::Turn) -> bool can[Unsafe.PointerCast]:
-            call: NewtonLayout::Call = Newton::call_for(trainer, turn.sizes.networks, turn.chunk.layer_count)
-            read_reports(trainer, call) != 0 or Newton::refused(trainer, call.networks * NewtonStatuses::A_LAYER * call.layer_count)
+        # Which inversion of the block's factors the host takes: every network's first, then anew, covered, each network's the reports refused.
+        enum Attempt:
+            First
+            Anew
+
+        # Inverts the damped factors of the networks that `attempt` names, then reads every network's reports to the host.
+        def attempted(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, correction: f32, attempt: Attempt) -> i32 can[Unsafe.PointerCast]:
+            inverting: i32 =
+                each: u32 = NewtonStatuses::A_LAYER * turn.chunk.layer_count
+                for network in 0..<turn.sizes.networks |status: i32 = 0| -> status:
+                    call: NewtonLayout::Call = Newton::inversion_for(trainer, turn.sizes.networks, turn.chunk.layer_count, network, given.dampings[network.usize()], correction)
+                    match attempt:
+                        Attempt.First: status <- Newton::invert(trainer, call) if status == 0
+                        Attempt.Anew: status <- Newton::invert(trainer, Newton::covered(call)) if status == 0 and Newton::refused(trainer, network * each, each)
+            read_reports(trainer, Newton::call_for(trainer, turn.sizes.networks, turn.chunk.layer_count)) if inverting == 0 else inverting
+
+        # Whether the reports of the block's inversions, as the host last read them, say a network's damped factor was not positive definite.
+        def any_refused(trainer: Host::Trainer&, turn: Sequences::Turn) -> bool can[Unsafe.PointerCast]:
+            Newton::refused(trainer, 0, turn.sizes.networks * NewtonStatuses::A_LAYER * turn.chunk.layer_count)
 
         # Copies what every network's inversions reported to the host and waits for it; each network's reports lie at the end of its share of the curvature buffer.
         def read_reports(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> i32:

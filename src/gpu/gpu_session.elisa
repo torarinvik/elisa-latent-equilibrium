@@ -179,19 +179,19 @@ module Session:
         networks of `layer_count` layers each on the device, where the
         Gauss-Newton step reads them: `damping` is relative to the mean
         curvature, and `correction` the share of their final weight that
-        the factors' running means have reached. Returns what the inversion
-        came to as `Inversion` numbers it, with `message` describing a
-        failure.
+        the factors' running means have reached. Where the solver finds a
+        damped factor not positive definite in single precision, it inverts
+        the network's factors anew, each diagonal raised by the cover
+        `Newton::covered` names. Returns what the last inversion came to as
+        `Inversion` numbers it, with `message` describing a failure.
         """
         def invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "an inversion needs the factors a probe of these networks left") if not Newton::ready(trainer, network_count, layer_count) or network >= network_count or correction <= 0.0
             call: NewtonLayout::Call = Newton::inversion_for(trainer, network_count, layer_count, network, damping, correction)
             return Message::fail(message, "an inversion needs the factors a probe of these networks left") if trainer.workspace.blocks.curvature.count < (call.networks * call.stride).usize()
-            status: i32 =
-                current: i32 = Driver::make_current(trainer.device, trainer.context)
-                Newton::invert(trainer, call) if current == 0 else current
-            inverted(trainer, call, message).i32() if status == 0 else Message::reported(message, status)
+            current: i32 = Driver::make_current(trainer.device, trainer.context)
+            (covered_where_refused(trainer, call, message) if current == 0 else judged(message, current, false)).i32()
 
         """
         Runs the phases `plan` asks of every block of one chunk of each of
@@ -235,13 +235,23 @@ module Session:
             Inverted = 1
             Refused = 2
 
+        # What inverting the call's network's damped factors came to, taken anew with the diagonals raised by the cover where the solver refused them.
+        def covered_where_refused(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> Inversion can[Unsafe.PointerCast]:
+            first: Inversion = attempted(trainer, call, message)
+            attempted(trainer, Newton::covered(call), message) if first == Inversion.Refused else first
+
+        # What one inversion of the call's network's damped factors came to.
+        def attempted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> Inversion can[Unsafe.PointerCast]:
+            status: i32 = Newton::invert(trainer, call)
+            inverted(trainer, call, message) if status == 0 else judged(message, status, false)
+
         # What the inversion of the call's network came to, by the solver's reports, which the host reads in one piece: one that is not of success refuses the inverses.
         def inverted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> Inversion can[Unsafe.PointerCast]:
             count: u32 = NewtonStatuses::A_LAYER * call.layer_count
             copied: i32 =
                 reserved: i32 = Pinned::reserve[u32](&trainer.workspace.blocks.reports, count.usize())
                 Copies::copied_out(trainer, trainer.workspace.blocks.reports.address, Buffer::float_at(&trainer.workspace.blocks.curvature, NewtonLayout::statuses(call, call.network)), count.usize()) if reserved == 0 else reserved
-            judged(message, copied, copied == 0 and Newton::refused(trainer, count))
+            judged(message, copied, copied == 0 and Newton::refused(trainer, 0, count))
 
         # A failure, with `message` describing it, where reading the solver's reports gave `status`; else what the reports say: whether one was not of success.
         def judged(message: mutable view[u8], status: i32, refused: bool) -> Inversion can[Unsafe.PointerCast]:

@@ -179,9 +179,11 @@ class DevicePreconditioner(Preconditioner):
     network's curvature the inverses are taken anew on the device, in
     single precision: a block of threads inverts each narrow factor and
     the device's solver each wide one. Where a damped factor proves not
-    positive definite in single precision, the host reads that network's
-    factors and writes their inverses instead. The curvatures' factors are
-    the device's as of the last `refresh`.
+    positive definite in single precision, the device inverts the network's
+    factors anew with every diagonal value raised by a share of itself that
+    covers the rounding over the factor's rows; where that fails too, the
+    host reads the network's factors and writes their inverses instead. The
+    curvatures' factors are the device's as of the last `refresh`.
     """
 
     def __init__(self, curvatures):

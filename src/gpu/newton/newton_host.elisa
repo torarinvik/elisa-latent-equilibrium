@@ -41,7 +41,7 @@ module Newton:
         def call_for(trainer: Host::Trainer&, networks: u32, layer_count: u32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
             requires ready(trainer, networks, layer_count)
             table: BlockLayout::Layer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast)
-            NewtonLayout::Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(table, layer_count), factors: NewtonLayout::factors_in(table, 0, layer_count), stride: NewtonLayout::stride_of(table, 0, layer_count), target: NewtonLayout::Target.Held, bound: 0.0, decay: 0.0, network: 0, damping: 0.0, correction: 1.0}
+            NewtonLayout::Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(table, layer_count), factors: NewtonLayout::factors_in(table, 0, layer_count), stride: NewtonLayout::stride_of(table, 0, layer_count), target: NewtonLayout::Target.Held, bound: 0.0, decay: 0.0, network: 0, damping: 0.0, correction: 1.0, cover: 0.0}
 
         # What the kernels are told for the inversion of network `network`'s factors under `damping`, their running means at `correction` of their final weight.
         def inversion_for(trainer: Host::Trainer&, networks: u32, layer_count: u32, network: u32, damping: f32, correction: f32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
@@ -69,11 +69,15 @@ module Newton:
             status <- launch(trainer, trainer.kernels.blocks.inverse.mirror, Launch::groups(call.factors), KernelThreads::GROUP, call) if status == 0
             status
 
-        # Whether one of the first `count` reports of inversions that the host read from the device, into the trainer's pinned reports, is not of success: a damped factor was not positive definite in single precision.
-        def refused(trainer: Host::Trainer&, count: u32) -> bool can[Unsafe.PointerCast]:
-            requires trainer.workspace.blocks.reports.count >= count.usize()
+        # The call taken anew after a failed decomposition: every diagonal value of a damped factor raised by the cover, NewtonCover::SHARE times the factor's rows of itself.
+        def covered(call: NewtonLayout::Call) -> NewtonLayout::Call:
+            NewtonLayout::Call{..call, cover: NewtonCover::SHARE}
+
+        # Whether one of the `count` reports of inversions from report `first` on, which the host read from the device into the trainer's pinned reports, is not of success: a damped factor was not positive definite in single precision.
+        def refused(trainer: Host::Trainer&, first: u32, count: u32) -> bool can[Unsafe.PointerCast]:
+            requires trainer.workspace.blocks.reports.count >= (first + count).usize()
             reports: u32& = (trainer.workspace.blocks.reports.address.cast[u32&] can Unsafe.PointerCast)
-            for place in 0..<count |found: bool = false| -> found:
+            for place in first..<first + count |found: bool = false| -> found:
                 found <- found or reports[place] != 0
 
     private:
