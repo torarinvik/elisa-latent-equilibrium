@@ -382,45 +382,20 @@ layer's rates over a sequence without targets and without moving a weight,
 which scores a network trained in blocks at the cost of its forward pass.
 
 `train_sequences()` trains on many independent sequences, such as the
-examples of a dataset, in one call. Each sequence starts from a fresh
-state and is one block with the zero boundary, so it ends the way
-`reset_state()` followed by `train_blocks(..., block=steps,
-boundary="zero")` would. On CUDA and ROCm the GPU runs every sequence of
-the call, its updates included, without returning to Python in between:
-
-```python
-# inputs: (sequences, steps, batch, inputs); targets: (sequences, steps, batch, outputs)
-losses = model.train_sequences(inputs, targets, dt=0.05, tau_m=0.05, tau_r=0.05, eta=0.002, optimizer="adam")
-```
-
-It returns one loss per sequence. `eta` may also be one learning rate per
-sequence, such as a schedule.
-
-A dataset trained on epoch after epoch can stay on the GPU.
-`keep_examples()` copies its examples there once, each one sample's
-frames and targets at every step. `train_examples()` then takes, for each
-sequence, the numbers of the examples that make up its batch, and the GPU
-gathers them itself:
-
-```python
-# inputs: (examples, steps, inputs); targets: (examples, steps, outputs)
-examples = model.keep_examples(inputs, targets)
-# batches: (sequences, batch) example numbers, such as a shuffled epoch
-losses = model.train_examples(examples, batches, dt=0.05, tau_m=0.05, tau_r=0.05, eta=0.002, optimizer="adam")
-```
-
-It trains exactly as `train_sequences()` would on the sequences the
-numbers name.
+examples of a dataset, in one call, each from a fresh state and as one
+block with the zero boundary. `keep_examples()` keeps a dataset's examples
+on the GPU, and `train_examples()` then trains on sequences named by their
+examples' numbers, with nothing copied from the host.
+[Many sequences in one call](docs/block_learning.md#many-sequences-in-one-call)
+describes both.
 
 `before_step=` runs a function of yours between each block's gradient and
-its step. It receives a `BlockPause`, which reads and replaces the gradient
-the step will follow, what the calibrated boundary keeps, and the block's
-losses, and says where the block buffer lies on the device. Processes that
-each train on part of a batch use it to add their gradients before any of
-them steps; `first_sample=` and `whole_batch=` then tell Gauss-Newton's
-probes where the part lies, so each sample draws the noise it would in the
-whole batch. [Block learning](docs/block_learning.md#between-the-gradient-and-the-step)
-describes both.
+its step. It reads and replaces the gradient, the calibrated boundary's
+sums and the losses, and gets the gradient buffer's device address and
+stream. With it, processes that each train on part of a batch add their
+gradients before any of them steps; `first_sample=` and `whole_batch=` say
+where the part lies, so noise is drawn per sample as in the whole batch.
+[Block learning](docs/block_learning.md#between-the-gradient-and-the-step) describes both.
 
 ## Activations, time constants and learned feedback
 
@@ -501,67 +476,22 @@ network.train(inputs, targets, dt=0.1, tau_m=0.4, tau_r=0.4, eta=0.01,
 ## Train many networks together
 
 `GLEPopulation` trains independent networks of one shape, each on its own
-data:
+data, in the same kernel launches on a GPU, so a network too small to fill
+the GPU alone costs little more as part of a population:
 
 ```python
 from elisa_latent_equilibrium import GLEPopulation
 
-population = GLEPopulation(networks, device="cuda")
-losses = population.train(inputs, targets, **settings)
+population = GLEPopulation.from_widths(8, 32, (2, 16, 1), seed=0, device="cuda")
+losses = population.fit(inputs, targets, epochs=20, dt=0.05, tau_m=0.05, tau_r=0.05, eta=0.002)
 ```
 
-`networks` are CPU `MultilayerGLE` models with the same batch size and layer
-widths. On a GPU they also share each layer's activation and which of its
-options are set. Inputs and targets hold one chunk per network: an FP32 buffer of
-shape `(networks, steps, batch, width)`, or a sequence of the chunks
-`MultilayerGLE.train()` accepts. `train()` returns one loss per network,
-and with `momentum=` or `optimizer="adam"` each network keeps moments of its
-own; the networks share one count of Adam steps.
-`to_device(inputs, targets)` packs a chunk once and keeps it on the
-population's device as two `DeviceChunk`s, which `train()` takes in place of
-buffers: a chunk trained on again and again then crosses to a CUDA or ROCm
-device once rather than with every call. On a GPU,
-`train_blocks()` trains every network with exact credit over blocks, as
-`MultilayerGLE.train_blocks()` does, with gains, moments and Gauss-Newton
-curvature of its own, and returns one loss per network; the trust region
-keeps or refuses each network's Gauss-Newton step by its own loss.
-`GLEPopulation.from_widths(count, batch, widths, seed=0)` builds `count`
-networks as `MultilayerGLE.from_widths` does, each from its own seeds, for
-an ensemble or a sweep over starting weights. `state_dicts()` and `GLEPopulation.from_state_dicts()` save and restore the
-whole population, and `save(path)` and `GLEPopulation.load(path)` keep it in
-a JSON file. `fit(inputs, targets, epochs=..., **settings)` trains
-every network for several passes as `MultilayerGLE.fit()` does and returns
-each pass's losses, one per network; `verbose=True` prints each pass's
-lowest, mean and highest loss, and `shuffle`, `hold`, `seed`, `repeat`,
-`validation`, `score`, `patience`, `restore_best` and `checkpoint` work as
-they do for one network. Each validation entry holds one loss per network,
-and a score function takes the population and returns one number per
-network; patience, `restore_best`, checkpoints and `reduce_on_plateau`
-follow the mean over the networks. `load_state_dicts(checkpoints)` puts checkpoints
-into a population of the same shape on its own device.
-`predict(inputs, **settings)` returns each network's output rates for its
-own inputs, and `evaluate(inputs, targets, **settings)` returns each
-network's loss with learning off; both leave the population unchanged.
-`set_eta_scale(layer, scale)` freezes or scales a layer in every network,
-`copy()` makes an independent population, and `network(position)` takes one
-network out as a `MultilayerGLE`, for example the best one of a sweep.
-
-`python3 -m examples.ensemble` trains eight differently seeded networks on
-the two-moons set together, restores the epoch with the lowest mean
-validation loss, and averages their votes on held-out samples.
-
-On a GPU every network trains in the same kernel launches, so a network
-too small to fill the GPU alone costs little more as part of a population.
-An FP32 buffer backed by `bytes` is uploaded without copying. On the CPU
-each thread takes networks a few steps at a time: the one that has come
-least far that no other thread holds. The networks advance together, and a
-slower core holds a network for a few steps rather than a whole chunk.
-
-`PopulationFitting` is the epoch loop behind `GLEPopulation.fit`. A class
-of your own that trains many networks of one shape, such as one that
-spreads them over several processes, gets the same `fit`, with patience,
-the best epoch, checkpoints and schedules, by subclassing it; its
-docstring lists the methods the loop calls.
+It offers what a `MultilayerGLE` does, `train`, `train_blocks`, `fit`,
+`predict`, `evaluate`, saving and loading, with one result per network.
+`python3 -m examples.ensemble` trains eight differently seeded networks
+together and averages their votes. [Populations](docs/populations.md)
+describes every method, and `PopulationFitting`, the epoch loop that a
+class of your own can reuse.
 
 ## API at a glance
 
@@ -661,15 +591,9 @@ what it computes, that block learning on a GPU matches its references, and
 that the GPU hosts refuse memory that does not fit, `tests/training` covers fitting, populations, datasets
 and scores, and `tests/example_scripts` runs the examples end to end.
 
-Use `python3 -m benchmarks.devices cpu metal` or
-`python3 -m benchmarks.devices cpu cuda`, or `rocm`, to compare backends on your machine.
-Use `--sweep` to compare batch sizes and `--phases` to time individual GPU
-training phases. `python3 -m benchmarks.population cpu cuda` times a
-population against the number of networks trained together. Where PyTorch
-is installed, `python3 -m benchmarks.compare_torch cpu cuda` times the
-library beside the same training step in PyTorch, eager, compiled and, on
-CUDA, as one graph per chunk, and reports how far each one's weights end up
-from the library's.
+`python3 -m benchmarks.devices cpu metal`, or `cuda` or `rocm`, compares
+backends on your machine; [the benchmarks' guide](benchmarks/README.md)
+lists every benchmark and its options.
 
 ## License
 

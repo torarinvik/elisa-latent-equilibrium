@@ -1,0 +1,20 @@
+# Benchmarks
+
+Each benchmark runs from the repository root as a module, with the devices
+to compare as its arguments.
+
+| Command | What it times |
+| --- | --- |
+| `python3 -m benchmarks.devices cpu metal` | Training on each device, here the CPU and Metal; name `cuda` or `rocm` for those backends. `--sweep` compares batch sizes, and `--phases` times each phase of a GPU's training step. |
+| `python3 -m benchmarks.population cpu cuda` | A population against the number of networks trained together. |
+| `python3 -m benchmarks.compare_torch cpu cuda` | The library beside the same training step in PyTorch, eager, compiled and, on CUDA, as one graph per chunk, and how far each one's weights end up from the library's. It needs PyTorch. |
+| `python3 -m benchmarks.compare_backprop --device cuda` | A whole-sequence block update beside backpropagation through time in PyTorch, on one GPU. It needs PyTorch. |
+| `python3 -m benchmarks.mnist1d_race --data mnist1d_data.pkl --arm ARM` | Training the MNIST-1D network to held-out accuracy with the library and with backpropagation in PyTorch, on one GPU. It needs PyTorch and the MNIST-1D pickle. |
+| `python3 -m benchmarks.multilayer` | A multilayer network's training step on the CPU. |
+| `python3 -m benchmarks.two_layer` | The median microseconds per step of a two-layer network. |
+
+`torch_reference.py` is the library's training step in PyTorch, and
+`backprop_reference.py` the network block learning trains, trained by
+backpropagation through time. The tests check the first against the
+library where PyTorch is installed. The library itself never needs
+PyTorch.
