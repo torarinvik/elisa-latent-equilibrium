@@ -54,6 +54,14 @@ module Objc:
         def send_object_flags_counts_floats(receiver: uintptr, selector: uintptr, object: uintptr, flags: (first: bool, second: bool), counts: (first: usize, second: usize, third: usize), floats: (first: f64, second: f64)) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             entry().call_as[fn(uintptr, uintptr, uintptr, bool, bool, usize, usize, usize, f64, f64) -> uintptr](receiver, selector, object, flags.first, flags.second, counts.first, counts.second, counts.third, floats.first, floats.second)
 
+        # Sends a message whose arguments are an object, a flag and a count, as the initializer of a Metal Performance Shaders Cholesky decomposition takes them.
+        def send_object_flag_count(receiver: uintptr, selector: uintptr, object: uintptr, flag: bool, count: usize) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            entry().call_as[fn(uintptr, uintptr, uintptr, bool, usize) -> uintptr](receiver, selector, object, flag, count)
+
+        # Sends a message whose arguments are an object, a flag and two counts, as the initializer of a Metal Performance Shaders Cholesky solve takes them.
+        def send_object_flag_counts(receiver: uintptr, selector: uintptr, object: uintptr, flag: bool, counts: (first: usize, second: usize)) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            entry().call_as[fn(uintptr, uintptr, uintptr, bool, usize, usize) -> uintptr](receiver, selector, object, flag, counts.first, counts.second)
+
         # Sends a message whose one argument is C text.
         def send_text(receiver: uintptr, selector: uintptr, text: cstr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             entry().call_as[fn(uintptr, uintptr, cstr) -> uintptr](receiver, selector, text)

@@ -1,4 +1,4 @@
-"""The Gauss-Newton step with its products on the device, on CUDA and ROCm: to rounding as with the host's."""
+"""The Gauss-Newton step with its products on the device, on CUDA, ROCm and Metal: to rounding as with the host's."""
 import importlib.util
 from math import sin
 import unittest
@@ -9,7 +9,9 @@ from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
 from elisa_latent_equilibrium._gpu_training import _blocks, _curvature
 from elisa_latent_equilibrium._gpu_training._gpu import GPUTraining
 
-ON_DEVICE = BLOCK_DEVICE in ("cuda", "rocm") and importlib.util.find_spec("numpy") is not None
+ON_DEVICE = BLOCK_DEVICE in ("cuda", "rocm", "metal") and importlib.util.find_spec("numpy") is not None
+# Metal takes the Gauss-Newton step's products in single precision only.
+HALF_MOVES = BLOCK_DEVICE in ("cuda", "rocm")
 NETWORKS, BATCH, WIDTHS, STEPS = 2, 3, (2, 7, 5, 3), 40
 # A hidden layer too wide for the kernels that take a narrow layer's products: the matrix library takes them.
 WIDE_WIDTHS = (2, 140, 3)
@@ -33,6 +35,11 @@ COVER_SHARE = 2.0 ** -21
 # Layers whose factors are 256 and 257 rows wide, which the solver inverts, and 5 and 8, which the kernels invert:
 # sizes for which factors of ones and their raised diagonals are exact in single precision.
 COVERED_WIDTHS = (4, 256, 8)
+# How far a covered factor's inverse may lie from double precision's, relative to its largest value. The cover leaves
+# each of these factors a condition number of about 2^21, so a single-precision inversion is bound only to within
+# that times the unit rounding, 2^-24: an eighth. The CUDA and ROCm solvers keep far closer on these factors of powers
+# of two, and are held to a hundredth; Metal Performance Shaders' decomposition rounds more, within the bound.
+COVERED_RELATIVE = 2.0 ** -3 if BLOCK_DEVICE == "metal" else 1e-2
 
 
 def inputs_of(network=0, widths=WIDTHS):
@@ -63,7 +70,7 @@ def trained(on_device, block, widths=WIDTHS, calls=3, **options):
 
 
 @unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
-@unittest.skipUnless(ON_DEVICE, "the device's Gauss-Newton products need the CUDA or ROCm host, and NumPy")
+@unittest.skipUnless(ON_DEVICE, "the device's Gauss-Newton products need a GPU host, and NumPy")
 class DeviceNewton(unittest.TestCase):
     def assert_close(self, one, other, places, message):
         self.assertEqual(len(one), len(other), msg=message)
@@ -89,6 +96,7 @@ class DeviceNewton(unittest.TestCase):
                 self.assert_close(losses, expected_losses, 5, "losses")
                 self.assert_close(weights, expected_weights, 4, "parameters")
 
+    @unittest.skipUnless(HALF_MOVES, "Metal takes the Gauss-Newton step's products in single precision only")
     def test_wide_layers_step_with_half_products_as_the_host_does_to_half_precision(self):
         """With half-precision products a wide layer's step narrows its operands, so each parameter's move in one
         call's step agrees with the host's double-precision step to half precision; a damping of one keeps the
@@ -102,6 +110,7 @@ class DeviceNewton(unittest.TestCase):
         self.assert_relatively_close([end - begun for end, begun in zip(weights, start)],
                                      [end - begun for end, begun in zip(expected_weights, start)], "moves")
 
+    @unittest.skipUnless(HALF_MOVES, "Metal takes the Gauss-Newton step's products in single precision only")
     def test_half_steps_between_inversions_step_as_steps_that_narrow_the_inverses_anew(self):
         """A wide layer's inverses are narrowed once after each inversion, and every half-precision step until the
         next one reads them. A write to the curvature buffer makes the next step narrow them anew, so writing a
@@ -213,7 +222,8 @@ class DeviceNewton(unittest.TestCase):
             raised = damped + numpy.diag(numpy.diag(damped)) * COVER_SHARE * size
             expected = numpy.linalg.inv(raised)
             inverse = inverses[first:first + size * size].reshape(size, size)
-            self.assertLess(float(abs(inverse - expected).max()), 1e-2 * float(abs(expected).max()), msg=f"{size} rows")
+            self.assertLess(float(abs(inverse - expected).max()), COVERED_RELATIVE * float(abs(expected).max()),
+                            msg=f"{size} rows")
             first += size * size
 
     def test_the_curvature_shows_the_factors_the_device_keeps(self):

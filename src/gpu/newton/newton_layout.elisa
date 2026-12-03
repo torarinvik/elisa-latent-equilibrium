@@ -78,6 +78,15 @@ module NewtonLayout:
         def measure_parts(count: u32) -> u32:
             parts: u32 = (count + MeasureParts::THREADS * MeasureParts::SHARE - 1) / (MeasureParts::THREADS * MeasureParts::SHARE)
             parts if parts > 0 and parts < MeasureParts::MOST else (1 if parts == 0 else MeasureParts::MOST)
+
+        # Threads per block of the launch that sums the trace of each factor over a layer's neurons.
+        const module Trace:
+            THREADS: u32 = 256
+
+        # The most neurons, and the most inputs with the biases as one more, of a layer the kernels take the step's products and a probe's fold for: up to there a product takes less time than the matrix library takes to be asked for it.
+        const module Narrow:
+            WIDEST: u32 = 128
+
         # Which of a layer's gradients a launch writes: the one held for the step, or the one a probe is folded from.
         const enum Target of u32:
             Held = 0
@@ -162,6 +171,25 @@ module NewtonLayout:
             requires row < rows
             found: u32 = row / (rows / block_count(rows, block))
             found if found < block_count(rows, block) else block_count(rows, block) - 1
+
+        # What the kernels are told for `networks` networks of `layer_count` layers each, from the table of layers `layers`, which holds the first network's layers first: a launch that writes the held gradients, with no bound and no decay.
+        def call_for(layers: BlockLayout::Layer&, networks: u32, layer_count: u32) -> Call:
+            requires networks > 0 and layer_count > 0
+            Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(layers, layer_count), factors: factors_in(layers, 0, layer_count), stride: stride_of(layers, 0, layer_count), target: Target.Held, bound: 0.0, decay: 0.0, network: 0, damping: 0.0, correction: 1.0, cover: 0.0, block: 0}
+
+        # The call taken anew after a failed decomposition: every diagonal value of a damped factor raised by the cover, NewtonCover::SHARE times the factor's rows of itself.
+        def covered(call: Call) -> Call:
+            Call{..call, cover: NewtonCover::SHARE}
+
+        # Whether every layer of the call's networks, which share their layers' sizes, is narrow.
+        def narrow(layers: BlockLayout::Layer&, call: Call) -> bool:
+            for layer in 0..<call.layer_count |fits: bool = true| -> fits:
+                fits <- fits and layers[place(call, 0, layer)].call.layer.outputs <= Narrow::WIDEST and layers[place(call, 0, layer)].call.layer.inputs < Narrow::WIDEST
+
+        # How many parameters one network's `layer_count` layers, the first in the table of layers `layers`, have: each neuron's weights and its bias.
+        def parameters(layers: BlockLayout::Layer&, layer_count: u32) -> u32:
+            for layer in 0..<layer_count |total: u32 = 0| -> total:
+                total <- total + layers[layer].call.layer.outputs * (layers[layer].call.layer.inputs + 1)
 
         # Where the gradient that `target` names starts among a layer's matrices.
         def gradient_of(parts: Parts, target: Target) -> u32:

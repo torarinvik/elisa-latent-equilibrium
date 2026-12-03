@@ -22,11 +22,12 @@ buffer may also pause, ending its encoder, into the state
 resume, with a new encoder that has the trainer's buffers bound, to
 record dispatches again. The device runs everything encoded into one
 buffer in order. The Metal command buffer is a private field, which only
-this module reaches, so nothing but `multiply` and `copy` encodes work
-between encoders, and they take only a buffer that has paused.
+this module reaches, so nothing but the matrix work (`multiply`,
+`multiply_into`, `decompose` and `solve`) and `copy` encodes work between
+encoders, and they take only a buffer that has paused.
 
 Where the device cannot make the command buffer, an encoder, or a matrix
-product, the buffer remembers the failure, records nothing more, and its
+kernel, the buffer remembers the failure, records nothing more, and its
 run reports the failure once the buffer has completed.
 """
 include "./metal_host.elisa"
@@ -46,6 +47,8 @@ module Commands:
             NoEncoder
             NoProduct
             NoCopy
+            NoDecomposition
+            NoSolve
 
         """
         One command buffer, its compute encoder, zero between encoders or
@@ -106,8 +109,40 @@ module Commands:
         """
         def multiply(device: uintptr, buffer: Buffer[Between], left: Matrices::Factor, right: Matrices::Factor, result: Matrices::Matrix) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires Matrices::multipliable(left, right, result)
-            refused: bool = not failed(buffer.failure) and not encoded_product(device, buffer.commands, left, right, result)
+            multiply_into(device, move buffer, left, right, result, Matrices::overwriting())
+
+        # As `multiply`, with `result` taking the product and keeping what it held by the shares `shares` names.
+        def multiply_into(device: uintptr, buffer: Buffer[Between], left: Matrices::Factor, right: Matrices::Factor, result: Matrices::Matrix, shares: Matrices::Shares) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::multipliable(left, right, result)
+            refused: bool = not failed(buffer.failure) and not encoded_product(device, buffer.commands, (left: left, right: right, result: result), shares)
             failing(move buffer, Failure.NoProduct if refused else Failure.Nothing)
+
+        """
+        Encodes into the buffer the Cholesky decomposition of the symmetric
+        matrix `source`, from its lower triangle, leaving the triangle in
+        the lower triangle of `result`, and its status, zero where `source`
+        was positive definite, as a 32-bit integer at the start of Metal
+        buffer `status`. A buffer that has failed encodes nothing; one for
+        which Metal Performance Shaders makes no decomposition or no matrix
+        fails.
+        """
+        def decompose(device: uintptr, buffer: Buffer[Between], source: Matrices::Matrix, result: Matrices::Matrix, status: uintptr) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::square(source) and Matrices::square(result) and source.rows == result.rows and status != 0
+            refused: bool = not failed(buffer.failure) and not encoded_decomposition(device, buffer.commands, (source: source, result: result), status)
+            failing(move buffer, Failure.NoDecomposition if refused else Failure.Nothing)
+
+        """
+        Encodes into the buffer the solve, from the lower triangle `factor`
+        a decomposition left of a matrix A, of A `solution` = `right`, where
+        `solution` and `right` are matrices of as many rows as A with a
+        column for each right-hand side. A buffer that has failed encodes
+        nothing; one for which Metal Performance Shaders makes no solve or
+        no matrix fails.
+        """
+        def solve(device: uintptr, buffer: Buffer[Between], factor: Matrices::Matrix, right: Matrices::Matrix, solution: Matrices::Matrix) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::square(factor) and Matrices::square(right) and Matrices::square(solution) and factor.rows == right.rows and right.rows == solution.rows
+            refused: bool = not failed(buffer.failure) and not encoded_solve(device, buffer.commands, (factor: factor, right: right, solution: solution))
+            failing(move buffer, Failure.NoSolve if refused else Failure.Nothing)
 
         """
         Copies `bytes` bytes from `source_offset` bytes into Metal buffer
@@ -185,6 +220,8 @@ module Commands:
                 Failure.NoEncoder: "unable to create a Metal compute command encoder"
                 Failure.NoProduct: "unable to encode a Metal Performance Shaders matrix product"
                 Failure.NoCopy: "unable to create a Metal blit command encoder"
+                Failure.NoDecomposition: "unable to encode a Metal Performance Shaders Cholesky decomposition"
+                Failure.NoSolve: "unable to encode a Metal Performance Shaders Cholesky solve"
 
         # Whether the device ran every command of the buffer.
         def completed(buffer: Buffer[Completed]&) -> bool:
@@ -248,20 +285,38 @@ module Commands:
             _ = Objc::call(encoder, "endEncoding")
             Objc::release(encoder)
 
-        # Encodes `left` times `right` over `result` into Metal command buffer `commands`. False where Metal Performance Shaders made no product or no matrix, and nothing was encoded.
-        def encoded_product(device: uintptr, commands: uintptr, left: Matrices::Factor, right: Matrices::Factor, result: Matrices::Matrix) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            requires Matrices::multipliable(left, right, result)
-            product: uintptr = Matrices::product(device, left, right, result)
-            Objc::release_after[bool](product, encoded_over(commands, product, (left: Matrices::described(left.matrix), right: Matrices::described(right.matrix), result: Matrices::described(result))))
+        # Encodes `left` times `right` into `result`, by the shares `shares` names, into Metal command buffer `commands`. False where Metal Performance Shaders made no product or no matrix, and nothing was encoded.
+        def encoded_product(device: uintptr, commands: uintptr, operands: (left: Matrices::Factor, right: Matrices::Factor, result: Matrices::Matrix), shares: Matrices::Shares) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::multipliable(operands.left, operands.right, operands.result)
+            product: uintptr = Matrices::product(device, operands.left, operands.right, operands.result, shares)
+            Objc::release_after[bool](product, encoded_over(commands, product, "encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:", (first: Matrices::described(operands.left.matrix), second: Matrices::described(operands.right.matrix), third: Matrices::described(operands.result))))
 
-        # Encodes the product kernel `product` over the matrices `operands` into Metal command buffer `commands` where every one of them was made, then lets go of the matrices. False where one was not made.
-        def encoded_over(commands: uintptr, product: uintptr, operands: (left: uintptr, right: uintptr, result: uintptr)) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            made: bool = product != 0 and operands.left != 0 and operands.right != 0 and operands.result != 0
+        # Encodes the decomposition of `matrices.source` into `matrices.result`, with its status at the start of Metal buffer `status`, into Metal command buffer `commands`. False where Metal Performance Shaders made no decomposition or no matrix, and nothing was encoded.
+        def encoded_decomposition(device: uintptr, commands: uintptr, matrices: (source: Matrices::Matrix, result: Matrices::Matrix), status: uintptr) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::square(matrices.source) and matrices.source.rows == matrices.result.rows
+            decomposition: uintptr = Matrices::decomposition(device, matrices.source.rows)
+            Objc::release_after[bool](decomposition, encoded_over(commands, decomposition, "encodeToCommandBuffer:sourceMatrix:resultMatrix:status:", (first: Matrices::described(matrices.source), second: Matrices::described(matrices.result), third: Objc::retained(status))))
+
+        # Encodes the solve from `matrices.factor` of `matrices.right` into `matrices.solution` into Metal command buffer `commands`. False where Metal Performance Shaders made no solve or no matrix, and nothing was encoded.
+        def encoded_solve(device: uintptr, commands: uintptr, matrices: (factor: Matrices::Matrix, right: Matrices::Matrix, solution: Matrices::Matrix)) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::square(matrices.factor) and matrices.factor.rows == matrices.right.rows
+            solve: uintptr = Matrices::solution(device, matrices.factor.rows)
+            Objc::release_after[bool](solve, encoded_over(commands, solve, "encodeToCommandBuffer:sourceMatrix:rightHandSideMatrix:solutionMatrix:", (first: Matrices::described(matrices.factor), second: Matrices::described(matrices.right), third: Matrices::described(matrices.solution))))
+
+        """
+        Encodes the matrix kernel `kernel` by its method `encoding`, which
+        takes the command buffer and the three `operands`, each an object it
+        owns, into Metal command buffer `commands` where the kernel and
+        every operand were made, then lets go of the operands. False where
+        one was not made.
+        """
+        def encoded_over(commands: uintptr, kernel: uintptr, encoding: cstr, operands: (first: uintptr, second: uintptr, third: uintptr)) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            made: bool = kernel != 0 and operands.first != 0 and operands.second != 0 and operands.third != 0
             if made:
-                _ = Objc::send_four(product, Objc::selector("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:"), commands, operands.left, operands.right, operands.result)
-            Objc::release(operands.result)
-            Objc::release(operands.right)
-            Objc::release(operands.left)
+                _ = Objc::send_four(kernel, Objc::selector(encoding), commands, operands.first, operands.second, operands.third)
+            Objc::release(operands.third)
+            Objc::release(operands.second)
+            Objc::release(operands.first)
             made
 
         # Copies `bytes` bytes from the place `origin` to the place `target`, each a Metal buffer and an offset in bytes into it, in Metal command buffer `commands` through a copy encoder of its own. False where the device gave no copy encoder.

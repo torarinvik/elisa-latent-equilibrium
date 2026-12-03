@@ -8,6 +8,7 @@ include "./metal_schedule.elisa"
 include "./metal_matrices.elisa"
 include "../blocks/span_plan.elisa"
 include "../blocks/half_layout.elisa"
+include "../newton/newton_layout.elisa"
 
 module Kernels:
     public:
@@ -51,6 +52,21 @@ module Kernels:
                         unscale: half_pipeline(device, library, "block_half_unscale", failure)
                     }
                 },
+                newton: Host::NewtonPipelines{
+                    lift: pipeline(device, library, "newton_lift", failure),
+                    measure_part: sized_pipeline(device, library, "newton_measure_part", NewtonLayout::MeasureParts::THREADS, failure),
+                    measure: pipeline(device, library, "newton_measure", failure),
+                    lower: pipeline(device, library, "newton_lower", failure),
+                    first: pipeline(device, library, "newton_first", failure),
+                    second: pipeline(device, library, "newton_second", failure),
+                    fold: pipeline(device, library, "newton_fold", failure)
+                },
+                inverse: Host::InversePipelines{
+                    trace: sized_pipeline(device, library, "newton_trace", NewtonLayout::Trace::THREADS, failure),
+                    damp: pipeline(device, library, "newton_damp", failure),
+                    invert: sized_pipeline(device, library, "newton_invert", NewtonInversion::THREADS, failure),
+                    mirror: pipeline(device, library, "newton_mirror", failure)
+                },
                 calibrate: pipeline(device, library, "block_calibrate", failure),
                 whiten: pipeline(device, library, "block_whiten", failure),
                 gradient: grouped_pipeline(device, library, "block_gradient", failure),
@@ -67,6 +83,13 @@ module Kernels:
         def halves_are_built(halves: Host::HalfPipelines) -> bool:
             built: bool = halves.largest.width != 0 and halves.scale.width != 0 and halves.narrow.width != 0
             built and halves.split.width != 0 and halves.unscale.width != 0
+
+        # Whether the Gauss-Newton step may take its moves and its inversions on the device: every kernel of theirs has a pipeline whose threadgroups take the threads it needs, and Metal Performance Shaders takes a wide layer's products and decompositions.
+        def newton_is_built(device: uintptr, blocks: Host::BlockPipelines) -> bool:
+            moves: bool = blocks.newton.lift.width != 0 and blocks.newton.measure_part.width != 0 and blocks.newton.measure.width != 0 and blocks.newton.lower.width != 0
+            products: bool = blocks.newton.first.width != 0 and blocks.newton.second.width != 0 and blocks.newton.fold.width != 0
+            inversions: bool = blocks.inverse.trace.width != 0 and blocks.inverse.damp.width != 0 and blocks.inverse.invert.width != 0 and blocks.inverse.mirror.width != 0
+            moves and products and inversions and Matrices::supported(device)
 
         # Whether every phase has a pipeline; the wavefronts and the spans may lack one, since each phase can run without them.
         def blocks_are_built(blocks: Host::BlockPipelines) -> bool:
@@ -114,6 +137,17 @@ module Kernels:
             _ = Objc::retained(pipelines.blocks.spans.halves.narrow.state)
             _ = Objc::retained(pipelines.blocks.spans.halves.split.state)
             _ = Objc::retained(pipelines.blocks.spans.halves.unscale.state)
+            _ = Objc::retained(pipelines.blocks.newton.lift.state)
+            _ = Objc::retained(pipelines.blocks.newton.measure_part.state)
+            _ = Objc::retained(pipelines.blocks.newton.measure.state)
+            _ = Objc::retained(pipelines.blocks.newton.lower.state)
+            _ = Objc::retained(pipelines.blocks.newton.first.state)
+            _ = Objc::retained(pipelines.blocks.newton.second.state)
+            _ = Objc::retained(pipelines.blocks.newton.fold.state)
+            _ = Objc::retained(pipelines.blocks.inverse.trace.state)
+            _ = Objc::retained(pipelines.blocks.inverse.damp.state)
+            _ = Objc::retained(pipelines.blocks.inverse.invert.state)
+            _ = Objc::retained(pipelines.blocks.inverse.mirror.state)
             _ = Objc::retained(pipelines.blocks.calibrate.state)
             _ = Objc::retained(pipelines.blocks.whiten.state)
             _ = Objc::retained(pipelines.blocks.gradient.state)
@@ -127,6 +161,17 @@ module Kernels:
             Objc::release(blocks.gradient.state)
             Objc::release(blocks.whiten.state)
             Objc::release(blocks.calibrate.state)
+            Objc::release(blocks.inverse.mirror.state)
+            Objc::release(blocks.inverse.invert.state)
+            Objc::release(blocks.inverse.damp.state)
+            Objc::release(blocks.inverse.trace.state)
+            Objc::release(blocks.newton.fold.state)
+            Objc::release(blocks.newton.second.state)
+            Objc::release(blocks.newton.first.state)
+            Objc::release(blocks.newton.lower.state)
+            Objc::release(blocks.newton.measure.state)
+            Objc::release(blocks.newton.measure_part.state)
+            Objc::release(blocks.newton.lift.state)
             Objc::release(blocks.spans.halves.unscale.state)
             Objc::release(blocks.spans.halves.split.state)
             Objc::release(blocks.spans.halves.narrow.state)
@@ -172,7 +217,22 @@ module Kernels:
 
         # The pipelines of block learning before its kernels are compiled.
         def no_blocks() -> Host::BlockPipelines:
-            Host::BlockPipelines{transpose: Host::Pipeline{state: 0, width: 0}, per_sample: Host::PerSamplePipelines{forward: Host::Pipeline{state: 0, width: 0}, forward_wavefront: Host::Pipeline{state: 0, width: 0}, reverse: Host::Pipeline{state: 0, width: 0}, reverse_wavefront: Host::Pipeline{state: 0, width: 0}}, spans: Host::SpanPipelines{forward: Host::Pipeline{state: 0, width: 0}, finish: Host::Pipeline{state: 0, width: 0}, loss: Host::Pipeline{state: 0, width: 0}, reverse: Host::Pipeline{state: 0, width: 0}, bias: Host::Pipeline{state: 0, width: 0}, halves: Host::HalfPipelines{largest: Host::Pipeline{state: 0, width: 0}, scale: Host::Pipeline{state: 0, width: 0}, narrow: Host::Pipeline{state: 0, width: 0}, split: Host::Pipeline{state: 0, width: 0}, unscale: Host::Pipeline{state: 0, width: 0}}}, calibrate: Host::Pipeline{state: 0, width: 0}, whiten: Host::Pipeline{state: 0, width: 0}, gradient: Host::Pipeline{state: 0, width: 0}, gather: Host::Pipeline{state: 0, width: 0}, step: Host::Pipeline{state: 0, width: 0}}
+            Host::BlockPipelines{
+                transpose: absent(),
+                per_sample: Host::PerSamplePipelines{forward: absent(), forward_wavefront: absent(), reverse: absent(), reverse_wavefront: absent()},
+                spans: Host::SpanPipelines{forward: absent(), finish: absent(), loss: absent(), reverse: absent(), bias: absent(), halves: Host::HalfPipelines{largest: absent(), scale: absent(), narrow: absent(), split: absent(), unscale: absent()}},
+                newton: Host::NewtonPipelines{lift: absent(), measure_part: absent(), measure: absent(), lower: absent(), first: absent(), second: absent(), fold: absent()},
+                inverse: Host::InversePipelines{trace: absent(), damp: absent(), invert: absent(), mirror: absent()},
+                calibrate: absent(),
+                whiten: absent(),
+                gradient: absent(),
+                gather: absent(),
+                step: absent()
+            }
+
+        # The pipeline of a kernel that is not compiled.
+        def absent() -> Host::Pipeline:
+            Host::Pipeline{state: 0, width: 0}
 
         # The pipeline of a kernel whose threadgroups work together: they take Schedule::SWEEP_THREADS threads where the device allows that many, else one SIMD group.
         def grouped_pipeline(device: uintptr, library: uintptr, name: cstr, failure: mutable uintptr&) -> Host::Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -197,8 +257,13 @@ module Kernels:
 
         # The pipeline of a kernel of half-precision operands, whose threadgroups take HalfLayout::THREADS threads: `width` is that many, or zero where the device does not allow that many.
         def half_pipeline(device: uintptr, library: uintptr, name: cstr, failure: mutable uintptr&) -> Host::Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            sized_pipeline(device, library, name, HalfLayout::THREADS, failure)
+
+        # The pipeline of a kernel whose threadgroups take `threads` threads: `width` is that many, or zero where the device does not allow that many.
+        def sized_pipeline(device: uintptr, library: uintptr, name: cstr, threads: u32, failure: mutable uintptr&) -> Host::Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires threads > 0
             built: Host::Pipeline = pipeline(device, library, name, failure)
-            Host::Pipeline{state: built.state, width: HalfLayout::THREADS if built.state != 0 and Objc::call(built.state, "maxTotalThreadsPerThreadgroup").u32() >= HalfLayout::THREADS else 0}
+            Host::Pipeline{state: built.state, width: threads if built.state != 0 and Objc::call(built.state, "maxTotalThreadsPerThreadgroup").u32() >= threads else 0}
 
         # The largest power of two no larger than `limit`; zero where `limit` is.
         def power_of_two_within(limit: u32) -> u32:

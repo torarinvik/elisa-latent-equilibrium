@@ -40,8 +40,7 @@ module Newton:
         # What the kernels are told for `networks` networks of `layer_count` layers each, read from the host's copy of the table: a launch that writes the held gradients, with no bound and no decay.
         def call_for(trainer: Host::Trainer&, networks: u32, layer_count: u32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
             requires ready(trainer, networks, layer_count)
-            table: BlockLayout::Layer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast)
-            NewtonLayout::Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(table, layer_count), factors: NewtonLayout::factors_in(table, 0, layer_count), stride: NewtonLayout::stride_of(table, 0, layer_count), target: NewtonLayout::Target.Held, bound: 0.0, decay: 0.0, network: 0, damping: 0.0, correction: 1.0, cover: 0.0, block: 0}
+            NewtonLayout::call_for((trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast), networks, layer_count)
 
         # What the kernels are told for the inversion of network `network`'s factors under `damping`, their running means at `correction` of their final weight, each factor kept as diagonal blocks of about `block` rows, or whole where that is zero.
         def inversion_for(trainer: Host::Trainer&, networks: u32, layer_count: u32, network: u32, damping: f32, correction: f32, block: u32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
@@ -62,16 +61,12 @@ module Newton:
             requires call.network < call.networks and call.correction > 0.0
             trainer.workspace.blocks.inverses.current <- false
             status: mutable i32 = prepared_solver(trainer, call)
-            status <- launch(trainer, trainer.kernels.blocks.inverse.trace, call.layer_count, Trace::THREADS, call) if status == 0
+            status <- launch(trainer, trainer.kernels.blocks.inverse.trace, call.layer_count, NewtonLayout::Trace::THREADS, call) if status == 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.damp, Launch::groups(call.factors), KernelThreads::GROUP, call) if status == 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.invert, 2 * call.layer_count, NewtonInversion::THREADS, call) if status == 0
             status <- solved(trainer, call) if status == 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.mirror, Launch::groups(call.factors), KernelThreads::GROUP, call) if status == 0
             status
-
-        # The call taken anew after a failed decomposition: every diagonal value of a damped factor raised by the cover, NewtonCover::SHARE times the factor's rows of itself.
-        def covered(call: NewtonLayout::Call) -> NewtonLayout::Call:
-            NewtonLayout::Call{..call, cover: NewtonCover::SHARE}
 
         # Whether one of the `count` reports of inversions from report `first` on, which the host read from the device into the trainer's pinned reports, is not of success: a damped factor was not positive definite in single precision.
         def refused(trainer: Host::Trainer&, first: u32, count: u32) -> bool can[Unsafe.PointerCast]:
@@ -188,19 +183,9 @@ module Newton:
                 launch(trainer, trainer.kernels.blocks.newton.measure, Launch::groups(call.networks * call.layer_count), KernelThreads::GROUP, call) if parted == 0 else parted
             launch(trainer, trainer.kernels.blocks.newton.lower, Launch::groups(call.networks * call.parameters), KernelThreads::GROUP, call) if measured == 0 else measured
 
-        # Threads per block of the launch that sums the trace of each factor over a layer's neurons.
-        const module Trace:
-            THREADS: u32 = 256
-
-        # The most neurons, and the most inputs with the biases as one more, of a layer the kernels take the step's products for: up to there a product takes less time than the matrix library takes to be asked for it.
-        const module Narrow:
-            WIDEST: u32 = 128
-
         # Whether every layer of the call's networks, which share their layers' sizes, is narrow.
         def narrow(trainer: Host::Trainer&, call: NewtonLayout::Call) -> bool can[Unsafe.PointerCast]:
-            table: BlockLayout::Layer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast)
-            for layer in 0..<call.layer_count |fits: bool = true| -> fits:
-                fits <- fits and table[layer].call.layer.outputs <= Narrow::WIDEST and table[layer].call.layer.inputs < Narrow::WIDEST
+            NewtonLayout::narrow((trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast), call)
 
         # The two products of every layer's step: two launches where every layer is narrow, else the matrix library's, a layer at a time, with half-precision operands where `products` asks for them and the layer is wide.
         def step_products(trainer: Host::Trainer&, call: NewtonLayout::Call, products: BlockHost::Products) -> i32 can[Unsafe.PointerCast]:
@@ -212,11 +197,6 @@ module Newton:
         def narrow_products(trainer: Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
             first: i32 = launch(trainer, trainer.kernels.blocks.newton.first, Launch::groups(call.networks * call.parameters), KernelThreads::GROUP, call)
             launch(trainer, trainer.kernels.blocks.newton.second, Launch::groups(call.networks * call.parameters), KernelThreads::GROUP, call) if first == 0 else first
-
-        # How many parameters one network's `layer_count` layers have: each neuron's weights and its bias.
-        def parameters(table: BlockLayout::Layer&, layer_count: u32) -> u32:
-            for layer in 0..<layer_count |total: u32 = 0| -> total:
-                total <- total + table[layer].call.layer.outputs * (table[layer].call.layer.inputs + 1)
 
         # The Gauss-Newton kernels take the curvature buffer, the call, the table and the block buffer.
         def launch(trainer: Host::Trainer&, kernel: uintptr, blocks: u32, threads: u32, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:

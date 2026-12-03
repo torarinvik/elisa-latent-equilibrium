@@ -188,7 +188,7 @@ module NewtonTurns:
         Inverts every network's damped factors, under its own damping, as
         `inversion` says, and reads what the inversions reported to the
         host. Where the reports refuse a network's factors, it inverts them
-        anew with their diagonals raised by the cover `Newton::covered`
+        anew with their diagonals raised by the cover `NewtonLayout::covered`
         names and reads the reports again.
         """
         def inverted(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion) -> i32 can[Unsafe.PointerCast]:
@@ -209,7 +209,7 @@ module NewtonTurns:
                     call: NewtonLayout::Call = Newton::inversion_for(trainer, turn.sizes.networks, turn.chunk.layer_count, network, given.dampings[network.usize()], inversion.correction, inversion.block)
                     match attempt:
                         Attempt.First: status <- Newton::invert(trainer, call) if status == 0
-                        Attempt.Anew: status <- Newton::invert(trainer, Newton::covered(call)) if status == 0 and Newton::refused(trainer, network * each, each)
+                        Attempt.Anew: status <- Newton::invert(trainer, NewtonLayout::covered(call)) if status == 0 and Newton::refused(trainer, network * each, each)
             read_reports(trainer, Newton::call_for(trainer, turn.sizes.networks, turn.chunk.layer_count)) if inverting == 0 else inverting
 
         # Whether the reports of the block's inversions, as the host last read them, say a network's damped factor was not positive definite.

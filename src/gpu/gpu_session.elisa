@@ -184,7 +184,7 @@ module Session:
         Where the solver finds a
         damped factor not positive definite in single precision, it inverts
         the network's factors anew, each diagonal raised by the cover
-        `Newton::covered` names. Returns what the last inversion came to as
+        `NewtonLayout::covered` names. Returns what the last inversion came to as
         `Inversion` numbers it, with `message` describing a failure.
         """
         def invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
@@ -240,7 +240,7 @@ module Session:
         # What inverting the call's network's damped factors came to, taken anew with the diagonals raised by the cover where the solver refused them.
         def covered_where_refused(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> Inversion can[Unsafe.PointerCast]:
             first: Inversion = attempted(trainer, call, message)
-            attempted(trainer, Newton::covered(call), message) if first == Inversion.Refused else first
+            attempted(trainer, NewtonLayout::covered(call), message) if first == Inversion.Refused else first
 
         # What one inversion of the call's network's damped factors came to.
         def attempted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> Inversion can[Unsafe.PointerCast]:

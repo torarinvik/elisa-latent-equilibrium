@@ -1,0 +1,214 @@
+"""
+The Gauss-Newton step of block learning on Metal. As on CUDA and ROCm
+(`newton/newton_host.elisa`), each layer's curvature stays on the device
+as two factors with their damped inverses, in a curvature buffer laid out
+as `newton/newton_layout.elisa` says, and the kernels of
+`newton/newton_kernels.elisa` move a gradient between the block buffer and
+the layers' matrices and bound the step. Where every layer is narrow, the
+kernels also fold a probe into the factors and take the step's products;
+else Metal Performance Shaders takes them a layer at a time, between
+compute encoders. `metal_newton_inverse.elisa` inverts the damped factors.
+
+The curvature buffer keeps each matrix column by column, as the CUDA and
+ROCm matrix libraries read it, while Metal Performance Shaders reads a
+matrix row by row, so a product here reads each matrix as its transpose:
+a layer's gradient as a matrix with a row for each neuron and a column for
+each input, the bias last. A product of transposes is the transpose of the
+product with its factors swapped, so the step's two products take their
+factors in the other order.
+
+The table of layers is the one the last block left in the schedule
+buffer, which the host and the device share.
+"""
+include "./metal_commands.elisa"
+include "./metal_kernels.elisa"
+include "./metal_blocks.elisa"
+include "../newton/newton_layout.elisa"
+
+# Where a Gauss-Newton kernel's argument table holds the curvature buffer, the call, the table of layers and the block buffer.
+const module NewtonArguments:
+    CURVATURE: u32 = 0
+    CALL: u32 = 1
+    TABLE: u32 = 2
+    TAPE: u32 = 3
+
+module NewtonLaunch:
+    public:
+        # One layer's matrices and their sizes: its neurons, and its inputs with one more for the biases, which are the rows of its gradient as the curvature buffer keeps it.
+        struct Shape:
+            parts: NewtonLayout::Parts
+            outputs: u32
+            rows: u32
+
+        # Whether the trainer can take the Gauss-Newton step for `networks` networks of `layer_count` layers each: it has the kernels the step needs, and the schedule buffer holds as many layers of the table the last block left.
+        def ready(trainer: Host::Trainer&, networks: u32, layer_count: u32) -> bool:
+            built: bool = trainer.pipelines.blocks.per_sample.forward.state != 0 and Kernels::newton_is_built(trainer.device, trainer.pipelines.blocks)
+            built and trainer.blocks != 0 and networks > 0 and layer_count > 0 and Objc::call(trainer.schedule, "length") >= (networks * layer_count).usize() * size_of(BlockLayout::Layer)
+
+        # The table of layers the last block left, which the host reads where the device does.
+        def table_of(trainer: Host::Trainer&) -> BlockLayout::Layer& can[Unsafe.PointerCast]:
+            Objc::call(trainer.schedule, "contents").cast[BlockLayout::Layer&] can Unsafe.PointerCast
+
+        # Where layer `layer` of network `network` keeps its matrices, and their sizes.
+        def shape_of(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> Shape can[Unsafe.PointerCast]:
+            requires network < call.networks and layer < call.layer_count
+            entry: BlockLayout::Layer = table_of(trainer)[NewtonLayout::place(call, network, layer)]
+            Shape{parts: NewtonLayout::parts_of(table_of(trainer), call, network, layer), outputs: entry.call.layer.outputs, rows: entry.call.layer.inputs + 1}
+
+        # `rows` rows of `columns` values each of the curvature buffer, from value `first` on, as Metal Performance Shaders reads them.
+        def matrix_at(trainer: Host::Trainer&, first: u32, rows: u32, columns: u32) -> Matrices::Matrix:
+            Matrices::packed_single(trainer.newton.curvature, first, rows, columns)
+
+        # Makes the curvature buffer hold every network's matrices; a new buffer starts as zeroes and takes over what the one before held. False where the device has no room.
+        def reserve(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            bytes: usize = (call.networks * call.stride).usize() * size_of(f32)
+            trainer.newton.curvature <- BlockRun::with_room(trainer, trainer.newton.curvature, bytes, Objc::call(trainer.newton.curvature, "length"))
+            Objc::call(trainer.newton.curvature, "length") >= bytes
+
+        """
+        Launches `pipeline` over `count` threads, rounded up to whole
+        threadgroups: a kernel finds its thread's place in the launch from
+        its threadgroup's place and width, which holds only where every
+        threadgroup is full, and leaves the threads past its last value
+        idle. The kernel finds the curvature buffer, the call, the table and
+        the block buffer where NewtonArguments says.
+        """
+        def launch(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, count: u32, call: NewtonLayout::Call) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires pipeline.width > 0
+            lent: mutable NewtonLayout::Call = call
+            # Each place lies at the argument its position names; the call is handed at NewtonArguments::CALL as bytes.
+            places: Commands::Place[Commands::ARGUMENTS] = [Commands::Place{buffer: trainer.newton.curvature, offset: 0}, nowhere(), Commands::Place{buffer: trainer.schedule, offset: 0}, Commands::Place{buffer: trainer.blocks, offset: 0}, nowhere()]
+            Commands::launch(trainer, recording, pipeline, places, Commands::Settings{address: (&lent).cast[uintptr], bytes: size_of(NewtonLayout::Call), index: NewtonArguments::CALL}, (count + pipeline.width - 1) / pipeline.width * pipeline.width)
+
+        # Launches `pipeline`, whose threadgroups each take its width in threads, on `groups` threadgroups.
+        def launch_groups(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, groups: u32, call: NewtonLayout::Call) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires pipeline.width > 0
+            launch(trainer, recording, pipeline, groups * pipeline.width, call)
+
+        # One where the completed buffer recorded and ran all of its work, else zero with `message` saying why: what kept it from recording, or the device's error, or else `failure`.
+        def outcome(completed: Commands::Buffer[Completed]&, failure: sview, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            return Message::fail(message, Commands::refusal(completed)) if not Commands::recorded(completed)
+            return Message::fail_with(message, Commands::failure(completed), failure) if not Commands::completed(completed)
+            1
+
+    private:
+        # A place no kernel argument reads.
+        def nowhere() -> Commands::Place:
+            Commands::Place{buffer: 0, offset: 0}
+
+module Newton:
+    public:
+        """
+        A move of the Gauss-Newton step on the gradients the last block
+        left: holding them for the step; folding them, as a probe's, into
+        the layers' factors, each of which keeps `decay` of itself; or
+        replacing them by the held gradients' steps, each layer's bounded
+        to a root mean square of `bound` where that is positive.
+        """
+        enum Move:
+            Hold
+            Fold(decay: f32)
+            Step(bound: f32)
+
+        """
+        Takes `action` for `networks` networks of `layer_count` layers each
+        in one command buffer, with the curvature buffer made to hold their
+        matrices first. Returns one on success, else zero with `message`
+        describing the failure.
+        """
+        def take(trainer: mutable Host::Trainer&, networks: u32, layer_count: u32, action: Move, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires NewtonLaunch::ready(trainer, networks, layer_count)
+            shared: NewtonLayout::Call = NewtonLayout::call_for(NewtonLaunch::table_of(trainer), networks, layer_count)
+            return Message::fail(message, "unable to allocate the Metal Gauss-Newton matrices") if not NewtonLaunch::reserve(trainer, shared)
+            completed: Commands::Buffer[Completed] =
+                committed: Commands::Buffer[Committed] =
+                    recording: Commands::Buffer[Recording] = Commands::begin(trainer)
+                    Commands::commit(taken(trainer, move recording, shared, action))
+                Commands::wait(move committed)
+            status: i32 = NewtonLaunch::outcome(&completed, "the Metal Gauss-Newton step failed", message)
+            Commands::finished(move completed, status)
+
+    private:
+        # The move `action` on the gradients of the networks `shared` describes.
+        def taken(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], shared: NewtonLayout::Call, action: Move) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            match action:
+                Move.Hold: lifted(trainer, move recording, shared)
+                Move.Fold(decay): folded(trainer, move recording, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Worked, decay: decay})
+                Move.Step(bound): stepped(trainer, move recording, NewtonLayout::Call{..shared, bound: bound})
+
+        # Copies every network's gradient from the block buffer to its layers' matrices, the held ones or the worked ones as the call says, a thread per parameter.
+        def lifted(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.newton.lift, call.networks * call.parameters, call)
+            (move recording)
+
+        """
+        Folds every network's gradient, as a probe left it, into its
+        layers' factors: each factor keeps the call's decay of itself and
+        takes the rest from the gradient's products with itself. One launch
+        takes the products where every layer is narrow, else Metal
+        Performance Shaders takes them a layer at a time.
+        """
+        def folded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires call.target == NewtonLayout::Target.Worked
+            gradients: Commands::Buffer[Recording] = lifted(trainer, move recording, call)
+            narrow_fold(trainer, move gradients, call) if NewtonLayout::narrow(NewtonLaunch::table_of(trainer), call) else fold_products(trainer, move gradients, call)
+
+        # A thread per value of every network's factors folds the worked gradient into it.
+        def narrow_fold(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.newton.fold, call.networks * call.factors, call)
+            (move recording)
+
+        # Every layer's fold of every network through Metal Performance Shaders, between one pause of the buffer and its resumption.
+        def fold_products(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            products: Commands::Buffer[Between] = for member in 0..<call.networks * call.layer_count |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
+                between <- fold_layer(trainer, move between, call, NewtonLaunch::shape_of(trainer, call, member / call.layer_count, member % call.layer_count))
+            Commands::resume(trainer, move products)
+
+        """
+        The fold of a layer of `shape`, its worked gradient read with a row
+        for each neuron: the factor over its neurons takes the gradient
+        times its transpose, and the factor over its inputs the transpose
+        times the gradient. Each keeps the call's decay of itself.
+        """
+        def fold_layer(trainer: Host::Trainer&, between: Commands::Buffer[Between], call: NewtonLayout::Call, shape: NewtonLaunch::Shape) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            worked: Matrices::Matrix = NewtonLaunch::matrix_at(trainer, shape.parts.worked, shape.outputs, shape.rows)
+            shares: Matrices::Shares = Matrices::Shares{taken: 1.0 - call.decay, kept: call.decay}
+            over_neurons: Commands::Buffer[Between] = Commands::multiply_into(trainer.device, move between, Matrices::plain(worked), Matrices::transposed(worked), NewtonLaunch::matrix_at(trainer, shape.parts.left, shape.outputs, shape.outputs), shares)
+            Commands::multiply_into(trainer.device, move over_neurons, Matrices::transposed(worked), Matrices::plain(worked), NewtonLaunch::matrix_at(trainer, shape.parts.right, shape.rows, shape.rows), shares)
+
+        """
+        Replaces every network's gradient in the block buffer by its
+        Gauss-Newton step: the held gradient between its layer's inverted
+        factors, then each layer's summed squares in parts and those parts
+        added, then the step bounded to the call's root mean square and
+        written over the gradient.
+        """
+        def stepped(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            multiplied: Commands::Buffer[Recording] = narrow_products(trainer, move recording, call) if NewtonLayout::narrow(NewtonLaunch::table_of(trainer), call) else step_products(trainer, move recording, call)
+            NewtonLaunch::launch_groups(trainer, &multiplied, trainer.pipelines.blocks.newton.measure_part, call.networks * call.layer_count * NewtonLayout::MeasureParts::MOST, call)
+            NewtonLaunch::launch(trainer, &multiplied, trainer.pipelines.blocks.newton.measure, call.networks * call.layer_count, call)
+            NewtonLaunch::launch(trainer, &multiplied, trainer.pipelines.blocks.newton.lower, call.networks * call.parameters, call)
+            (move multiplied)
+
+        # A thread per parameter takes each of the step's two products in turn.
+        def narrow_products(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.newton.first, call.networks * call.parameters, call)
+            NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.newton.second, call.networks * call.parameters, call)
+            (move recording)
+
+        # Every layer's two step products of every network through Metal Performance Shaders, between one pause of the buffer and its resumption.
+        def step_products(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            products: Commands::Buffer[Between] = for member in 0..<call.networks * call.layer_count |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
+                between <- step_layer(trainer, move between, NewtonLaunch::shape_of(trainer, call, member / call.layer_count, member % call.layer_count))
+            Commands::resume(trainer, move products)
+
+        """
+        A layer's step, each matrix read with a row for each neuron: the
+        held gradient times the inverted factor over its inputs, then the
+        inverted factor over its neurons times that product, left as the
+        worked gradient.
+        """
+        def step_layer(trainer: Host::Trainer&, between: Commands::Buffer[Between], shape: NewtonLaunch::Shape) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            product: Matrices::Matrix = NewtonLaunch::matrix_at(trainer, shape.parts.product, shape.outputs, shape.rows)
+            first: Commands::Buffer[Between] = Commands::multiply(trainer.device, move between, Matrices::plain(NewtonLaunch::matrix_at(trainer, shape.parts.held, shape.outputs, shape.rows)), Matrices::plain(NewtonLaunch::matrix_at(trainer, shape.parts.right_inverse, shape.rows, shape.rows)), product)
+            Commands::multiply(trainer.device, move first, Matrices::plain(NewtonLaunch::matrix_at(trainer, shape.parts.left_inverse, shape.outputs, shape.outputs)), Matrices::plain(product), NewtonLaunch::matrix_at(trainer, shape.parts.worked, shape.outputs, shape.rows))

@@ -188,6 +188,20 @@ module BlockRun:
             products: BlockHost::Products = plan.products if Kernels::halves_are_built(trainer.pipelines.blocks.spans.halves) else BlockHost::Products.Single
             BlockPhases::settled(BlockHost::Plan{..plan, passes: BlockHost::Passes.Wavefronts if fits else plan.passes, products: products}, Kernels::spans_are_built(trainer.device, trainer.pipelines.blocks.spans))
 
+        """
+        `buffer`, or a new buffer of `bytes` in its place where it is shorter
+        and the device has room. A new buffer starts as zeroes, then takes
+        the first `kept` bytes of the one it replaces.
+        """
+        def with_room(trainer: Host::Trainer&, buffer: uintptr, bytes: usize, kept: usize) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return buffer if Objc::call(buffer, "length") >= bytes
+            larger: uintptr = Objc::send_two(trainer.device, Objc::selector("newBufferWithLength:options:"), bytes, MetalNames::STORAGE_SHARED)
+            return buffer if larger == 0
+            if buffer != 0 and kept > 0:
+                _ = memcpy(Objc::call(larger, "contents"), Objc::call(buffer, "contents"), kept if Objc::call(buffer, "length") >= kept else Objc::call(buffer, "length"))
+            Objc::release(buffer)
+            larger
+
     private:
         # Whether the forward pass and the reverse of networks of `sizes` both fit a wavefront on the trainer's device.
         def fits_wavefronts(trainer: Host::Trainer&, sizes: BlockHost::Sizes) -> bool:
@@ -221,20 +235,6 @@ module BlockRun:
             return SpanRoom{scales: 0, halves: 0} if not BlockPhases::spans(plan)
             return SpanRoom{scales: size_of(f32), halves: 0} if not BlockHost::in_half_precision(plan.products)
             SpanRoom{scales: HalfPlaces::slots_after_layers(sizes.networks, shape.layer_count).usize() * size_of(f32), halves: HalfPlaces::value_count(layers, sizes.networks, shape.layer_count, sizes.steps * sizes.batch, HalfPlaces::InputRows.Padded).usize() * size_of(u16)}
-
-        """
-        `buffer`, or a new buffer of `bytes` in its place where it is shorter
-        and the device has room. A new buffer starts as zeroes, then takes
-        the first `kept` bytes of the one it replaces.
-        """
-        def with_room(trainer: Host::Trainer&, buffer: uintptr, bytes: usize, kept: usize) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            return buffer if Objc::call(buffer, "length") >= bytes
-            larger: uintptr = Objc::send_two(trainer.device, Objc::selector("newBufferWithLength:options:"), bytes, MetalNames::STORAGE_SHARED)
-            return buffer if larger == 0
-            if buffer != 0 and kept > 0:
-                _ = memcpy(Objc::call(larger, "contents"), Objc::call(buffer, "contents"), kept if Objc::call(buffer, "length") >= kept else Objc::call(buffer, "length"))
-            Objc::release(buffer)
-            larger
 
         # Copies the chunk's frames and signals to the chunk buffer, writes the table of layers, and starts each network's samples' losses at zero where the blocks are taped.
         def stage(trainer: Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, inputs: uintptr, signals: uintptr) -> void can[Unsafe.PointerCast]:
