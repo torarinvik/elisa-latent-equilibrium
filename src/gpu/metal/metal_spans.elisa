@@ -17,7 +17,7 @@ order it was encoded. A product reads a tape, and the chunk's frames, as a
 matrix with a row for each step and sample, and a layer's weights as one
 with a row for each of its neurons.
 """
-include "./metal_matrices.elisa"
+include "./metal_commands.elisa"
 include "../blocks/block_host.elisa"
 include "../blocks/span_plan.elisa"
 
@@ -52,12 +52,12 @@ module SpanProducts:
         below, times the layer's weights transposed.
         """
         def drive(trainer: Host::Trainer&, between: Commands::Buffer[Between]&, layer: BlockLayout::Layer, below: BlockLayout::Layer, rows: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            Matrices::multiply(trainer.device, between, Matrices::plain(inputs_of(trainer, layer, below, 0, rows)), Matrices::transposed(weights_of(trainer, layer)), on_tape(trainer, layer.parts.rates, rows, layer.call.layer.outputs))
+            Commands::multiply(trainer.device, between, Matrices::plain(inputs_of(trainer, layer, below, 0, rows)), Matrices::transposed(weights_of(trainer, layer)), on_tape(trainer, layer.parts.rates, rows, layer.call.layer.outputs))
 
         # Leaves what a layer's neurons are shown for `rows` rows where its credits go on the tape: the taped credits of the layer above times that layer's weights.
         def carry(trainer: Host::Trainer&, between: Commands::Buffer[Between]&, layer: BlockLayout::Layer, upper: BlockLayout::Layer, rows: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires upper.call.layer.inputs == layer.call.layer.outputs
-            Matrices::multiply(trainer.device, between, Matrices::plain(on_tape(trainer, upper.parts.credits, rows, upper.call.layer.outputs)), Matrices::plain(weights_of(trainer, upper)), on_tape(trainer, layer.parts.credits, rows, layer.call.layer.outputs))
+            Commands::multiply(trainer.device, between, Matrices::plain(on_tape(trainer, upper.parts.credits, rows, upper.call.layer.outputs)), Matrices::plain(weights_of(trainer, upper)), on_tape(trainer, layer.parts.credits, rows, layer.call.layer.outputs))
 
         """
         Leaves the partial gradients of a layer's weights over `rows` rows,
@@ -69,7 +69,7 @@ module SpanProducts:
             requires split.rows > 0 and split.parts == GradientParts::used(rows, split.rows)
             for part in 0..<split.parts:
                 taken: u32 = split.rows if (part + 1) * split.rows <= rows else rows - part * split.rows
-                Matrices::multiply(trainer.device, between, Matrices::transposed(on_tape(trainer, layer.parts.credits + part * split.rows * layer.call.layer.outputs, taken, layer.call.layer.outputs)), Matrices::plain(inputs_of(trainer, layer, below, part * split.rows, taken)), Matrices::Matrix{buffer: trainer.blocks, first: layer.parts.partials + part * parameters, rows: layer.call.layer.outputs, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs})
+                Commands::multiply(trainer.device, between, Matrices::transposed(on_tape(trainer, layer.parts.credits + part * split.rows * layer.call.layer.outputs, taken, layer.call.layer.outputs)), Matrices::plain(inputs_of(trainer, layer, below, part * split.rows, taken)), Matrices::Matrix{buffer: trainer.blocks, first: layer.parts.partials + part * parameters, rows: layer.call.layer.outputs, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs})
 
     private:
         # A layer's weights, a row of its inputs' weights for each of its neurons.

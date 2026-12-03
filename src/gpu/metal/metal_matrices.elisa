@@ -1,15 +1,14 @@
 """
 Matrix products on Metal, which Metal Performance Shaders takes.
 
-Metal Performance Shaders encodes a product into a command buffer as work
-of its own, so a product goes between compute encoders, into a
-`Commands::Buffer[Between]`. It reads a matrix row by row from a Metal
-buffer: its rows and columns, where it starts in the buffer, and how far
-apart its rows start. Each product is made, encoded and let go of at once;
-the command buffer holds on to the Metal buffers it reads and writes until
-the device has run it.
+Metal Performance Shaders reads a matrix row by row from a Metal buffer:
+its rows and columns, where it starts in the buffer, and how far apart its
+rows start. This module describes the matrices and makes the objects a
+product needs; `Commands::multiply` encodes the product into a command
+buffer between compute encoders, the one place that reaches the command
+buffer itself.
 """
-include "./metal_commands.elisa"
+include "./objc_runtime.elisa"
 
 extern MPSSupportsMTLDevice(device: uintptr) -> bool
 
@@ -49,18 +48,20 @@ module Matrices:
         def transposed(matrix: Matrix) -> Factor:
             Factor{matrix: matrix, transposed: true}
 
-        # Encodes into the buffer the product `left` times `right`, written over `result`, on `device`.
-        def multiply(device: uintptr, buffer: Commands::Buffer[Between]&, left: Factor, right: Factor, result: Matrix) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            requires rows_of(left) == result.rows and columns_of(right) == result.columns and columns_of(left) == rows_of(right)
-            requires fits(left.matrix) and fits(right.matrix) and fits(result)
-            product: uintptr = Objc::send_object_flags_counts_floats(Objc::call(Objc::class_named("MPSMatrixMultiplication"), "alloc"), Objc::selector("initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:"), device, (first: left.transposed, second: right.transposed), (first: result.rows.usize(), second: result.columns.usize(), third: columns_of(left).usize()), (first: 1.0, second: 0.0))
-            _ =
-                operands: (left: uintptr, right: uintptr, result: uintptr) = (left: described(left.matrix), right: described(right.matrix), result: described(result))
-                _ = Objc::send_four(product, Objc::selector("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:"), Commands::commands_of(buffer), operands.left, operands.right, operands.result)
-                Objc::release(operands.result)
-                Objc::release(operands.right)
-                Objc::release(operands.left)
-            Objc::release(product)
+        # Whether `left` times `right` has the shape of `result`, and each matrix's rows end before the next row starts.
+        def multipliable(left: Factor, right: Factor, result: Matrix) -> bool:
+            rows_of(left) == result.rows and columns_of(right) == result.columns and columns_of(left) == rows_of(right) and fits(left.matrix) and fits(right.matrix) and fits(result)
+
+        # A new Metal Performance Shaders kernel that writes `left` times `right` over `result` on `device`, or zero where none could be made; the caller lets go of it.
+        def product(device: uintptr, left: Factor, right: Factor, result: Matrix) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires multipliable(left, right, result)
+            Objc::send_object_flags_counts_floats(Objc::call(Objc::class_named("MPSMatrixMultiplication"), "alloc"), Objc::selector("initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:"), device, (first: left.transposed, second: right.transposed), (first: result.rows.usize(), second: result.columns.usize(), third: columns_of(left).usize()), (first: 1.0, second: 0.0))
+
+        # A new Metal Performance Shaders matrix that reads `matrix` from its buffer, or zero where none could be made; the caller lets go of it.
+        def described(matrix: Matrix) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires fits(matrix)
+            descriptor: uintptr = Objc::send_four(Objc::class_named("MPSMatrixDescriptor"), Objc::selector("matrixDescriptorWithRows:columns:rowBytes:dataType:"), matrix.rows.usize(), matrix.columns.usize(), matrix.stride.usize() * size_of(f32), MatrixNames::SINGLE)
+            Objc::send_three(Objc::call(Objc::class_named("MPSMatrix"), "alloc"), Objc::selector("initWithBuffer:offset:descriptor:"), matrix.buffer, matrix.first.usize() * size_of(f32), descriptor)
 
     private:
         # How many rows a product reads `factor` as having.
@@ -74,8 +75,3 @@ module Matrices:
         # Whether each of the matrix's rows ends before the next one starts.
         def fits(matrix: Matrix) -> bool:
             matrix.rows > 0 and matrix.columns > 0 and matrix.columns <= matrix.stride
-
-        # A new Metal Performance Shaders matrix that reads `matrix` from its buffer; the caller lets go of it.
-        def described(matrix: Matrix) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            descriptor: uintptr = Objc::send_four(Objc::class_named("MPSMatrixDescriptor"), Objc::selector("matrixDescriptorWithRows:columns:rowBytes:dataType:"), matrix.rows.usize(), matrix.columns.usize(), matrix.stride.usize() * size_of(f32), MatrixNames::SINGLE)
-            Objc::send_three(Objc::call(Objc::class_named("MPSMatrix"), "alloc"), Objc::selector("initWithBuffer:offset:descriptor:"), matrix.buffer, matrix.first.usize() * size_of(f32), descriptor)

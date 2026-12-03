@@ -21,9 +21,12 @@ buffer may also pause, ending its encoder, into the state
 `Commands::Buffer[Between]`, which takes such work and no dispatch, and
 resume, with a new encoder that has the trainer's buffers bound, to
 record dispatches again. The device runs everything encoded into one
-buffer in order.
+buffer in order. The Metal command buffer is a private field, which only
+this module reaches, so nothing but `multiply` and `copy` encodes work
+between encoders, and they take only a buffer that has paused.
 """
 include "./metal_host.elisa"
+include "./metal_matrices.elisa"
 
 module Commands:
     public:
@@ -32,11 +35,12 @@ module Commands:
         could not make one. Between encoders, `encoder` is the one last
         ended, so that a buffer that once had no encoder never opens
         another and is found out once it completes. Only this module makes
-        a buffer or moves it on.
+        a buffer, moves it on, or reaches its fields.
         """
         linear struct Buffer[state Recording | Between | Committed | Completed]:
-            commands: uintptr
-            encoder: uintptr
+            private:
+                commands: uintptr
+                encoder: uintptr
             transitions:
                 Recording -> Between
                 Between -> Recording
@@ -68,9 +72,17 @@ module Commands:
             _ = move buffer
             transition[Recording](move reopened)
 
-        # The Metal command buffer that work between encoders is encoded into.
-        def commands_of(buffer: Buffer[Between]&) -> uintptr:
-            buffer.commands
+        # Encodes into the buffer the product `left` times `right`, written over `result`, on `device`.
+        def multiply(device: uintptr, buffer: Buffer[Between]&, left: Matrices::Factor, right: Matrices::Factor, result: Matrices::Matrix) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::multipliable(left, right, result)
+            product: uintptr = Matrices::product(device, left, right, result)
+            _ =
+                operands: (left: uintptr, right: uintptr, result: uintptr) = (left: Matrices::described(left.matrix), right: Matrices::described(right.matrix), result: Matrices::described(result))
+                _ = Objc::send_four(product, Objc::selector("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:"), buffer.commands, operands.left, operands.right, operands.result)
+                Objc::release(operands.result)
+                Objc::release(operands.right)
+                Objc::release(operands.left)
+            Objc::release(product)
 
         """
         Copies `bytes` bytes from `source_offset` bytes into Metal buffer
