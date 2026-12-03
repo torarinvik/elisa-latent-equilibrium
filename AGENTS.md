@@ -40,3 +40,17 @@
 * Use implicit return for last expressions in functions
 
 * Always use views rather than pointers unless you have a valid reason to use pointers instead
+
+* Use Elisa's typestate feature whenever it can help to increase correctness.
+
+* Consider carefully whether variables or fields should be individual, tuples, or structs.
+
+* Use enums, const modules and algebraic data types with payloads to make the code safer, more organized and easier to reason about as long as it's zero overhead and doesn't decrease performance.
+
+* If you find yourself using ad-hoc methods or workarounds, implement a new language feature into the Elisa compiler.
+
+* Never "work around" a compiler bug, always fix the Elisa compiler first.
+
+* Never create a function in order to avoid creating a block assignment.
+
+* Whenever the Elisa standard library is lacking features, extend it
