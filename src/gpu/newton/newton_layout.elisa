@@ -99,12 +99,25 @@ module NewtonLayout:
         # How many values the two factors of the layers at table places `first` up to, not including, `last` take together.
         def factors_in(layers: BlockLayout::Layer&, first: u32, last: u32) -> u32:
             for position in first..<last |total: u32 = 0| -> total:
-                total <- total + layers[position].call.layer.outputs * layers[position].call.layer.outputs + (layers[position].call.layer.inputs + 1) * (layers[position].call.layer.inputs + 1)
+                total <- total + factor_values(layers[position])
 
         # How many values the working matrices of the layers at table places `first` up to, not including, `last` take together.
         def work_in(layers: BlockLayout::Layer&, first: u32, last: u32) -> u32:
             for position in first..<last |total: u32 = 0| -> total:
-                total <- total + 3 * (layers[position].call.layer.inputs + 1) * layers[position].call.layer.outputs + 2
+                total <- total + work_values(layers[position])
+
+        # How many values a layer's two factors take: the one over its neurons and the one over its inputs with the biases as one more.
+        def factor_values(layer: BlockLayout::Layer) -> u32:
+            layer.call.layer.outputs * layer.call.layer.outputs + (layer.call.layer.inputs + 1) * (layer.call.layer.inputs + 1)
+
+        # How many values a layer's working matrices take: three gradients as matrices, the sum of the squared step and the trace.
+        def work_values(layer: BlockLayout::Layer) -> u32:
+            3 * (layer.call.layer.inputs + 1) * layer.call.layer.outputs + 2
+
+        # How many values the factors, and the working matrices, of a network's layers before some layer take.
+        struct Before:
+            factors: u32
+            work: u32
 
         # How many values one network's matrices and the solver's reports take together, for layers at table places `first` up to, not including, `last`.
         def stride_of(layers: BlockLayout::Layer&, first: u32, last: u32) -> u32:
@@ -128,7 +141,12 @@ module NewtonLayout:
         # Where the matrices of layer `layer` of network `network` lie in the curvature buffer.
         def parts_of(layers: BlockLayout::Layer&, call: Call, network: u32, layer: u32) -> Parts:
             requires network < call.networks and layer < call.layer_count
-            placed(network * call.stride + factors_in(layers, place(call, network, 0), place(call, network, layer)), network * call.stride + 2 * call.factors + work_in(layers, place(call, network, 0), place(call, network, layer)), call.factors, layers[place(call, network, layer)].call.layer.outputs, layers[place(call, network, layer)].call.layer.inputs + 1)
+            parts_after(call, network, Before{factors: factors_in(layers, place(call, network, 0), place(call, network, layer)), work: work_in(layers, place(call, network, 0), place(call, network, layer))}, layers[place(call, network, layer)])
+
+        # Where the matrices of `layer`, a layer of network `network` whose layers before it take `before`, lie in the curvature buffer.
+        def parts_after(call: Call, network: u32, before: Before, layer: BlockLayout::Layer) -> Parts:
+            requires network < call.networks
+            placed(network * call.stride + before.factors, network * call.stride + 2 * call.factors + before.work, call.factors, layer.call.layer.outputs, layer.call.layer.inputs + 1)
 
         # Where parameter `local` of a layer of `outputs` neurons and `inputs` inputs lies in the layer's gradient as a matrix: a weight in its neuron's column at its input's row, a bias in its neuron's column at the last row.
         def seat(outputs: u32, inputs: u32, local: u32) -> u32:

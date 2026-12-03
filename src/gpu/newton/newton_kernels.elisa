@@ -31,28 +31,59 @@ module NewtonSeats:
         # Parameter `index` of network `network`.
         def parameter(layers: BlockLayout::Layer&, call: NewtonLayout::Call, network: u32, index: u32) -> Parameter:
             requires network < call.networks and index < call.parameters
-            position: u32 = for layer in 0..<call.layer_count |found: u32 = 0| -> found:
-                found <- layer if layers[NewtonLayout::place(call, network, layer)].first_parameter <= index else found
-            layer: BlockLayout::Layer = layers[NewtonLayout::place(call, network, position)]
-            Parameter{layer: layer, parts: NewtonLayout::parts_of(layers, call, network, position), local: index - layer.first_parameter, seat: NewtonLayout::seat(layer.call.layer.outputs, layer.call.layer.inputs, index - layer.first_parameter)}
+            found: Found = located(layers, call, network, index, Counted.Parameters)
+            layer: BlockLayout::Layer = layers[NewtonLayout::place(call, network, found.position)]
+            Parameter{layer: layer, parts: NewtonLayout::parts_after(call, network, found.before, layer), local: index - layer.first_parameter, seat: NewtonLayout::seat(layer.call.layer.outputs, layer.call.layer.inputs, index - layer.first_parameter)}
 
         # Value `index` of network `network`'s factors.
         def factor_value(layers: BlockLayout::Layer&, call: NewtonLayout::Call, network: u32, index: u32) -> FactorValue:
             requires network < call.networks and index < call.factors
-            position: u32 = for layer in 0..<call.layer_count |found: u32 = 0| -> found:
-                found <- layer if before(layers, call, network, layer) <= index else found
-            valued(layers[NewtonLayout::place(call, network, position)], NewtonLayout::parts_of(layers, call, network, position), index - before(layers, call, network, position))
+            found: Found = located(layers, call, network, index, Counted.FactorValues)
+            layer: BlockLayout::Layer = layers[NewtonLayout::place(call, network, found.position)]
+            valued(layer, NewtonLayout::parts_after(call, network, found.before, layer), index - found.before.factors)
 
     private:
+        # What a search through a network's layers counts: the values of their factors, or their parameters.
+        enum Counted:
+            FactorValues
+            Parameters
+
+        # The layer a search found: its place among the network's layers, and what the layers before it take.
+        struct Found:
+            position: u32
+            before: NewtonLayout::Before
+
+        # A search's progress: the layer it has found so far, and what the layers it has passed take.
+        struct Search:
+            found: Found
+            passed: NewtonLayout::Before
+
+        """
+        The layer of network `network` that holds value `index` of what
+        `counted` counts, found in one pass over the network's layers: the
+        last one that starts at or before it.
+        """
+        def located(layers: BlockLayout::Layer&, call: NewtonLayout::Call, network: u32, index: u32, counted: Counted) -> Found:
+            requires network < call.networks
+            searched: Search =
+                nothing: NewtonLayout::Before = NewtonLayout::Before{factors: 0, work: 0}
+                for layer in 0..<call.layer_count |search: Search = Search{found: Found{position: 0, before: nothing}, passed: nothing}| -> search:
+                    entry: BlockLayout::Layer = layers[NewtonLayout::place(call, network, layer)]
+                    search <- Search{found: Found{position: layer, before: search.passed} if start_of(entry, search.passed, counted) <= index else search.found, passed: NewtonLayout::Before{factors: search.passed.factors + NewtonLayout::factor_values(entry), work: search.passed.work + NewtonLayout::work_values(entry)}}
+            searched.found
+
+        # Where a layer's share of what `counted` counts starts, with `passed` what the layers before it take.
+        def start_of(entry: BlockLayout::Layer, passed: NewtonLayout::Before, counted: Counted) -> u32:
+            match counted:
+                Counted.FactorValues: passed.factors
+                Counted.Parameters: entry.first_parameter
+
         # The value at place `local` among the values of a layer's two factors: one of the factor over its neurons, or one of the factor over its inputs, which lies after it.
         def valued(layer: BlockLayout::Layer, parts: NewtonLayout::Parts, local: u32) -> FactorValue:
             neurons_squared: u32 = layer.call.layer.outputs * layer.call.layer.outputs
             return FactorValue{layer: layer, parts: parts, local: local, factor: NewtonLayout::Factor.OverNeurons, place: local} if local < neurons_squared
             FactorValue{layer: layer, parts: parts, local: local, factor: NewtonLayout::Factor.OverInputs, place: local - neurons_squared}
 
-        # How many values the factors of network `network`'s layers before layer `layer` take.
-        def before(layers: BlockLayout::Layer&, call: NewtonLayout::Call, network: u32, layer: u32) -> u32:
-            NewtonLayout::factors_in(layers, NewtonLayout::place(call, network, 0), NewtonLayout::place(call, network, layer))
 
 module NewtonSums:
     public:
