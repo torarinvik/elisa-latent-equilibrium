@@ -50,7 +50,7 @@ build/block_kernels.metal: $(BLOCK_KERNEL_SOURCES)
 
 # The GPU host and kernels the CUDA and ROCm backends share. The block kernels are compiled apart, and a trainer
 # loads them the first time it learns in blocks.
-GPU_HOST_SOURCES := src/gpu/gpu_session.elisa src/gpu/gpu_copies.elisa src/gpu/host_views.elisa src/gpu/gpu_sequences.elisa src/gpu/blocks/block_examples.elisa src/gpu/gpu_host.elisa src/gpu/gpu_blocks.elisa src/gpu/gpu_spans.elisa src/gpu/gpu_halves.elisa src/gpu/blocks/half_layout.elisa src/gpu/newton/newton_host.elisa src/gpu/newton/newton_layout.elisa src/gpu/blocks/block_host.elisa src/gpu/blocks/block_layout.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+GPU_HOST_SOURCES := src/gpu/gpu_session.elisa src/gpu/gpu_copies.elisa src/gpu/host_views.elisa src/gpu/gpu_sequences.elisa src/gpu/blocks/block_examples.elisa src/gpu/gpu_host.elisa src/gpu/gpu_blocks.elisa src/gpu/gpu_spans.elisa src/gpu/blocks/span_plan.elisa src/gpu/gpu_halves.elisa src/gpu/blocks/half_layout.elisa src/gpu/newton/newton_host.elisa src/gpu/newton/newton_layout.elisa src/gpu/blocks/block_host.elisa src/gpu/blocks/block_layout.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 GPU_KERNEL_SOURCES := src/gpu/gpu_kernels.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 
 # Where the CUDA toolkit keeps cuBLAS.

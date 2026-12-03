@@ -1,0 +1,69 @@
+"""
+How a span's scans share each line's steps out, which every GPU host of
+block learning decides the same way. A scan takes `lines` lines through a
+block's steps, a neuron of a sample each in a layer's scan and a sample
+each in the loss's. Where its lines alone do not keep the device busy, each
+line's steps go in segments, each on a thread of its own (see
+`block_span.elisa`). A host tells how wide a threadgroup of its scans is,
+and how many of a scan's threads its device runs at once, its room.
+"""
+include "./block_layout.elisa"
+
+"""
+The sizes of a span's scans: the most threads a threadgroup of a scan may
+have, since a reverse scan of several segments keeps two values for each
+thread in the memory a threadgroup shares, and the fewest lines a
+threadgroup takes, so that a segment's threads read a run of neighbouring
+values.
+"""
+const module ScanBlocks:
+    THREADS: u32 = 512
+    FEWEST_LINES: u32 = 8
+
+module SpanPlan:
+    public:
+        # The scans of a span: each layer's forward pass and reverse, and the sum of the samples' losses.
+        enum ScanKind:
+            Forward
+            Reverse
+            Loss
+
+        """
+        The block's call for a scan of kind `kind` of `lines` lines in all at
+        the layer `place` places above its first, each line's steps in as many
+        segments as `segments_for` gives for threadgroups of `threads` threads
+        on a device with `room` for a scan's threads.
+        """
+        def with_segments(call: BlockLayout::Block, place: u32, lines: u32, threads: u32, room: u32, kind: ScanKind) -> BlockLayout::Block:
+            BlockLayout::Block{..call, span: ScanGroups::Span{layer: place, segments: segments_for(lines, call.steps, threads, room, kind), leaves: ScanGroups::credits_only()}}
+
+        """
+        How many segments a scan of kind `kind` of `lines` lines takes each
+        line's steps in, with threadgroups of `threads` threads, where the
+        device runs `room` of a scan's threads at once. A segment's steps are
+        read twice, once to find what it alone leaves and once for good,
+        while a scan of one segment reads them once; and a thread loads
+        ScanGroups::LOADS_AHEAD steps at once, so it keeps that many loads
+        under way. So a scan takes one segment where its lines alone keep the
+        device busy: the reverse, whose steps are short, where its lines'
+        loads under way fill the room; the forward pass, whose every step
+        works out an activation, only where its lines themselves fill half
+        the room; the sum of the losses never by that rule alone. Else it
+        takes the largest power of two of segments that leaves a threadgroup
+        ScanBlocks::FEWEST_LINES lines and every segment
+        ScanGroups::SEGMENT_STEPS steps, and asks for no more threads than
+        the room.
+        """
+        def segments_for(lines: u32, steps: u32, threads: u32, room: u32, kind: ScanKind) -> u32:
+            requires threads > 0 and threads <= ScanBlocks::THREADS
+            return 1 if in_one_pass(lines, room, kind)
+            for doubling in 0..<threads / ScanBlocks::FEWEST_LINES |segments: u32 = 1| -> segments:
+                segments <- 2 * segments if 2 * segments * ScanBlocks::FEWEST_LINES <= threads and 2 * segments * ScanGroups::SEGMENT_STEPS <= steps and 2 * segments * lines <= room else segments
+
+    private:
+        # Whether a scan of kind `kind` of `lines` lines keeps a device with `room` for threads busy in one segment.
+        def in_one_pass(lines: u32, room: u32, kind: ScanKind) -> bool:
+            match kind:
+                ScanKind.Forward: 2 * lines >= room
+                ScanKind.Reverse: lines * ScanGroups::LOADS_AHEAD >= room
+                ScanKind.Loss: false

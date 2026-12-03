@@ -259,7 +259,11 @@ at once rather than one. Only the reverse at the output layer, which works
 out what each step is owed from the targets, takes its steps one at a
 time. Each segment reads its steps twice, so a scan takes only as many
 segments as leave all of its threads running at once: the driver says how
-many of its blocks of threads a multiprocessor runs together. A scan keeps
+many of its blocks of threads a multiprocessor runs together. Every host
+shares this rule
+([`src/gpu/blocks/span_plan.elisa`](../src/gpu/blocks/span_plan.elisa)),
+given how wide its blocks of threads are and how many threads its device
+runs at once. A scan keeps
 one thread per neuron where that alone keeps the GPU busy. For the
 reverse, whose steps are a multiply and an add, that is where the loads
 its threads keep under way fill the GPU. For the forward pass, whose every
