@@ -13,7 +13,8 @@ The cases compared, each one weight update on a batch of sequences:
 
 - library Adam: train_blocks over the whole sequence with Adam;
 - library Gauss-Newton: the same with optimizer="gauss_newton", a probe every
-  fourth update, so a group of four updates is timed and divided by four;
+  fourth update unless --probe-every says otherwise, so a group of that many
+  updates is timed and divided by their count;
 - library half and plain half: each of the two with matrix_precision="half",
   and with "plain_half", whose forward products read each layer's inputs
   rounded to half precision alone, as PyTorch's autocast does;
@@ -93,13 +94,18 @@ class LibraryAdam:
 
 
 class LibraryGaussNewton(LibraryAdam):
-    rule, group = "Gauss-Newton", 4
+    rule = "Gauss-Newton"
+
+    def __init__(self, model, steps, matrix_precision, probe_every):
+        super().__init__(model, steps, matrix_precision)
+        # A probe and an inversion come every `probe_every` updates, so a group of that many is timed together.
+        self.group = probe_every
 
     def update(self, inputs, labels, targets):
         self.model.reset_state()
         self.model.train_blocks(inputs, targets, block=self.steps, boundary="zero", optimizer="gauss_newton", eta=1.0,
-                                trust=False, damping=0.01, damping_floor=0.01, step_bound=0.001, probe_every=4,
-                                matrix_precision=self.matrix_precision, **TIME)
+                                trust=False, damping=0.01, damping_floor=0.01, step_bound=0.001,
+                                probe_every=self.group, matrix_precision=self.matrix_precision, **TIME)
 
 
 class TorchDevice:
@@ -200,8 +206,9 @@ def library_side(arguments, torch_device, width, batch, data):
     torch_device.release()
     # The library's cases share one network, whose buffers the widest networks fill the device with once; how long an
     # update takes does not depend on the values of the weights it starts from.
-    cases = [rule(model, arguments.steps, precision) for precision in ("single", "half", "plain_half")
-             for rule in (LibraryAdam, LibraryGaussNewton)]
+    cases = [case for precision in ("single", "half", "plain_half")
+             for case in (LibraryAdam(model, arguments.steps, precision),
+                          LibraryGaussNewton(model, arguments.steps, precision, arguments.probe_every))]
     return checkpoint, agreement, *timed(cases, data, arguments.rounds)
 
 
@@ -230,6 +237,8 @@ def main():
     parser.add_argument("--depth", type=int, default=6, help="hidden layers")
     parser.add_argument("--steps", type=int, default=1440, help="steps per sequence")
     parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--probe-every", type=int, default=4,
+                        help="Gauss-Newton's updates from one probe and inversion of the curvature to the next")
     parser.add_argument("--eager", action="store_true", help="also time PyTorch without torch.compile")
     parser.add_argument("--seed", type=int, default=0)
     arguments = parser.parse_args()
