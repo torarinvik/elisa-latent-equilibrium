@@ -93,6 +93,7 @@ class Sequences(unittest.TestCase):
             self.check_rule(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=probe_every)
 
     @unittest.skipUnless(HAS_NUMPY, "Gauss-Newton steps need NumPy")
+    @unittest.skipIf(BLOCK_DEVICE == "metal", "Metal takes each sequence in a call of its own")
     def test_the_host_inverts_what_the_device_refuses_and_the_device_goes_on(self):
         # A negative damping leaves no damped factor positive definite, so the device refuses every inversion.
         made = Curvature.__init__
