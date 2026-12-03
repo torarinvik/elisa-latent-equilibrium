@@ -301,7 +301,9 @@ curvature buffer. Each is a view parameter of the exported function, which
 C and Python pass as a pointer and a length, and the host checks it
 against both its own length and the device buffer before the copy runs
 ([`src/gpu/host_views.elisa`](../src/gpu/host_views.elisa) holds the
-checks).
+checks). The room for a failure's message, every entry point's last
+parameter, is a view as well: a message is cut to fit it and ends in a
+zero byte inside it.
 
 With kept examples (`train_examples()`) the call's chunk is not copied
 from the host. The host copies only the example numbers of each

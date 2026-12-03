@@ -344,7 +344,7 @@ module SequenceSession:
         first. Returns one on success, else zero with `message` describing
         the failure.
         """
-        def train(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+        def train(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "a sequence needs at least one step, and the sequences must fill the chunk") if plan[0].length == 0 or steps == 0 or steps % plan[0].length != 0
             return Message::fail(message, "block learning needs the block kernels, which were not loaded") if trainer.kernels.blocks.loaded == 0
@@ -360,4 +360,4 @@ module SequenceSession:
             eta: f32
             weight_keep: f32
 
-export fn elisa_gpu_train_sequences(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: SequenceSession::Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable u8&) -> i32 = SequenceSession::train
+export fn elisa_gpu_train_sequences(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: SequenceSession::Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable view[u8]) -> i32 = SequenceSession::train

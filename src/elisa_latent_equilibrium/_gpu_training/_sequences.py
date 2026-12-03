@@ -310,7 +310,7 @@ def _device_call(gpu, chunk, plan, newton, descent):
         gpu._set_descent(*descent)
         if not gpu._library.elisa_gpu_train_sequences(gpu._handle, gpu._layout, gpu._layer_count, gpu.networks, batch,
                                                       steps, byref(time), byref(plan), byref(given), byref(schedule),
-                                                      byref(found), error):
+                                                      byref(found), error, len(error)):
             gpu._failed = True
             raise RuntimeError(error.value.decode(errors="replace"))
     return list(losses), found.outcome

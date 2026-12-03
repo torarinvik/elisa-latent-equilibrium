@@ -110,33 +110,30 @@ module Host:
 module Message:
     public:
         # Writes `text` for the caller and returns zero, the interface's failure value.
-        def fail(message: mutable u8&, text: sview) -> i32:
+        def fail(message: mutable view[u8], text: sview) -> i32:
             for index in 0..<text.len |message, text|:
-                if index + 1 < CAPACITY:
+                if index + 1 < message.len:
                     message[index] <- text[index]
-            message[text.len if text.len + 1 < CAPACITY else CAPACITY - 1] <- 0
-            0
+            end_at(message, text.len)
 
         # Writes the description of the NSError `failure`, or `fallback` where there is none.
-        def fail_with(message: mutable u8&, failure: uintptr, fallback: sview) -> i32 can[Unsafe.PointerCast]:
+        def fail_with(message: mutable view[u8], failure: uintptr, fallback: sview) -> i32 can[Unsafe.PointerCast]:
             description: uintptr = Objc::call(Objc::call(failure, "localizedDescription"), "UTF8String")
             return fail(message, fallback) if description == 0
             fail_with_c_text(message, description.cast[u8&] can Unsafe.PointerCast)
 
     private:
-        # The size of the caller's failure message buffer.
-        const CAPACITY: usize = 1024
-
         # Writes the C string `text` for the caller and returns zero, like `fail`.
-        def fail_with_c_text(message: mutable u8&, text: u8&) -> i32:
-            length: usize = while position + 1 < CAPACITY and text[position] != 0 |position: usize = 0, message| -> position:
+        def fail_with_c_text(message: mutable view[u8], text: u8&) -> i32:
+            length: usize = while position + 1 < message.len and text[position] != 0 |position: usize = 0, message| -> position:
                 message[position] <- text[position]
                 position <- position + 1
             end_at(message, length)
 
-        # Ends the message after `length` bytes and returns zero.
-        def end_at(message: mutable u8&, length: usize) -> i32:
-            message[length] <- 0
+        # Ends the message after `length` bytes, or at its last byte where it is shorter, and returns zero; an empty message stays empty.
+        def end_at(message: mutable view[u8], length: usize) -> i32:
+            if message.len != 0:
+                message[length if length < message.len else message.len - 1] <- 0
             0
 
 module Shape:

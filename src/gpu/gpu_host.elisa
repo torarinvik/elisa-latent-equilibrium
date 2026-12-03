@@ -240,7 +240,7 @@ module Message:
         const MATRIX_FAILURE: i32 = -1
 
         # Writes "<driver>: <driver's description of status>" for the caller.
-        def describe(message: mutable u8&, status: i32) -> void can[Unsafe.PointerCast]:
+        def describe(message: mutable view[u8], status: i32) -> void can[Unsafe.PointerCast]:
             text: uintptr = 0 if status == MATRIX_FAILURE else Driver::error_text(status)
             named: usize = append(message, append(message, 0, Driver::name()), ": ")
             if text == 0:
@@ -249,38 +249,37 @@ module Message:
                 finish(message, append_c_text(message, named, text.cast[u8&] can Unsafe.PointerCast))
 
         # Writes "<driver>: <text>" for the caller and returns zero, an entry point's failure.
-        def fail(message: mutable u8&, text: sview) -> i32:
+        def fail(message: mutable view[u8], text: sview) -> i32:
             finish(message, append(message, append(message, append(message, 0, Driver::name()), ": "), text))
             0
 
         # One, an entry point's success, where `status` is success; else zero with `message` describing the failure.
-        def reported(message: mutable u8&, status: i32) -> i32 can[Unsafe.PointerCast]:
+        def reported(message: mutable view[u8], status: i32) -> i32 can[Unsafe.PointerCast]:
             describe(message, status) if status != 0
             1 if status == 0 else 0
 
     private:
-        # The size of the caller's error message buffer.
-        const CAPACITY: usize = 1024
-
-        # Copies `text` to `message` at `offset` and returns the offset after it.
-        def append(message: mutable u8&, offset: usize, text: sview) -> usize:
+        # Copies to `message` at `offset` as much of `text` as leaves room for the message's end, and returns the offset after it.
+        def append(message: mutable view[u8], offset: usize, text: sview) -> usize:
             position: mutable usize = offset
             for index in 0..<text.len |position, message, text|:
-                if position + 1 < CAPACITY:
+                if position + 1 < message.len:
                     message[position] <- text[index]
                     position <- position + 1
             position
 
-        # Copies the C string `text` to `message` at `offset` and returns the offset after it.
-        def append_c_text(message: mutable u8&, offset: usize, text: u8&) -> usize:
+        # As `append`, for the C string `text`.
+        def append_c_text(message: mutable view[u8], offset: usize, text: u8&) -> usize:
             position: mutable usize = offset
-            while position + 1 < CAPACITY and text[position - offset] != 0 |position, message, text, offset|:
+            while position + 1 < message.len and text[position - offset] != 0 |position, message, text, offset|:
                 message[position] <- text[position - offset]
                 position <- position + 1
             position
 
-        def finish(message: mutable u8&, length: usize) -> void:
-            message[length] <- 0
+        # Ends the message after `length` bytes, or at its last byte where it is shorter; an empty message stays empty.
+        def finish(message: mutable view[u8], length: usize) -> void:
+            if message.len != 0:
+                message[length if length < message.len else message.len - 1] <- 0
 
 module Plan:
     public:

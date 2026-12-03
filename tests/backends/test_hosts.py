@@ -14,6 +14,8 @@ from elisa_latent_equilibrium._gpu_training import _gpu
 HOST = Path(elisa_latent_equilibrium.__file__).with_name("_metal.dylib")
 # A first value so near the end of 32 bits that adding a few values to it wraps.
 NEAR_THE_END = 2**32 - 2
+# What fills the caller's memory before a call, and how many bytes past a message's room a host must leave as they are.
+FILL, GUARD = b"\xff", 4
 
 
 @unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
@@ -48,8 +50,22 @@ class HostCopies(unittest.TestCase):
             with self.subTest(ranges=ranges):
                 values, message = (c_uint * len(ranges))(*ranges), create_string_buffer(1024)
                 self.assertFalse(self.gpu._library.elisa_gpu_zero(self.gpu._handle, _gpu._address(values), len(values),
-                                                                  message))
+                                                                  message, len(message)))
                 self.assertIn("ranges to zero", message.value.decode(errors="replace"))
+
+    def test_a_message_stays_inside_the_room_given(self):
+        """A failure's message is cut to the room the caller gives it and ends in a zero byte there; no room leaves
+        the caller's memory untouched. Guard bytes past the room show that nothing is written beyond it."""
+        library, values = self.gpu._library, (c_uint * 1)(0)
+        whole = create_string_buffer(1024)
+        self.assertFalse(library.elisa_gpu_zero(self.gpu._handle, _gpu._address(values), len(values), whole, len(whole)))
+        for room in (0, 1, 8):
+            with self.subTest(room=room):
+                message = create_string_buffer(FILL * (room + GUARD), room + GUARD)
+                self.assertFalse(library.elisa_gpu_zero(self.gpu._handle, _gpu._address(values), len(values), message,
+                                                        room))
+                written = whole.value[:room - 1] + b"\0" if room else b""
+                self.assertEqual(message.raw, written + FILL * (room + GUARD - len(written)))
 
     def test_copies_that_fit_still_run(self):
         state = self.gpu.raw_state()
@@ -62,10 +78,10 @@ class HostCopies(unittest.TestCase):
 class MetalHostFailures(unittest.TestCase):
     def create(self, source, values=(0., 0., 0., 0.)):
         host = CDLL(str(HOST))
-        host.elisa_gpu_create.argtypes = [c_char_p, c_void_p, c_size_t, c_void_p]
+        host.elisa_gpu_create.argtypes = [c_char_p, c_void_p, c_size_t, c_void_p, c_size_t]
         host.elisa_gpu_create.restype = c_void_p
         message, initial = create_string_buffer(1024), (c_float * len(values))(*values)
-        handle = host.elisa_gpu_create(source, _gpu._address(initial), len(initial), message)
+        handle = host.elisa_gpu_create(source, _gpu._address(initial), len(initial), message, len(message))
         return handle, message.value.decode(errors="replace")
 
     def test_source_that_does_not_compile_reports_the_compiler(self):
@@ -85,10 +101,10 @@ class MetalHostFailures(unittest.TestCase):
 
     def test_kernels_that_do_not_compile_report_the_compiler(self):
         host = CDLL(str(HOST))
-        host.elisa_gpu_compile.argtypes = [c_char_p, c_void_p]
+        host.elisa_gpu_compile.argtypes = [c_char_p, c_void_p, c_size_t]
         host.elisa_gpu_compile.restype = c_void_p
         message = create_string_buffer(1024)
-        self.assertIsNone(host.elisa_gpu_compile(b"this is not a shader", message))
+        self.assertIsNone(host.elisa_gpu_compile(b"this is not a shader", message, len(message)))
         self.assertIn("error", message.value.decode(errors="replace"))
 
 
@@ -109,7 +125,7 @@ class SharedKernels(unittest.TestCase):
     def test_a_trainer_outlives_the_compiled_set_it_was_made_from(self):
         native, library, shared = _gpu._backend("metal")
         message = create_string_buffer(1024)
-        own = native.elisa_gpu_compile(_gpu._kernel_source("metal", library), message)
+        own = native.elisa_gpu_compile(_gpu._kernel_source("metal", library), message, len(message))
         self.assertTrue(own, message.value)
         _gpu._BACKENDS["metal"] = (native, library, own)
         try:
