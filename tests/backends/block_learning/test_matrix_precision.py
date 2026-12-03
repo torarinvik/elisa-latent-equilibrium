@@ -159,11 +159,11 @@ class MatrixPrecision(unittest.TestCase):
         self.assertGreater(max(abs(left - right) for left, right in zip(plain, single)), SPLIT_RELATIVE * largest)
 
     def test_narrow_layers_over_a_short_span_sum_every_term(self):
-        """Narrowing scales each operand so that its largest magnitude lies just below a half's largest value, so
-        that the terms of a forward product reach about a billion, far past what a half holds, and the sum must
-        take every one in single precision. Layers of few outputs over a short span, whose inputs are no multiple
-        of four, leave a few terms past the last multiple of four in each sum; each must come out finite and as
-        close to single precision's as the precision allows."""
+        """Narrowing scales each operand so that its largest magnitude lies between a quarter and a half of a half's
+        largest value, so that the terms of a forward product reach hundreds of millions, far past what a half
+        holds, and the sum must take every one in single precision. Layers of few outputs over a short span, whose
+        inputs are no multiple of eight, end each sum a few terms past the last multiple of eight; each must come
+        out finite and as close to single precision's as the precision allows."""
         checkpoint = held_by_halves(MultilayerGLE.from_widths(NARROW_BATCH, NARROW_WIDTHS, seed=3).state_dict())
         for precision, relative in (("half", SPLIT_RELATIVE), ("plain_half", RELATIVE)):
             for layer in range(len(NARROW_WIDTHS) - 1):
