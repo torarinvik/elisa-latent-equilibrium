@@ -31,13 +31,25 @@ module ScanGroups:
         const LOADS_AHEAD: u32 = 8
 
         """
-        What a reverse scan leaves besides the credits it tapes: nothing more,
-        or each block of threads' largest credit magnitude, in the scales of
-        half-precision products, for the narrowing of the credits that follows.
+        What a reverse scan leaves besides the credits it tapes, each 1 where
+        it leaves it and 0 where not: `largest`, each block of threads'
+        largest credit magnitude, in the scales of half-precision products,
+        for the narrowing of the credits that follows; and `sums`, each
+        neuron's credits of each sample summed over the block's steps, for the
+        biases' gradient. The launch that sums the biases' gradient is told
+        the same of the reverse before it.
         """
-        const enum Leaves of u32:
-            Credits = 0
-            Largest = 1
+        struct Leaves:
+            largest: u32
+            sums: u32
+
+        # What a reverse scan leaves where it leaves the largest magnitudes if `largest` and the sums if `sums`.
+        def leaving(largest: bool, sums: bool) -> Leaves:
+            Leaves{largest: 1 if largest else 0, sums: 1 if sums else 0}
+
+        # What a reverse scan leaves where it leaves nothing besides its credits.
+        def credits_only() -> Leaves:
+            leaving(false, false)
 
         """
         A span's launch: the layer it works on, `layer` places above the block's
@@ -128,7 +140,9 @@ module BlockLayout:
         of feature and adjoint over its sum of squared features. The gradient holds
         one value for each weight, then one for each bias. The partial gradients
         hold the same sums for each part of the block's steps and samples, one
-        network's worth after another. The transposed weights
+        network's worth after another. The sums hold each neuron's credits of
+        each sample summed over the block's steps, which a reverse scan leaves
+        for the biases' gradient. The transposed weights
         are a copy of the layer's weights made at the start of each block, input by
         input, so that the forward pass's neighbouring threads, which take
         neighbouring neurons, read neighbouring values.
@@ -145,6 +159,7 @@ module BlockLayout:
             gains: u32
             gradient: u32
             partials: u32
+            sums: u32
             transposed: u32
 
         """

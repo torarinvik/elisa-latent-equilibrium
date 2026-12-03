@@ -362,8 +362,7 @@ def block_span_loss_entry(state: mutable f32&, chunk: mutable f32&, block: Block
 def block_span_reverse_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, scales: mutable f32&) -> void:
     member: BlockTape::Member = BlockTape::member(Gpu::block_in_grid(), SpanScan::groups(block, SpanScan::lines(block, layers)))
     can Global{Read, Write}:
-        largest: f32 = ReverseSpan::run(state, chunk, BlockTape::for_network(block, member.network), layers, tape, member.index)
-        ReverseSpan::leave_largest(scales, block, largest)
+        ReverseSpan::run(state, chunk, BlockTape::for_network(block, member.network), layers, tape, scales, member.index)
 
 @callconv(gpu_kernel)
 def block_span_bias_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:

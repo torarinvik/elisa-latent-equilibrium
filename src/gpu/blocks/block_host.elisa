@@ -165,7 +165,7 @@ module BlockBuffer:
 
         # How many values of one network's share belong to one call, its tapes left out: those that depend on the batch, its weights transposed, and its partial gradients.
         def call_count(sizes: BlockHost::Sizes) -> u32:
-            3 * sizes.batch * sizes.neurons + sizes.batch + weight_count(sizes) + sizes.parts * sizes.parameters
+            4 * sizes.batch * sizes.neurons + sizes.batch + weight_count(sizes) + sizes.parts * sizes.parameters
 
         # How many weights one network has: its parameters but the biases, one per neuron.
         def weight_count(sizes: BlockHost::Sizes) -> u32:
@@ -188,7 +188,7 @@ module BlockBuffer:
 
         # Where each sample's loss lies for network `network`.
         def losses(sizes: BlockHost::Sizes, network: u32) -> u32:
-            called(sizes, network) + 3 * sizes.batch * sizes.neurons
+            called(sizes, network) + 4 * sizes.batch * sizes.neurons
 
         # The parts of layer `index` of network `network`.
         def parts_of(layers: Layout::LayerLayout&, sizes: BlockHost::Sizes, index: u32, network: u32) -> BlockLayout::Parts:
@@ -206,6 +206,7 @@ module BlockBuffer:
                 gains: kept + sizes.parameters + 2 * sizes.neurons + below,
                 gradient: kept + parameters_below(layers, index),
                 partials: losses(sizes, network) + sizes.batch + weight_count(sizes) + parameters_below(layers, index),
+                sums: called(sizes, network) + sizes.batch * (3 * sizes.neurons + below),
                 transposed: losses(sizes, network) + sizes.batch + parameters_below(layers, index) - below
             }
 
@@ -298,7 +299,7 @@ module BlockTable:
                 forgetting: plan.forgetting,
                 whitening: plan.whitening,
                 population: BlockLayout::Population{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes), rates_tape: BlockBuffer::tapes_start(sizes), tape_stride: BlockBuffer::tape_length(sizes), network: 0},
-                span: ScanGroups::Span{layer: 0, segments: 1, leaves: ScanGroups::Leaves.Credits},
+                span: ScanGroups::Span{layer: 0, segments: 1, leaves: ScanGroups::credits_only()},
                 split: GradientParts::Split{parts: GradientParts::used(steps_in(chunk, plan, block) * chunk.batch, part_rows(plan, sizes)), rows: part_rows(plan, sizes)} if BlockPhases::spans(plan) else GradientParts::Split{parts: GradientTiles::PARTS, rows: 0}
             }
 

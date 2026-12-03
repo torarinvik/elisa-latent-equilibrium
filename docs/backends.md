@@ -213,7 +213,10 @@ that sums the biases' share; a thread per parameter adds the parts in
 order as it adds a tile's eight. Unless the credits are whitened between
 the reverse and the gradient, each layer's multiply runs inside the
 reverse, right after the multiply that carries its credits down, so the
-two read the layer's credits while they are fresh.
+two read the layer's credits while they are fresh. The reverse scan then
+also adds up each neuron's credits of each sample as it works them out, so
+the biases' share only adds those sums over the samples instead of reading
+every credit again.
 
 A scan's recurrences are linear, so a neuron's steps need not run in one
 go. Where a layer has too few neurons and samples to keep the GPU busy,

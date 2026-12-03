@@ -24,11 +24,13 @@ side by side, so that neighbouring threads read neighbouring values of one
 step.
 
 The gradient is summed by the matrix library in parts, of which `SpanBias`
-sums the biases' share. The sums of a product and the segments' starts are
-not taken in the order of a pass a layer at a time, so a span agrees with
-one to rounding and not to the bit. The forward span leaves the error
-neurons where they were, so it serves a block whose reverse starts from
-nothing.
+sums the biases' share; where the gradient follows the reverse in one call,
+the reverse scan leaves each neuron's credits summed over the steps, so
+that `SpanBias` need not read them again. The sums of a product and the
+segments' starts are not taken in the order of a pass a layer at a time,
+so a span agrees with one to rounding and not to the bit. The forward span
+leaves the error neurons where they were, so it serves a block whose
+reverse starts from nothing.
 """
 include "std:gpu.elisa"
 include "../training.elisa"
@@ -298,11 +300,12 @@ module ReverseSpan:
         probe at the output layer, else what the layer above carried down
         to where its credit goes, with what its membrane is owed, and tapes
         its credit. The thread of the first segment leaves what the neuron
-        owes the steps before the block. `group` is this block of threads'
-        place in its network's scan. Returns the largest magnitude among the
-        credits this thread taped.
+        owes the steps before the block. Where the span asks for them, the
+        block of threads then leaves its credits' largest magnitude in
+        `scales`, and each neuron's credits summed over the block's steps.
+        `group` is this block of threads' place in its network's scan.
         """
-        def run(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, group: u32) -> f32 can[Global.Read, Global.Write]:
+        def run(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, scales: mutable f32&, group: u32) -> void can[Global.Read, Global.Write]:
             requires block.span.layer < block.layer_count and block.steps > 0
             layer: BlockLayout::Layer = SpanScan::layer_of(block, layers)
             seat: SpanScan::Seat = SpanScan::of(block, SpanScan::lines(block, layers), group)
@@ -312,21 +315,11 @@ module ReverseSpan:
                 if seat.taking:
                     (sketch(state, chunk, block, layer, tape, seat) can Global.Write)
                 Gpu::block_barrier()
-            (take(state, chunk, block, layer, tape, seat) can Global.Read) if seat.taking else 0.0
-
-        """
-        Where the span asks for it, leaves the largest of this block of
-        threads' `largest` magnitudes in the scales of half-precision
-        products, at slot HalfLayout::Slots::SCANNED plus the block of
-        threads' place in the grid, so that the narrowing of the credits that
-        follows need not search them. Every thread of the block takes part.
-        """
-        def leave_largest(scales: mutable f32&, block: BlockLayout::Block, largest: f32) -> void can[Global.Read, Global.Write]:
-            if block.span.leaves == ScanGroups::Leaves.Largest:
-                Gpu::block_barrier()
-                folded: f32 = (BlockScratch::largest(largest) can Global{Read, Write})
-                if Gpu::thread_in_block() == 0:
-                    scales[HalfLayout::Slots::SCANNED + Gpu::block_in_grid()] <- folded
+            taped: Owed = (take(state, chunk, block, layer, tape, seat) can Global.Read) if seat.taking else owing(0.0)
+            if block.span.leaves.largest != 0:
+                (leave_largest(scales, taped.largest) can Global{Read, Write})
+            if block.span.leaves.sums != 0:
+                (leave_sum(layer, tape, seat, taped.sum) can Global{Read, Write})
 
     private:
         # How much of a neuron's prospective error its credit takes, and how much of what its membrane is owed.
@@ -338,10 +331,28 @@ module ReverseSpan:
             membrane_time: f32 = Training::time_of(state, call.layer.tau_m, output, call.tau_m)
             Shares{lookahead: Training::time_of(state, call.layer.tau_r, output, call.tau_r) / membrane_time, leak: call.dt / membrane_time}
 
-        # What a neuron's membrane is owed before a segment of its reverse, and the largest magnitude among the credits the segment works out.
+        # What a neuron's membrane is owed before a segment of its reverse, and the largest magnitude among the credits the segment works out and their sum.
         struct Owed:
             adjoint: f32
             largest: f32
+            sum: f32
+
+        # What a segment's membrane is owed after its last step, before it works out any credit.
+        def owing(adjoint: f32) -> Owed:
+            Owed{adjoint: adjoint, largest: 0.0, sum: 0.0}
+
+        """
+        Leaves the largest of this block of threads' `largest` magnitudes in
+        the scales of half-precision products, at slot
+        HalfLayout::Slots::SCANNED plus the block of threads' place in the
+        grid, so that the narrowing of the credits that follows need not
+        search them. Every thread of the block takes part.
+        """
+        def leave_largest(scales: mutable f32&, largest: f32) -> void can[Global.Read, Global.Write]:
+            Gpu::block_barrier()
+            folded: f32 = (BlockScratch::largest(largest) can Global{Read, Write})
+            if Gpu::thread_in_block() == 0:
+                scales[HalfLayout::Slots::SCANNED + Gpu::block_in_grid()] <- folded
 
         # One neuron's reverse over one segment: what its membrane is owed after the segment's last step, and whether its credits are taped.
         struct Stretch:
@@ -361,14 +372,37 @@ module ReverseSpan:
             can Global.Write:
                 BlockScratch::write(seat.segment.place * seat.lines + seat.within, credited(chunk, block, layer, tape, Stretch{seat: seat, shares: shares_of(state, layer.call, seat.index % layer.call.layer.outputs), start: 0.0, taping: false}).adjoint)
 
-        # Takes the seat's segment for good, from what the segments after it owe, and returns the largest magnitude among the credits it tapes.
-        def take(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat) -> f32 can[Global.Read]:
+        # Takes the seat's segment for good, from what the segments after it owe, and returns the largest magnitude among the credits it tapes and their sum.
+        def take(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat) -> Owed can[Global.Read]:
             owed: Owed = |state, chunk, tape|
                 shares: Shares = shares_of(state, layer.call, seat.index % layer.call.layer.outputs)
                 credited(chunk, block, layer, tape, Stretch{seat: seat, shares: shares, start: (owed_after(block, seat, shares) can Global.Read) if seat.segment.count > 1 else tape[layer.parts.adjoint + seat.index], taping: true})
             if seat.segment.place == 0:
                 tape[layer.parts.adjoint + seat.index] <- owed.adjoint
-            owed.largest
+            owed
+
+        """
+        Leaves the seat's neuron's credits summed over the block's steps where
+        the biases' gradient finds them. Where its steps went in segments, the
+        segments' sums meet in shared memory, once every thread is done with
+        what the segments left there before, and the first segment's thread
+        adds them in order. Every thread of the block takes part.
+        """
+        def leave_sum(layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat, sum: f32) -> void can[Global.Read, Global.Write]:
+            if seat.segment.count > 1:
+                Gpu::block_barrier()
+                if seat.taking:
+                    (BlockScratch::write(seat.segment.place * seat.lines + seat.within, sum) can Global.Write)
+                Gpu::block_barrier()
+            if seat.taking and seat.segment.place == 0:
+                tape[layer.parts.sums + seat.index] <- (segments_summed(seat) can Global.Read) if seat.segment.count > 1 else sum
+
+        # The sums the segments of the seat's neuron left in shared memory, added in order.
+        def segments_summed(seat: SpanScan::Seat) -> f32 can[Global.Read]:
+            can Global.Read:
+                total: f32 = for place in 0..<seat.segment.count |sum: f32 = 0.0| -> sum:
+                    sum <- sum + BlockScratch::read(place * seat.lines + seat.within)
+                return total
 
         """
         What the neuron's membrane is owed before the segment's first step,
@@ -381,7 +415,7 @@ module ReverseSpan:
             return credited_at_output(chunk, block, layer, tape, stretch) if block.span.layer + 1 == block.layer_count
             count: u32 = stretch.seat.segment.last - stretch.seat.segment.first
             stride: u32 = layer.call.batch * layer.call.layer.outputs
-            for run in 0..<RunLoads::runs(count) |owed: Owed = Owed{adjoint: stretch.start, largest: 0.0}, tape| -> owed:
+            for run in 0..<RunLoads::runs(count) |owed: Owed = owing(stretch.start), tape| -> owed:
                 taken: u32 = run * ScanGroups::LOADS_AHEAD
                 rates: f32[ScanGroups::LOADS_AHEAD] = RunLoads::backward(tape, layer.parts.rates + stretch.seat.index, stride, stretch.seat.segment.last - taken, count - taken)
                 carried: f32[ScanGroups::LOADS_AHEAD] = RunLoads::backward(tape, layer.parts.credits + stretch.seat.index, stride, stretch.seat.segment.last - taken, count - taken)
@@ -391,7 +425,7 @@ module ReverseSpan:
 
         # As `credited`, at the output layer, whose neurons are shown their targets, probes or the caller's error signals, a step at a time.
         def credited_at_output(chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, stretch: Stretch) -> Owed:
-            for taken in 0..<stretch.seat.segment.last - stretch.seat.segment.first |owed: Owed = Owed{adjoint: stretch.start, largest: 0.0}, tape| -> owed:
+            for taken in 0..<stretch.seat.segment.last - stretch.seat.segment.first |owed: Owed = owing(stretch.start), tape| -> owed:
                 owed <- stepped(tape, layer, stretch, stretch.seat.segment.last - 1 - taken, prospective_at(chunk, block, layer, tape, stretch.seat, stretch.seat.segment.last - 1 - taken), owed)
 
         # One step `step` of the reverse with the neuron's prospective error `prospective` there: its credit, taped where the stretch tapes, and what the membrane is then owed.
@@ -399,7 +433,7 @@ module ReverseSpan:
             credit: f32 = stretch.shares.lookahead * prospective + stretch.shares.leak * owed.adjoint
             if stretch.taping:
                 tape[layer.parts.credits + place_at(layer, stretch.seat, step)] <- credit
-            Owed{adjoint: (1.0 - stretch.shares.lookahead) * prospective + (1.0 - stretch.shares.leak) * owed.adjoint, largest: larger(owed.largest, Gpu::absolute(credit))}
+            Owed{adjoint: (1.0 - stretch.shares.lookahead) * prospective + (1.0 - stretch.shares.leak) * owed.adjoint, largest: larger(owed.largest, Gpu::absolute(credit)), sum: owed.sum + credit}
 
         def larger(left: f32, right: f32) -> f32:
             left if left > right else right
@@ -430,15 +464,29 @@ module SpanBias:
     public:
         """
         Sums one neuron's credits over one part of the block's rows and
-        leaves the sum as that part of its bias's partial gradient. Element
-        `index` counts through the parts, and within a part the network's
-        neurons, so neighbouring threads read neighbouring values.
+        leaves the sum as that part of its bias's partial gradient. Where the
+        reverse left each sample's credits summed over the block's steps, the
+        first part takes the neuron's sums over the samples and every other
+        part nothing, since the parts are only added up. Element `index`
+        counts through the parts, and within a part the network's neurons, so
+        neighbouring threads read neighbouring values.
         """
         def run(block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, index: u32) -> void:
             requires block.neurons > 0 and index < block.split.parts * block.neurons
             layer: BlockLayout::Layer = layers[BlockTape::layer_of_neuron(layers, block, index % block.neurons)]
             output: u32 = index % block.neurons - layer.first_neuron
+            part: u32 = index / block.neurons
+            tape[layer.parts.partials + part * block.parameters + layer.call.layer.outputs * layer.call.layer.inputs + output] <- (over_samples(layer, tape, output) if part == 0 else 0.0) if block.span.leaves.sums != 0 else over_rows(block, layer, tape, part, output)
+
+    private:
+        # The neuron's credits over the rows of part `part` of the block.
+        def over_rows(block: BlockLayout::Block, layer: BlockLayout::Layer, tape: f32&, part: u32, output: u32) -> f32:
             rows: u32 = block.steps * layer.call.batch
-            first: u32 = index / block.neurons * block.split.rows
-            tape[layer.parts.partials + index / block.neurons * block.parameters + layer.call.layer.outputs * layer.call.layer.inputs + output] <- for row in first..<(first + block.split.rows if first + block.split.rows < rows else rows) |sum: f32 = 0.0| -> sum:
+            first: u32 = part * block.split.rows
+            for row in first..<(first + block.split.rows if first + block.split.rows < rows else rows) |sum: f32 = 0.0| -> sum:
                 sum <- sum + tape[layer.parts.credits + row * layer.call.layer.outputs + output]
+
+        # The neuron's credits over the whole block: the sums over its steps that the reverse left for each sample, added over the samples.
+        def over_samples(layer: BlockLayout::Layer, tape: f32&, output: u32) -> f32:
+            for sample in 0..<layer.call.batch |sum: f32 = 0.0| -> sum:
+                sum <- sum + tape[layer.parts.sums + sample * layer.call.layer.outputs + output]
