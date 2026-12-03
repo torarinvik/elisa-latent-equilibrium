@@ -130,7 +130,7 @@ module NewtonTurns:
 
         # The step's products and its bound, then the block's step.
         def stepped(trainer: mutable Host::Trainer&, turn: Sequences::Turn, schedule: Sequences::Schedule) -> i32 can[Unsafe.PointerCast]:
-            multiplied: i32 = Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Step(bound: schedule.bound, products: turn.plan.products))
+            multiplied: i32 = Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Step(bound: schedule.bound, products: turn.plan.products, block: schedule.block))
             step: BlockHost::Plan = SequenceMoves::step_plan(turn.plan)
             BlockLaunch::block(trainer, step, turn.sizes, SequenceMoves::call_of(turn, step)) if multiplied == 0 else multiplied
 

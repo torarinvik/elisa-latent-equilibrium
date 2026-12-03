@@ -1,16 +1,14 @@
 """Native GPU command submission and packed model state."""
 from array import array
-import atexit
-from ctypes import (CDLL, Structure, addressof, byref, c_char_p, c_double, c_float, c_int, c_size_t, c_uint,
-                    c_ulonglong, c_void_p, cast, create_string_buffer)
+from ctypes import (Structure, addressof, byref, c_double, c_float, c_int, c_uint, c_ulonglong, c_void_p,
+                    create_string_buffer)
 import os
-from pathlib import Path
 import sys
 from threading import Lock
 from time import perf_counter
 
 from .._descent import _QUIET_ADAM
-from ._signatures import _VIEW, _declare, _declare_blocks
+from ._native import _backend, _block_kernels, _kernel_source, _pointer, _view
 
 _UINT_MAX = 2**32 - 1
 # The offset the kernels read as "this layer has no such part".
@@ -31,9 +29,6 @@ _MOMENT_PARTS = {"velocity": 17, "second_moment": 18}
 # Where a layer's layout keeps, counted back from its end, the momentum, whether it looks ahead by
 # Nesterov's rule, Adam's settings and the learning-rate scale, which follow the offsets of its parts.
 _MOMENTUM_FIELD, _NESTEROV_FIELD, _ADAM_FIELDS, _ETA_SCALE_FIELD = 7, 6, (5, 4, 3, 2), 1
-# Each backend library loaded once, and its kernels compiled once, for every trainer of the process.
-_BACKENDS = {}
-_BACKENDS_LOCK = Lock()
 
 
 # Steps per block when a chunk that leaves the weights still runs forward in blocks.
@@ -48,68 +43,6 @@ class BlockPlan(Structure):
                 ("seed", c_uint), ("continues", c_uint), ("feeds_back", c_uint), ("supervised", c_uint),
                 ("record_layer", c_uint), ("passes", c_uint), ("forgetting", c_float), ("strength", c_float), ("cut", c_float),
                 ("band", c_float), ("products", c_uint)]
-
-
-def _kernel_source(device, library):
-    """The kernels shipped beside the backend library: source Metal compiles, PTX the CUDA driver
-    compiles, or a code object HIP loads as it is."""
-    if device == "metal":
-        folder = library.with_name("_metal_sources")
-        return b"\n".join((folder / name).read_bytes() for name in ("layout.h", "training.h", "kernels.h"))
-    if device == "rocm":
-        return library.with_name("_rocm_kernels.hsaco").read_bytes()
-    return library.with_name("_cuda_kernels.ptx").read_bytes()
-
-
-# The block kernels CUDA and ROCm compile apart, which a trainer loads the first time it learns in blocks.
-_BLOCK_KERNELS = {"cuda": "_cuda_block_kernels.ptx", "rocm": "_rocm_block_kernels.hsaco"}
-
-
-def _block_kernels(device, library):
-    """The compiled block kernels shipped beside a CUDA or ROCm backend library, or None where they were not built."""
-    path = library.with_name(_BLOCK_KERNELS[device]) if device in _BLOCK_KERNELS else None
-    return path.read_bytes() if path is not None and path.exists() else None
-
-
-def _backend(device):
-    """The loaded library for `device`, and its kernels compiled once where the backend can share them.
-
-    The second value is None where each trainer compiles its own kernels.
-    """
-    with _BACKENDS_LOCK:
-        if device in _BACKENDS:
-            return _BACKENDS[device]
-        extension = ".dylib" if device == "metal" else ".so"
-        # The backend libraries lie in the package beside this subpackage.
-        library = Path(__file__).parent.with_name("_" + device + extension)
-        try:
-            native = CDLL(str(library))
-        except OSError as error:
-            raise RuntimeError(f"unable to load the {device} backend; run make {device}: {error}") from error
-        _declare(native)
-        if hasattr(native, "elisa_gpu_run_blocks"):
-            _declare_blocks(native)
-        compiled = None
-        if hasattr(native, "elisa_gpu_compile"):
-            native.elisa_gpu_compile.argtypes = [c_char_p, *_VIEW]
-            native.elisa_gpu_compile.restype = c_void_p
-            # The compiled kernels, the initial model state as a view, and the message.
-            native.elisa_gpu_create_compiled.argtypes = [c_void_p, *_VIEW, *_VIEW]
-            native.elisa_gpu_create_compiled.restype = c_void_p
-            native.elisa_gpu_release_compiled.argtypes = [c_void_p]
-            native.elisa_gpu_release_compiled.restype = None
-            error = create_string_buffer(1024)
-            compiled = native.elisa_gpu_compile(_kernel_source(device, library), error, len(error))
-            if not compiled:
-                raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
-            blocks = library.with_name("_metal_sources") / "block_kernels.metal"
-            if hasattr(native, "elisa_gpu_compile_blocks") and blocks.exists():
-                if not native.elisa_gpu_compile_blocks(compiled, blocks.read_bytes(), error, len(error)):
-                    raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
-            # Trainers hold their own references, so the shared kernels can go first at exit.
-            atexit.register(native.elisa_gpu_release_compiled, compiled)
-        _BACKENDS[device] = (native, library, compiled)
-        return _BACKENDS[device]
 
 
 def device_state(layer, state):
@@ -131,42 +64,6 @@ def device_state(layer, state):
 def _float_bits(value):
     """The 32 bits of an FP32 number, as a layout field holds them."""
     return array("I", array("f", [value]).tobytes())[0]
-
-
-class _View(Structure):
-    """Host memory a backend reads or fills, with how many values it holds, as an Elisa `view` lays them out in a
-    record."""
-    _fields_ = [("data", c_void_p), ("len", c_size_t)]
-
-
-def _view(values):
-    """A view of `values` for the backend, and the ctypes object that owns the memory it points at, which must
-    stay alive until the call that reads the view returns. None or no values give an empty view."""
-    if values is None or not len(values):
-        return _View(None, 0), None
-    owner = _pointer(values)
-    return _View(_address(owner), len(values)), owner
-
-
-def _address(owner):
-    """The address of the memory a ctypes object from `_pointer` reads, or zero for none."""
-    if owner is None:
-        return 0
-    return cast(owner, c_void_p).value if isinstance(owner, c_char_p) else addressof(owner)
-
-
-def _pointer(values):
-    """A ctypes object that reads `values` in place, or a copy where they are read-only; None for no values."""
-    if not len(values):
-        return None
-    view = memoryview(values)
-    if type(view.obj) is bytes and view.nbytes == len(view.obj):
-        # A full view starts at the first byte. ctypes keeps this owner alive
-        # until native submission, including any asynchronous upload, finishes.
-        return c_char_p(view.obj)
-    buffer_type = c_float * len(values)
-    return (buffer_type.from_buffer_copy(values) if view.readonly
-            else buffer_type.from_buffer(values))
 
 
 class _KeptMemory(Structure):
@@ -470,15 +367,16 @@ class GPUTraining:
             return False
         return not hasattr(native, "elisa_gpu_keeps_curvature") or bool(native.elisa_gpu_keeps_curvature(self._handle))
 
-    def newton(self, move, amount=0.0):
+    def newton(self, move, amount=0.0, block=0):
         """One move of the Gauss-Newton step on every network's gradient from the last block, as the backend
         numbers the moves; `amount` is the factors' decay for a fold and the step's bound, zero for none, for a
-        step."""
+        step, and `block` the rows of each diagonal block of the inverses a step reads, as `invert_curvature` was
+        told, zero for whole inverses."""
         error = create_string_buffer(1024)
         with self._lock:
             self._check_state()
-            if not self._library.elisa_gpu_newton(self._handle, move, self._layer_count, self._networks, amount, error,
-                                                  len(error)):
+            if not self._library.elisa_gpu_newton(self._handle, move, self._layer_count, self._networks, amount, block,
+                                                  error, len(error)):
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))
 

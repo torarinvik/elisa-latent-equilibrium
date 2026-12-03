@@ -54,6 +54,7 @@ include "./blocks/block_host.elisa"
 include "./blocks/half_layout.elisa"
 include "./blocks/half_places.elisa"
 include "./blocks/half_narrowings.elisa"
+include "./newton/newton_layout.elisa"
 
 module SpanHalves:
     public:
@@ -140,9 +141,11 @@ module SpanHalves:
         `narrow_inverses` left them at `narrowed`. The held gradient and the
         product are each narrowed, padded, by a power of two of its own into
         the moves' first region, its power into the moves' slots from
-        `first_slot` on, and each product sums in single precision.
+        `first_slot` on, and each product sums in single precision. Where
+        the inverses are kept as diagonal blocks of about `block` rows, each
+        product reads those blocks alone, a product for each.
         """
-        def step_products(trainer: Host::Trainer&, matrices: StepMatrices, inputs: u32, outputs: u32, first_slot: u32, narrowed: Narrowed) -> i32 can[Unsafe.PointerCast]:
+        def step_products(trainer: Host::Trainer&, matrices: StepMatrices, inputs: u32, outputs: u32, first_slot: u32, narrowed: Narrowed, block: u32) -> i32 can[Unsafe.PointerCast]:
             regions: NewtonRegions = newton_regions(larger(inputs, outputs))
             rows: u32 = HalfLayout::padded(inputs)
             columns: u32 = HalfLayout::padded(outputs)
@@ -151,9 +154,9 @@ module SpanHalves:
                 product: uintptr = matrices.product if rows == inputs and columns == outputs else half_at(trainer, regions.result)
                 first: mutable i32 = narrow_padded(trainer, matrices.held, Grid{rows: inputs, columns: outputs}, first_slot + HELD, half_at(trainer, regions.operand))
                 first <- pair(trainer, replacing(narrowed.slot + RIGHT_INVERSE, first_slot + HELD)) if first == 0
-                first <- halves_product(trainer, Form{left: Driver::Operation.Keep, rows: rows, columns: columns, inner: rows}, Driver::Operation.Keep, Factors{left: Matrix{address: narrowed.address, stride: rows}, right: Matrix{address: half_at(trainer, regions.operand), stride: rows}}, product) if first == 0
+                first <- inverse_times(trainer, Factors{left: Matrix{address: narrowed.address, stride: rows}, right: Matrix{address: half_at(trainer, regions.operand), stride: rows}}, Grid{rows: rows, columns: columns}, Diagonal{rows: inputs, block: block}, product) if first == 0
                 narrow(trainer, product, rows * columns, first_slot + PRODUCT, regions.operand, HalfPlaces::nothing_found()) if first == 0 else first
-            paired_product(trainer, replacing(first_slot + PRODUCT, narrowed.slot + LEFT_INVERSE), Form{left: Driver::Operation.Keep, rows: rows, columns: columns, inner: columns}, Driver::Operation.Keep, Factors{left: Matrix{address: half_at(trainer, regions.operand), stride: rows}, right: Matrix{address: left_of(narrowed, inputs), stride: columns}}, Result{matrix: matrices.worked, grid: Grid{rows: inputs, columns: outputs}, padded: half_at(trainer, regions.result)}) if status == 0 else status
+            times_inverse(trainer, replacing(first_slot + PRODUCT, narrowed.slot + LEFT_INVERSE), Factors{left: Matrix{address: half_at(trainer, regions.operand), stride: rows}, right: Matrix{address: left_of(narrowed, inputs), stride: columns}}, block, Result{matrix: matrices.worked, grid: Grid{rows: inputs, columns: outputs}, padded: half_at(trainer, regions.result)}) if status == 0 else status
 
         # A layer's credits in single precision: where they lie, and what the reverse scan that taped them left of their largest magnitudes.
         struct Credits:
@@ -260,7 +263,7 @@ module SpanHalves:
             columns: u32
             inner: u32
 
-        # Where a product's operand of half values starts on the device, and how many values lie between the starts of its columns.
+        # Where one of a product's matrices starts on the device, an operand of half values or a result of single-precision ones, and how many values lie between the starts of its columns.
         struct Matrix:
             address: uintptr
             stride: u32
@@ -311,6 +314,48 @@ module SpanHalves:
             status <- halves_product(trainer, form, right, factors, result.padded) if status == 0
             unpad(trainer, result.padded, HalfLayout::Unpadding{rows: result.grid.rows, columns: result.grid.columns, padded_rows: form.rows, kept: pairing.kept}, result.matrix) if status == 0 else status
 
+        # A factor of `rows` rows, the biases' among them where it is over a layer's inputs, kept as diagonal blocks of about `block` rows, or whole where that is zero.
+        struct Diagonal:
+            rows: u32
+            block: u32
+
+        # Diagonal block `part` of the factor `diagonal` describes, among its padded rows: the last block also takes the padding, whose values are zeroes.
+        def padded_block(diagonal: Diagonal, part: u32) -> NewtonLayout::DiagonalBlock:
+            requires part < NewtonLayout::block_count(diagonal.rows, diagonal.block)
+            found: NewtonLayout::DiagonalBlock = NewtonLayout::diagonal_block(diagonal.rows, diagonal.block, part)
+            NewtonLayout::DiagonalBlock{first: found.first, rows: HalfLayout::padded(diagonal.rows) - found.first} if part + 1 == NewtonLayout::block_count(diagonal.rows, diagonal.block) else found
+
+        """
+        A step's first product, of `grid`'s padded size, a product for each
+        diagonal block of the inverse over the inputs that `diagonal`
+        describes: that block of `factors.left`, the narrowed inverse, times
+        the same rows of `factors.right`, the narrowed held gradient, into
+        the same rows of `result`, which they replace.
+        """
+        def inverse_times(trainer: Host::Trainer&, factors: Factors, grid: Grid, diagonal: Diagonal, result: uintptr) -> i32:
+            for part in 0..<NewtonLayout::block_count(diagonal.rows, diagonal.block) |status: i32 = 0| -> status:
+                stretch: NewtonLayout::DiagonalBlock = padded_block(diagonal, part)
+                status <- halves_at(trainer, Form{left: Driver::Operation.Keep, rows: stretch.rows, columns: grid.columns, inner: stretch.rows}, Driver::Operation.Keep, Factors{left: Matrix{address: factors.left.address + stretch.first.usize() * (grid.rows + 1).usize() * size_of(u16), stride: grid.rows}, right: Matrix{address: factors.right.address + stretch.first.usize() * size_of(u16), stride: grid.rows}}, Matrix{address: result + stretch.first.usize() * size_of(f32), stride: grid.rows}, HalfLayout::Slots::ZERO) if status == 0
+
+        """
+        A step's second product at the scales `pairing` sets, a product for
+        each diagonal block of about `block` rows of the inverse over the
+        neurons: the narrowed first product's columns in that block,
+        `factors.left`, times the block of `factors.right`, the narrowed
+        inverse, into the same columns of the result, as `paired_product`
+        writes a whole product.
+        """
+        def times_inverse(trainer: Host::Trainer&, pairing: HalfLayout::Pairing, factors: Factors, block: u32, result: Result) -> i32 can[Unsafe.PointerCast]:
+            rows: u32 = HalfLayout::padded(result.grid.rows)
+            whole: bool = rows == result.grid.rows and HalfLayout::padded(result.grid.columns) == result.grid.columns
+            multiplied: i32 =
+                columns: u32 = HalfLayout::padded(result.grid.columns)
+                target: uintptr = result.matrix if whole else result.padded
+                for part in 0..<NewtonLayout::block_count(result.grid.columns, block) |status: i32 = pair(trainer, pairing)| -> status:
+                    stretch: NewtonLayout::DiagonalBlock = padded_block(Diagonal{rows: result.grid.columns, block: block}, part)
+                    status <- halves_at(trainer, Form{left: Driver::Operation.Keep, rows: rows, columns: stretch.rows, inner: stretch.rows}, Driver::Operation.Keep, Factors{left: Matrix{address: factors.left.address + stretch.first.usize() * rows.usize() * size_of(u16), stride: rows}, right: Matrix{address: factors.right.address + stretch.first.usize() * (columns + 1).usize() * size_of(u16), stride: columns}}, Matrix{address: target + stretch.first.usize() * rows.usize() * size_of(f32), stride: rows}, HalfLayout::Slots::KEPT if whole else HalfLayout::Slots::ZERO) if status == 0
+            multiplied if whole or multiplied != 0 else unpad(trainer, result.padded, HalfLayout::Unpadding{rows: result.grid.rows, columns: result.grid.columns, padded_rows: rows, kept: pairing.kept}, result.matrix)
+
         # Copies the padded result at `padded` into the matrix at `matrix` that `unpadding` describes.
         def unpad(trainer: Host::Trainer&, padded: uintptr, unpadding: HalfLayout::Unpadding, matrix: uintptr) -> i32 can[Unsafe.PointerCast]:
             lent_padded: mutable uintptr = padded
@@ -321,6 +366,10 @@ module SpanHalves:
         # One product of the halves `factors` names, at the product's scale, its right operand kept or transposed as `right` says, into `result`, which it replaces.
         def halves_product(trainer: Host::Trainer&, form: Form, right: Driver::Operation, factors: Factors, result: uintptr) -> i32:
             halves_into(trainer, form, right, factors, result, HalfLayout::Slots::ZERO)
+
+        # As `halves_into`, into a result whose columns start `result.stride` values apart.
+        def halves_at(trainer: Host::Trainer&, form: Form, right: Driver::Operation, factors: Factors, result: Matrix, kept: u32) -> i32:
+            Driver::multiply_halves(trainer.matrices, form.left, right, form.rows.i32(), form.columns.i32(), form.inner.i32(), slot_at(trainer, HalfLayout::Slots::PRODUCT_SCALE), factors.left.address, factors.left.stride.i32(), factors.right.address, factors.right.stride.i32(), slot_at(trainer, kept), result.address, result.stride.i32())
 
         # As `halves_product`, the product added to `result` times the share of itself that slot `kept` holds.
         def halves_into(trainer: Host::Trainer&, form: Form, right: Driver::Operation, factors: Factors, result: uintptr, kept: u32) -> i32:

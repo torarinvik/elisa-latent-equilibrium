@@ -128,14 +128,17 @@ class DeviceNewton(unittest.TestCase):
         call's step agrees with the host's double-precision step to half precision; a damping of one keeps the
         solver's inverses close to the host's. One call keeps the comparison to the step's own rounding: each later
         call trains from parameters the step moved, which spreads that rounding through the network. Metal's step
-        stays in single precision, which agrees closer still."""
-        options = dict(damping=1.0, matrix_precision="half", calls=1)
+        stays in single precision, which agrees closer still. Inverses kept as two diagonal blocks, the last longer by
+        the rows left over and by the padding, take a product a block on CUDA and ROCm."""
         start = parameters(MultilayerGLE.from_widths(BATCH, HALVED_WIDTHS, seed=0, device=BLOCK_DEVICE).state_dict())
-        losses, weights, _ = trained(True, STEPS, HALVED_WIDTHS, **options)
-        expected_losses, expected_weights, _ = trained(False, STEPS, HALVED_WIDTHS, **options)
-        self.assert_relatively_close(losses, expected_losses, "losses")
-        self.assert_relatively_close([end - begun for end, begun in zip(weights, start)],
-                                     [end - begun for end, begun in zip(expected_weights, start)], "moves")
+        for block in (0, HALVED_FROM // 2 + 1):
+            with self.subTest(curvature_block=block):
+                options = dict(damping=1.0, matrix_precision="half", calls=1, curvature_block=block)
+                losses, weights, _ = trained(True, STEPS, HALVED_WIDTHS, **options)
+                expected_losses, expected_weights, _ = trained(False, STEPS, HALVED_WIDTHS, **options)
+                self.assert_relatively_close(losses, expected_losses, "losses")
+                self.assert_relatively_close([end - begun for end, begun in zip(weights, start)],
+                                             [end - begun for end, begun in zip(expected_weights, start)], "moves")
 
     def test_half_steps_between_inversions_step_as_steps_that_narrow_the_inverses_anew(self):
         """A wide layer's inverses are narrowed once after each inversion, and every half-precision step until the

@@ -19,7 +19,7 @@ from ._blocks import (_STEP, _borrowed, _bounds, _credit_phases, _curvature_bloc
                       _probe_interval, _settings)
 from ._curvature import DevicePreconditioner
 from .._descent import _QUIET_ADAM, _descent, _wanted_moments
-from ._gpu import _View, _view
+from ._native import _View, _view
 
 
 class _Time(Structure):

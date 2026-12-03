@@ -46,8 +46,9 @@ def _declare_blocks(native):
     for name in ("elisa_gpu_write", "elisa_gpu_read_blocks", "elisa_gpu_write_blocks"):
         getattr(native, name).argtypes = [c_void_p, *_VIEW, c_uint, *_VIEW]
     if hasattr(native, "elisa_gpu_newton"):
-        # The move, then the layer count and the network count, then the move's number.
-        native.elisa_gpu_newton.argtypes = [c_void_p, c_uint, c_uint, c_uint, c_float, *_VIEW]
+        # The move, then the layer count and the network count, then the move's number and the rows of the
+        # inverses' diagonal blocks a step reads.
+        native.elisa_gpu_newton.argtypes = [c_void_p, c_uint, c_uint, c_uint, c_float, c_uint, *_VIEW]
         for name in ("elisa_gpu_read_curvature", "elisa_gpu_write_curvature"):
             getattr(native, name).argtypes = [c_void_p, *_VIEW, c_uint, *_VIEW]
         # The layer count and the network count, then the network, its damping and its factors' correction.

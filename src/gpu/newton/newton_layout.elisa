@@ -175,6 +175,16 @@ module NewtonLayout:
             requires part < block_count(rows, block)
             rows / block_count(rows, block) if part + 1 < block_count(rows, block) else rows - part * (rows / block_count(rows, block))
 
+        # One diagonal block of a factor: its first row, and how many rows it has.
+        struct DiagonalBlock:
+            first: u32
+            rows: u32
+
+        # Diagonal block `part` of a factor of `rows` rows split as `block_count` says.
+        def diagonal_block(rows: u32, block: u32, part: u32) -> DiagonalBlock:
+            requires part < block_count(rows, block)
+            DiagonalBlock{first: block_start(rows, block, part), rows: block_rows(rows, block, part)}
+
         # Whether rows `row` and `column` of a factor of `rows` rows lie in the same diagonal block, where it splits as `block_count` says.
         def same_block(row: u32, column: u32, rows: u32, block: u32) -> bool:
             requires row < rows and column < rows

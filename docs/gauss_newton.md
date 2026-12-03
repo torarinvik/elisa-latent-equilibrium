@@ -128,6 +128,9 @@ blocks and zeroes the rest, so Gauss-Jordan elimination inverts it block
 by block on its own. The solver library takes one call for each diagonal
 block, reading the block where it lies inside its factor, with the rows
 of its whole factor; on CUDA the blocks go round the solvers in turn too.
+On CUDA and ROCm the step then takes a product for each diagonal block of
+an inverse, reading the gradient's rows or columns that block covers,
+instead of one product of the whole inverse with its zeroes.
 
 ## When a decomposition fails
 

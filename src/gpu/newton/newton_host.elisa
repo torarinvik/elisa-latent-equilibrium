@@ -17,13 +17,15 @@ module Newton:
         left: holding them for the step; folding them, as a probe's, into
         the layers' factors, each of which keeps `decay` of itself; or
         replacing them by the held gradients' steps, each layer's bounded
-        to a root mean square of `bound` where that is positive. A wide
-        layer's products take operands of the precision `products` names.
+        to a root mean square of `bound` where that is positive, from
+        inverses kept as diagonal blocks of about `block` rows, or whole
+        where that is zero, as the inversion left them. A wide layer's
+        products take operands of the precision `products` names.
         """
         enum Move:
             Hold
             Fold(decay: f32, products: BlockHost::Products)
-            Step(bound: f32, products: BlockHost::Products)
+            Step(bound: f32, products: BlockHost::Products, block: u32)
 
         # Whether the device holds the table of `networks` networks of `layer_count` layers that a block left, and with it their gradients.
         def ready(trainer: Host::Trainer&, networks: u32, layer_count: u32) -> bool:
@@ -110,7 +112,7 @@ module Newton:
         # Whether `action` is a step whose wide layers' products take half-precision operands.
         def stepped_in_halves(action: Move) -> bool:
             match action:
-                Move.Step(bound, products): BlockHost::in_half_precision(products)
+                Move.Step(bound, products, block): BlockHost::in_half_precision(products)
                 _: false
 
         # How many half values the narrowed inverses of one network's wide layers before layer `layer` take.
@@ -140,7 +142,7 @@ module Newton:
         def products_of(action: Move) -> BlockHost::Products:
             match action:
                 Move.Fold(decay, products): products
-                Move.Step(bound, products): products
+                Move.Step(bound, products, block): products
                 _: BlockHost::Products.Single
 
         # Whether a layer of `shape` takes its fold's and step's products with half-precision operands where they are `products`: where it is wide enough that the products save more than narrowing their operands takes.
@@ -152,7 +154,7 @@ module Newton:
             match action:
                 Move.Hold: lift(trainer, shared)
                 Move.Fold(decay, products): fold(trainer, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Worked, decay: decay}, products)
-                Move.Step(bound, products): step(trainer, NewtonLayout::Call{..shared, bound: bound}, products)
+                Move.Step(bound, products, block): step(trainer, NewtonLayout::Call{..shared, bound: bound, block: block}, products)
 
         """
         Folds every network's gradient, as a probe left it, into its
@@ -382,12 +384,24 @@ module Newton:
         # As `step_layer`, each operand narrowed to half precision by a power of two of its own, the inverses as `narrowed_inverses` left them, and each product summed in single precision.
         def step_layer_halves(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
             shape: Shape = shape_of(trainer, call, network, layer)
-            SpanHalves::step_products(trainer, SpanHalves::StepMatrices{held: at(trainer, shape.parts.held), product: at(trainer, shape.parts.product), worked: at(trainer, shape.parts.worked)}, shape.inputs.u32(), shape.outputs.u32(), SpanHalves::newton_slots(call.networks, call.layer_count), narrowed_of(trainer, call, network, layer))
+            SpanHalves::step_products(trainer, SpanHalves::StepMatrices{held: at(trainer, shape.parts.held), product: at(trainer, shape.parts.product), worked: at(trainer, shape.parts.worked)}, shape.inputs.u32(), shape.outputs.u32(), SpanHalves::newton_slots(call.networks, call.layer_count), narrowed_of(trainer, call, network, layer), call.block)
 
-        # A layer's step: the inverted factor over its inputs times its held gradient, times the inverted factor over its neurons, left as the worked gradient.
+        # A layer's step: the inverted factor over its inputs times its held gradient, times the inverted factor over its neurons, left as the worked gradient; a product for each diagonal block where the call keeps the inverses as such.
         def step_layer(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
             shape: Shape = shape_of(trainer, call, network, layer)
+            first: i32 = for part in 0..<NewtonLayout::block_count(shape.inputs.u32(), call.block) |status: i32 = 0| -> status:
+                status <- inverse_times(trainer, shape, NewtonLayout::diagonal_block(shape.inputs.u32(), call.block, part)) if status == 0
+            for part in 0..<NewtonLayout::block_count(shape.outputs.u32(), call.block) |status: i32 = first| -> status:
+                status <- times_inverse(trainer, shape, NewtonLayout::diagonal_block(shape.outputs.u32(), call.block, part)) if status == 0
+
+        # The rows of a layer's first step product that `stretch`, a diagonal block of its inverse over its inputs, covers: that block times the same rows of the held gradient.
+        def inverse_times(trainer: Host::Trainer&, shape: Shape, stretch: NewtonLayout::DiagonalBlock) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
-            status: i32 = status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, shape.inputs, shape.outputs, shape.inputs, (&one).cast[uintptr], at(trainer, shape.parts.right_inverse), shape.inputs, at(trainer, shape.parts.held), shape.inputs, (&zero).cast[uintptr], at(trainer, shape.parts.product), shape.inputs))
-            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, shape.inputs, shape.outputs, shape.outputs, (&one).cast[uintptr], at(trainer, shape.parts.product), shape.inputs, at(trainer, shape.parts.left_inverse), shape.outputs, (&zero).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs)) if status == 0 else status
+            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, stretch.rows.i32(), shape.outputs, stretch.rows.i32(), (&one).cast[uintptr], at(trainer, shape.parts.right_inverse + stretch.first * (shape.inputs.u32() + 1)), shape.inputs, at(trainer, shape.parts.held + stretch.first), shape.inputs, (&zero).cast[uintptr], at(trainer, shape.parts.product + stretch.first), shape.inputs))
+
+        # The columns of a layer's step that `stretch`, a diagonal block of its inverse over its neurons, covers: the same columns of the first product times that block.
+        def times_inverse(trainer: Host::Trainer&, shape: Shape, stretch: NewtonLayout::DiagonalBlock) -> i32 can[Unsafe.PointerCast]:
+            one: mutable f32 = 1.0
+            zero: mutable f32 = 0.0
+            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, shape.inputs, stretch.rows.i32(), stretch.rows.i32(), (&one).cast[uintptr], at(trainer, shape.parts.product + stretch.first * shape.inputs.u32()), shape.inputs, at(trainer, shape.parts.left_inverse + stretch.first * (shape.outputs.u32() + 1)), shape.outputs, (&zero).cast[uintptr], at(trainer, shape.parts.worked + stretch.first * shape.inputs.u32()), shape.inputs))

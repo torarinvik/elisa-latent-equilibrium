@@ -241,7 +241,7 @@ class DevicePreconditioner(Preconditioner):
         if versions != self._versions:
             self._invert(gpu)
             self._versions = versions
-        gpu.newton(_STEP_OF_PRECISION[products], self.curvatures[0].step_bound or 0.0)
+        gpu.newton(_STEP_OF_PRECISION[products], self.curvatures[0].step_bound or 0.0, self.curvatures[0].block)
 
     @property
     def stale(self):

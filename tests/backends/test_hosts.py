@@ -9,7 +9,7 @@ import unittest
 from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
 import elisa_latent_equilibrium
 from elisa_latent_equilibrium import MultilayerGLE
-from elisa_latent_equilibrium._gpu_training import _gpu
+from elisa_latent_equilibrium._gpu_training import _native
 
 HOST = Path(elisa_latent_equilibrium.__file__).with_name("_metal.dylib")
 # A first value so near the end of 32 bits that adding a few values to it wraps.
@@ -49,8 +49,8 @@ class HostCopies(unittest.TestCase):
         for ranges in ((self.gpu._count, 1), (0, self.gpu._count + 1), (NEAR_THE_END, 4), (0,)):
             with self.subTest(ranges=ranges):
                 values, message = (c_uint * len(ranges))(*ranges), create_string_buffer(1024)
-                self.assertFalse(self.gpu._library.elisa_gpu_zero(self.gpu._handle, _gpu._address(values), len(values),
-                                                                  message, len(message)))
+                self.assertFalse(self.gpu._library.elisa_gpu_zero(self.gpu._handle, _native._address(values),
+                                                                  len(values), message, len(message)))
                 self.assertIn("ranges to zero", message.value.decode(errors="replace"))
 
     def test_a_message_stays_inside_the_room_given(self):
@@ -58,12 +58,13 @@ class HostCopies(unittest.TestCase):
         the caller's memory untouched. Guard bytes past the room show that nothing is written beyond it."""
         library, values = self.gpu._library, (c_uint * 1)(0)
         whole = create_string_buffer(1024)
-        self.assertFalse(library.elisa_gpu_zero(self.gpu._handle, _gpu._address(values), len(values), whole, len(whole)))
+        self.assertFalse(library.elisa_gpu_zero(self.gpu._handle, _native._address(values), len(values), whole,
+                                                len(whole)))
         for room in (0, 1, 8):
             with self.subTest(room=room):
                 message = create_string_buffer(FILL * (room + GUARD), room + GUARD)
-                self.assertFalse(library.elisa_gpu_zero(self.gpu._handle, _gpu._address(values), len(values), message,
-                                                        room))
+                self.assertFalse(library.elisa_gpu_zero(self.gpu._handle, _native._address(values), len(values),
+                                                        message, room))
                 written = whole.value[:room - 1] + b"\0" if room else b""
                 self.assertEqual(message.raw, written + FILL * (room + GUARD - len(written)))
 
@@ -102,7 +103,7 @@ class MetalHostFailures(unittest.TestCase):
         host.elisa_gpu_create.argtypes = [c_char_p, c_void_p, c_size_t, c_void_p, c_size_t]
         host.elisa_gpu_create.restype = c_void_p
         message, initial = create_string_buffer(1024), (c_float * len(values))(*values)
-        handle = host.elisa_gpu_create(source, _gpu._address(initial), len(initial), message, len(message))
+        handle = host.elisa_gpu_create(source, _native._address(initial), len(initial), message, len(message))
         return handle, message.value.decode(errors="replace")
 
     def test_source_that_does_not_compile_reports_the_compiler(self):
@@ -138,21 +139,21 @@ TARGETS = [[[.25, -.5]] * 2] * 3
 class SharedKernels(unittest.TestCase):
     def test_every_trainer_of_the_process_shares_one_compiled_set(self):
         first = MultilayerGLE.from_widths(2, (3, 4, 2), device="metal")
-        _, _, compiled = _gpu._backend("metal")
+        _, _, compiled = _native._backend("metal")
         self.assertIsNotNone(compiled)
         first.copy()
-        self.assertIs(_gpu._backend("metal")[2], compiled)
+        self.assertIs(_native._backend("metal")[2], compiled)
 
     def test_a_trainer_outlives_the_compiled_set_it_was_made_from(self):
-        native, library, shared = _gpu._backend("metal")
+        native, library, shared = _native._backend("metal")
         message = create_string_buffer(1024)
-        own = native.elisa_gpu_compile(_gpu._kernel_source("metal", library), message, len(message))
+        own = native.elisa_gpu_compile(_native._kernel_source("metal", library), message, len(message))
         self.assertTrue(own, message.value)
-        _gpu._BACKENDS["metal"] = (native, library, own)
+        _native._BACKENDS["metal"] = (native, library, own)
         try:
             kept = MultilayerGLE.from_widths(2, (3, 4, 2), device="metal")
         finally:
-            _gpu._BACKENDS["metal"] = (native, library, shared)
+            _native._BACKENDS["metal"] = (native, library, shared)
         # The trainer holds its own references, so it trains on after the set is released.
         native.elisa_gpu_release_compiled(own)
         reference = MultilayerGLE.from_widths(2, (3, 4, 2), device="metal")

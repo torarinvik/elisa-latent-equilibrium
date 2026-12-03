@@ -101,12 +101,14 @@ module Newton:
         left: holding them for the step; folding them, as a probe's, into
         the layers' factors, each of which keeps `decay` of itself; or
         replacing them by the held gradients' steps, each layer's bounded
-        to a root mean square of `bound` where that is positive.
+        to a root mean square of `bound` where that is positive, through
+        inverses kept as diagonal blocks of about `block` rows, or whole
+        where that is zero.
         """
         enum Move:
             Hold
             Fold(decay: f32)
-            Step(bound: f32)
+            Step(bound: f32, block: u32)
 
         """
         Takes `action` for `networks` networks of `layer_count` layers each
@@ -131,7 +133,7 @@ module Newton:
             match action:
                 Move.Hold: lifted(trainer, move recording, shared)
                 Move.Fold(decay): folded(trainer, move recording, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Worked, decay: decay})
-                Move.Step(bound): stepped(trainer, move recording, NewtonLayout::Call{..shared, bound: bound})
+                Move.Step(bound, block): stepped(trainer, move recording, NewtonLayout::Call{..shared, bound: bound, block: block})
 
     private:
         # Copies every network's gradient from the block buffer to its layers' matrices, the held ones or the worked ones as the call says, a thread per parameter.

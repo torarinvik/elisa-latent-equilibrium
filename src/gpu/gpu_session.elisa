@@ -159,19 +159,21 @@ module Session:
         `NewtonLayout::Action` numbers the moves: a hold; a fold, with
         `amount` what each factor keeps of itself; or a step, with `amount`
         the root mean square each layer's step is bounded to where that is
-        positive. A fold's and a step's wide layers' products take
-        single-precision operands or, for a half fold and a half step,
-        half-precision ones. Returns one on success.
+        positive and `block` the rows of each diagonal block of the inverses
+        it reads, zero for whole inverses, as `invert_curvature` was told.
+        A fold's and a step's wide layers' products take single-precision
+        operands or, for a half fold and a half step, half-precision ones.
+        Returns one on success.
         """
-        def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+        def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "the Gauss-Newton step needs the gradient of a block of these networks") if not Newton::ready(trainer, network_count, layer_count)
             match action.Action():
                 Action.Hold: taken(trainer, network_count, layer_count, Newton::Move.Hold, message)
                 Action.Fold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Single), message)
                 Action.HalfFold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Half), message)
-                Action.Step: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Single), message)
-                Action.HalfStep: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Half), message)
+                Action.Step: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Single, block: block), message)
+                Action.HalfStep: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Half, block: block), message)
                 _: Message::fail(message, "unknown move of the Gauss-Newton step")
 
         """
@@ -549,6 +551,6 @@ export fn elisa_gpu_keep(values: view[f32], kept: mutable Session::KeptMemory&, 
 export fn elisa_gpu_release_kept(kept: mutable Session::KeptMemory&) -> void = Session::release_kept
 export fn elisa_gpu_load_blocks(handle: uintptr, compiled: uintptr, message: mutable view[u8]) -> i32 = Session::load_blocks
 export fn elisa_gpu_invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 = Session::invert_curvature
-export fn elisa_gpu_newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable view[u8]) -> i32 = Session::newton
+export fn elisa_gpu_newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, block: u32, message: mutable view[u8]) -> i32 = Session::newton
 export fn elisa_gpu_run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, passes_taken: mutable BlockHost::Passes&, message: mutable view[u8]) -> i32 = Session::run_blocks
 export fn elisa_gpu_run_networks_kept(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 = Session::run_kept

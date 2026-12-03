@@ -98,17 +98,19 @@ module Session:
         `NewtonLayout::Action` numbers the moves: a hold; a fold, with
         `amount` what each factor keeps of itself; or a step, with `amount`
         the root mean square each layer's step is bounded to where that is
-        positive. Metal has no half-precision fold or step yet, so it takes a half
+        positive and `block` the rows of each diagonal block of the inverses
+        it reads, zero for whole inverses, as `invert_curvature` was told.
+        Metal has no half-precision fold or step yet, so it takes a half
         fold or a half step as a fold or a step whose products stay in
         single precision. Returns one on success, else zero with `message`
         describing the failure.
         """
-        def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "this Metal device cannot run the Gauss-Newton step's kernels") if not NewtonLaunch::built(trainer)
             return Message::fail(message, "the Gauss-Newton step needs the gradient of a block of these networks") if not NewtonLaunch::ready(trainer, network_count, layer_count)
             pool: uintptr = objc_autoreleasePoolPush()
-            Objc::drained[i32](pool, moved(trainer, action, network_count, layer_count, amount, message))
+            Objc::drained[i32](pool, moved(trainer, action, network_count, layer_count, amount, block, message))
 
         """
         One where the trainer's device runs the Gauss-Newton step's moves
@@ -223,12 +225,12 @@ module Session:
         type Action = NewtonLayout::Action
 
         # One where move `action` of the Gauss-Newton step ran, else zero with `message` describing the failure.
-        def moved(trainer: mutable Host::Trainer&, action: u32, network_count: u32, layer_count: u32, amount: f32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def moved(trainer: mutable Host::Trainer&, action: u32, network_count: u32, layer_count: u32, amount: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires NewtonLaunch::ready(trainer, network_count, layer_count)
             match action.Action():
                 Action.Hold: Newton::take(trainer, network_count, layer_count, Newton::Move.Hold, message)
                 Action.Fold | Action.HalfFold: Newton::take(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount), message)
-                Action.Step | Action.HalfStep: Newton::take(trainer, network_count, layer_count, Newton::Move.Step(bound: amount), message)
+                Action.Step | Action.HalfStep: Newton::take(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, block: block), message)
                 _: Message::fail(message, "unknown move of the Gauss-Newton step")
 
         # Copies `count` values from `source` to `destination`. Returns one.
@@ -452,7 +454,7 @@ export fn elisa_gpu_write_blocks(handle: uintptr, source: view[f32], first: u32,
 export fn elisa_gpu_run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, passes_taken: mutable BlockHost::Passes&, message: mutable view[u8]) -> i32 = Session::run_blocks
 export fn elisa_gpu_read_curvature(handle: uintptr, destination: mutable view[f32], first: u32, message: mutable view[u8]) -> i32 = Session::read_curvature
 export fn elisa_gpu_write_curvature(handle: uintptr, source: view[f32], first: u32, message: mutable view[u8]) -> i32 = Session::write_curvature
-export fn elisa_gpu_newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable view[u8]) -> i32 = Session::newton
+export fn elisa_gpu_newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, block: u32, message: mutable view[u8]) -> i32 = Session::newton
 export fn elisa_gpu_keeps_curvature(handle: uintptr) -> i32 = Session::keeps_curvature
 export fn elisa_gpu_train_sequences(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: Sequences::Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable view[u8]) -> i32 = Session::train_sequences
 export fn elisa_gpu_invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 = Session::invert_curvature

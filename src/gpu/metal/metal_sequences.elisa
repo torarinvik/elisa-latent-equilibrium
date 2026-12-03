@@ -49,7 +49,7 @@ module SequenceTurns:
 
         # The step of the turn's block, whose gradient was held: the Gauss-Newton step's products and their bound, then the block's step.
         def stepped(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, schedule: Sequences::Schedule) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            multiplied: Commands::Buffer[Recording] = Newton::taken(trainer, move recording, shared_of(trainer, turn), Newton::Move.Step(bound: schedule.bound))
+            multiplied: Commands::Buffer[Recording] = Newton::taken(trainer, move recording, shared_of(trainer, turn), Newton::Move.Step(bound: schedule.bound, block: schedule.block))
             encoded(trainer, move multiplied, turn, SequenceMoves::step_plan(turn.plan))
 
         """
