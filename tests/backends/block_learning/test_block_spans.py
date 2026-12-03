@@ -1,4 +1,5 @@
 """Block passes as spans: each layer over all of a block's steps, to rounding as a layer at a time."""
+from array import array
 import importlib.util
 from math import sin
 import unittest
@@ -9,8 +10,8 @@ from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
 from elisa_latent_equilibrium._gpu_training import _blocks
 
 HAS_SPANS = BLOCK_DEVICE in ("cuda", "rocm")
-# Metal takes a block's forward pass as a span where the block asks for nothing more.
-HAS_FORWARD_SPANS = HAS_SPANS or BLOCK_DEVICE == "metal"
+# Metal takes a block's forward pass and its reverse as spans where the block asks for no gradient.
+HAS_PASS_SPANS = HAS_SPANS or BLOCK_DEVICE == "metal"
 # Forty steps are enough for a scan to share a neuron's steps out among four segments.
 NETWORKS, BATCH, WIDTHS, STEPS = 2, 3, (2, 7, 5, 3), 40
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
@@ -18,6 +19,10 @@ CHOICES = [dict(optimizer="sgd", eta=.05, momentum=.5), dict(optimizer="adam", e
            dict(optimizer="sgd", eta=.05, whiten=1.0, whiten_cut=.2, whiten_band=.2)]
 if importlib.util.find_spec("numpy") is not None:
     CHOICES.append(dict(optimizer="gauss_newton", eta=1.0, probe_every=2))
+# How blocks/block_layout.elisa sums a gradient: a span's parts take about PART_ROWS rows of steps and samples each,
+# and its partial gradients at most PART_VALUES values; a tile's come in TILE_PARTS parts. Every tape starts on a
+# multiple of TAPE_ALIGNMENT values.
+PART_ROWS, PART_VALUES, TILE_PARTS, TAPE_ALIGNMENT = 128, 4194304, 8, 64
 
 
 def inputs_of(network=0):
@@ -45,6 +50,38 @@ def recorded(passes, block, record_layer, **options):
                 for sample in step for value in sample]
 
 
+def aligned(count):
+    return -(-count // TAPE_ALIGNMENT) * TAPE_ALIGNMENT
+
+
+def credit_tapes(gpu, block, spans):
+    """Every network's tape of credits, read from where blocks/block_host.elisa lays it out in the block buffer: after
+    what the networks keep, what each holds for the call, with its partial gradients in a span's parts or a tile's,
+    and every network's tape of rates."""
+    neurons, parameters, rows = sum(WIDTHS[1:]), gpu.parameter_count, block * BATCH
+    wanted, allowed = -(-rows // PART_ROWS), PART_VALUES // parameters
+    parts = (1 if wanted < 2 or allowed < 2 else min(wanted, allowed)) if spans else TILE_PARTS
+    called = 4 * BATCH * neurons + BATCH + parameters - neurons + parts * parameters
+    length = aligned(rows * neurons)
+    values = array("f", [0.]) * (gpu.networks * length)
+    gpu._copy(gpu._library.elisa_gpu_read_blocks, values,
+              aligned(gpu.networks * (gpu._block_kept + called)) + gpu.networks * length)
+    return [values[network * length + place] for network in range(gpu.networks) for place in range(rows * neurons)]
+
+
+def reversed_credits(passes, block):
+    """Each network's credits of a population's last block after a call that tapes and reverses blocks of `block`
+    steps, with the passes run as `passes`."""
+    with mock.patch.object(_blocks, "_PASSES", passes):
+        population = GLEPopulation.from_widths(NETWORKS, BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
+        settings = _blocks._settings(block, "zero", 1.0, 0.0, None, 0.0, INTEGRATION["dt"], "single")
+        population._gpu.run_blocks(population._packed([inputs_of(n) for n in range(NETWORKS)], WIDTHS[0], "inputs"),
+                                   population._packed([targets_of(n) for n in range(NETWORKS)], WIDTHS[-1], "targets"),
+                                   BATCH, STEPS, (*INTEGRATION.values(), 0.0, 1.0),
+                                   _blocks._plan(settings, _blocks._TAPE | _blocks._REVERSE, False))
+    return credit_tapes(population._gpu, block, passes == _blocks._SPAN_PASSES)
+
+
 def trained(passes, block, choice, **options):
     """A network's losses and parameters after three calls on the same sequence with its block passes run as `passes`."""
     with mock.patch.object(_blocks, "_PASSES", passes):
@@ -63,7 +100,7 @@ class BlockSpans(unittest.TestCase):
         for left, right in zip(one, other):
             self.assertAlmostEqual(left, right, places=places, msg=message)
 
-    @unittest.skipUnless(HAS_FORWARD_SPANS, "forward spans need the Metal, CUDA or ROCm host")
+    @unittest.skipUnless(HAS_PASS_SPANS, "spans need the Metal, CUDA or ROCm host")
     def test_a_forward_span_runs_as_the_pass_a_layer_at_a_time(self):
         """One block of four segments, blocks of two segments with a short last one, and blocks of one segment, a
         softmax output among them: every layer's rates, and where a second call takes the state on from."""
@@ -73,6 +110,16 @@ class BlockSpans(unittest.TestCase):
                     with self.subTest(block=block, record_layer=record_layer, **options):
                         self.assert_close(recorded(_blocks._SPAN_PASSES, block, record_layer, **options),
                                           recorded(_blocks._LAYER_PASSES, block, record_layer, **options), 5, "rates")
+
+    @unittest.skipUnless(HAS_PASS_SPANS, "spans need the Metal, CUDA or ROCm host")
+    def test_a_reverse_span_leaves_the_credits_of_a_reverse_a_layer_at_a_time(self):
+        """Every network's credits at every step of a population's last block: one block of four segments, and blocks
+        of two segments that leave a short last one."""
+        for block in (STEPS, 17):
+            with self.subTest(block=block):
+                credits = reversed_credits(_blocks._SPAN_PASSES, block)
+                self.assertTrue(any(credits), "the reverse leaves credits")
+                self.assert_close(credits, reversed_credits(_blocks._LAYER_PASSES, block), 6, "credits")
 
     @unittest.skipUnless(HAS_SPANS, "spans need the CUDA or ROCm host")
     def test_spans_learn_as_the_passes_a_layer_at_a_time(self):

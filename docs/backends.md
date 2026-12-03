@@ -339,11 +339,10 @@ every block does on Metal unless told otherwise. The sums of a product are
 not taken in the order of a pass a layer at a time, so spans agree with
 the other passes to rounding and not to the bit.
 
-The Metal host has the forward span so far
+The Metal host has the forward span and the reverse span so far
 ([`src/gpu/metal/metal_spans.elisa`](../src/gpu/metal/metal_spans.elisa)),
 which it takes only where the passes are set to spans and a block asks
-for nothing but its forward pass. Metal Performance Shaders takes the
-products. A product goes into the command buffer between compute
+for no gradient. Metal Performance Shaders takes the products. A product goes into the command buffer between compute
 encoders, so for each layer the host pauses the buffer, encodes one
 product for each network, and resumes the buffer for the scan. Metal does
 not tell a host how many threads its device runs at once, so a scan's
