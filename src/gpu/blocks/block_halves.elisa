@@ -16,8 +16,11 @@ halves, which together come close to the single-precision product.
 Narrowing one operand takes three launches: `largest` leaves each block of
 threads' largest magnitude among the scales, `scale` folds those into the
 operand's power of two and its inverse, kept in the operand's slot, and
-`narrow` or `split` writes the narrowed values. `alpha` multiplies two
-operands' inverses into the scales a product reads.
+`narrow` or `split` writes the narrowed values. A narrowing whose power is
+known before its values are, as for values within one in magnitude, takes
+`narrow` or `split` alone, whose first thread keeps that power and its
+inverse in the slot. `alpha` multiplies two operands' inverses into the
+scales a product reads.
 """
 include "std:gpu.elisa"
 include "./block_scratch.elisa"
@@ -80,7 +83,7 @@ module HalfKernels:
         # Narrows value `index` of the operand by its power of two.
         def narrow(source: f32&, scales: f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, index: u32) -> void can[Global.Read, Global.Write]:
             requires index < narrowing.count
-            destination[index] <- HalfScaling::held(source[index] * scales[narrowing.slot]).f16()
+            destination[index] <- HalfScaling::held(source[index] * (power_of(scales, narrowing) can Global.Read)).f16()
 
         """
         Splits value `index` of the operand, narrowed by its power of two,
@@ -91,9 +94,15 @@ module HalfKernels:
         """
         def split(source: f32&, scales: f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, low: mutable f16&, index: u32) -> void can[Global.Read, Global.Write]:
             requires index < narrowing.count
-            scaled: f32 = HalfScaling::held(source[index] * scales[narrowing.slot])
+            scaled: f32 = HalfScaling::held(source[index] * (power_of(scales, narrowing) can Global.Read))
             destination[index] <- scaled.f16()
             low[index] <- ((scaled - scaled.f16().f32()) * HalfLayout::Split::RAISE).f16()
+
+        # Where the narrowing's power was known before its values, keeps it and its inverse in its slot for `alpha`.
+        def kept(scales: mutable f32&, narrowing: HalfLayout::Narrowing) -> void can[Global.Write]:
+            if narrowing.power > 0.0:
+                scales[narrowing.slot] <- narrowing.power
+                scales[narrowing.slot + 1] <- 1.0 / narrowing.power
 
         """
         The scales a product of two operands reads: their inverses' product,
@@ -107,6 +116,10 @@ module HalfKernels:
             scales[HalfLayout::Slots::LOW_SCALE] <- product * HalfLayout::Split::LOWER
 
     private:
+        # The power of two the narrowing narrows by: the one known before its values, else the one `scale` kept in its slot.
+        def power_of(scales: f32&, narrowing: HalfLayout::Narrowing) -> f32 can[Global.Read]:
+            narrowing.power if narrowing.power > 0.0 else scales[narrowing.slot]
+
         def larger(left: f32, right: f32) -> f32:
             left if left > right else right
 
@@ -136,12 +149,18 @@ def block_half_scale_entry(source: f32&, scales: mutable f32&, narrowing: HalfLa
 
 @callconv(gpu_kernel)
 def block_half_narrow_entry(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void:
+    if Gpu::thread_in_grid() == 0:
+        can Global.Write:
+            HalfKernels::kept(scales, narrowing)
     if Gpu::thread_in_grid() < narrowing.count:
         can Global{Read, Write}:
             HalfKernels::narrow(source, scales, narrowing, destination, Gpu::thread_in_grid())
 
 @callconv(gpu_kernel)
 def block_half_split_entry(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, low: mutable f16&) -> void:
+    if Gpu::thread_in_grid() == 0:
+        can Global.Write:
+            HalfKernels::kept(scales, narrowing)
     if Gpu::thread_in_grid() < narrowing.count:
         can Global{Read, Write}:
             HalfKernels::split(source, scales, narrowing, destination, low, Gpu::thread_in_grid())

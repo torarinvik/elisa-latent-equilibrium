@@ -9,13 +9,15 @@ module HalfLayout:
     public:
         """
         One narrowing: how many values its operand has, the slot of the scales
-        buffer its power of two and inverse go to, and how many blocks of
-        threads its largest magnitude was found by.
+        buffer its power of two and inverse go to, how many blocks of threads
+        its largest magnitude was found by, and its power of two where that is
+        known before its values are, else zero.
         """
         struct Narrowing:
             count: u32
             slot: u32
             blocks: u32
+            power: f32
 
         # Two operands' slots, whose inverses' product a product's scales are made from.
         struct Pairing:
@@ -45,6 +47,17 @@ module HalfLayout:
         const module Split:
             RAISE: f32 = 2048.0
             LOWER: f32 = 0.00048828125
+
+        """
+        The power of two that narrows values known to lie within one in
+        magnitude, as a hyperbolic tangent's or a logistic's rates do, and its
+        inverse. It is the power that finding their largest magnitude would
+        give for a magnitude of one, so it takes no launches to find, and a
+        power of two narrows every normal half as exactly as any other.
+        """
+        const module Bounded:
+            POWER: f32 = 16384.0
+            INVERSE: f32 = 0.00006103515625
 
         # Threads in a block of threads of each launch.
         const THREADS: u32 = 512

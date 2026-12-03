@@ -81,13 +81,18 @@ module SpanHalves:
                     total <- total + aligned(rows * table[first + each].call.layer.inputs)
             Place{inputs: Operand{high: before, low: 0}, credits: shared.inputs, weights: Operand{high: shared.inputs + shared.credits, low: shared.inputs + shared.credits + shared.weights}, slot: HalfLayout::Slots::FIRST_OPERAND + SLOTS_PER_LAYER * (network * layer_count + layer)}
 
+        # A layer's inputs in single precision: where they lie, and the power of two that narrows them where it is known before they are, else zero.
+        struct Inputs:
+            values: uintptr
+            power: f32
+
         """
         The forward span's product for one layer: its weights, at `weights`,
-        times its inputs, at `inputs`, both split first, into `result`.
+        times its inputs, both split first, into `result`.
         """
-        def drive(trainer: Host::Trainer&, place: Place, shape: Shape, weights: uintptr, inputs: uintptr, result: uintptr) -> i32 can[Unsafe.PointerCast]:
+        def drive(trainer: Host::Trainer&, place: Place, shape: Shape, weights: uintptr, inputs: Inputs, result: uintptr) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = split(trainer, weights, shape.outputs * shape.inputs, place.slot + WEIGHTS, place.weights)
-            status <- split(trainer, inputs, shape.rows * shape.inputs, place.slot + INPUTS, place.inputs) if status == 0
+            status <- split_known(trainer, inputs, shape.rows * shape.inputs, place.slot + INPUTS, place.inputs) if status == 0
             status <- pair(trainer, place.slot + WEIGHTS, place.slot + INPUTS) if status == 0
             split_product(trainer, Form{left: Driver::Operation.Transpose, rows: shape.outputs, columns: shape.rows, inner: shape.inputs}, place.weights, place.inputs, result) if status == 0 else status
 
@@ -114,15 +119,15 @@ module SpanHalves:
             full: u32 = shape.rows / split.rows
             inputs: u32 = place.inputs.high
             credits: u32 = place.credits
-            status: mutable i32 = narrow(trainer, sources.inputs, shape.rows * shape.inputs, place.slot + INPUTS, inputs) if missing.inputs else 0
+            status: mutable i32 = narrowed(trainer, trainer.kernels.blocks.halves.narrow, sources.inputs, shape.rows * shape.inputs, place.slot + INPUTS, Operand{high: inputs, low: inputs}) if missing.inputs else 0
             status <- narrow(trainer, sources.credits, shape.rows * shape.outputs, place.slot + CREDITS, credits) if status == 0 and missing.credits
             status <- pair(trainer, place.slot + INPUTS, place.slot + CREDITS) if status == 0
             status <- Driver::multiply_half_parts(trainer.matrices, Driver::PartShape{rows: shape.inputs.i32(), columns: shape.outputs.i32(), inner: split.rows.i32(), count: full.i32()}, slot_at(trainer, HalfLayout::Slots::PRODUCT_SCALE), half_at(trainer, inputs), half_at(trainer, credits), slot_at(trainer, HalfLayout::Slots::ZERO), result, Driver::PartStrides{left: (split.rows * shape.inputs).i64(), right: (split.rows * shape.outputs).i64(), result: parameters.i64()}) if status == 0 and full > 0
             status if status != 0 or full * split.rows == shape.rows else halves_product(trainer, Form{left: Driver::Operation.Keep, rows: shape.inputs, columns: shape.outputs, inner: shape.rows - full * split.rows}, Driver::Operation.Transpose, Factors{left: inputs + full * split.rows * shape.inputs, right: credits + full * split.rows * shape.outputs}, Scales{scale: HalfLayout::Slots::PRODUCT_SCALE, keep: HalfLayout::Slots::ZERO}, result + (full * parameters).usize() * size_of(f32))
 
-        # Where a gradient's single-precision operands lie: its inputs and its credits.
+        # A gradient's single-precision operands: its inputs, and where its credits lie.
         struct Sources:
-            inputs: uintptr
+            inputs: Inputs
             credits: uintptr
 
         # Which of a gradient's operands no product of this call has split.
@@ -205,24 +210,33 @@ module SpanHalves:
 
         # Narrows `count` single-precision values at `source` into high halves from value `destination` of the half buffer on.
         def narrow(trainer: Host::Trainer&, source: uintptr, count: u32, slot: u32, destination: u32) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.narrow, source, count, slot, Operand{high: destination, low: destination})
+            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: source, power: 0.0}, count, slot, Operand{high: destination, low: destination})
 
         # Splits `count` single-precision values at `source` into the high and low halves of `destination`.
         def split(trainer: Host::Trainer&, source: uintptr, count: u32, slot: u32, destination: Operand) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.split, source, count, slot, destination)
+            split_known(trainer, Inputs{values: source, power: 0.0}, count, slot, destination)
+
+        # As `split`, by the inputs' power where it is known.
+        def split_known(trainer: Host::Trainer&, inputs: Inputs, count: u32, slot: u32, destination: Operand) -> i32 can[Unsafe.PointerCast]:
+            narrowed(trainer, trainer.kernels.blocks.halves.split, inputs, count, slot, destination)
 
         """
-        Narrows `count` single-precision values at `source` into the half
-        buffer with `kernel`, by the power of two the first two launches find
-        from their largest magnitude and keep in `slot`.
+        Narrows `count` single-precision values into the half buffer with
+        `kernel`, by the power of two known for them, or else by the one the
+        first two launches find from their largest magnitude, kept in `slot`.
         """
-        def narrowed(trainer: Host::Trainer&, kernel: uintptr, source: uintptr, count: u32, slot: u32, destination: Operand) -> i32 can[Unsafe.PointerCast]:
+        def narrowed(trainer: Host::Trainer&, kernel: uintptr, source: Inputs, count: u32, slot: u32, destination: Operand) -> i32 can[Unsafe.PointerCast]:
             requires count > 0
-            narrowing: HalfLayout::Narrowing = HalfLayout::Narrowing{count: count, slot: slot, blocks: smaller(groups(count), HalfLayout::Slots::LARGEST_BLOCKS)}
-            addresses: Addresses = Addresses{source: source, high: half_at(trainer, destination.high), low: half_at(trainer, destination.low)}
-            status: mutable i32 = narrowing_launch(trainer, trainer.kernels.blocks.halves.largest, narrowing.blocks, narrowing, addresses)
-            status <- narrowing_launch(trainer, trainer.kernels.blocks.halves.scale, 1, narrowing, addresses) if status == 0
+            requires source.power >= 0.0
+            narrowing: HalfLayout::Narrowing = HalfLayout::Narrowing{count: count, slot: slot, blocks: smaller(groups(count), HalfLayout::Slots::LARGEST_BLOCKS), power: source.power}
+            addresses: Addresses = Addresses{source: source.values, high: half_at(trainer, destination.high), low: half_at(trainer, destination.low)}
+            status: i32 = 0 if source.power > 0.0 else found_power(trainer, narrowing, addresses)
             narrowing_launch(trainer, kernel, groups(count), narrowing, addresses) if status == 0 else status
+
+        # Finds a narrowing's power of two from its operand's largest magnitude and keeps it and its inverse in its slot.
+        def found_power(trainer: Host::Trainer&, narrowing: HalfLayout::Narrowing, addresses: Addresses) -> i32 can[Unsafe.PointerCast]:
+            status: i32 = narrowing_launch(trainer, trainer.kernels.blocks.halves.largest, narrowing.blocks, narrowing, addresses)
+            narrowing_launch(trainer, trainer.kernels.blocks.halves.scale, 1, narrowing, addresses) if status == 0 else status
 
         # The device addresses a narrowing reads and writes: its operand's values, and where its high and low halves go.
         struct Addresses:

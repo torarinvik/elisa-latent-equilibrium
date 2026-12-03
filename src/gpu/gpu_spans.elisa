@@ -70,7 +70,7 @@ module SpanMatrices:
 
         # As `drive`, with half-precision operands that layer `place` of the half buffer keeps.
         def drive_halves(trainer: Host::Trainer&, place: SpanHalves::Place, layer: BlockLayout::Layer, below: BlockLayout::Layer, rows: u32) -> i32 can[Unsafe.PointerCast]:
-            status_of(SpanHalves::drive(trainer, place, shape_of(layer, rows), weights_of(trainer, layer), inputs_of(trainer, layer, below, 0), Buffer::float_at(&trainer.workspace.blocks.values, layer.parts.rates)))
+            status_of(SpanHalves::drive(trainer, place, shape_of(layer, rows), weights_of(trainer, layer), half_inputs(trainer, layer, below), Buffer::float_at(&trainer.workspace.blocks.values, layer.parts.rates)))
 
         # As `carry`, with half-precision operands that the upper layer's place `upper` of the half buffer keeps.
         def carry_halves(trainer: Host::Trainer&, upper_place: SpanHalves::Place, layer: BlockLayout::Layer, upper: BlockLayout::Layer, rows: u32) -> i32 can[Unsafe.PointerCast]:
@@ -78,9 +78,24 @@ module SpanMatrices:
 
         # As `partial_gradients`, with half-precision operands; `missing` says which of them this call has not narrowed.
         def partial_gradients_halves(trainer: Host::Trainer&, place: SpanHalves::Place, missing: SpanHalves::Missing, layer: BlockLayout::Layer, below: BlockLayout::Layer, split: GradientParts::Split, parameters: u32, rows: u32) -> i32 can[Unsafe.PointerCast]:
-            status_of(SpanHalves::partial_gradients(trainer, place, shape_of(layer, rows), SpanHalves::Sources{inputs: inputs_of(trainer, layer, below, 0), credits: credits_of(trainer, layer, 0)}, missing, split, parameters, partials_of(trainer, layer, 0)))
+            status_of(SpanHalves::partial_gradients(trainer, place, shape_of(layer, rows), SpanHalves::Sources{inputs: half_inputs(trainer, layer, below), credits: credits_of(trainer, layer, 0)}, missing, split, parameters, partials_of(trainer, layer, 0)))
 
     private:
+        """
+        A layer's inputs for a half-precision product, with the power of two
+        that narrows them where the layer below's activation keeps its rates
+        within one in magnitude.
+        """
+        def half_inputs(trainer: Host::Trainer&, layer: BlockLayout::Layer, below: BlockLayout::Layer) -> SpanHalves::Inputs:
+            SpanHalves::Inputs{values: inputs_of(trainer, layer, below, 0), power: HalfLayout::Bounded::POWER if layer.call.external_input == 0 and bounded(below.call.layer.activation) else 0.0}
+
+        # Whether an activation keeps every rate within one in magnitude.
+        def bounded(activation: Layout::Activation) -> bool:
+            match activation:
+                Layout::Activation.HyperbolicTangent: true
+                Layout::Activation.Logistic: true
+                _: false
+
         # The matrix library has status codes of its own.
         def status_of(status: i32) -> i32:
             0 if status == 0 else Message::MATRIX_FAILURE

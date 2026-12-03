@@ -248,8 +248,13 @@ its largest magnitude at that moment, that brings that magnitude between a
 quarter and a half of the largest finite half. Three launches narrow an
 operand: one finds each block of threads' largest magnitude, one folds
 those into the power and its inverse, kept on the device, and one writes
-the narrowed copy. A last launch multiplies the two operands' inverses
-into the scales the product reads, so the host never waits for a power.
+the narrowed copy. The rates of a hyperbolic tangent or logistic layer lie
+within one in magnitude, so a layer above one takes its inputs' power as
+the one a magnitude of one gives, and narrows them in a single launch.
+Multiplying by a power of two changes no normal half's digits, so these
+copies keep as many bits as a power found from the rates would leave. A
+last launch multiplies the two operands' inverses into the scales the
+product reads, so the host never waits for a power.
 
 A half keeps eleven significant bits. A nearly saturated neuron's rate
 tells what it does by how far it stays from its bound, of which a half
