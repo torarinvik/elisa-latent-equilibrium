@@ -1,0 +1,108 @@
+"""Training on many independent sequences in one call: the same, to rounding, as a call per sequence."""
+from contextlib import nullcontext
+import importlib.util
+from math import sin
+import unittest
+from unittest import mock
+
+from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
+from elisa_latent_equilibrium import MultilayerGLE, _sequences
+from elisa_latent_equilibrium._curvature import Curvature
+
+SEQUENCES, BATCH, WIDTHS = 5, 3, (2, 7, 5, 3)
+# Long enough for the CUDA and ROCm hosts to take every sequence as spans, and short enough for wavefronts.
+STEP_COUNTS = (70, 30)
+INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
+HAS_NUMPY = importlib.util.find_spec("numpy") is not None
+SCHEDULE = [.05, .04, .03, .02, .01]
+
+
+def sequences_of(steps, width, phase):
+    """`SEQUENCES` sequences of `steps` steps, each a list of batch matrices of `width` columns."""
+    return [[[[.5 * sin(.3 * step + 2 * sample + column + phase * (sequence + 1)) for column in range(width)]
+              for sample in range(BATCH)] for step in range(steps)] for sequence in range(SEQUENCES)]
+
+
+def parameters(model):
+    """Every weight and bias of the network, in order."""
+    return [value for layer in model.state_dict()["layers"] for name in ("weights", "bias") for value in layer[name]]
+
+
+def trained(steps, one_call, **options):
+    """The losses of one call over every sequence, and the parameters after it: the device's one call where
+    `one_call` and the host allows it, else a call per sequence."""
+    model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
+    inputs, targets = sequences_of(steps, WIDTHS[0], .7), sequences_of(steps, WIDTHS[-1], -.4)
+    with nullcontext() if one_call else mock.patch.object(_sequences, "_in_one_call", return_value=False):
+        model.reset_state()
+        losses = model.train_sequences(inputs, targets, **{**INTEGRATION, **options})
+    return losses, parameters(model)
+
+
+@unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
+class Sequences(unittest.TestCase):
+    def assert_close(self, one, other, places, message):
+        self.assertEqual(len(one), len(other), msg=message)
+        for left, right in zip(one, other):
+            self.assertAlmostEqual(left, right, places=places, msg=message)
+
+    def check_rule(self, **options):
+        for steps in STEP_COUNTS:
+            with self.subTest(steps=steps, **options):
+                losses, weights = trained(steps, True, **options)
+                expected_losses, expected_weights = trained(steps, False, **options)
+                self.assertEqual(len(losses), SEQUENCES)
+                self.assert_close(losses, expected_losses, 5, "losses")
+                self.assert_close(weights, expected_weights, 5, "parameters")
+
+    def test_plain_descent_follows_a_schedule_of_rates(self):
+        self.check_rule(eta=SCHEDULE)
+
+    def test_momentum_carries_its_velocity_from_sequence_to_sequence(self):
+        self.check_rule(eta=.01, momentum=.9)
+
+    def test_adam_counts_a_step_per_sequence(self):
+        self.check_rule(eta=.01, optimizer="adam", weight_decay=.1)
+
+    @unittest.skipUnless(HAS_NUMPY, "Gauss-Newton steps need NumPy")
+    def test_gauss_newton_probes_and_inverts_on_schedule(self):
+        for probe_every in (1, 2, 4):
+            self.check_rule(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=probe_every)
+
+    @unittest.skipUnless(HAS_NUMPY, "Gauss-Newton steps need NumPy")
+    def test_the_host_inverts_what_the_device_refuses_and_the_device_goes_on(self):
+        # A negative damping leaves no damped factor positive definite, so the device refuses every inversion.
+        made = Curvature.__init__
+
+        def indefinite(curvature, *arguments, **keywords):
+            made(curvature, *arguments, **keywords)
+            curvature.damping = -1.0
+        with mock.patch.object(Curvature, "__init__", indefinite), \
+                mock.patch.object(_sequences, "_device_call", wraps=_sequences._device_call) as calls:
+            self.check_rule(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2)
+        self.assertGreater(calls.call_count, len(STEP_COUNTS))
+
+    @unittest.skipUnless(HAS_NUMPY, "the arrays are NumPy's")
+    def test_a_block_of_sequences_is_read_where_it_lies(self):
+        import numpy
+        steps = STEP_COUNTS[0]
+        listed = trained(steps, True, eta=.02)
+        model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
+        inputs = numpy.asarray(sequences_of(steps, WIDTHS[0], .7), dtype=numpy.float32)
+        targets = numpy.asarray(sequences_of(steps, WIDTHS[-1], -.4), dtype=numpy.float32)
+        model.reset_state()
+        losses = model.train_sequences(inputs, targets, eta=.02, **INTEGRATION)
+        self.assertEqual(list(losses), list(listed[0]))
+        self.assertEqual(parameters(model), listed[1])
+
+    def test_mismatched_sequences_are_refused(self):
+        model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
+        inputs, targets = sequences_of(30, WIDTHS[0], .7), sequences_of(30, WIDTHS[-1], -.4)
+        with self.assertRaises(ValueError):
+            model.train_sequences(inputs, targets[:-1], eta=.01, **INTEGRATION)
+        with self.assertRaises(ValueError):
+            model.train_sequences(inputs, targets, eta=SCHEDULE[:-1], **INTEGRATION)
+
+
+if __name__ == "__main__":
+    unittest.main()

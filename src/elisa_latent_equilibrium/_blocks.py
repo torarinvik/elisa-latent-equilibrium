@@ -122,10 +122,7 @@ class BlockLearner:
         """
         gpu, length = self._model._gpu, settings["length"]
         shapes = newton["shapes"]
-        if self.curvatures is None:
-            self.curvatures = [Curvature(shapes, newton["damping"], newton["curvature_decay"], newton["damping_floor"],
-                                         newton["step_bound"]) for _ in range(gpu.networks)]
-            self._preconditioner = preconditioner_for(self.curvatures, gpu, _DEVICE_STEP)
+        self.preconditioner(newton)
         widths = batch * shapes[0][1], batch * shapes[-1][0]
         totals = [0.0] * gpu.networks
         for first in range(0, steps, length):
@@ -136,6 +133,25 @@ class BlockLearner:
                 totals[network] += count * loss
         losses = tuple(total / steps for total in totals)
         return losses if gpu.networks > 1 else losses[0]
+
+    def preconditioner(self, newton):
+        """The networks' Gauss-Newton steps, with each network's curvature made at the first Gauss-Newton step."""
+        if self.curvatures is None:
+            gpu = self._model._gpu
+            self.curvatures = [Curvature(newton["shapes"], newton["damping"], newton["curvature_decay"],
+                                         newton["damping_floor"], newton["step_bound"]) for _ in range(gpu.networks)]
+            self._preconditioner = preconditioner_for(self.curvatures, gpu, _DEVICE_STEP)
+        return self._preconditioner
+
+    @property
+    def newton_counts(self):
+        """How many Gauss-Newton blocks have run, and how many probes they drew."""
+        return self._blocks, self._probes
+
+    def counted(self, blocks, probes):
+        """Count `blocks` Gauss-Newton blocks and `probes` probes that the device ran on its own."""
+        self._blocks += blocks
+        self._probes += probes
 
     def _gauss_newton_block(self, gpu, chunk, settings, newton):
         """One block of every network: its gradient, a probe every `probe_every` blocks, a step, and the trust

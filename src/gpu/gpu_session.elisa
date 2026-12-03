@@ -427,6 +427,7 @@ module Session:
             Buffer::release[BlockLayout::Layer](&workspace.blocks.table)
             Pinned::release[BlockLayout::Layer](&workspace.blocks.staged_table)
             Pinned::release[f32](&workspace.blocks.losses)
+            Pinned::release[u32](&workspace.blocks.reports)
 
         def workspace_bytes(workspace: Host::Workspace&) -> usize:
             Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[f32](&workspace.gradients) + Buffer::bytes[Layout::LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.element_sums) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals) + Buffer::bytes[f32](&workspace.blocks.values) + Buffer::bytes[f32](&workspace.blocks.curvature) + Buffer::bytes[BlockLayout::Layer](&workspace.blocks.table)

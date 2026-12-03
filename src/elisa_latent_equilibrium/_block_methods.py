@@ -1,6 +1,7 @@
-"""What a network of dense layers adds for block learning on a GPU: training in blocks of steps, and a forward pass
-in blocks."""
+"""What a network of dense layers adds for block learning on a GPU: training in blocks of steps, a forward pass in
+blocks, and training on many independent sequences in one call."""
 from ._blocks import run_blocks, train_blocks
+from ._sequences import train_sequences
 
 
 class BlockMethods:
@@ -76,3 +77,32 @@ class BlockMethods:
         """
         return run_blocks(self, inputs, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, record_layer=record_layer,
                           matrix_precision=matrix_precision)
+
+    def train_sequences(self, inputs, targets, *, dt, tau_m, tau_r, eta, whiten=0.0, whiten_cut=None, whiten_band=0.0,
+                        weight_decay=0.0, optimizer="sgd", momentum=0.0, nesterov=False, betas=None, epsilon=None,
+                        damping=0.01, curvature_decay=0.95, probe_seed=0, probe_every=4, damping_floor=0.01,
+                        step_bound=0.005, matrix_precision="single"):
+        """Train on many independent sequences in one call, on a GPU. Returns each sequence's mean squared error.
+
+        inputs and targets hold the sequences one after another, with
+        shapes (sequences, steps, batch, inputs) and (sequences, steps,
+        batch, outputs). Each sequence is what one reset_state() and one
+        train_blocks() call with block=steps and boundary="zero" would take:
+        a fresh state, the exact reverse of its steps, and one update. On
+        CUDA and ROCm the device runs every sequence in one call, so the
+        host's share of the work does not grow with the sequences; on Metal,
+        and for Gauss-Newton steps whose products the host takes, each
+        sequence is a call of its own, which ends the same way.
+
+        eta is the learning rate of every sequence, or a sequence of one
+        rate per sequence, such as a schedule over them. The other settings
+        are those of train_blocks(), whose trust region this call leaves
+        out. The network's state after the call is that of the last
+        sequence.
+        """
+        return train_sequences(self, inputs, targets, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta, whiten=whiten,
+                               whiten_cut=whiten_cut, whiten_band=whiten_band, weight_decay=weight_decay,
+                               optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
+                               damping=damping, curvature_decay=curvature_decay, probe_seed=probe_seed,
+                               probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
+                               matrix_precision=matrix_precision)

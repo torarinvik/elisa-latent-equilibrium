@@ -102,7 +102,7 @@ module Host:
         the curvature buffer, which holds the matrices of the Gauss-Newton step;
         what the solver works in while it inverts one of them; the table of every
         block's layers; and the host's page-locked copies of the table, which the
-        host fills, and of the samples' losses.
+        host fills, of the samples' losses, and of what the inversions reported.
         """
         struct BlockWorkspace:
             values: mutable Buffers::Device[f32]
@@ -111,6 +111,7 @@ module Host:
             table: mutable Buffers::Device[BlockLayout::Layer]
             staged_table: mutable Buffers::Pinned[BlockLayout::Layer]
             losses: mutable Buffers::Pinned[f32]
+            reports: mutable Buffers::Pinned[u32]
 
         # What a trainer keeps on the device and in page-locked host memory from chunk to chunk.
         struct Workspace:

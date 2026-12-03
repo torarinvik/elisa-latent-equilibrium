@@ -48,6 +48,37 @@ while `damping_floor` is at least 0.001, and after a probe or a change of
 damping the device inverts the factors too; [the backends'
 notes](backends.md#block-learning) say how.
 
+## Many sequences in one call
+
+Training on a dataset of independent examples is a loop of
+`reset_state()` and one `train_blocks()` call per example, and each call
+crosses from Python to the GPU and back. `train_sequences()` on a
+`MultilayerGLE` takes the whole loop in one call:
+
+```python
+# inputs: (sequences, steps, batch, inputs); targets: (sequences, steps, batch, outputs)
+losses = model.train_sequences(inputs, targets, dt=0.05, tau_m=0.05, tau_r=0.05, eta=[0.004, 0.003, 0.002],
+                               optimizer="adam")
+```
+
+Each sequence is one block with the zero boundary from a fresh state, and
+one update, so the call ends where the loop would, to rounding. `eta` is
+one learning rate for every sequence or one per sequence. The other
+settings are those of `train_blocks()`, the trust region aside. The
+inputs and targets may be NumPy arrays of FP32, which the call reads where
+they lie, or lists of sequences.
+
+On CUDA and ROCm the GPU runs every sequence in turn: it zeroes the
+neurons' dynamics before each, scales each one's learning rate, counts
+Adam's steps, and runs Gauss-Newton's probes, inversions and steps between
+a sequence's passes. Python's work is the same for one sequence or a
+thousand. Where the device finds a damped curvature factor that is not
+positive definite, Python inverts that factor and the device goes on from
+the step it stopped before. On Metal, and where Gauss-Newton's products
+stay on the host, each sequence is a `train_blocks()` call of its own.
+[The backends' notes](backends.md#block-learning) say how the device runs
+the sequences.
+
 ## A forward pass in blocks
 
 `run_blocks()` on a `MultilayerGLE` advances the network over inputs in

@@ -375,6 +375,21 @@ chunk, each block measured before its own step.
 layer's rates over a sequence without targets and without moving a weight,
 which scores a network trained in blocks at the cost of its forward pass.
 
+`train_sequences()` trains on many independent sequences, such as the
+examples of a dataset, in one call. Each sequence starts from a fresh
+state and is one block with the zero boundary, so it ends the way
+`reset_state()` followed by `train_blocks(..., block=steps,
+boundary="zero")` would. On CUDA and ROCm the GPU runs every sequence of
+the call, its updates included, without returning to Python in between:
+
+```python
+# inputs: (sequences, steps, batch, inputs); targets: (sequences, steps, batch, outputs)
+losses = model.train_sequences(inputs, targets, dt=0.05, tau_m=0.05, tau_r=0.05, eta=0.002, optimizer="adam")
+```
+
+It returns one loss per sequence. `eta` may also be one learning rate per
+sequence, such as a schedule.
+
 ## Activations, time constants and learned feedback
 
 A layer is linear by default, takes its time constants from each call, and
@@ -515,7 +530,7 @@ slower core holds a network for a few steps rather than a whole chunk.
 | Name | What it does |
 | --- | --- |
 | `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
-| `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `train_blocks`, `run_blocks`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
+| `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `train_blocks`, `train_sequences`, `run_blocks`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
 | `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `train_blocks`, `to_device`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts`, `load_state_dicts` |
 | `FitHistory` | What `fit` returns: each pass's loss, with `validation`, `scores`, `best_epoch` and `seconds` |
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |

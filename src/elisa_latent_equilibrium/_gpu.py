@@ -150,6 +150,10 @@ def _declare_blocks(native):
             getattr(native, name).argtypes = [c_void_p, c_void_p, c_uint, c_uint, c_void_p]
         # The layer count and the network count, then the network, its damping and its factors' correction.
         native.elisa_gpu_invert_curvature.argtypes = [c_void_p, c_uint, c_uint, c_uint, c_float, c_float, c_void_p]
+    if hasattr(native, "elisa_gpu_train_sequences"):
+        # The layer and network counts, the batch and the steps of every sequence together, then the call's time,
+        # plan, inputs and Gauss-Newton schedule, the losses, the outcome and the message.
+        native.elisa_gpu_train_sequences.argtypes = [c_void_p, c_void_p, c_uint, c_uint, c_uint, c_uint, *[c_void_p] * 7]
     # Layer count is followed by the network count.
     native.elisa_gpu_run_blocks.argtypes = [
         c_void_p, c_void_p, c_uint, c_uint, c_void_p, c_void_p, c_uint, c_uint,

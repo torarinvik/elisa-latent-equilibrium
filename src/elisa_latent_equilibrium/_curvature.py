@@ -203,6 +203,25 @@ class DevicePreconditioner(Preconditioner):
             self._versions = versions
         gpu.newton(_STEP, self.curvatures[0].step_bound or 0.0)
 
+    @property
+    def stale(self):
+        """Whether a probe or a change of damping changed a curvature since its inverses were last taken."""
+        return [each.version for each in self.curvatures] != self._versions
+
+    def drawn(self, probes, inverted):
+        """Count `probes` probes that the device drew and folded on its own, and take the inverses it left after
+        them as current where `inverted`."""
+        for curvature in self.curvatures:
+            curvature.probes += probes
+            curvature.version += probes
+        if inverted:
+            self._versions = [each.version for each in self.curvatures]
+
+    def invert(self, gpu):
+        """Take every network's inverses anew, on the device and, where it refuses a network's, on the host."""
+        self._invert(gpu)
+        self._versions = [each.version for each in self.curvatures]
+
     def refresh(self, gpu):
         """Take each network's factors from the device where they changed since they were last taken."""
         versions = [each.version for each in self.curvatures]

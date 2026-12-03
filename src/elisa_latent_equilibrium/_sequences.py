@@ -1,0 +1,219 @@
+"""Training on many independent sequences in one call, on a GPU.
+
+Each sequence is one block of block learning with the zero boundary, from
+a fresh state, and one update. Where the backend has the entry for it, the
+device takes every sequence in one call: it zeroes the neurons' dynamics
+before each, scales each sequence's learning rate by its share, counts
+Adam's steps, and runs the Gauss-Newton moves between a block's phases, so
+the host's share of the work does not grow with the sequences. Elsewhere
+each sequence is a call of its own, which ends the same way.
+"""
+from array import array
+from ctypes import Structure, addressof, byref, c_char_p, c_float, c_uint, c_void_p, cast, create_string_buffer
+from numbers import Real
+
+from ._arguments import _finite_fp32, _step_parameters, _weight_keep
+from ._blocks import (_STEP, _borrowed, _bounds, _credit_phases, _layer_shapes, _plan, _probe_interval, _settings,
+                      train_blocks)
+from ._curvature import DevicePreconditioner
+from ._descent import _QUIET_ADAM, _descent, _wanted_moments
+from ._gpu import _pointer
+
+
+class _Time(Structure):
+    """A call's step and time constants, its learning rate before each sequence's share, and what an update
+    multiplies the weights by first, as the backend's `SequenceSession::Time` lays them out."""
+    _fields_ = [("dt", c_float), ("tau_m", c_float), ("tau_r", c_float), ("eta", c_float), ("weight_keep", c_float)]
+
+
+class _Given(Structure):
+    """Where the host keeps what a call reads, as the backend's `Sequences::Given` lays it out."""
+    _fields_ = [("inputs", c_void_p), ("signals", c_void_p), ("shares", c_void_p), ("ranges", c_void_p),
+                ("range_count", c_uint), ("dampings", c_void_p)]
+
+
+class _Schedule(Structure):
+    """What a call's Gauss-Newton steps follow, as the backend's `Sequences::Schedule` lays it out."""
+    _fields_ = [("probe_every", c_uint), ("blocks_before", c_uint), ("probes_before", c_uint), ("seed", c_uint),
+                ("decay", c_float), ("bound", c_float), ("stale", c_uint), ("resumes", c_uint)]
+
+
+class _Outcome(Structure):
+    """What a call came to, as the backend's `Sequences::Outcome` lays it out."""
+    _fields_ = [("blocks", c_uint), ("probes", c_uint), ("refused", c_uint)]
+
+
+def train_sequences(model, inputs, targets, *, dt, tau_m, tau_r, eta, whiten, whiten_cut, whiten_band, weight_decay,
+                    optimizer, momentum, nesterov, betas, epsilon, damping, curvature_decay, probe_seed, probe_every,
+                    damping_floor, step_bound, matrix_precision):
+    """What `MultilayerGLE.train_sequences` does, for the model it is called on. Returns one loss per sequence."""
+    gpu, first, last = model._gpu, model._layers[0], model._layers[-1]
+    if gpu is None or not gpu.learns_blocks:
+        raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
+    frames, sequences, steps = _sequence_of(inputs, first.batch, first.inputs, "inputs")
+    wanted, wanted_sequences, wanted_steps = _sequence_of(targets, first.batch, last.outputs, "targets")
+    if (wanted_sequences, wanted_steps) != (sequences, steps):
+        raise ValueError("inputs and targets must hold the same sequences of the same steps")
+    base, shares = _rates(eta, sequences)
+    options = dict(dt=dt, tau_m=tau_m, tau_r=tau_r, whiten=whiten, whiten_cut=whiten_cut, whiten_band=whiten_band,
+                   weight_decay=weight_decay, optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas,
+                   epsilon=epsilon, damping=damping, curvature_decay=curvature_decay, probe_seed=probe_seed,
+                   probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
+                   matrix_precision=matrix_precision)
+    if not _in_one_call(model, optimizer, options):
+        return _one_by_one(model, (frames, wanted), steps, base, shares, options)
+    if gpu.has_backward_weights:
+        raise ValueError("block learning carries credit through the forward weights; the layers must have no "
+                         "backward weights")
+    _, *integration = _step_parameters(1, dt, tau_m, tau_r, base)
+    time = _Time(*integration[:4], _weight_keep(integration[3], weight_decay))
+    settings = _settings(steps, "zero", 1.0, whiten, whiten_cut, whiten_band, integration[0], matrix_precision)
+    chunk = (frames, wanted, first.batch, steps * sequences, time)
+    if optimizer == "gauss_newton":
+        losses = _newton(model, chunk, settings, shares, options)
+    else:
+        descent = _descent(optimizer, momentum, nesterov, betas, epsilon, model._adam_steps)
+        # Starting moments the network keeps none of yet builds its GPU state anew, so the call takes the new one.
+        model._start_moments(_wanted_moments(descent[0], descent[2]))
+        plan = _plan(settings, _credit_phases(settings) | _STEP, False)
+        losses, _ = _device_call(model._gpu, chunk, plan, (shares, _Schedule(), array("f", [0.0]) * gpu.networks),
+                                 descent)
+        model._adam_steps += sequences if descent[2]["stepping"] else 0
+    model._steps += steps * sequences
+    model._block_learner.continues = True
+    return tuple(losses)
+
+
+def _sequence_of(values, batch, width, name):
+    """Every sequence of `values`, of shape (sequences, steps, batch, width), as one native FP32 buffer, with how
+    many sequences and steps it holds. A C-contiguous FP32 block is read where the caller keeps it."""
+    try:
+        view = memoryview(values)
+    except TypeError:
+        view = None
+    if view is not None and view.ndim == 4:
+        if view.shape[2:] != (batch, width):
+            raise ValueError(f"{name} expects shape (sequences, steps, {batch}, {width}), received {view.shape}")
+        if view.format != "f":
+            raise TypeError(f"{name} expects native FP32, received format {view.format!r}; convert to float32")
+        if not view.nbytes:
+            raise ValueError(f"{name} must hold at least one sequence of one step")
+        return (view.cast("B").cast("f") if view.c_contiguous else array("f", view.tobytes())), *view.shape[:2]
+    packed = [_borrowed(sequence, batch, width, f"{name}[{position}]") for position, sequence in enumerate(values)]
+    steps = {len(sequence) // (batch * width) for sequence in packed}
+    if len(steps) != 1 or 0 in steps:
+        raise ValueError(f"{name} must hold at least one sequence, and every sequence the same steps, at least one")
+    joined = array("f")
+    for sequence in packed:
+        joined.frombytes(memoryview(sequence).cast("B"))
+    return joined, len(packed), steps.pop()
+
+
+def _rates(eta, sequences):
+    """The call's learning rate and each sequence's share of it: `eta` with a share of one each, or, for one rate
+    per sequence, a rate of one with those as shares."""
+    if isinstance(eta, Real):
+        return eta, array("f", [1.0]) * sequences
+    shares = array("f", (_finite_fp32(rate, "eta") for rate in eta))
+    if len(shares) != sequences:
+        raise ValueError(f"eta expects one learning rate per sequence, {sequences}, received {len(shares)}")
+    return 1.0, shares
+
+
+def _in_one_call(model, optimizer, options):
+    """Whether the device takes every sequence in one call: its backend has the entry, and Gauss-Newton steps keep
+    their matrices on the device."""
+    if not hasattr(model._gpu._library, "elisa_gpu_train_sequences"):
+        return False
+    if optimizer != "gauss_newton":
+        return True
+    return isinstance(model._block_learner.preconditioner(_newton_settings(model, options)), DevicePreconditioner)
+
+
+def _newton_settings(model, options):
+    """What the learner's Gauss-Newton steps are made from, as `train_blocks` gives it."""
+    return {"damping": options["damping"], "curvature_decay": options["curvature_decay"], "trust": False,
+            "seed": options["probe_seed"], "probe_every": _probe_interval(options["probe_every"]),
+            "shapes": _layer_shapes(model),
+            **_bounds(options["damping_floor"], options["step_bound"])}
+
+
+def _one_by_one(model, chunks, steps, base, shares, options):
+    """Every sequence a call of its own, from a fresh state: the path of backends without the entry, and of
+    Gauss-Newton steps whose products the host takes."""
+    batch, widths = model._layers[0].batch, (model._layers[0].inputs, model._layers[-1].outputs)
+    views = [memoryview(values).cast("B").cast("f") for values in chunks]
+    losses = []
+    for sequence, share in enumerate(shares):
+        model.reset_state()
+        frames, wanted = (view[sequence * steps * batch * width:(sequence + 1) * steps * batch * width]
+                          .cast("B").cast("f", (steps, batch, width)) for view, width in zip(views, widths))
+        losses.append(train_blocks(model, frames, wanted, block=steps, boundary="zero", forgetting=1.0, trust=False,
+                                   **{**options, "eta": base * share}))
+    return tuple(losses)
+
+
+def _newton(model, chunk, settings, shares, options):
+    """The sequences with Gauss-Newton steps, on the device. Where an inversion is refused the host inverts that
+    network's factors and the device goes on from the step it stopped before."""
+    gpu, learner = model._gpu, model._block_learner
+    preconditioner = learner.preconditioner(_newton_settings(model, options))
+    frames, wanted, batch, steps, time = chunk
+    length, sequences = settings["length"], steps // settings["length"]
+    plan = _plan(settings, _credit_phases(settings), False)
+    losses, first, resumes = [], 0, 0
+    while first < sequences:
+        # The learner counts a block once its credit is taken, and a resumed block's was taken by the call before.
+        credited, probes_before = learner.newton_counts
+        schedule = _Schedule(probe_every=_probe_interval(options["probe_every"]), blocks_before=credited - resumes,
+                             probes_before=probes_before, seed=options["probe_seed"] % 2**32,
+                             decay=options["curvature_decay"], bound=options["step_bound"] or 0.0,
+                             stale=int(preconditioner.stale), resumes=resumes)
+        dampings = array("f", (each.damping for each in preconditioner.curvatures))
+        rest = (_from(frames, first, sequences), _from(wanted, first, sequences), batch, (sequences - first) * length,
+                time)
+        found, outcome = _device_call(gpu, rest, plan, (shares[first:], schedule, dampings), (0.0, False, _QUIET_ADAM))
+        taped = outcome.blocks + outcome.refused
+        losses += found[resumes * gpu.networks:taped * gpu.networks]
+        learner.counted(taped - resumes, outcome.probes)
+        preconditioner.drawn(outcome.probes, not outcome.refused)
+        if outcome.refused:
+            preconditioner.invert(gpu)
+        first, resumes = first + outcome.blocks, outcome.refused
+    return losses if gpu.networks == 1 else [tuple(losses[at:at + gpu.networks])
+                                             for at in range(0, len(losses), gpu.networks)]
+
+
+def _from(values, first, sequences):
+    """The part of every sequence's values that starts with sequence `first` of `sequences`."""
+    view = memoryview(values).cast("B").cast("f")
+    return view[first * len(view) // sequences:]
+
+
+def _device_call(gpu, chunk, plan, newton, descent):
+    """One call of the device's sequence entry. Returns every block's losses, network by network within a block,
+    and what the call came to."""
+    frames, wanted, batch, steps, time = chunk
+    shares, schedule, dampings = newton
+    owners = [_pointer(values) for values in (frames, wanted, shares, dampings)]
+    given = _Given(*(_address(owner) for owner in owners[:3]), addressof(gpu._dynamic), len(gpu._dynamic) // 2,
+                   _address(owners[3]))
+    losses = (c_float * (steps // plan.length * gpu.networks))()
+    outcome, error = _Outcome(), create_string_buffer(1024)
+    with gpu._lock:
+        gpu._check_state()
+        gpu._hold_blocks()
+        gpu._set_descent(*descent)
+        if not gpu._library.elisa_gpu_train_sequences(gpu._handle, gpu._layout, gpu._layer_count, gpu.networks, batch,
+                                                      steps, byref(time), byref(plan), byref(given), byref(schedule),
+                                                      losses, byref(outcome), error):
+            gpu._failed = True
+            raise RuntimeError(error.value.decode(errors="replace"))
+    return list(losses), outcome
+
+
+def _address(owner):
+    """The address of the memory a ctypes object from `_pointer` reads, or zero for none."""
+    if owner is None:
+        return 0
+    return cast(owner, c_void_p).value if isinstance(owner, c_char_p) else addressof(owner)

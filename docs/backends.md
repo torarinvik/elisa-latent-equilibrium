@@ -231,6 +231,21 @@ pass a layer at a time and a wavefront write that layer's rates to the
 chunk buffer step by step; a span leaves them on its tape of rates, in the
 same order, and the host copies them from there after each block.
 
+`train_sequences()` on CUDA and ROCm runs a loop of the host's own
+([`src/gpu/gpu_sequences.elisa`](../src/gpu/gpu_sequences.elisa)). The
+sequences lie one after another in one chunk, a block each, and the table
+of layers holds every block, each with its learning rate scaled by its
+sequence's share. For each block the host queues the zeroing of the
+neurons' dynamics, the block's launches and the copy of its losses to the
+host's pinned memory, and it waits once, after the last block. With
+Gauss-Newton steps it queues the moves Python would otherwise ask for
+between a block's passes: the hold of the gradient, the probe and its
+fold into the factors, the inversion of every network's damped factors
+and the step's products. After an inversion it waits to read what each
+factor reported, and where one was not positive definite it stops before
+that block's step and says so, for Python to invert that network's
+factors and call again from the step.
+
 On Metal, a chunk that leaves the weights still, as `predict`, `evaluate`
 and any call with `eta=0` and no momentum, Adam or alignment do, runs only
 the forward pass, in blocks of 64 steps, with every layer's error neurons
