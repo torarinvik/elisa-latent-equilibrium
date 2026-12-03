@@ -134,29 +134,46 @@ committed after them all, has completed.
 """
 module Profile:
     public:
-        # Slots for every layer's dispatches, all empty, or zero where none are wanted or none could be had.
-        def create(shape: Shape::ChunkShape, phase_seconds: uintptr) -> uintptr:
-            calloc(slot_count(shape), size_of(uintptr)) if phase_seconds != 0 else 0
+        """
+        The timing slots of one chunk, each holding a timed piece's command
+        buffer, at `address`, which is zero where no timing is wanted or no
+        memory could be had. They are linear: `close` frees them and takes
+        them, so none is read after it is freed and none is left unfreed.
+        """
+        linear struct Slots:
+            address: uintptr
+
+        # Slots for every layer's dispatches, all empty, or none where none are wanted or none could be had.
+        def create(shape: Shape::ChunkShape, phase_seconds: uintptr) -> Slots:
+            Slots{address: calloc(slot_count(shape), size_of(uintptr)) if phase_seconds != 0 else 0}
+
+        # Whether the chunk is timed.
+        def timing(slots: Slots&) -> bool:
+            slots.address != 0
 
         # Frees the slots and passes the chunk's `status` on.
-        def close(slots: uintptr, status: i32) -> i32:
-            free(slots)
+        def close(slots: Slots, status: i32) -> i32:
+            free(slots.address)
+            _ = move slots
             status
 
         # Keeps one timed piece's committed buffer in its slot.
-        def keep(slots: uintptr, slot: usize, buffer: Commands::Buffer[Committed]) -> void can[Unsafe.PointerCast]:
-            store((slots.cast[mutable uintptr&] can Unsafe.PointerCast), slot, Commands::handed_on(move buffer))
+        def keep(slots: Slots&, slot: usize, buffer: Commands::Buffer[Committed]) -> void can[Unsafe.PointerCast]:
+            requires timing(slots)
+            store((slots.address.cast[mutable uintptr&] can Unsafe.PointerCast), slot, Commands::handed_on(move buffer))
 
         """
         Adds each timed piece's time to its phase, once `chunk`, the chunk's
         buffer, committed after every timed piece, has completed. False if
         a piece did not complete.
         """
-        def collect(slots: uintptr&, shape: Shape::ChunkShape, phase_seconds: mutable f64&, chunk: Commands::Buffer[Completed]&) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def collect(slots: Slots&, shape: Shape::ChunkShape, phase_seconds: mutable f64&, chunk: Commands::Buffer[Completed]&) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires timing(slots)
+            kept: uintptr& = slots.address.cast[uintptr&] can Unsafe.PointerCast
             for slot in 0..<slot_count(shape) |complete: bool = true, phase_seconds| -> complete:
-                if slots[slot] != 0:
-                    complete <- complete and Objc::call(slots[slot], "status") == MetalNames::BUFFER_COMPLETED
-                    phase_seconds[phase_of(slot).usize()] <- phase_seconds[phase_of(slot).usize()] + Commands::seconds_between(slots[slot])
+                if kept[slot] != 0:
+                    complete <- complete and Objc::call(kept[slot], "status") == MetalNames::BUFFER_COMPLETED
+                    phase_seconds[phase_of(slot).usize()] <- phase_seconds[phase_of(slot).usize()] + Commands::seconds_between(kept[slot])
 
     private:
         # The phases a caller's times are summed by, in the order of its `phase_seconds`.
