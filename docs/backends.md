@@ -412,10 +412,16 @@ to be asked for so small a product than the product takes. With
 `matrix_precision="half"`, a layer with 256 neurons and 256 inputs or more
 takes its fold's two products and its step's two with half-precision
 operands: each operand is narrowed by a power of two of its own, as a
-span's are, into two regions at the start of the half buffer that the
+span's are, into regions at the start of the half buffer that the
 operands take in turn, and each product sums in single precision. A fold
 narrows the probe's gradient once for both of its products, which add to
-what each factor keeps of itself. A kernel sums each layer's squared
+what each factor keeps of itself. The biases make a layer's inputs one
+more than its weights' rows, so the matrices' sizes are seldom multiples
+of the eight halves the matrix library's fastest products need: the
+narrowings pad each matrix with zeroes to such multiples, which leaves
+every product's values as they were, and a padded product writes its
+result into a padded region of its own, from where a kernel copies it
+into the layer's matrix. A kernel sums each layer's squared
 step, and another writes the step, bounded, back over the gradient in the
 block buffer, where the block's step phase reads it. After a probe or a
 change of damping the inverses are taken anew, and between those nothing

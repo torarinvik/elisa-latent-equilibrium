@@ -1,7 +1,8 @@
 """
 What the host and the kernels of half-precision span products agree on:
-what one narrowing and one pairing of scales take, where the scales buffer
-keeps what, how far a low half is raised above what it holds, and how many
+what one narrowing, one pairing of scales and one copy out of a padded
+matrix take, where the scales buffer keeps what, how far a low half is
+raised above what it holds, how far a matrix is padded, and how many
 threads each block of threads has.
 """
 
@@ -12,8 +13,9 @@ module HalfLayout:
         buffer its power of two and inverse go to, how many blocks of threads
         its largest magnitude was found by and the slot their largest
         magnitudes start at, its power of two where that is known before its
-        values are, else zero, and how many values each of its rows holds
-        where its halves go joined, else zero (see `Joined`).
+        values are, else zero, how many values each of its rows holds where
+        its halves go joined, else zero (see `Joined`), and how it pads its
+        operand. A narrowing either joins its halves or pads them.
         """
         struct Narrowing:
             count: u32
@@ -22,6 +24,47 @@ module HalfLayout:
             found: u32
             power: f32
             run: u32
+            padding: Padding
+
+        """
+        How a narrowing pads its operand, a matrix packed in columns of `rows`
+        values: each column takes `padded_rows` halves and the matrix
+        `padded_columns` columns, the halves past the operand's own zero, so
+        that a product of padded operands has dimensions that are multiples of
+        `Padded::MULTIPLE`. Zero `rows` for none.
+        """
+        struct Padding:
+            rows: u32
+            padded_rows: u32
+            padded_columns: u32
+
+        # How many halves a narrowing writes: its padded matrix's where it pads, else one for each of its operand's values.
+        def written(narrowing: Narrowing) -> u32:
+            narrowing.padding.padded_rows * narrowing.padding.padded_columns if narrowing.padding.rows > 0 else narrowing.count
+
+        """
+        One copy of a product's single-precision result out of a padded
+        matrix, packed in columns of `padded_rows` values, into a matrix of
+        `columns` columns of `rows` values, which keeps `kept` of itself where
+        that is positive and is replaced where it is zero.
+        """
+        struct Unpadding:
+            rows: u32
+            columns: u32
+            padded_rows: u32
+            kept: f32
+
+        """
+        The matrix library takes its fastest half-precision products where
+        every dimension of their operands is a multiple of `MULTIPLE` values,
+        16 bytes of halves.
+        """
+        const module Padded:
+            MULTIPLE: u32 = 8
+
+        # `count` rounded up to a multiple of Padded::MULTIPLE.
+        def padded(count: u32) -> u32:
+            (count + Padded::MULTIPLE - 1) / Padded::MULTIPLE * Padded::MULTIPLE
 
         """
         Two operands' slots, whose inverses' product a product's scale is

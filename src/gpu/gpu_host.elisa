@@ -64,12 +64,13 @@ module KernelSets:
             invert: mutable uintptr
             mirror: mutable uintptr
 
-        # The kernels of half-precision span products: an operand's largest magnitude by blocks of threads, its power of two, its narrowing and its split, and a product's scales.
+        # The kernels of half-precision span products: an operand's largest magnitude by blocks of threads, its power of two, its narrowing and its split, a padded result's copy, and a product's scales.
         struct Halves:
             largest: mutable uintptr
             scale: mutable uintptr
             narrow: mutable uintptr
             split: mutable uintptr
+            unpad: mutable uintptr
             alpha: mutable uintptr
 
         """

@@ -38,10 +38,15 @@ left it. Every region starts on a boundary of `ALIGNMENT` values so that
 the matrix library may take its fastest paths.
 
 The Gauss-Newton fold's and step's products, which come between calls,
-narrow their operands the same way, into two regions at the start of the
-half buffer that their operands take in turn: what a call leaves in the
-half buffer is read in that call only. Their scale slots follow every
-layer's.
+narrow their operands the same way, into regions at the start of the half
+buffer that their operands take in turn: what a call leaves in the half
+buffer is read in that call only. A layer's matrices there have the biases
+as one more input, so that their sizes are seldom multiples of the eight
+halves the matrix library's fastest products need; their narrowings pad
+them with zeroes to such multiples (`HalfLayout::Padding`), which leaves
+every product's values as they were. A padded product writes its result,
+padded, into a region of its own, from where it is copied into the
+layer's matrix. Their scale slots follow every layer's.
 """
 include "./gpu_host.elisa"
 include "./blocks/block_host.elisa"
@@ -83,9 +88,9 @@ module SpanHalves:
         def newton_slots(networks: u32, layer_count: u32) -> u32:
             HalfLayout::Slots::FIRST_OPERAND + SLOTS_PER_LAYER * networks * layer_count
 
-        # How many half values the Gauss-Newton moves' two regions take for a layer whose matrices have at most `widest` rows and columns.
+        # How many half values the Gauss-Newton moves' regions take for a layer whose matrices have at most `widest` rows and columns.
         def newton_values(widest: u32) -> u32:
-            2 * aligned(widest * widest)
+            4 * newton_region(widest)
 
         # Where one layer's Gauss-Newton fold finds its single-precision matrices: the gradient being worked on, and the factors over its neurons and over its inputs.
         struct FoldMatrices:
@@ -106,10 +111,14 @@ module SpanHalves:
         """
         def fold_products(trainer: Host::Trainer&, matrices: FoldMatrices, inputs: u32, outputs: u32, decay: f32, first_slot: u32) -> i32 can[Unsafe.PointerCast]:
             requires decay >= 0.0 and decay <= 1.0
-            status: mutable i32 = narrow(trainer, matrices.worked, inputs * outputs, first_slot + WORKED, 0, nothing_found())
-            status <- pair(trainer, HalfLayout::Pairing{first: first_slot + WORKED, second: first_slot + WORKED, taken: 1.0 - decay, kept: decay}) if status == 0
-            status <- halves_into(trainer, Form{left: Driver::Operation.Transpose, rows: outputs, columns: outputs, inner: inputs}, Driver::Operation.Keep, Factors{left: Matrix{at: 0, stride: inputs}, right: Matrix{at: 0, stride: inputs}}, matrices.left, HalfLayout::Slots::KEPT) if status == 0
-            halves_into(trainer, Form{left: Driver::Operation.Keep, rows: inputs, columns: inputs, inner: outputs}, Driver::Operation.Transpose, Factors{left: Matrix{at: 0, stride: inputs}, right: Matrix{at: 0, stride: inputs}}, matrices.right, HalfLayout::Slots::KEPT) if status == 0 else status
+            regions: NewtonRegions = newton_regions(larger(inputs, outputs))
+            rows: u32 = HalfLayout::padded(inputs)
+            columns: u32 = HalfLayout::padded(outputs)
+            pairing: HalfLayout::Pairing = HalfLayout::Pairing{first: first_slot + WORKED, second: first_slot + WORKED, taken: 1.0 - decay, kept: decay}
+            worked: Factors = Factors{left: Matrix{at: regions.operand, stride: rows}, right: Matrix{at: regions.operand, stride: rows}}
+            status: mutable i32 = narrow_padded(trainer, matrices.worked, Grid{rows: inputs, columns: outputs}, first_slot + WORKED, regions.operand)
+            status <- paired_product(trainer, pairing, Form{left: Driver::Operation.Transpose, rows: columns, columns: columns, inner: rows}, Driver::Operation.Keep, worked, Result{matrix: matrices.left, grid: Grid{rows: outputs, columns: outputs}, padded: half_at(trainer, regions.result)}) if status == 0
+            paired_product(trainer, pairing, Form{left: Driver::Operation.Keep, rows: rows, columns: rows, inner: columns}, Driver::Operation.Transpose, worked, Result{matrix: matrices.right, grid: Grid{rows: inputs, columns: inputs}, padded: half_at(trainer, regions.result)}) if status == 0 else status
 
         """
         Where one layer's Gauss-Newton step finds its single-precision
@@ -133,15 +142,19 @@ module SpanHalves:
         slots from `first_slot` on, and each product sums in single precision.
         """
         def step_products(trainer: Host::Trainer&, matrices: StepMatrices, inputs: u32, outputs: u32, first_slot: u32) -> i32 can[Unsafe.PointerCast]:
-            second: u32 = newton_values(larger(inputs, outputs)) / 2
-            status: mutable i32 = narrow(trainer, matrices.right_inverse, inputs * inputs, first_slot + RIGHT_INVERSE, 0, nothing_found())
-            status <- narrow(trainer, matrices.held, inputs * outputs, first_slot + HELD, second, nothing_found()) if status == 0
-            status <- pair(trainer, replacing(first_slot + RIGHT_INVERSE, first_slot + HELD)) if status == 0
-            status <- halves_product(trainer, Form{left: Driver::Operation.Keep, rows: inputs, columns: outputs, inner: inputs}, Driver::Operation.Keep, Factors{left: Matrix{at: 0, stride: inputs}, right: Matrix{at: second, stride: inputs}}, matrices.product) if status == 0
-            status <- narrow(trainer, matrices.product, inputs * outputs, first_slot + PRODUCT, second, nothing_found()) if status == 0
-            status <- narrow(trainer, matrices.left_inverse, outputs * outputs, first_slot + LEFT_INVERSE, 0, nothing_found()) if status == 0
-            status <- pair(trainer, replacing(first_slot + PRODUCT, first_slot + LEFT_INVERSE)) if status == 0
-            halves_product(trainer, Form{left: Driver::Operation.Keep, rows: inputs, columns: outputs, inner: outputs}, Driver::Operation.Keep, Factors{left: Matrix{at: second, stride: inputs}, right: Matrix{at: 0, stride: outputs}}, matrices.worked) if status == 0 else status
+            regions: NewtonRegions = newton_regions(larger(inputs, outputs))
+            rows: u32 = HalfLayout::padded(inputs)
+            columns: u32 = HalfLayout::padded(outputs)
+            status: mutable i32 =
+                # The first product stays padded, where padding changes its size, for the second to narrow it.
+                product: uintptr = matrices.product if rows == inputs and columns == outputs else half_at(trainer, regions.result)
+                first: mutable i32 = narrow_padded(trainer, matrices.right_inverse, Grid{rows: inputs, columns: inputs}, first_slot + RIGHT_INVERSE, regions.inverse)
+                first <- narrow_padded(trainer, matrices.held, Grid{rows: inputs, columns: outputs}, first_slot + HELD, regions.operand) if first == 0
+                first <- pair(trainer, replacing(first_slot + RIGHT_INVERSE, first_slot + HELD)) if first == 0
+                first <- halves_product(trainer, Form{left: Driver::Operation.Keep, rows: rows, columns: columns, inner: rows}, Driver::Operation.Keep, Factors{left: Matrix{at: regions.inverse, stride: rows}, right: Matrix{at: regions.operand, stride: rows}}, product) if first == 0
+                narrow(trainer, product, rows * columns, first_slot + PRODUCT, regions.operand, nothing_found()) if first == 0 else first
+            status <- narrow_padded(trainer, matrices.left_inverse, Grid{rows: outputs, columns: outputs}, first_slot + LEFT_INVERSE, regions.inverse) if status == 0
+            paired_product(trainer, replacing(first_slot + PRODUCT, first_slot + LEFT_INVERSE), Form{left: Driver::Operation.Keep, rows: rows, columns: columns, inner: columns}, Driver::Operation.Keep, Factors{left: Matrix{at: regions.operand, stride: rows}, right: Matrix{at: regions.inverse, stride: columns}}, Result{matrix: matrices.worked, grid: Grid{rows: inputs, columns: outputs}, padded: half_at(trainer, regions.result)}) if status == 0 else status
 
         """
         Where layer `layer` of network `network` keeps its narrowed operands,
@@ -216,7 +229,7 @@ module SpanHalves:
             full: u32 = shape.rows / split.rows
             inputs: u32 = place.inputs.high
             credits: u32 = place.credits
-            status: mutable i32 = narrowed(trainer, trainer.kernels.blocks.halves.narrow, sources.inputs, Rows{count: shape.rows * shape.inputs, run: 0, each: HalfLayout::LOADS}, place.slot + INPUTS, Operand{high: inputs, joined: inputs}, nothing_found()) if missing.inputs else 0
+            status: mutable i32 = narrowed(trainer, trainer.kernels.blocks.halves.narrow, sources.inputs, Rows{count: shape.rows * shape.inputs, run: 0, each: HalfLayout::LOADS, padding: unpadded()}, place.slot + INPUTS, Operand{high: inputs, joined: inputs}, nothing_found()) if missing.inputs else 0
             status <- narrow(trainer, sources.credits.values, shape.rows * shape.outputs, place.slot + CREDITS, credits, sources.credits.found) if status == 0 and missing.credits
             status <- pair(trainer, replacing(place.slot + INPUTS, place.slot + CREDITS)) if status == 0
             status <- Driver::multiply_half_parts(trainer.matrices, Driver::PartShape{rows: shape.inputs.i32(), columns: shape.outputs.i32(), inner: split.rows.i32(), count: full.i32()}, slot_at(trainer, HalfLayout::Slots::PRODUCT_SCALE), half_at(trainer, inputs), half_at(trainer, credits), slot_at(trainer, HalfLayout::Slots::ZERO), result, Driver::PartStrides{left: (split.rows * shape.inputs).i64(), right: (split.rows * shape.outputs).i64(), result: parameters.i64()}) if status == 0 and full > 0
@@ -275,11 +288,65 @@ module SpanHalves:
             left: Matrix
             right: Matrix
 
-        # How many values a narrowing writes, how many each row holds where it joins its halves, else zero, and how many each thread of its last launch takes.
+        # How many values a narrowing reads, how many each row holds where it joins its halves, else zero, how many each thread of its last launch takes, and how it pads them.
         struct Rows:
             count: u32
             run: u32
             each: u32
+            padding: HalfLayout::Padding
+
+        # A narrowing that pads nothing.
+        def unpadded() -> HalfLayout::Padding:
+            HalfLayout::Padding{rows: 0, padded_rows: 0, padded_columns: 0}
+
+        # A matrix's size: its rows, along which its values are packed, and its columns.
+        struct Grid:
+            rows: u32
+            columns: u32
+
+        # How a narrowing pads a matrix of `grid`'s size: to multiples of HalfLayout::Padded::MULTIPLE, or not at all where its sizes are such multiples already.
+        def padding_of(grid: Grid) -> HalfLayout::Padding:
+            return unpadded() if HalfLayout::padded(grid.rows) == grid.rows and HalfLayout::padded(grid.columns) == grid.columns
+            HalfLayout::Padding{rows: grid.rows, padded_rows: HalfLayout::padded(grid.rows), padded_columns: HalfLayout::padded(grid.columns)}
+
+        # Where a Gauss-Newton move's operands lie in the half buffer: an inverted factor's halves, a gradient's or a product's halves, and a padded single-precision result over two regions.
+        struct NewtonRegions:
+            inverse: u32
+            operand: u32
+            result: u32
+
+        # How many half values one of the Gauss-Newton moves' regions takes for matrices of at most `widest` rows and columns, padded.
+        def newton_region(widest: u32) -> u32:
+            aligned(HalfLayout::padded(widest) * HalfLayout::padded(widest))
+
+        def newton_regions(widest: u32) -> NewtonRegions:
+            NewtonRegions{inverse: 0, operand: newton_region(widest), result: 2 * newton_region(widest)}
+
+        # Where a product's result goes: the matrix of `grid`'s size, and where it waits, padded, to be copied there.
+        struct Result:
+            matrix: uintptr
+            grid: Grid
+            padded: uintptr
+
+        """
+        One product of padded halves, of `form`'s padded sizes, at the scales
+        `pairing` sets: straight into the result's matrix, which keeps the
+        pairing's share of itself, where padding left its sizes as they were,
+        else into the padded result, which `unpad` then adds to that share.
+        """
+        def paired_product(trainer: Host::Trainer&, pairing: HalfLayout::Pairing, form: Form, right: Driver::Operation, factors: Factors, result: Result) -> i32 can[Unsafe.PointerCast]:
+            requires form.rows >= result.grid.rows and form.columns >= result.grid.columns
+            status: mutable i32 = pair(trainer, pairing)
+            return halves_into(trainer, form, right, factors, result.matrix, HalfLayout::Slots::KEPT) if status == 0 and form.rows == result.grid.rows and form.columns == result.grid.columns
+            status <- halves_product(trainer, form, right, factors, result.padded) if status == 0
+            unpad(trainer, result.padded, HalfLayout::Unpadding{rows: result.grid.rows, columns: result.grid.columns, padded_rows: form.rows, kept: pairing.kept}, result.matrix) if status == 0 else status
+
+        # Copies the padded result at `padded` into the matrix at `matrix` that `unpadding` describes.
+        def unpad(trainer: Host::Trainer&, padded: uintptr, unpadding: HalfLayout::Unpadding, matrix: uintptr) -> i32 can[Unsafe.PointerCast]:
+            lent_padded: mutable uintptr = padded
+            lent: mutable HalfLayout::Unpadding = unpadding
+            lent_matrix: mutable uintptr = matrix
+            Launch::start(trainer, trainer.kernels.blocks.halves.unpad, groups(unpadding.rows * unpadding.columns), HalfLayout::THREADS, (&lent_padded).cast[uintptr], (&lent).cast[uintptr], (&lent_matrix).cast[uintptr], 0, 0)
 
         def aligned(count: u32) -> u32:
             (count + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT
@@ -311,15 +378,19 @@ module SpanHalves:
 
         # Narrows `count` single-precision values at `source` into high halves from value `destination` of the half buffer on, with the largest magnitudes a scan left as `found` says.
         def narrow(trainer: Host::Trainer&, source: uintptr, count: u32, slot: u32, destination: u32, found: Found) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: source, power: 0.0}, Rows{count: count, run: 0, each: HalfLayout::LOADS}, slot, Operand{high: destination, joined: destination}, found)
+            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: source, power: 0.0}, Rows{count: count, run: 0, each: HalfLayout::LOADS, padding: unpadded()}, slot, Operand{high: destination, joined: destination}, found)
+
+        # Narrows the matrix of `grid`'s size at `source` into halves padded as `padding_of` says, from value `destination` of the half buffer on.
+        def narrow_padded(trainer: Host::Trainer&, source: uintptr, grid: Grid, slot: u32, destination: u32) -> i32 can[Unsafe.PointerCast]:
+            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: source, power: 0.0}, Rows{count: grid.rows * grid.columns, run: 0, each: HalfLayout::LOADS, padding: padding_of(grid)}, slot, Operand{high: destination, joined: destination}, nothing_found())
 
         # Narrows a layer's weights of shape `shape` into joined halves at `destination`: each output's weights' high halves, then those lowered.
         def join(trainer: Host::Trainer&, weights: uintptr, shape: Shape, slot: u32, destination: u32) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: weights, power: 0.0}, Rows{count: shape.outputs * shape.inputs, run: shape.inputs, each: HalfLayout::LOADS}, slot, Operand{high: destination, joined: destination}, nothing_found())
+            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: weights, power: 0.0}, Rows{count: shape.outputs * shape.inputs, run: shape.inputs, each: HalfLayout::LOADS, padding: unpadded()}, slot, Operand{high: destination, joined: destination}, nothing_found())
 
         # Splits a layer's inputs over `shape.rows` rows into the high halves and the joined halves of `destination`, by their power where it is known.
         def split(trainer: Host::Trainer&, inputs: Inputs, shape: Shape, slot: u32, destination: Operand) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.split, inputs, Rows{count: shape.rows * shape.inputs, run: shape.inputs, each: 1}, slot, destination, nothing_found())
+            narrowed(trainer, trainer.kernels.blocks.halves.split, inputs, Rows{count: shape.rows * shape.inputs, run: shape.inputs, each: 1, padding: unpadded()}, slot, destination, nothing_found())
 
         """
         Narrows `rows.count` single-precision values into the half buffer with
@@ -332,10 +403,11 @@ module SpanHalves:
             requires rows.count > 0
             requires source.power >= 0.0
             requires found.blocks <= HalfLayout::Slots::LARGEST_BLOCKS
-            narrowing: HalfLayout::Narrowing = HalfLayout::Narrowing{count: rows.count, slot: slot, blocks: found.blocks if found.blocks > 0 else smaller(groups(rows.count), HalfLayout::Slots::LARGEST_BLOCKS), found: found.first, power: source.power, run: rows.run}
+            requires rows.run == 0 or rows.padding.rows == 0
+            narrowing: HalfLayout::Narrowing = HalfLayout::Narrowing{count: rows.count, slot: slot, blocks: found.blocks if found.blocks > 0 else smaller(groups(rows.count), HalfLayout::Slots::LARGEST_BLOCKS), found: found.first, power: source.power, run: rows.run, padding: rows.padding}
             addresses: Addresses = Addresses{source: source.values, high: half_at(trainer, destination.high), joined: half_at(trainer, destination.joined)}
             status: i32 = 0 if source.power > 0.0 else found_power(trainer, narrowing, addresses, found.blocks == 0)
-            narrowing_launch(trainer, kernel, (rows.count + HalfLayout::THREADS * rows.each - 1) / (HalfLayout::THREADS * rows.each), narrowing, addresses) if status == 0 else status
+            narrowing_launch(trainer, kernel, (HalfLayout::written(narrowing) + HalfLayout::THREADS * rows.each - 1) / (HalfLayout::THREADS * rows.each), narrowing, addresses) if status == 0 else status
 
         # Folds a narrowing's blocks' largest magnitudes into its power of two and keeps it and its inverse in its slot, where `search` says, finding those magnitudes first.
         def found_power(trainer: Host::Trainer&, narrowing: HalfLayout::Narrowing, addresses: Addresses, search: bool) -> i32 can[Unsafe.PointerCast]:
