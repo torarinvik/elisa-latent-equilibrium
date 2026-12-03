@@ -195,7 +195,8 @@ class BlockLearning(unittest.TestCase):
         backend, results = type(network()._gpu), []
         for in_blocks in (False, True):
             with (mock.patch.object(backend, "_FORWARDS_IN_BLOCKS", (BLOCK_DEVICE,) if in_blocks else ()),
-                  mock.patch.object(backend, "_run_forward", autospec=True, side_effect=backend._run_forward) as forward):
+                  mock.patch.object(backend, "_run_forward", autospec=True,
+                                    side_effect=backend._run_forward) as forward):
                 model = MultilayerGLE.from_widths(BATCH, WIDTHS, output_activation="softmax", device=BLOCK_DEVICE)
                 loss, rates = model.train(INPUTS, TARGETS, eta=0.0, record_layer=-1, **INTEGRATION)
                 hidden = model.run(INPUTS, TARGETS, eta=0.0, record_layer=0, **INTEGRATION)
@@ -222,6 +223,14 @@ class BlockLearning(unittest.TestCase):
                               _sequence_buffer(TARGETS, BATCH, WIDTHS[-1], "targets"), BATCH, STEPS,
                               (*INTEGRATION.values(), 0.0, 1.0), _blocks._plan(settings, _blocks._TAPE, True))
         self.assertEqual(kept_values(model._gpu), before)
+
+    def test_a_trainer_takes_the_block_kernels_when_it_first_learns_in_blocks(self):
+        """CUDA and ROCm load them apart, so that a network that never learns in blocks never pays for them."""
+        model = network()
+        loads_apart = hasattr(model._gpu._library, "elisa_gpu_load_blocks")
+        self.assertEqual(model._gpu._holds_blocks, not loads_apart)
+        model.train_blocks(INPUTS[:4], TARGETS[:4], block=2, eta=.01, **INTEGRATION)
+        self.assertTrue(model._gpu._holds_blocks)
 
     def test_what_block_learning_cannot_do_is_refused(self):
         model = network()

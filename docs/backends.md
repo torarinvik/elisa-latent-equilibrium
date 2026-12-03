@@ -130,7 +130,9 @@ taking the items one at a time.
 `train_blocks()` runs kernels written in Elisa
 ([`src/gpu/blocks/block_kernels.elisa`](../src/gpu/blocks/block_kernels.elisa)), which
 the compiler writes as Metal Shading Language with `-emit msl` for Metal,
-and into the module of the other kernels for CUDA and ROCm. They share the
+and as PTX or an AMD code object of their own for CUDA and ROCm, which a
+trainer loads the first time it learns in blocks, so that a network that
+never does loads only the other kernels. They share the
 neurons' arithmetic with the CUDA and ROCm kernels
 ([`src/gpu/training.elisa`](../src/gpu/training.elisa)). The Metal host
 ([`src/gpu/metal_blocks.elisa`](../src/gpu/metal_blocks.elisa)) encodes a

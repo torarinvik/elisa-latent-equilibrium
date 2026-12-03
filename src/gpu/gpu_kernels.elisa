@@ -5,12 +5,11 @@ for AMD GPUs.
 
 `train_chunk` runs a whole chunk in one launch. The remaining kernels serve
 the matrix-multiply path used for wide layers. The kernels of block
-learning, which the Metal backend compiles from the same source, come into
-the same module.
+learning are compiled apart, from `blocks/block_kernels.elisa`, so that a
+trainer loads them only once it learns in blocks.
 """
 include "std:gpu.elisa"
 include "./training.elisa"
-include "./blocks/block_kernels.elisa"
 
 """
 Where the single-launch kernel adds up squared errors. `elements` has one

@@ -44,10 +44,12 @@ struct PinnedBuffer[Element]:
     count: mutable usize
 
 """
-The kernels of block learning, one for each phase of a block, and the most
-threads a block of each wavefront kernel may have on the device.
+The kernels of block learning, one for each phase of a block, from their
+own module, which is zero until the trainer first learns in blocks, and the
+most threads a block of each wavefront kernel may have on the device.
 """
 struct BlockKernels:
+    loaded: mutable uintptr
     transpose: mutable uintptr
     forward: mutable uintptr
     forward_wavefront: mutable uintptr

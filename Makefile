@@ -37,9 +37,10 @@ build/block_kernels.metal: $(BLOCK_KERNEL_SOURCES)
 	mkdir -p build
 	"$(ELISAC)" -Wnever-leak=strict -emit msl -o "$@" "$<"
 
-# The GPU host and kernels the CUDA and ROCm backends share; their kernels include the block kernels.
+# The GPU host and kernels the CUDA and ROCm backends share. The block kernels are compiled apart, and a trainer
+# loads them the first time it learns in blocks.
 GPU_HOST_SOURCES := src/gpu/gpu_session.elisa src/gpu/gpu_host.elisa src/gpu/gpu_blocks.elisa src/gpu/gpu_spans.elisa src/gpu/blocks/block_host.elisa src/gpu/blocks/block_layout.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
-GPU_KERNEL_SOURCES := src/gpu/gpu_kernels.elisa $(BLOCK_KERNEL_SOURCES)
+GPU_KERNEL_SOURCES := src/gpu/gpu_kernels.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 
 # Where the CUDA toolkit keeps cuBLAS.
 CUDA_LIBRARIES ?= /usr/local/cuda/lib64
@@ -47,7 +48,7 @@ CUDA_LIBRARIES ?= /usr/local/cuda/lib64
 CUDA_KERNEL_TARGET ?= sm_70
 
 .PHONY: cuda
-cuda: src/elisa_latent_equilibrium/_cuda.so src/elisa_latent_equilibrium/_cuda_kernels.ptx
+cuda: src/elisa_latent_equilibrium/_cuda.so src/elisa_latent_equilibrium/_cuda_kernels.ptx src/elisa_latent_equilibrium/_cuda_block_kernels.ptx
 
 build/cuda_host.o: src/gpu/cuda.elisa src/gpu/cuda_driver.elisa $(GPU_HOST_SOURCES)
 	mkdir -p build
@@ -61,6 +62,9 @@ src/elisa_latent_equilibrium/_cuda.so: build/cuda_host.o
 src/elisa_latent_equilibrium/_cuda_kernels.ptx: $(GPU_KERNEL_SOURCES)
 	"$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(CUDA_KERNEL_TARGET) -emit ptx -o "$@" "$<"
 
+src/elisa_latent_equilibrium/_cuda_block_kernels.ptx: $(BLOCK_KERNEL_SOURCES)
+	"$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(CUDA_KERNEL_TARGET) -emit ptx -o "$@" "$<"
+
 # Where ROCm is installed, with HIP and hipBLAS in its lib folder.
 ROCM_PATH ?= /opt/rocm
 ROCM_LIBRARIES ?= $(ROCM_PATH)/lib
@@ -70,7 +74,7 @@ ROCM_KERNEL_TARGET ?= $(firstword $(shell "$(ROCM_PATH)/bin/offload-arch" 2>/dev
 ROCM_LINKER ?= $(firstword $(wildcard $(ROCM_PATH)/llvm/bin/ld.lld) ld.lld)
 
 .PHONY: rocm
-rocm: src/elisa_latent_equilibrium/_rocm.so src/elisa_latent_equilibrium/_rocm_kernels.hsaco
+rocm: src/elisa_latent_equilibrium/_rocm.so src/elisa_latent_equilibrium/_rocm_kernels.hsaco src/elisa_latent_equilibrium/_rocm_block_kernels.hsaco
 
 build/rocm_host.o: src/gpu/rocm.elisa src/gpu/hip_driver.elisa $(GPU_HOST_SOURCES)
 	mkdir -p build
@@ -80,4 +84,7 @@ src/elisa_latent_equilibrium/_rocm.so: build/rocm_host.o
 	$(CC) -shared -o "$@" "$<" -L"$(ROCM_LIBRARIES)" -Wl,-rpath,"$(ROCM_LIBRARIES)" -lhipblas -lamdhip64
 
 src/elisa_latent_equilibrium/_rocm_kernels.hsaco: $(GPU_KERNEL_SOURCES)
+	ELISA_LD_LLD="$(ROCM_LINKER)" "$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(ROCM_KERNEL_TARGET) -emit hsaco -o "$@" "$<"
+
+src/elisa_latent_equilibrium/_rocm_block_kernels.hsaco: $(BLOCK_KERNEL_SOURCES)
 	ELISA_LD_LLD="$(ROCM_LINKER)" "$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(ROCM_KERNEL_TARGET) -emit hsaco -o "$@" "$<"

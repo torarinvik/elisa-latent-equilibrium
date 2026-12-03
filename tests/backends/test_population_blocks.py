@@ -70,7 +70,8 @@ class PopulationBlocks(unittest.TestCase):
         backend, results = type(population._gpu), []
         for in_blocks in (False, True):
             with (mock.patch.object(backend, "_FORWARDS_IN_BLOCKS", (BLOCK_DEVICE,) if in_blocks else ()),
-                  mock.patch.object(backend, "_run_forward", autospec=True, side_effect=backend._run_forward) as forward):
+                  mock.patch.object(backend, "_run_forward", autospec=True,
+                                    side_effect=backend._run_forward) as forward):
                 rates = population.predict([inputs_of(n) for n in range(NETWORKS)], from_rest=True, **INTEGRATION)
             self.assertEqual(forward.called, in_blocks)
             results.append([list(view.cast("B").cast("f")) for view in rates])
