@@ -81,6 +81,30 @@ class ThreadTests(unittest.TestCase):
                 with self.subTest(threads=threads, part=part):
                     self.assertEqual(shared, lone)
 
+    def test_drives_written_block_by_block_ahead_of_the_neurons_change_nothing(self):
+        """
+        A plain vectorized layer writes its drives in a phase of their own,
+        each run four samples and a block of outputs, with an odd output and a
+        sample over. Workers that sweep a network of small layers still sum
+        the drives with each run of samples, and a batch of fewer than four
+        keeps them with its neurons. All give the bits of one thread.
+        """
+        for widths, batch, counts in (((130, 131, 129), 9, (2, 3, 7, 16)), ((96, 131, 70), 12, (2, 3)),
+                                      ((130, 131, 129), 3, (2, 5))):
+            def trained(threads):
+                model = network(19, batch, widths)
+                inputs = packed(11, (self.STEPS, batch, widths[0]))
+                signals = packed(12, (self.STEPS, batch, widths[-1]))
+                loss, trajectory = model.train(inputs, signals, threads=threads, record_layer=0, vectorized=True,
+                                               **OPTIONS)
+                return loss, trajectory.tobytes(), b"".join(array("f", values).tobytes() for values in state(model))
+
+            alone = trained(1)
+            for threads in counts:
+                for part, shared, lone in zip(("loss", "trajectory", "state"), trained(threads), alone):
+                    with self.subTest(widths=widths, threads=threads, part=part):
+                        self.assertEqual(shared, lone)
+
     def test_wide_layers_shared_at_a_small_batch_change_nothing(self):
         """
         A layer of many weights spreads over the threads even for one or two

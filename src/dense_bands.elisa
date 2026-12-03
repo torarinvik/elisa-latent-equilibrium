@@ -111,6 +111,11 @@ extend DenseLayer:
                 project_panels(step, first, run_end(runs, first))
                 first <- next_run(runs)
 
+        def project_reassociated_phase_runs(step: LayerStep&, runs: Runs) -> void can[Unsafe.PointerCast]:
+            while first < runs.stop |first: usize = next_run(runs)|:
+                project_reassociated_runs(step, first, run_end(runs, first))
+                first <- next_run(runs)
+
         def forward_runs(step: LayerStep&, runs: Runs) -> void can[Unsafe.PointerCast]:
             while first < runs.stop |first: usize = next_run(runs)|:
                 forward_samples(step, first, run_end(runs, first))
@@ -131,11 +136,13 @@ extend DenseLayer:
                 learn_backward(step, first, run_end(runs, first))
                 first <- next_run(runs)
 
-        # Writes the drives of a layer that projects them a panel at a time, and returns the number of the next phase.
+        # Writes the drives of a layer that projects them in a phase of their own, and returns the number of the next phase.
         def project_together(work: ChunkWork&, step: LayerStep&, worker: usize, helps: bool, phase: usize) -> usize can[Unsafe.PointerCast]:
-            return phase if not projects_by_panel(step)
-            if helps:
+            return phase if not (projects_by_panel(step) or projects_reassociated(step))
+            if helps and projects_by_panel(step):
                 project_runs(step, runs_of(work, phase, 1, panel_count(step.outputs)))
+            elif helps:
+                project_reassociated_phase_runs(step, runs_of(work, phase, 1, reassociated_run_count(step)))
             finish_phase(work, worker, phase)
             phase + 1
 

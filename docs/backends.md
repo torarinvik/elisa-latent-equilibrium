@@ -55,7 +55,12 @@ With `vectorized=True`, a layer of 64 inputs or more sums each drive over
 its own row in any order and keeps no copy. Each run of four samples sums
 the drives of two outputs at a time, so every row of the weights is read
 once for the four samples rather than once for each. Samples past the last
-group of four sum their drives one at a time.
+group of four sum their drives one at a time. A plain layer that is not
+swept with its network writes these drives in a phase of their own, ahead
+of its neurons: each run there takes four samples and a block of 64
+outputs, so even a small batch has many runs to share out, and the runs of
+one block read the same rows of the weights one after another. A batch of
+fewer than four samples keeps its drives with its neurons.
 
 ## Metal
 

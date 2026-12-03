@@ -152,7 +152,7 @@ extend DenseLayer:
         def forward_four_plain_samples(work: LayerStep&, sample: usize) -> void:
             if work.transposed.len != 0:
                 take_four_drives(work, sample)
-            elif reassociates(work.rule.vectorized, work.width):
+            elif reassociates(work.rule.vectorized, work.width) and not projects_reassociated(work):
                 project_four_reassociated(work, sample)
             for member in sample..<sample + BLOCK_RUNS |drives_written: bool = work.transposed.len != 0 or reassociates(work.rule.vectorized, work.width)|:
                 advance_plain_neurons(work, member, drives_written)
@@ -201,10 +201,44 @@ extend DenseLayer:
         each.
         """
         def project_four_reassociated(work: LayerStep&, sample: usize) -> void:
-            for pair in 0..<work.outputs / 2:
-                write_four_reassociated_drives[2, 8](work.layer.weights, work.layer.bias, work.inputs, work.layer.rates, sample, 2 * pair, work.width, work.outputs)
-            if work.outputs % 2 != 0:
-                write_four_reassociated_drives[1, 4](work.layer.weights, work.layer.bias, work.inputs, work.layer.rates, sample, work.outputs - 1, work.width, work.outputs)
+            project_four_reassociated_outputs(work, sample, 0, work.outputs)
+
+        # `project_four_reassociated` for outputs `first` up to `stop`, which starts a pair where the whole layer's would.
+        def project_four_reassociated_outputs(work: LayerStep&, sample: usize, first: usize, stop: usize) -> void:
+            requires first % 2 == 0 and first <= stop and stop <= work.outputs
+            for pair in 0..<(stop - first) / 2:
+                write_four_reassociated_drives[2, 8](work.layer.weights, work.layer.bias, work.inputs, work.layer.rates, sample, first + 2 * pair, work.width, work.outputs)
+            if (stop - first) % 2 != 0:
+                write_four_reassociated_drives[1, 4](work.layer.weights, work.layer.bias, work.inputs, work.layer.rates, sample, stop - 1, work.width, work.outputs)
+
+        # How many outputs one run of a drive phase sums for its four samples: few enough that a phase has many runs to share out.
+        const PROJECTED_OUTPUTS: usize = 64
+
+        """
+        Whether a plain layer that sums its drives in any order writes them in
+        a phase of its own, ahead of its neurons, so that the workers share
+        out blocks of outputs for each four samples rather than only the
+        samples. A layer with an activation or time constants of its own keeps
+        its rates until its drives overwrite them, so it sums them with its
+        neurons, as do the workers that sweep the whole network. A batch of
+        fewer than four samples has no run for such a phase, which would only
+        add a wait at its barrier.
+        """
+        def projects_reassociated(work: LayerStep&) -> bool:
+            work.batch >= BLOCK_RUNS and work.transposed.len == 0 and reassociates(work.rule.vectorized, work.width) and is_plain(work.model) and not work.alignment.noisy and not work.sweeps
+
+        # How many runs the drive phase of such a layer has: every four samples, block by block of outputs.
+        def reassociated_run_count(work: LayerStep&) -> usize:
+            grouped_count(work.batch) / BLOCK_RUNS * ((work.outputs + PROJECTED_OUTPUTS - 1) / PROJECTED_OUTPUTS)
+
+        # Writes the drives of runs `first` up to `stop`: run `r` holds block `r / groups` of the outputs for the four samples of group `r % groups`.
+        def project_reassociated_runs(work: LayerStep&, first: usize, stop: usize) -> void:
+            requires stop <= reassociated_run_count(work)
+            groups: usize = grouped_count(work.batch) / BLOCK_RUNS
+            for run in first..<stop:
+                first_output: usize = run / groups * PROJECTED_OUTPUTS
+                last_output: usize = first_output + PROJECTED_OUTPUTS if work.outputs - first_output > PROJECTED_OUTPUTS else work.outputs
+                project_four_reassociated_outputs(work, BLOCK_RUNS * (run % groups), first_output, last_output)
 
         # Writes the four samples' drives of the `Outputs` outputs from `output`; lane `k` is sample `k % 4` of output `k / 4`.
         def write_four_reassociated_drives[Outputs: usize, Size: usize](weights: view[f32], bias: view[f32], inputs: view[f32], rates: mutable view[f32], sample: usize, output: usize, width: usize, output_count: usize) -> void:

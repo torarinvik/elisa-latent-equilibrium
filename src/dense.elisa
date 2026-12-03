@@ -244,6 +244,8 @@ module DenseLayer:
         def step_alone(work: LayerStep&) -> void:
             if projects_by_panel(work):
                 project_panels(work, 0, panel_count(work.outputs))
+            elif projects_reassociated(work):
+                project_reassociated_runs(work, 0, reassociated_run_count(work))
             forward_samples(work, 0, work.batch)
             if learns_by_panel(work):
                 learn_panels(work, 0, panel_count(work.outputs))
