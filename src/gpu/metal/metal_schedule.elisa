@@ -99,10 +99,6 @@ module Schedule:
         def sweeps(kind: Work) -> bool:
             kind == Work.Sweep or kind == Work.SweepSilent
 
-        # The kind of work that `number` numbers.
-        def kind_of(number: u32) -> Work:
-            number.Work()
-
     private:
         # The largest group of samples or outputs one thread takes, and the threads a segment keeps, as `layout.h` says.
         const LARGEST_GROUP: u32 = 16

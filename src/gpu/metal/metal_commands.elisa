@@ -321,15 +321,18 @@ module Profile:
         # A layer's pieces of work in one step, each timed in a slot of its own and numbered as `Schedule::Work` numbers them: the three phases, then settling a softmax layer and learning the backward weights.
         const SLOTS_PER_LAYER: usize = 5
 
+        # The kinds of work a slot is numbered by, named here so that a slot's number converts to its kind.
+        type Work = Schedule::Work
+
         def slot_count(shape: Shape::ChunkShape) -> usize:
             shape.layer_count.usize() * SLOTS_PER_LAYER
 
         # The phase a slot's time counts toward. Settling is part of the forward pass, and learning the backward weights of learning.
         def phase_of(slot: usize) -> Phase:
-            match Schedule::kind_of((slot % SLOTS_PER_LAYER).u32()):
-                Schedule::Work.Forward: Phase.Forward
-                Schedule::Work.Settle: Phase.Forward
-                Schedule::Work.Feedback: Phase.Feedback
+            match (slot % SLOTS_PER_LAYER).u32().Work():
+                Work.Forward: Phase.Forward
+                Work.Settle: Phase.Forward
+                Work.Feedback: Phase.Feedback
                 _: Phase.Learn
 
         def store(slots: mutable uintptr&, slot: usize, command_buffer: uintptr) -> void:
