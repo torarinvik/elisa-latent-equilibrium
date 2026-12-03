@@ -9,7 +9,7 @@ neuron that later blocks fit.
 from array import array
 
 from ._arguments import _finite_fp32, _step_parameters, _weight_keep
-from ._curvature import Curvature, Preconditioner
+from ._curvature import DEVICE_DAMPING_FLOOR, Curvature, DevicePreconditioner, Preconditioner
 from ._descent import _QUIET_ADAM, _descent, _wanted_moments
 from ._gpu import BlockPlan
 
@@ -59,6 +59,9 @@ def _probe_interval(probe_every):
 # it has them, or as wavefronts where the network fits them; tests set it to compare them.
 _FASTEST_PASSES, _LAYER_PASSES, _SPAN_PASSES, _WAVEFRONT_PASSES = 0, 1, 2, 3
 _PASSES = _FASTEST_PASSES
+# Whether the Gauss-Newton step's products are taken on the device where the backend keeps its matrices there;
+# tests clear it to compare the device's products with the host's.
+_DEVICE_STEP = True
 
 
 def _plan(settings, phases, continues, probing=0, seed=0):
@@ -113,7 +116,8 @@ class BlockLearner:
         if self.curvatures is None:
             self.curvatures = [Curvature(shapes, newton["damping"], newton["curvature_decay"], newton["damping_floor"],
                                          newton["step_bound"]) for _ in range(gpu.networks)]
-            self._preconditioner = Preconditioner(self.curvatures)
+            on_device = _DEVICE_STEP and gpu.keeps_curvature and newton["damping_floor"] >= DEVICE_DAMPING_FLOOR
+            self._preconditioner = (DevicePreconditioner if on_device else Preconditioner)(self.curvatures)
         widths = batch * shapes[0][1], batch * shapes[-1][0]
         totals = [0.0] * gpu.networks
         for first in range(0, steps, length):
@@ -132,13 +136,12 @@ class BlockLearner:
         start = gpu.raw_state() if trusting else None
         before = _per_network(gpu.run_blocks(*chunk, _plan(settings, _credit_phases(settings), self.continues)))
         self.continues = True
-        gradients = [gpu.gradient(network) for network in range(gpu.networks)]
+        self._preconditioner.hold(gpu)
         if self._blocks % newton["probe_every"] == 0:
             self._probe(gpu, chunk, settings, newton["seed"])
         self._blocks += 1
         kept = gpu.raw_state() if trusting else None
-        for network, step in enumerate(self._preconditioner.steps(gradients)):
-            gpu.set_gradient(step, network)
+        self._preconditioner.step(gpu)
         gpu.run_blocks(*chunk, _plan(settings, _STEP, True))
         if not trusting:
             return before
@@ -152,8 +155,7 @@ class BlockLearner:
         """Rerun the block's reverse on random output errors, and take each network's gradient into its curvature."""
         self._probes += 1
         gpu.run_blocks(*chunk, _plan(settings, _REVERSE | _GRADIENT, True, probing=1, seed=seed + self._probes))
-        for network, curvature in enumerate(self.curvatures):
-            curvature.probe(gpu.gradient(network))
+        self._preconditioner.probe(gpu)
 
     def _judged(self, moved, kept, before, after):
         """The state each network keeps: moved where its step lowered its block's loss, else as it was."""

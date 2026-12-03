@@ -244,16 +244,35 @@ or sums a gradient, and the smoothed credits where whitening lifts the
 credits above them. Since the tapes come last in that order, what a call
 leaves for the next one stays where the next one reads it, whichever tapes
 either holds. A call that needs a longer buffer than the last one gets a
-new buffer of zeroes, which takes over everything before the tapes. The host reads each network's gradient out and writes its
-step back for Gauss-Newton, whose matrices it keeps in NumPy, one pair of
-factors per network, and takes every network's step for a layer in one
+new buffer of zeroes, which takes over everything before the tapes.
+
+For Gauss-Newton a probe reruns the reverse on random output errors over
+the tape already there, drawn by each value's place on its own network's
+tape of rates, so a network probes in a population as it would alone and
+the same way whatever else the buffer holds. The trust region replays every
+network's block at once and keeps or refuses each network's step by that
+network's own loss. On Metal the host reads each network's gradient out and
+writes its step back; it keeps the matrices in NumPy, one pair of factors
+per layer and network, and takes every network's step for a layer in one
 batched product, with the inverted factors kept until a probe or a change
-of damping; a probe reruns the reverse on random output errors
-over the tape already there, drawn by each value's place on its own
-network's tape of rates, so a network probes in a population as it would
-alone and the same way whatever else the buffer holds.
-The trust region replays every network's block at once and keeps or
-refuses each network's step by that network's own loss.
+of damping.
+
+CUDA and ROCm keep the matrices on the device, in a curvature buffer of
+their own ([`src/gpu/newton/`](../src/gpu/newton)), wherever the damping
+floor is at least 0.001; under a smaller floor the single-precision factors
+would not be damped beyond their rounding, and the host takes the products
+as on Metal. Each network's share of the buffer holds every layer's two
+factors, then their damped inverses in the same order, then what a step
+works in: each layer's gradient as a matrix with the biases as one more
+input, held for the step; another being worked on; and a product. A kernel
+copies the gradients from the block buffer to those matrices. The matrix
+library folds a probe's gradient into a layer's factors in two products
+and takes a layer's step in two more, a kernel sums each layer's squared
+step, and another writes the step, bounded, back over the gradient in the
+block buffer, where the block's step phase reads it. The host's part is to
+read the factors, invert them damped in double precision, and write the
+inverses back, and only after a probe or a change of damping; between
+those nothing of the step crosses to the host.
 
 ## CUDA and ROCm
 

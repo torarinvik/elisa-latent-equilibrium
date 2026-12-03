@@ -1,0 +1,100 @@
+"""
+The Gauss-Newton step's kernels. The matrix library takes the step's
+products; these kernels move a network's gradient between the block
+buffer, where it lies layer by layer as the weights and then the biases,
+and the curvature buffer, where each layer's is a matrix, and bound a
+layer's step.
+"""
+include "std:gpu.elisa"
+include "./newton_layout.elisa"
+include "../blocks/block_scratch.elisa"
+include "../blocks/block_tape.elisa"
+
+module NewtonGradient:
+    public:
+        # Copies parameter `index` of network `network`'s gradient from the block buffer to its layer's matrix, the held one or the worked one as the call says.
+        def lift(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&, network: u32, index: u32) -> void:
+            requires network < call.networks and index < call.parameters
+            seat: Seat = seat_of(layers, call, network, index)
+            curvature[(seat.parts.held if call.target == NewtonTarget::HELD else seat.parts.worked) + seat.seat] <- tape[seat.layer.parts.gradient + seat.local]
+
+        """
+        Leaves one layer's summed squared step where the step's bound reads
+        it. A block of threads takes one layer of one network, each thread
+        every `threads`-th value, and the first thread adds the threads'
+        sums in order. `group` counts through the networks, and within a
+        network its layers.
+        """
+        def measure(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, group: u32) -> void can[Global.Read, Global.Write]:
+            requires group < call.networks * call.layer_count
+            parts: NewtonLayout::Parts = NewtonLayout::parts_of(layers, call, group / call.layer_count, group % call.layer_count)
+            can Global.Write:
+                BlockScratch::write(Gpu::thread_in_block(), squares(curvature, parts.worked, Gpu::thread_in_block(), values_in(layers[NewtonLayout::place(call, group / call.layer_count, group % call.layer_count)])))
+            Gpu::block_barrier()
+            if Gpu::thread_in_block() == 0:
+                curvature[parts.measure] <- (gathered(Gpu::threads_per_block()) can Global.Read)
+
+        # Writes parameter `index` of network `network`'s step, bounded with its layer's, over its gradient in the block buffer.
+        def lower(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&, network: u32, index: u32) -> void:
+            requires network < call.networks and index < call.parameters
+            seat: Seat = seat_of(layers, call, network, index)
+            tape[seat.layer.parts.gradient + seat.local] <- shrink(call.bound, curvature[seat.parts.measure], values_in(seat.layer)) * curvature[seat.parts.worked + seat.seat]
+
+    private:
+        # One parameter of one network: its layer's entry in the table, where its layer's matrices lie, its place among its layer's parameters, and its place in its layer's gradient as a matrix.
+        struct Seat:
+            layer: BlockLayer
+            parts: NewtonLayout::Parts
+            local: u32
+            seat: u32
+
+        # How many values a layer's gradient has as a matrix: each neuron's weights and its bias.
+        def values_in(layer: BlockLayer) -> u32:
+            layer.call.layer.outputs * (layer.call.layer.inputs + 1)
+
+        def seat_of(layers: BlockLayer&, call: NewtonLayout::Call, network: u32, index: u32) -> Seat:
+            position: u32 = for layer in 0..<call.layer_count |found: u32 = 0| -> found:
+                found <- layer if layers[NewtonLayout::place(call, network, layer)].first_parameter <= index else found
+            layer: BlockLayer = layers[NewtonLayout::place(call, network, position)]
+            Seat{layer: layer, parts: NewtonLayout::parts_of(layers, call, network, position), local: index - layer.first_parameter, seat: NewtonLayout::seat(layer.call.layer.outputs, layer.call.layer.inputs, index - layer.first_parameter)}
+
+        # The squares of this thread's share of the `count` values from `first` on, added in order: the value at the thread's own place and every one a block of threads further on.
+        def squares(curvature: mutable f32&, first: u32, thread: u32, count: u32) -> f32:
+            for taken in 0..<share(count, thread) |sum: f32 = 0.0| -> sum:
+                sum <- sum + curvature[first + thread + taken * Gpu::threads_per_block()] * curvature[first + thread + taken * Gpu::threads_per_block()]
+
+        # How many of `count` values thread `thread` of a block of threads takes when each takes every one a block of threads apart.
+        def share(count: u32, thread: u32) -> u32:
+            (count + Gpu::threads_per_block() - 1 - thread) / Gpu::threads_per_block() if thread < count else 0
+
+        def gathered(count: u32) -> f32 can[Global.Read]:
+            can Global.Read:
+                total: f32 = for place in 0..<count |sum: f32 = 0.0| -> sum:
+                    sum <- sum + BlockScratch::read(place)
+                return total
+
+        # What a step of `count` values whose squares sum to `squared` is scaled by: down to a root mean square of `bound` where it is larger and a bound is set.
+        def shrink(bound: f32, squared: f32, count: u32) -> f32:
+            size: f32 = Gpu::square_root(squared / count.f32())
+            bound / size if bound > 0.0 and size > bound else 1.0
+
+@callconv(gpu_kernel)
+def newton_lift_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void:
+    member: Member = BlockTape::member(Gpu::thread_in_grid(), call.parameters)
+    if member.network < call.networks:
+        NewtonGradient::lift(curvature, call, layers, tape, member.network, member.index)
+
+@callconv(gpu_kernel)
+def newton_measure_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void:
+    can Global{Read, Write}:
+        NewtonGradient::measure(curvature, call, layers, Gpu::block_in_grid())
+
+@callconv(gpu_kernel)
+def newton_lower_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void:
+    member: Member = BlockTape::member(Gpu::thread_in_grid(), call.parameters)
+    if member.network < call.networks:
+        NewtonGradient::lower(curvature, call, layers, tape, member.network, member.index)
+
+export fn newton_lift(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void = newton_lift_entry
+export fn newton_measure(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void = newton_measure_entry
+export fn newton_lower(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void = newton_lower_entry

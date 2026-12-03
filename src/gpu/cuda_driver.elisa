@@ -56,21 +56,21 @@ extern cublasSgemm_v2(handle: uintptr, left_operation: i32, right_operation: i32
 # As the multiply above for `count` products at once: product `p` reads its operands and writes its result `p` strides after the first's.
 extern cublasSgemmStridedBatched(handle: uintptr, left_operation: i32, right_operation: i32, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, left_apart: i64, right: uintptr, right_stride: i32, right_apart: i64, keep: uintptr, result: uintptr, result_stride: i32, result_apart: i64, count: i32) -> i32
 
-# The shape of each of `count` products: a result of `rows` by `columns` summed over `inner` terms.
-struct PartShape:
-    rows: i32
-    columns: i32
-    inner: i32
-    count: i32
-
-# How many values apart successive products' left operands, right operands and results start.
-struct PartStrides:
-    left: i64
-    right: i64
-    result: i64
-
 module Driver:
     public:
+        # The shape of each of `count` products: a result of `rows` by `columns` summed over `inner` terms.
+        struct PartShape:
+            rows: i32
+            columns: i32
+            inner: i32
+            count: i32
+
+        # How many values apart successive products' left operands, right operands and results start.
+        struct PartStrides:
+            left: i64
+            right: i64
+            result: i64
+
         # What failure messages name this driver.
         def name() -> sview:
             "CUDA"

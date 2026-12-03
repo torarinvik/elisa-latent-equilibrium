@@ -143,6 +143,11 @@ def _declare_blocks(native):
         native.elisa_gpu_load_blocks.argtypes = [c_void_p, c_char_p, c_void_p]
     for name in ("elisa_gpu_write", "elisa_gpu_read_blocks", "elisa_gpu_write_blocks"):
         getattr(native, name).argtypes = [c_void_p, c_void_p, c_uint, c_uint, c_void_p]
+    if hasattr(native, "elisa_gpu_newton"):
+        # The move, then the layer count and the network count, then the move's number.
+        native.elisa_gpu_newton.argtypes = [c_void_p, c_uint, c_uint, c_uint, c_float, c_void_p]
+        for name in ("elisa_gpu_read_curvature", "elisa_gpu_write_curvature"):
+            getattr(native, name).argtypes = [c_void_p, c_void_p, c_uint, c_uint, c_void_p]
     # Layer count is followed by the network count.
     native.elisa_gpu_run_blocks.argtypes = [
         c_void_p, c_void_p, c_uint, c_uint, c_void_p, c_void_p, c_uint, c_uint,
@@ -453,6 +458,30 @@ class GPUTraining:
     def set_gradient(self, values, network=0):
         """Replace each of a network's gradients, for a block's step to move its parameters along."""
         self._copy(self._library.elisa_gpu_write_blocks, values, network * self._block_kept)
+
+    @property
+    def keeps_curvature(self):
+        """Whether the backend keeps the Gauss-Newton step's matrices on the device and takes its products there."""
+        return hasattr(self._library, "elisa_gpu_newton")
+
+    def newton(self, move, amount=0.0):
+        """One move of the Gauss-Newton step on every network's gradient from the last block, as the backend
+        numbers the moves; `amount` is the factors' decay for a fold and the step's bound, zero for none, for a
+        step."""
+        error = create_string_buffer(1024)
+        with self._lock:
+            self._check_state()
+            if not self._library.elisa_gpu_newton(self._handle, move, self._layer_count, self._networks, amount, error):
+                self._failed = True
+                raise RuntimeError(error.value.decode(errors="replace"))
+
+    def read_curvature(self, values, first):
+        """Fill `values` from the device's Gauss-Newton matrices, from value `first` on."""
+        self._copy(self._library.elisa_gpu_read_curvature, values, first)
+
+    def write_curvature(self, values, first):
+        """Replace the device's Gauss-Newton matrices from value `first` on by `values`."""
+        self._copy(self._library.elisa_gpu_write_curvature, values, first)
 
     def raw_state(self):
         """The packed model state of the device."""

@@ -1,0 +1,113 @@
+"""
+The Gauss-Newton step of block learning on CUDA and ROCm. Each layer's
+curvature is kept as two factors on the device, with their damped inverses,
+which the caller computes from the factors and writes back. Folding a probe
+into the factors and taking a step are matrix products, which the matrix
+library takes; the kernels of `newton_kernels.elisa` move a gradient
+between the block buffer and the layers' matrices and bound the step. The
+table of layers is the one the last block left on the device.
+"""
+include "../gpu_blocks.elisa"
+include "./newton_layout.elisa"
+
+# The moves of the Gauss-Newton step, as a caller numbers them.
+const module NewtonMove:
+    HOLD: u32 = 0
+    FOLD: u32 = 1
+    STEP: u32 = 2
+
+module Newton:
+    public:
+        # Whether the device holds the table of `networks` networks of `layer_count` layers that a block left, and with it their gradients.
+        def ready(trainer: Trainer&, networks: u32, layer_count: u32) -> bool:
+            trainer.kernels.blocks.loaded != 0 and networks > 0 and layer_count > 0 and trainer.workspace.blocks.staged_table.count >= (networks * layer_count).usize()
+
+        # What the kernels are told for `networks` networks of `layer_count` layers each, read from the host's copy of the table.
+        def call_for(trainer: Trainer&, networks: u32, layer_count: u32, target: u32, bound: f32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
+            requires ready(trainer, networks, layer_count)
+            table: BlockLayer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayer&] can Unsafe.PointerCast)
+            NewtonLayout::Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(table, layer_count), factors: NewtonLayout::factors_in(table, 0, layer_count), stride: 2 * NewtonLayout::factors_in(table, 0, layer_count) + NewtonLayout::work_in(table, 0, layer_count), target: target, bound: bound}
+
+        # Makes the curvature buffer hold every network's matrices; a new buffer starts as zeroes and takes over what the one before held.
+        def reserve(trainer: mutable Trainer&, call: NewtonLayout::Call) -> i32:
+            BlockStore::reserve(&trainer.workspace.blocks.curvature, trainer.stream, (call.networks * call.stride).usize(), trainer.workspace.blocks.curvature.count)
+
+        # Holds every network's gradient, as the last block left it, for the step.
+        def hold(trainer: Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
+            requires call.target == NewtonTarget::HELD
+            lift(trainer, call)
+
+        """
+        Folds every network's gradient, as a probe left it, into its
+        layers' factors: each factor keeps `decay` of itself and takes the
+        rest from the gradient's products with itself.
+        """
+        def fold(trainer: Trainer&, call: NewtonLayout::Call, decay: f32) -> i32 can[Unsafe.PointerCast]:
+            requires call.target == NewtonTarget::WORKED
+            lifted: i32 = lift(trainer, call)
+            for member in 0..<call.networks * call.layer_count |status: i32 = lifted| -> status:
+                status <- fold_layer(trainer, call, member / call.layer_count, member % call.layer_count, decay) if status == 0
+
+        """
+        Replaces every network's gradient in the block buffer by its
+        Gauss-Newton step: the held gradient between its layer's inverted
+        factors, bounded to the call's root mean square.
+        """
+        def step(trainer: Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
+            measured: i32 =
+                multiplied: i32 = for member in 0..<call.networks * call.layer_count |status: i32 = 0| -> status:
+                    status <- step_layer(trainer, call, member / call.layer_count, member % call.layer_count) if status == 0
+                launch(trainer, trainer.kernels.blocks.newton.measure, call.networks * call.layer_count, Measure::THREADS, call) if multiplied == 0 else multiplied
+            launch(trainer, trainer.kernels.blocks.newton.lower, Launch::groups(call.networks * call.parameters), GROUP_THREADS, call) if measured == 0 else measured
+
+    private:
+        # Threads per block of the launch that sums a layer's squared step.
+        const module Measure:
+            THREADS: u32 = 256
+
+        # How many parameters one network's `layer_count` layers have: each neuron's weights and its bias.
+        def parameters(table: BlockLayer&, layer_count: u32) -> u32:
+            for layer in 0..<layer_count |total: u32 = 0| -> total:
+                total <- total + table[layer].call.layer.outputs * (table[layer].call.layer.inputs + 1)
+
+        # The Gauss-Newton kernels take the curvature buffer, the call, the table and the block buffer.
+        def launch(trainer: Trainer&, kernel: uintptr, blocks: u32, threads: u32, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
+            launch_call: mutable NewtonLayout::Call = call
+            Launch::start(trainer, kernel, blocks, threads, (&trainer.workspace.blocks.curvature.address).cast[uintptr], (&launch_call).cast[uintptr], (&trainer.workspace.blocks.table.address).cast[uintptr], (&trainer.workspace.blocks.values.address).cast[uintptr], (&trainer.workspace.blocks.values.address).cast[uintptr])
+
+        # Copies every network's gradient from the block buffer to its layers' matrices, a thread per parameter.
+        def lift(trainer: Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
+            launch(trainer, trainer.kernels.blocks.newton.lift, Launch::groups(call.networks * call.parameters), GROUP_THREADS, call)
+
+        # One layer's matrices and their sizes: its neurons, and its inputs with one more for the biases.
+        struct Shape:
+            parts: NewtonLayout::Parts
+            outputs: i32
+            inputs: i32
+
+        def shape_of(trainer: Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> Shape can[Unsafe.PointerCast]:
+            table: BlockLayer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayer&] can Unsafe.PointerCast)
+            Shape{parts: NewtonLayout::parts_of(table, call, network, layer), outputs: table[NewtonLayout::place(call, network, layer)].call.layer.outputs.i32(), inputs: (table[NewtonLayout::place(call, network, layer)].call.layer.inputs + 1).i32()}
+
+        def at(trainer: Trainer&, place: u32) -> uintptr:
+            Buffer::float_at(&trainer.workspace.blocks.curvature, place)
+
+        # The matrix library has status codes of its own.
+        def status_of(status: i32) -> i32:
+            0 if status == 0 else MATRIX_FAILURE
+
+        # The factor over a layer's neurons takes the worked gradient's product with itself over its inputs, the factor over its inputs the product over its neurons.
+        def fold_layer(trainer: Trainer&, call: NewtonLayout::Call, network: u32, layer: u32, decay: f32) -> i32 can[Unsafe.PointerCast]:
+            shape: Shape = shape_of(trainer, call, network, layer)
+            kept: mutable f32 = decay
+            taken: mutable f32 = 1.0 - decay
+            status: i32 = status_of(Driver::multiply(trainer.matrices, true, false, shape.outputs, shape.outputs, shape.inputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs, at(trainer, shape.parts.worked), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.left), shape.outputs))
+            status_of(Driver::multiply(trainer.matrices, false, true, shape.inputs, shape.inputs, shape.outputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs, at(trainer, shape.parts.worked), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.right), shape.inputs)) if status == 0 else status
+
+        # A layer's step: the inverted factor over its inputs times its held gradient, times the inverted factor over its neurons, left as the worked gradient.
+        def step_layer(trainer: Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
+            shape: Shape = shape_of(trainer, call, network, layer)
+            one: mutable f32 = 1.0
+            zero: mutable f32 = 0.0
+            status: i32 = status_of(Driver::multiply(trainer.matrices, false, false, shape.inputs, shape.outputs, shape.inputs, (&one).cast[uintptr], at(trainer, shape.parts.right_inverse), shape.inputs, at(trainer, shape.parts.held), shape.inputs, (&zero).cast[uintptr], at(trainer, shape.parts.product), shape.inputs))
+            status_of(Driver::multiply(trainer.matrices, false, false, shape.inputs, shape.outputs, shape.outputs, (&one).cast[uintptr], at(trainer, shape.parts.product), shape.inputs, at(trainer, shape.parts.left_inverse), shape.outputs, (&zero).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs)) if status == 0 else status

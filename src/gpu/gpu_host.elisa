@@ -43,6 +43,21 @@ struct PinnedBuffer[Element]:
     address: mutable uintptr
     count: mutable usize
 
+module KernelSets:
+    public:
+        # The kernels of a block's passes as spans: each layer's scan forward, the output layer's finish, each layer's scan in reverse, and the biases' share of the gradient.
+        struct Spans:
+            forward: mutable uintptr
+            loss: mutable uintptr
+            reverse: mutable uintptr
+            bias: mutable uintptr
+
+        # The kernels of the Gauss-Newton step: a gradient's copy to its layers' matrices, a step's summed squares, and the bounded step's copy back.
+        struct Newton:
+            lift: mutable uintptr
+            measure: mutable uintptr
+            lower: mutable uintptr
+
 """
 The kernels of block learning, one for each phase of a block, from their
 own module, which is zero until the trainer first learns in blocks, and the
@@ -55,10 +70,8 @@ struct BlockKernels:
     forward_wavefront: mutable uintptr
     reverse: mutable uintptr
     reverse_wavefront: mutable uintptr
-    span_forward: mutable uintptr
-    span_loss: mutable uintptr
-    span_reverse: mutable uintptr
-    span_bias: mutable uintptr
+    spans: mutable KernelSets::Spans
+    newton: mutable KernelSets::Newton
     calibrate: mutable uintptr
     whiten: mutable uintptr
     gradient: mutable uintptr
@@ -81,11 +94,13 @@ struct Kernels:
 """
 What block learning keeps on the device: the block buffer, which holds what
 the networks keep from call to call, then each call's share and the tapes;
+the curvature buffer, which holds the matrices of the Gauss-Newton step;
 the table of every block's layers; and the host's page-locked copies of the
 table, which the host fills, and of the samples' losses.
 """
 struct BlockWorkspace:
     values: mutable DeviceBuffer[f32]
+    curvature: mutable DeviceBuffer[f32]
     table: mutable DeviceBuffer[BlockLayer]
     staged_table: mutable PinnedBuffer[BlockLayer]
     losses: mutable PinnedBuffer[f32]

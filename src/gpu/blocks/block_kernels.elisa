@@ -23,6 +23,7 @@ include "./block_tape.elisa"
 include "./block_credit.elisa"
 include "./block_wavefront.elisa"
 include "./block_span.elisa"
+include "../newton/newton_kernels.elisa"
 
 module BlockForward:
     public:
@@ -338,19 +339,19 @@ def block_reverse_wavefront_entry(state: mutable f32&, chunk: mutable f32&, bloc
 # A span's scans take the blocks of threads of each network in turn.
 @callconv(gpu_kernel)
 def block_span_forward_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
-    member: Member = BlockTape::member(Gpu::block_in_grid(), SpanSeat::groups(block, SpanSeat::lines(block, layers)))
+    member: Member = BlockTape::member(Gpu::block_in_grid(), SpanScan::groups(block, SpanScan::lines(block, layers)))
     can Global{Read, Write}:
         ForwardSpan::run(state, BlockTape::for_network(block, member.network), layers, tape, member.index)
 
 @callconv(gpu_kernel)
 def block_span_loss_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
-    member: Member = BlockTape::member(Gpu::block_in_grid(), SpanSeat::groups(block, BlockTape::batch_of(block, layers)))
+    member: Member = BlockTape::member(Gpu::block_in_grid(), SpanScan::groups(block, BlockTape::batch_of(block, layers)))
     can Global{Read, Write}:
         SpanLoss::run(state, chunk, BlockTape::for_network(block, member.network), layers, tape, member.index)
 
 @callconv(gpu_kernel)
 def block_span_reverse_entry(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
-    member: Member = BlockTape::member(Gpu::block_in_grid(), SpanSeat::groups(block, SpanSeat::lines(block, layers)))
+    member: Member = BlockTape::member(Gpu::block_in_grid(), SpanScan::groups(block, SpanScan::lines(block, layers)))
     can Global{Read, Write}:
         ReverseSpan::run(state, chunk, BlockTape::for_network(block, member.network), layers, tape, member.index)
 

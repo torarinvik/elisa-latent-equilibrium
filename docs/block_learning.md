@@ -36,3 +36,8 @@ loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=
 
 A population keeps one curvature per network: each network probes with its
 own noise, and the trust region judges each network's step alone.
+
+On CUDA and ROCm the curvature and the step's products stay on the device
+while `damping_floor` is at least 0.001, and the host only inverts the
+factors after a probe or a change of damping; [the backends'
+notes](backends.md#block-learning) say how.

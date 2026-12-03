@@ -24,12 +24,11 @@ const GRADIENT_PHASE: u32 = 16
 const STEP_PHASE: u32 = 32
 
 # How a plan's passes run: as the host finds fastest, always a layer at a time, as spans where the host has them, or as wavefronts where the network fits them and else a layer at a time.
-const FASTEST_PASSES: u32 = 0
-const LAYER_PASSES: u32 = 1
-const SPAN_PASSES: u32 = 2
-const WAVEFRONT_PASSES: u32 = 3
-# The fewest steps of a block that the fastest passes take as a span: a span's launches cost the same whatever the block's length, a wavefront's work grows with it.
-const SPAN_STEPS: u32 = 64
+const module BlockPasses:
+    FASTEST: u32 = 0
+    LAYERS: u32 = 1
+    SPANS: u32 = 2
+    WAVEFRONTS: u32 = 3
 
 # The tapes in the order the block buffer holds them: the rates, the credits, and the smoothed credits.
 const RATES_TAPE: u32 = 0
@@ -88,16 +87,21 @@ module BlockPhases:
         `plan` with its passes settled for a host that has spans or has
         none: spans where the host has them, no error neuron hears from
         the layer above, and the plan asks for them or leaves the choice
-        open with blocks of SPAN_STEPS steps or more; else a layer at a
+        open with blocks of FastestSpan::STEPS steps or more; else a layer at a
         time where it asks for that, and else wavefronts.
         """
         def settled(plan: BlockPlan, has_spans: bool) -> BlockPlan:
-            spanning: bool = has_spans and plan.feeds_back == 0 and (plan.passes == SPAN_PASSES or (plan.passes == FASTEST_PASSES and plan.length >= SPAN_STEPS))
-            BlockPlan{..plan, passes: SPAN_PASSES if spanning else LAYER_PASSES if plan.passes == LAYER_PASSES else WAVEFRONT_PASSES}
+            spanning: bool = has_spans and plan.feeds_back == 0 and (plan.passes == BlockPasses::SPANS or (plan.passes == BlockPasses::FASTEST and plan.length >= FastestSpan::STEPS))
+            BlockPlan{..plan, passes: BlockPasses::SPANS if spanning else BlockPasses::LAYERS if plan.passes == BlockPasses::LAYERS else BlockPasses::WAVEFRONTS}
 
         # Whether a settled plan's blocks run as spans.
         def spans(plan: BlockPlan) -> bool:
-            plan.passes == SPAN_PASSES
+            plan.passes == BlockPasses::SPANS
+
+    private:
+        # The fewest steps of a block that the fastest passes take as a span: a span's launches cost the same whatever the block's length, a wavefront's work grows with it.
+        const module FastestSpan:
+            STEPS: u32 = 64
 
 module BlockBuffer:
     public:
@@ -228,8 +232,8 @@ module BlockTable:
                 forgetting: plan.forgetting,
                 whitening: plan.whitening,
                 population: BlockPopulation{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes), rates_tape: BlockBuffer::tapes_start(sizes), tape_stride: BlockBuffer::tape_length(sizes), network: 0},
-                span: BlockSpan{layer: 0, segments: 1},
-                split: GradientSplit{parts: GradientParts::used(steps_in(chunk, plan, block) * chunk.batch, part_rows(plan, sizes)), rows: part_rows(plan, sizes)} if BlockPhases::spans(plan) else GradientSplit{parts: GRADIENT_PARTS, rows: 0}
+                span: ScanGroups::Span{layer: 0, segments: 1},
+                split: GradientParts::Split{parts: GradientParts::used(steps_in(chunk, plan, block) * chunk.batch, part_rows(plan, sizes)), rows: part_rows(plan, sizes)} if BlockPhases::spans(plan) else GradientParts::Split{parts: GRADIENT_PARTS, rows: 0}
             }
 
         # How many rows of steps and samples each part of a span's gradient takes.

@@ -1,0 +1,90 @@
+"""The Gauss-Newton step with its products on the device, on CUDA and ROCm: to rounding as with the host's."""
+import importlib.util
+from math import sin
+import unittest
+from unittest import mock
+
+from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
+from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE, _blocks
+
+ON_DEVICE = BLOCK_DEVICE in ("cuda", "rocm") and importlib.util.find_spec("numpy") is not None
+NETWORKS, BATCH, WIDTHS, STEPS = 2, 3, (2, 7, 5, 3), 40
+INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
+NEWTON = dict(optimizer="gauss_newton", eta=1.0, probe_every=2, boundary="zero")
+
+
+def inputs_of(network=0):
+    return [[[sin(.7 * step + sample + feature + network) for feature in range(WIDTHS[0])] for sample in range(BATCH)]
+            for step in range(STEPS)]
+
+
+def targets_of(network=0):
+    return [[[.5 * sin(.3 * step + 2 * sample + output - network) for output in range(WIDTHS[-1])]
+             for sample in range(BATCH)] for step in range(STEPS)]
+
+
+def parameters(checkpoint):
+    """Every weight and bias of one network's checkpoint, in order."""
+    return [value for layer in checkpoint["layers"] for name in ("weights", "bias") for value in layer[name]]
+
+
+def trained(on_device, block, **options):
+    """A network's losses, parameters and curvature after three calls on the same sequence, its Gauss-Newton
+    products taken on the device or by the host."""
+    with mock.patch.object(_blocks, "_DEVICE_STEP", on_device):
+        model, losses = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE), []
+        for _ in range(3):
+            model.reset_state()
+            losses.append(model.train_blocks(inputs_of(), targets_of(), block=block, **{**NEWTON, **options},
+                                             **INTEGRATION))
+    return losses, parameters(model.state_dict()), model._block_learner.curvature
+
+
+@unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
+@unittest.skipUnless(ON_DEVICE, "the device's Gauss-Newton products need the CUDA or ROCm host, and NumPy")
+class DeviceNewton(unittest.TestCase):
+    def assert_close(self, one, other, places, message):
+        self.assertEqual(len(one), len(other), msg=message)
+        for left, right in zip(one, other):
+            self.assertAlmostEqual(left, right, places=places, msg=message)
+
+    def test_the_device_steps_as_the_host_does(self):
+        """Whole blocks and blocks with a short last one; bounded steps and free ones, the free ones damped
+        until the loss falls; with the trust region, whose damping changes between probes, and without."""
+        for block in (STEPS, 17):
+            for options in ({}, dict(step_bound=None, eta=.02, damping=1.0), dict(step_bound=.002), dict(trust=True), dict(probe_every=1)):
+                with self.subTest(block=block, **options):
+                    losses, weights, _ = trained(True, block, **options)
+                    expected_losses, expected_weights, _ = trained(False, block, **options)
+                    self.assert_close(losses, expected_losses, 5, "losses")
+                    self.assert_close(weights, expected_weights, 4, "parameters")
+
+    def test_the_curvature_shows_the_factors_the_device_keeps(self):
+        _, _, on_device = trained(True, STEPS)
+        _, _, on_host = trained(False, STEPS)
+        self.assertEqual(on_device.probes, on_host.probes)
+        for kept, expected in zip(on_device.left + on_device.right, on_host.left + on_host.right):
+            scale = float(abs(expected).max())
+            self.assertLess(float(abs(kept - expected).max()), 1e-4 * scale)
+
+    def test_a_damping_floor_too_small_for_the_device_leaves_the_products_to_the_host(self):
+        results = [trained(on_device, STEPS, damping_floor=0.0, damping=.01)[:2] for on_device in (True, False)]
+        self.assertEqual(results[0], results[1])
+
+    def test_each_network_of_a_population_steps_as_it_would_alone(self):
+        members = [MultilayerGLE.from_widths(BATCH, WIDTHS, seed=seed) for seed in range(NETWORKS)]
+        population = GLEPopulation(members, device=BLOCK_DEVICE)
+        alone = [MultilayerGLE.from_state_dict(member.state_dict(), device=BLOCK_DEVICE) for member in members]
+        for _ in range(3):
+            together = population.train_blocks([inputs_of(n) for n in range(NETWORKS)],
+                                               [targets_of(n) for n in range(NETWORKS)], block=STEPS, **NEWTON,
+                                               **INTEGRATION)
+            separate = [model.train_blocks(inputs_of(n), targets_of(n), block=STEPS, **NEWTON, **INTEGRATION)
+                        for n, model in enumerate(alone)]
+            self.assert_close(together, separate, 5, "losses")
+        for checkpoint, model in zip(population.state_dicts(), alone):
+            self.assert_close(parameters(checkpoint), parameters(model.state_dict()), 4, "parameters")
+
+
+if __name__ == "__main__":
+    unittest.main()

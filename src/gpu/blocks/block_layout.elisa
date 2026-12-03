@@ -22,15 +22,19 @@ module GradientTiles:
         def count(outputs: u32, inputs: u32) -> u32:
             ((outputs + GRADIENT_TILE - 1) / GRADIENT_TILE) * columns(inputs)
 
-# About how many rows of a block's steps and samples one part of a span's gradient sums, and the most values the partial gradients of one network may take where that needs more than one part.
-const PART_ROWS: u32 = 1024
-const PARTIAL_VALUES: u32 = 4194304
-
-# The fewest steps a segment of a span's scan takes, where the block has as many.
-const SEGMENT_STEPS: u32 = 8
-
 module ScanGroups:
     public:
+        # The fewest steps a segment of a span's scan takes, where the block has as many.
+        const SEGMENT_STEPS: u32 = 8
+
+        """
+        A span's launch: the layer it works on, `layer` places above the block's
+        first, and how many segments its scan takes each neuron's steps in.
+        """
+        struct Span:
+            layer: u32
+            segments: u32
+
         """
         How many blocks of `threads` threads a span's scan of `lines`
         neurons of samples takes when each neuron's steps go in `segments`
@@ -43,15 +47,23 @@ module ScanGroups:
 module GradientParts:
     public:
         """
+        How a block's gradient is summed: in `parts` parts, which a span gives
+        `rows` rows of the block's steps and samples each.
+        """
+        struct Split:
+            parts: u32
+            rows: u32
+
+        """
         How many parts a span sums a gradient over `rows` rows in, for a
-        network of `parameters` parameters: about PART_ROWS rows to a part,
-        and no more parts than keep the partial gradients within
-        PARTIAL_VALUES values.
+        network of `parameters` parameters: about Sizes::ROWS rows to a
+        part, and no more parts than keep the partial gradients within
+        Sizes::VALUES values.
         """
         def count(rows: u32, parameters: u32) -> u32:
             requires parameters > 0
-            wanted: u32 = (rows + PART_ROWS - 1) / PART_ROWS
-            allowed: u32 = PARTIAL_VALUES / parameters
+            wanted: u32 = (rows + Sizes::ROWS - 1) / Sizes::ROWS
+            allowed: u32 = Sizes::VALUES / parameters
             1 if wanted < 2 or allowed < 2 else wanted if wanted < allowed else allowed
 
         # How many rows each of `parts` parts takes of `rows` rows; the last part takes what is left.
@@ -63,6 +75,12 @@ module GradientParts:
         def used(rows: u32, each: u32) -> u32:
             requires each > 0
             (rows + each - 1) / each
+
+    private:
+        # About how many rows of a block's steps and samples one part of a span's gradient sums, and the most values the partial gradients of one network may take where that needs more than one part.
+        const module Sizes:
+            ROWS: u32 = 1024
+            VALUES: u32 = 4194304
 
 # The most neurons a network may have for its block passes to run as wavefronts: one value of every neuron fills the memory a block of threads shares.
 const WAVEFRONT_NEURONS: u32 = 1024
@@ -141,22 +159,6 @@ struct BlockPopulation:
     network: u32
 
 """
-A span's launch: the layer it works on, `layer` places above the block's
-first, and how many segments its scan takes each neuron's steps in.
-"""
-struct BlockSpan:
-    layer: u32
-    segments: u32
-
-"""
-How a block's gradient is summed: in `parts` parts, which a span gives
-`rows` rows of the block's steps and samples each.
-"""
-struct GradientSplit:
-    parts: u32
-    rows: u32
-
-"""
 One phase of one block, as the first network sees it. `first_layer` is
 where the block's layers start in the table and `losses` where the block
 buffer keeps each sample's summed squared failure. The recorded layer's
@@ -182,5 +184,5 @@ struct BlockCall:
     forgetting: f32
     whitening: Whitening
     population: BlockPopulation
-    span: BlockSpan
-    split: GradientSplit
+    span: ScanGroups::Span
+    split: GradientParts::Split

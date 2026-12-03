@@ -7,6 +7,7 @@ Block learning runs chunks block by block on the same trainer.
 """
 include "./gpu_host.elisa"
 include "./gpu_blocks.elisa"
+include "./newton/newton_host.elisa"
 
 extern calloc(count: usize, size: usize) -> uintptr
 
@@ -150,6 +151,33 @@ module Session:
             return Message::fail(message, "the block buffer holds fewer values than given") if first.usize() + count.usize() > trainer.workspace.blocks.values.count
             reported(message, copied_in(trainer, Buffer::float_at(&trainer.workspace.blocks.values, first), source, count))
 
+        # Copies `count` values of the curvature buffer, from value `first` on, to `destination`. Returns one on success.
+        def read_curvature(handle: uintptr, destination: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Trainer& = handle.cast[Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "the curvature buffer holds fewer values than asked for") if first.usize() + count.usize() > trainer.workspace.blocks.curvature.count
+            reported(message, copied_out(trainer, destination, Buffer::float_at(&trainer.workspace.blocks.curvature, first), count))
+
+        # Copies `count` values from `source` over the curvature buffer from value `first` on. Returns one on success.
+        def write_curvature(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Trainer& = handle.cast[Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "the curvature buffer holds fewer values than given") if first.usize() + count.usize() > trainer.workspace.blocks.curvature.count
+            reported(message, copied_in(trainer, Buffer::float_at(&trainer.workspace.blocks.curvature, first), source, count))
+
+        """
+        One move of the Gauss-Newton step for `network_count` networks of
+        `layer_count` layers each, on the gradients the last block left:
+        NewtonMove::HOLD holds them for the step, NewtonMove::FOLD folds them, as a
+        probe's, into the layers' factors, each of which keeps `amount` of
+        itself, and NewtonMove::STEP replaces them by the held gradients' steps,
+        each layer's bounded to a root mean square of `amount` where that
+        is positive. Returns one on success.
+        """
+        def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: mutable Trainer& = handle.cast[mutable Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "the Gauss-Newton step needs the gradient of a block of these networks") if not Newton::ready(trainer, network_count, layer_count)
+            return Message::fail(message, "unknown move of the Gauss-Newton step") if action > NewtonMove::STEP
+            reported(message, moved(trainer, action, Newton::call_for(trainer, network_count, layer_count, NewtonTarget::HELD if action != NewtonMove::FOLD else NewtonTarget::WORKED, amount if action == NewtonMove::STEP else 0.0), amount))
+
         """
         Runs the phases `plan` asks of every block of one chunk of each of
         `network_count` networks. Returns one on success, else zero with
@@ -163,6 +191,15 @@ module Session:
             reported(message, BlockRun::run((handle.cast[mutable Trainer&] can Unsafe.PointerCast), layers, chunk, BlockPhases::settled(plan[0], true), inputs, signals, losses, trajectory))
 
     private:
+        # Queues one move of the Gauss-Newton step on the trainer's stream.
+        def moved(trainer: mutable Trainer&, action: u32, call: NewtonLayout::Call, amount: f32) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+            status <- Newton::reserve(trainer, call) if status == 0
+            status <- Newton::hold(trainer, call) if status == 0 and action == NewtonMove::HOLD
+            status <- Newton::fold(trainer, call, amount) if status == 0 and action == NewtonMove::FOLD
+            status <- Newton::step(trainer, call) if status == 0 and action == NewtonMove::STEP
+            status
+
         # Zero once the trainer holds the block kernels, loaded before or now; else the failing call's status, with no module left half loaded.
         def holding_blocks(trainer: mutable Trainer&, compiled: uintptr) -> i32:
             return 0 if trainer.kernels.blocks.loaded != 0
@@ -253,10 +290,13 @@ module Session:
             status <- Driver::find_kernel(&blocks.forward_wavefront, blocks.loaded, "block_forward_wavefront") if status == 0
             status <- Driver::find_kernel(&blocks.reverse, blocks.loaded, "block_reverse") if status == 0
             status <- Driver::find_kernel(&blocks.reverse_wavefront, blocks.loaded, "block_reverse_wavefront") if status == 0
-            status <- Driver::find_kernel(&blocks.span_forward, blocks.loaded, "block_span_forward") if status == 0
-            status <- Driver::find_kernel(&blocks.span_loss, blocks.loaded, "block_span_loss") if status == 0
-            status <- Driver::find_kernel(&blocks.span_reverse, blocks.loaded, "block_span_reverse") if status == 0
-            status <- Driver::find_kernel(&blocks.span_bias, blocks.loaded, "block_span_bias") if status == 0
+            status <- Driver::find_kernel(&blocks.spans.forward, blocks.loaded, "block_span_forward") if status == 0
+            status <- Driver::find_kernel(&blocks.spans.loss, blocks.loaded, "block_span_loss") if status == 0
+            status <- Driver::find_kernel(&blocks.spans.reverse, blocks.loaded, "block_span_reverse") if status == 0
+            status <- Driver::find_kernel(&blocks.spans.bias, blocks.loaded, "block_span_bias") if status == 0
+            status <- Driver::find_kernel(&blocks.newton.lift, blocks.loaded, "newton_lift") if status == 0
+            status <- Driver::find_kernel(&blocks.newton.measure, blocks.loaded, "newton_measure") if status == 0
+            status <- Driver::find_kernel(&blocks.newton.lower, blocks.loaded, "newton_lower") if status == 0
             status <- Driver::find_kernel(&blocks.calibrate, blocks.loaded, "block_calibrate") if status == 0
             status <- Driver::find_kernel(&blocks.whiten, blocks.loaded, "block_whiten") if status == 0
             status <- Driver::find_kernel(&blocks.gradient, blocks.loaded, "block_gradient") if status == 0
@@ -323,12 +363,13 @@ module Session:
             Buffer::release[i64](&workspace.arrivals)
             Pinned::release[f64](&workspace.loss_totals)
             Buffer::release[f32](&workspace.blocks.values)
+            Buffer::release[f32](&workspace.blocks.curvature)
             Buffer::release[BlockLayer](&workspace.blocks.table)
             Pinned::release[BlockLayer](&workspace.blocks.staged_table)
             Pinned::release[f32](&workspace.blocks.losses)
 
         def workspace_bytes(workspace: Workspace&) -> usize:
-            Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[f32](&workspace.gradients) + Buffer::bytes[LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.element_sums) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals) + Buffer::bytes[f32](&workspace.blocks.values) + Buffer::bytes[BlockLayer](&workspace.blocks.table)
+            Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[f32](&workspace.gradients) + Buffer::bytes[LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.element_sums) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals) + Buffer::bytes[f32](&workspace.blocks.values) + Buffer::bytes[f32](&workspace.blocks.curvature) + Buffer::bytes[BlockLayer](&workspace.blocks.table)
 
         # The stream runs these in order with the chunks around them.
         def zero_ranges(trainer: Trainer&, ranges: u32&, range_count: u32) -> i32:
@@ -430,5 +471,8 @@ export fn elisa_gpu_load_blocks(handle: uintptr, compiled: uintptr, message: mut
 export fn elisa_gpu_write(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::write
 export fn elisa_gpu_read_blocks(handle: uintptr, destination: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::read_blocks
 export fn elisa_gpu_write_blocks(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::write_blocks
+export fn elisa_gpu_read_curvature(handle: uintptr, destination: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::read_curvature
+export fn elisa_gpu_write_curvature(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::write_curvature
+export fn elisa_gpu_newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable u8&) -> i32 = Session::newton
 export fn elisa_gpu_run_blocks(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockPlan&, losses: mutable f32&, trajectory: uintptr, message: mutable u8&) -> i32 = Session::run_blocks
 export fn elisa_gpu_run_networks_kept(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run_kept
