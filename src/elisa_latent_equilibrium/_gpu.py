@@ -1,7 +1,7 @@
 """Native GPU command submission and packed model state."""
 from array import array
 import atexit
-from ctypes import (CDLL, Structure, byref, c_char_p, c_double, c_float, c_uint, c_ulonglong,
+from ctypes import (CDLL, Structure, byref, c_char_p, c_double, c_float, c_int, c_uint, c_ulonglong,
                     c_void_p, create_string_buffer)
 import os
 from pathlib import Path
@@ -127,9 +127,9 @@ def _declare(native):
     native.elisa_gpu_run_networks.argtypes = [
         c_void_p, c_void_p, c_uint, c_uint, *native.elisa_gpu_run.argtypes[3:]]
     if hasattr(native, "elisa_gpu_keep"):
-        native.elisa_gpu_keep.argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
-        native.elisa_gpu_keep.restype = c_void_p
-        native.elisa_gpu_release_kept.argtypes = [c_void_p, c_void_p]
+        native.elisa_gpu_keep.argtypes = [c_void_p, c_uint, c_void_p, c_void_p]
+        native.elisa_gpu_keep.restype = c_int
+        native.elisa_gpu_release_kept.argtypes = [c_void_p]
         native.elisa_gpu_release_kept.restype = None
         native.elisa_gpu_run_networks_kept.argtypes = native.elisa_gpu_run_networks.argtypes
 
@@ -194,30 +194,38 @@ def _pointer(values):
             else buffer_type.from_buffer(values))
 
 
-class DeviceFrames:
-    """FP32 values a trainer copied into device memory of their own, which its chunks read in place of host frames.
+class _KeptMemory(Structure):
+    """Device memory the backend filled, with the device and context it lies in, as its `Session::KeptMemory` lays
+    them out."""
+    _fields_ = [("device", c_int), ("context", c_void_p), ("address", c_void_p)]
 
-    The memory lives as long as this object. It keeps the trainer that made
-    it alive, and with it the device's context.
+
+class DeviceFrames:
+    """FP32 values copied into device memory of their own, which chunks read in place of host frames.
+
+    The memory lives as long as this object. It holds a claim of its own on
+    the device's context and depends on no trainer, so it may outlive the
+    trainer that made it, and Python may finalize the two in either order.
     """
 
-    def __init__(self, training, values):
-        self._training = training
-        self._count = len(values)
+    def __init__(self, library, values):
+        self._library, self._count, self._kept = library, len(values), _KeptMemory()
         error = create_string_buffer(1024)
-        with training._lock:
-            training._check_state()
-            self.address = training._library.elisa_gpu_keep(training._handle, _pointer(values), self._count, error)
-        if not self.address:
+        if not library.elisa_gpu_keep(_pointer(values), self._count, byref(self._kept), error):
             raise RuntimeError(error.value.decode(errors="replace"))
+
+    @property
+    def address(self):
+        """The device address of the values."""
+        return self._kept.address
 
     def __len__(self):
         return self._count
 
     def __del__(self):
-        # No lock: a collection may run while this thread holds the trainer's.
-        if getattr(self, "address", None):
-            self._training._library.elisa_gpu_release_kept(self._training._handle, self.address)
+        # Releases nothing but its own memory, which a failed copy left empty.
+        if getattr(self, "_kept", None) is not None and self._kept.context:
+            self._library.elisa_gpu_release_kept(byref(self._kept))
 
 
 class GPUTraining:
@@ -303,7 +311,7 @@ class GPUTraining:
 
     def keep_frames(self, values):
         """`values` in device memory that `run` reads as its frames or signals, uploaded once."""
-        return DeviceFrames(self, values)
+        return DeviceFrames(self._library, values)
 
     def keeps(self, moment):
         """Whether the layers keep `moment`, one of the moments `_MOMENT_PARTS` names."""

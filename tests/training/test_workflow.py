@@ -72,6 +72,29 @@ class DescriptionTests(unittest.TestCase):
                         self.assertEqual(parameters[argument.arg].default, value,
                                          f"{owner.name}.{method.name}({argument.arg})")
 
+    def test_a_finalizer_releases_only_what_its_own_object_owns(self):
+        """At shutdown Python finalizes objects in any order, so a native call in `__del__` may reach nothing but the
+        object's own library and attributes: another object's native handle may already be freed."""
+        import ast
+        import elisa_latent_equilibrium as package
+
+        def chain(node):
+            names = []
+            while isinstance(node, ast.Attribute):
+                names, node = [node.attr, *names], node.value
+            return [node.id, *names] if isinstance(node, ast.Name) else []
+        for path in Path(package.__file__).parent.glob("*.py"):
+            finalizers = (node for node in ast.walk(ast.parse(path.read_text()))
+                          if isinstance(node, ast.FunctionDef) and node.name == "__del__")
+            for call in (node for finalizer in finalizers for node in ast.walk(finalizer)
+                         if isinstance(node, ast.Call) and "elisa_" in ast.unparse(node.func)):
+                where = f"{path.name}: {ast.unparse(call)}"
+                self.assertEqual(chain(call.func)[:2], ["self", "_library"], where)
+                self.assertEqual(len(chain(call.func)), 3, where)
+                reached = [chain(node) for argument in call.args for node in ast.walk(argument)
+                           if isinstance(node, ast.Attribute)]
+                self.assertTrue(all(len(names) == 2 for names in reached if names[:1] == ["self"]), where)
+
     def test_repr_names_the_shape_and_device(self):
         self.assertEqual(repr(DenseGLE.initialized(BATCH, 3, 5, activation="tanh", seed=0)),
                          "DenseGLE(batch=2, inputs=3, outputs=5, activation='tanh')")
