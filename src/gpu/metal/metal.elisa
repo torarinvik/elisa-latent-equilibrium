@@ -78,13 +78,17 @@ module Session:
         Runs the phases `plan` asks of every block of one chunk of each of
         `network_count` networks. Returns one on success, else zero with
         `message` describing the failure. `losses` receives each network's
-        mean squared failure over the chunk where the blocks were taped.
+        mean squared failure over the chunk where the blocks were taped, and
+        `passes_taken` the passes the call settled on, whether it succeeds
+        or not.
         """
-        def run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, passes_taken: mutable BlockHost::Passes&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             pool: uintptr = objc_autoreleasePoolPush()
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
             shape: Shape::ChunkShape = Shape::build(layers, layer_count, network_count, trainer.state_count, batch, steps, plan[0].record_layer, plan[0].supervised, Shape::Integration{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: 0.0, weight_keep: weight_keep, alignment: Layout::AlignmentPlan{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0}})
-            Objc::drained[i32](pool, BlockRun::run(trainer, layers, shape, BlockRun::settled(trainer, layers, shape, plan[0]), inputs, signals, losses, trajectory, message))
+            settled: BlockHost::Plan = BlockRun::settled(trainer, layers, shape, plan[0])
+            passes_taken[0] <- settled.passes
+            Objc::drained[i32](pool, BlockRun::run(trainer, layers, shape, settled, inputs, signals, losses, trajectory, message))
 
         """
         Zeroes runs of the packed state. `ranges` holds each run's first
@@ -327,7 +331,7 @@ export fn elisa_gpu_compile_blocks(compiled: uintptr, source: cstr, message: mut
 export fn elisa_gpu_write(handle: uintptr, source: view[f32], first: u32, message: mutable view[u8]) -> i32 = Session::write
 export fn elisa_gpu_read_blocks(handle: uintptr, destination: mutable view[f32], first: u32, message: mutable view[u8]) -> i32 = Session::read_blocks
 export fn elisa_gpu_write_blocks(handle: uintptr, source: view[f32], first: u32, message: mutable view[u8]) -> i32 = Session::write_blocks
-export fn elisa_gpu_run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, message: mutable view[u8]) -> i32 = Session::run_blocks
+export fn elisa_gpu_run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, passes_taken: mutable BlockHost::Passes&, message: mutable view[u8]) -> i32 = Session::run_blocks
 export fn elisa_gpu_read(handle: uintptr, destination: mutable view[f32], message: mutable view[u8]) -> i32 = Session::read
 export fn elisa_gpu_zero(handle: uintptr, ranges: view[u32], message: mutable view[u8]) -> i32 = Session::zero
 export fn elisa_gpu_run(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 = Session::run_one

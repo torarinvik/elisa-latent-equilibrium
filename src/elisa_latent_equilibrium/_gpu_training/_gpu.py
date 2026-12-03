@@ -160,10 +160,10 @@ def _declare_blocks(native):
         # plan, inputs and Gauss-Newton schedule, the losses, the outcome and the message.
         native.elisa_gpu_train_sequences.argtypes = [c_void_p, c_void_p, c_uint, c_uint, c_uint, c_uint, *[c_void_p] * 5,
                                                      *_VIEW]
-    # Layer count is followed by the network count.
+    # Layer count is followed by the network count; the plan by the losses, the recorded rates and the passes taken.
     native.elisa_gpu_run_blocks.argtypes = [
         c_void_p, c_void_p, c_uint, c_uint, c_void_p, c_void_p, c_uint, c_uint,
-        c_float, c_float, c_float, c_float, c_float, c_void_p, c_void_p, c_void_p, *_VIEW]
+        c_float, c_float, c_float, c_float, c_float, c_void_p, c_void_p, c_void_p, c_void_p, *_VIEW]
 
 
 def device_state(layer, state):
@@ -276,6 +276,8 @@ class GPUTraining:
     def __init__(self, device, layers, states, activations, networks=1):
         self._handle = None
         self._failed = False
+        # The passes the last call of run_blocks settled on, as the backend numbers them, or None before one.
+        self.settled_passes = None
         self._lock = Lock()
         if device == "metal" and sys.platform != "darwin":
             raise RuntimeError("Metal requires macOS and a Metal-capable GPU")
@@ -480,18 +482,21 @@ class GPUTraining:
         float for a single network. `parameters` holds dt, tau_m, tau_r, eta
         and the factor weight decay leaves on the weights at each block's
         step, and `descent` is as `run` takes it. `trajectory`, where given,
-        receives the recorded layer's rates.
+        receives the recorded layer's rates. `settled_passes` then holds the
+        passes the backend settled on, even where the call failed.
         """
-        losses = (c_float * self._networks)()
+        losses, taken =(c_float * self._networks)(), c_uint()
         error = create_string_buffer(1024)
         with self._lock:
             self._check_state()
             self._hold_blocks()
             self._set_descent(*descent)
-            if not self._library.elisa_gpu_run_blocks(
-                    self._handle, self._layout, self._layer_count, self._networks, _pointer(frames), _pointer(signals),
-                    batch, steps, *parameters, byref(plan), losses, None if trajectory is None else _pointer(trajectory),
-                    error, len(error)):
+            succeeded = self._library.elisa_gpu_run_blocks(
+                self._handle, self._layout, self._layer_count, self._networks, _pointer(frames), _pointer(signals),
+                batch, steps, *parameters, byref(plan), losses, None if trajectory is None else _pointer(trajectory),
+                byref(taken), error, len(error))
+            self.settled_passes = taken.value
+            if not succeeded:
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))
         return tuple(losses) if self._networks > 1 else losses[0]

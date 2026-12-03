@@ -359,6 +359,14 @@ and each of its threadgroups is as wide as the largest power of two the
 kernel allows, up to 512. The Metal host takes every product in single
 precision.
 
+Each call that runs blocks reports the passes it settled on, spans,
+wavefronts or a layer at a time, through an output of its own, which it
+writes whether the call succeeds or not; Python keeps it as the trainer's
+`settled_passes`. Passes settled as wavefronts run a layer at a time where
+the network does not fit a wavefront. The tests read it, so that a test of
+spans fails, rather than passing on other passes, on a host that lacks the
+span kernels or its matrix library.
+
 `run_blocks()` asks for the forward pass alone with a layer recorded. A
 pass a layer at a time and a wavefront write that layer's rates to the
 chunk buffer step by step; a span leaves them on its tape of rates, in the

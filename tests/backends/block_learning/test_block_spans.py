@@ -48,14 +48,29 @@ def parameters(checkpoint):
     return [value for layer in checkpoint["layers"] for name in ("weights", "bias") for value in layer[name]]
 
 
+def taken_for(passes):
+    """The passes a call that asks for `passes` takes: those it asks for, but the wavefronts for spans on a host that
+    has none."""
+    return _blocks._WAVEFRONT_PASSES if passes == _blocks._SPAN_PASSES and not HAS_SPANS else passes
+
+
+def check_taken(gpu, passes):
+    """Fails unless the backend's last call took the passes a call asking for `passes` takes, so that a test of spans
+    cannot pass on other passes where the span kernels or the matrix library are missing."""
+    if gpu.settled_passes != taken_for(passes):
+        raise AssertionError(f"asked for passes {passes}, the backend took {gpu.settled_passes}")
+
+
 def recorded(passes, block, record_layer, **options):
     """A layer's rates over two calls of forward passes in blocks, the second going on from where the first ended,
     with the passes run as `passes`."""
     with mock.patch.object(_blocks, "_PASSES", passes):
         model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE, **options)
-        return [value for call in range(2) for step in model.run_blocks(inputs_of(call), block=block,
-                                                                        record_layer=record_layer, **INTEGRATION).tolist()
-                for sample in step for value in sample]
+        rates = [value for call in range(2) for step in model.run_blocks(inputs_of(call), block=block,
+                                                                         record_layer=record_layer, **INTEGRATION).tolist()
+                 for sample in step for value in sample]
+    check_taken(model._gpu, passes)
+    return rates
 
 
 def aligned(count):
@@ -87,6 +102,7 @@ def reversed_credits(passes, block):
                                    population._packed([targets_of(n) for n in range(NETWORKS)], WIDTHS[-1], "targets"),
                                    BATCH, STEPS, (*INTEGRATION.values(), 0.0, 1.0),
                                    _blocks._plan(settings, _blocks._TAPE | _blocks._REVERSE, False))
+    check_taken(population._gpu, passes)
     return credit_tapes(population._gpu, block, passes == _blocks._SPAN_PASSES)
 
 
@@ -103,6 +119,7 @@ def summed_gradients(passes, whiten):
             population._packed([targets_of(n, PARTED_STEPS) for n in range(NETWORKS)], WIDTHS[-1], "targets"),
             BATCH, PARTED_STEPS, (*INTEGRATION.values(), 0.0, 1.0),
             _blocks._plan(settings, _blocks._credit_phases(settings), False))
+        check_taken(population._gpu, passes)
         return [value for network in range(NETWORKS) for value in population._gpu.gradient(network)]
 
 
@@ -114,6 +131,7 @@ def trained(passes, block, choice, **options):
             model.reset_state()
             losses.append(model.train_blocks(inputs_of(), targets_of(), block=block, boundary="zero", **choice,
                                              **INTEGRATION))
+    check_taken(model._gpu, passes)
     return losses, parameters(model.state_dict())
 
 
@@ -150,7 +168,7 @@ class BlockSpans(unittest.TestCase):
             with self.subTest(block=block):
                 credits = reversed_credits(_blocks._SPAN_PASSES, block)
                 self.assertTrue(any(credits), "the reverse leaves credits")
-                self.assert_close(credits, reversed_credits(_blocks._LAYER_PASSES, block), 6, "credits")
+                self.assert_relatively_close(credits, reversed_credits(_blocks._LAYER_PASSES, block), "credits")
 
     @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
     def test_a_gradient_summed_in_parts_is_the_gradient_a_layer_at_a_time(self):
@@ -177,28 +195,33 @@ class BlockSpans(unittest.TestCase):
                         self.assert_close(weights, expected_weights, 4, "parameters")
 
     def assert_fastest_is(self, widths, cases):
-        """Left to the backend, each block of `cases` runs as its passes say: the same losses and parameters."""
+        """Left to the backend, each block of `cases`, given as its length, the passes the backend settles on and the
+        passes that run alike, settles on those passes and learns as the passes alike do: the same losses and
+        parameters. Passes settled as wavefronts run a layer at a time where the network does not fit one."""
         long_inputs, long_targets = inputs_of() + inputs_of(), targets_of() + targets_of()
-        for block, passes in cases:
+        for block, settled, alike in cases:
             results = []
-            for chosen in (_blocks._FASTEST_PASSES, passes):
+            for chosen in (_blocks._FASTEST_PASSES, alike):
                 with mock.patch.object(_blocks, "_PASSES", chosen):
                     model = MultilayerGLE.from_widths(BATCH, widths, seed=0, device=BLOCK_DEVICE)
                     results.append((model.train_blocks(long_inputs, long_targets, block=block, boundary="zero", eta=.05,
-                                                       **INTEGRATION), parameters(model.state_dict())))
-            self.assertEqual(results[0], results[1], msg=f"block {block}")
+                                                       **INTEGRATION), parameters(model.state_dict()), model._gpu.settled_passes))
+            self.assertEqual(results[0][2], settled, msg=f"block {block}")
+            self.assertEqual(results[0][:2], results[1][:2], msg=f"block {block}")
 
     @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
     def test_long_blocks_span_unless_told_otherwise(self):
         """Left to the backend, a block of SPAN_STEPS steps or more takes spans and a shorter one the wavefronts; on
         Metal a network that fits a wavefront takes the wavefronts for long blocks too."""
         long_passes = _blocks._WAVEFRONT_PASSES if SPANS_PAST_WAVEFRONTS else _blocks._SPAN_PASSES
-        self.assert_fastest_is(WIDTHS, ((80, long_passes), (40, _blocks._WAVEFRONT_PASSES)))
+        self.assert_fastest_is(WIDTHS, ((80, long_passes, long_passes),
+                                        (40, _blocks._WAVEFRONT_PASSES, _blocks._WAVEFRONT_PASSES)))
 
     @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
     def test_a_network_too_wide_for_a_wavefront_spans_its_long_blocks(self):
         """Its shorter blocks take the passes a layer at a time that the wavefronts give way to."""
-        self.assert_fastest_is(WIDE, ((80, _blocks._SPAN_PASSES), (40, _blocks._LAYER_PASSES)))
+        self.assert_fastest_is(WIDE, ((80, _blocks._SPAN_PASSES, _blocks._SPAN_PASSES),
+                                      (40, _blocks._WAVEFRONT_PASSES, _blocks._LAYER_PASSES)))
 
     @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
     def test_each_network_of_a_population_spans_as_it_would_alone(self):
@@ -213,6 +236,7 @@ class BlockSpans(unittest.TestCase):
                 separate = [model.train_blocks(inputs_of(n), targets_of(n), block=STEPS, eta=.05, boundary="zero",
                                                optimizer="adam", **INTEGRATION) for n, model in enumerate(alone)]
                 self.assert_close(together, separate, 6, "losses")
+            check_taken(population._gpu, _blocks._SPAN_PASSES)
             for checkpoint, model in zip(population.state_dicts(), alone):
                 self.assert_close(parameters(checkpoint), parameters(model.state_dict()), 6, "parameters")
 
