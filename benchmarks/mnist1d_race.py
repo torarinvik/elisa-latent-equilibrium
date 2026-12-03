@@ -15,10 +15,11 @@ The network is that of benchmarks/compare_backprop.py. The arms:
 - torch: backpropagation through time in PyTorch with a fused Adam step,
   compiled, in half precision where --half is given.
 
-Every arm's learning rate follows one cosine over the run's updates. The
-library takes `--sequences` updates in one call of `train_sequences`, each
-batch a sequence of its own with its own learning rate; PyTorch takes one
-update at a time. The held-out accuracy is scored on all 1,000 held-out
+Every arm's learning rate follows one cosine over the run's updates. Both
+keep the training set on the GPU and pick each batch's sequences there.
+The library takes `--sequences` updates in one call of `train_examples`,
+each batch a sequence of its own with its own learning rate; PyTorch takes
+one update at a time. The held-out accuracy is scored on all 1,000 held-out
 sequences at evenly spaced points; training seconds exclude scoring, and
 each arm's first update, where kernels load and PyTorch compiles, is timed
 apart.
@@ -45,42 +46,37 @@ def stretched(samples, steps):
     return (samples[:, left] + (place - left) * (samples[:, left + 1] - samples[:, left])).astype(np.float32)
 
 
-def batches(rng, train, labels, batch):
-    """Endless batches: frames (steps, batch, 1) and labels (batch,)."""
+def batches(rng, count, batch):
+    """Endless batches of the numbers of `count` training sequences, each number once an epoch."""
     while True:
-        order = rng.permutation(len(train))
+        order = rng.permutation(count)
         for first in range(0, len(order) - batch + 1, batch):
-            chosen = order[first:first + batch]
-            yield np.ascontiguousarray(train[chosen].T[:, :, None]), labels[chosen]
+            yield order[first:first + batch]
 
 
 class LibraryArm:
     """The library's whole-sequence rule: Gauss-Newton steps, or Adam."""
 
-    def __init__(self, arguments, seed):
+    def __init__(self, arguments, seed, train, labels):
         self.arguments, self.newton = arguments, arguments.arm == "newton"
         self.model = build(arguments.width, arguments.depth, arguments.batch, arguments.device, seed)
         self.bound = 0.02 * sqrt(53 / arguments.width)
         # The network scores sequences in batches of its own size, from a fresh state each time.
         self.scoring_batch = arguments.batch
-        # A call's frames, and its targets: each sample's class, one-hot at every step. Filled anew for every call.
-        self.frames = np.empty((arguments.sequences, arguments.steps, arguments.batch, 1), dtype=np.float32)
-        self.targets = np.empty((arguments.sequences, arguments.steps, arguments.batch, CLASSES), dtype=np.float32)
-        self.one_hot = np.eye(CLASSES, dtype=np.float32)
+        # Every training sequence and its targets, each sample's class one-hot at every step, kept on the device.
+        targets = np.broadcast_to(np.eye(CLASSES, dtype=np.float32)[labels][:, None, :],
+                                  (len(labels), arguments.steps, CLASSES))
+        self.examples = self.model.keep_examples(train[:, :, None], targets)
 
     def updates(self, batches, shares):
         """One update per batch, each with its share of the learning rate, in one call."""
-        frames, targets = self.frames[:len(batches)], self.targets[:len(batches)]
-        for place, (batch_frames, labels) in enumerate(batches):
-            frames[place] = batch_frames
-            targets[place] = self.one_hot[labels]
         options = dict(matrix_precision=self.arguments.matrix_precision, **TIME)
         if self.newton:
-            return self.model.train_sequences(frames, targets, optimizer="gauss_newton", eta=list(shares),
-                                              damping=0.01, damping_floor=0.01, step_bound=self.bound, probe_every=4,
-                                              **options)
-        return self.model.train_sequences(frames, targets, optimizer="adam",
-                                          eta=[self.arguments.rate * share for share in shares], **options)
+            return self.model.train_examples(self.examples, np.stack(batches), optimizer="gauss_newton",
+                                             eta=list(shares), damping=0.01, damping_floor=0.01,
+                                             step_bound=self.bound, probe_every=4, **options)
+        return self.model.train_examples(self.examples, np.stack(batches), optimizer="adam",
+                                         eta=[self.arguments.rate * share for share in shares], **options)
 
     def correct(self, frames, labels):
         """How many of a scoring batch's sequences the time-averaged output classifies right."""
@@ -94,8 +90,11 @@ class LibraryArm:
 class TorchArm:
     """Backpropagation through time and a fused Adam step on the same network, compiled."""
 
-    def __init__(self, arguments, seed):
+    def __init__(self, arguments, seed, train, labels):
         self.arguments, self.device = arguments, arguments.device
+        # Every training sequence, (steps, sequences), and its class, kept on the device.
+        self.train = torch.from_numpy(np.ascontiguousarray(train.T)).to(self.device)
+        self.labels = torch.from_numpy(labels).to(self.device)
         checkpoint = build(arguments.width, arguments.depth, arguments.batch, "cpu", seed).state_dict()
         self.network = ProspectiveNetwork(checkpoint, dt=STEP, steps=arguments.steps, device=self.device)
         self.optimizer = torch.optim.Adam(self.network.parameters(), lr=arguments.rate, fused=True)
@@ -106,14 +105,15 @@ class TorchArm:
 
     def updates(self, batches, shares):
         """One update per batch, each with its share of the learning rate."""
-        return [self.update(*batch, share) for batch, share in zip(batches, shares)]
+        return [self.update(torch.from_numpy(chosen).to(self.device), share)
+                for chosen, share in zip(batches, shares)]
 
-    def update(self, frames, labels, share):
+    def update(self, chosen, share):
         for group in self.optimizer.param_groups:
             group["lr"] = self.arguments.rate * share
         self.optimizer.zero_grad(set_to_none=True)
         with torch.autocast(self.device, dtype=torch.float16, enabled=self.arguments.half):
-            loss = self.loss(torch.from_numpy(frames).to(self.device), torch.from_numpy(labels).to(self.device))
+            loss = self.loss(self.train[:, chosen, None], self.labels[chosen])
         self.scaler.scale(loss).backward()
         self.scaler.step(self.optimizer)
         self.scaler.update()
@@ -139,8 +139,8 @@ def held_out(arm, held, labels):
 def run(arguments, seed, data):
     """One seed's run: its first update's seconds, and (updates, training seconds, held-out accuracy) at each mark."""
     train, labels, held, held_labels = data
-    arm = (TorchArm if arguments.arm == "torch" else LibraryArm)(arguments, seed)
-    stream = batches(np.random.default_rng(seed), train, labels, arguments.batch)
+    arm = (TorchArm if arguments.arm == "torch" else LibraryArm)(arguments, seed, train, labels)
+    stream = batches(np.random.default_rng(seed), len(train), arguments.batch)
     marks = sorted({round(arguments.updates * (place + 1) / arguments.evaluations)
                     for place in range(arguments.evaluations)})
     started = perf_counter()
