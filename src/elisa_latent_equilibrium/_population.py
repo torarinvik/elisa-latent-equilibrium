@@ -10,6 +10,7 @@ from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _adam_count, _borrowed
                _model_part, _record, _sequence_buffer)
 from ._arguments import (_alignment, _check_time_constants, _eta_scale, _finite_fp32, _step_parameters,
                          _population_thread_count, _weight_keep)
+from ._blocks import BlockLearner, train_population_blocks
 from ._descent import _descent, _start_entry_moments, _wanted_moments
 from ._devices import _check_device
 from ._population_fit import PopulationFitting
@@ -75,6 +76,7 @@ class GLEPopulation(PopulationFitting):
         self._shape = shapes[0]
         self._members = None
         self._gpu = None
+        self._block_learner = BlockLearner(self)
         if device != "cpu":
             from ._gpu import GPUTraining, device_state
             kinds = [[_kind(layer) for layer in member.layers] for member in members]
@@ -130,6 +132,7 @@ class GLEPopulation(PopulationFitting):
 
     def reset_state(self):
         """Start a new trajectory on every network, keeping the weights and biases."""
+        self._block_learner.continues = False
         if self._gpu is not None:
             self._gpu.reset()
         else:
@@ -202,6 +205,28 @@ class GLEPopulation(PopulationFitting):
                 if self._gpu is not None and self._gpu.keeps_frames() else (_owned(frames), _owned(wanted)))
         return (DeviceChunk(kept[0], self._device, (self._count, steps, batch, width)),
                 DeviceChunk(kept[1], self._device, (self._count, steps, batch, outputs)))
+
+    def train_blocks(self, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary="calibrated", forgetting=0.99,
+                     whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
+                     nesterov=False, betas=None, epsilon=None, damping=0.01, curvature_decay=0.95, trust=False,
+                     probe_seed=0, probe_every=4, damping_floor=0.01, step_bound=0.005):
+        """Train every network on its own chunk with exact credit over blocks of `block` steps, on a GPU.
+
+        Every network runs in the same kernel launches and learns as
+        MultilayerGLE.train_blocks describes, with its own gains, moments,
+        curvature and block buffer. Inputs and targets hold one sequence
+        per network, as `train` takes them, and every network takes the
+        same number of steps. With Gauss-Newton steps the trust region
+        keeps or refuses each network's step by its own block loss.
+        Returns each network's mean squared error before its blocks' steps.
+        """
+        return train_population_blocks(self, inputs, targets, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta,
+                                       boundary=boundary, forgetting=forgetting, whiten=whiten, whiten_cut=whiten_cut,
+                                       whiten_band=whiten_band, weight_decay=weight_decay, optimizer=optimizer,
+                                       momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
+                                       damping=damping, curvature_decay=curvature_decay, trust=trust,
+                                       probe_seed=probe_seed, probe_every=probe_every, damping_floor=damping_floor,
+                                       step_bound=step_bound)
 
     def _start_moments(self, names):
         """Give every network's layers zero moments `names` where they keep none yet."""

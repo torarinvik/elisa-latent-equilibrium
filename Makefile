@@ -1,3 +1,5 @@
+.DELETE_ON_ERROR:
+
 ELISAC ?= elisac-stage1
 PYTHON ?= python3
 
@@ -16,21 +18,28 @@ test: $(CPU_MODULE)
 .PHONY: metal
 metal: src/elisa_latent_equilibrium/_metal.dylib
 
-METAL_HOST_SOURCES := src/gpu/metal.elisa src/gpu/metal_host.elisa src/gpu/metal_schedule.elisa src/gpu/objc_runtime.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+METAL_HOST_SOURCES := src/gpu/metal.elisa src/gpu/metal_host.elisa src/gpu/metal_schedule.elisa src/gpu/metal_blocks.elisa src/gpu/blocks/block_layout.elisa src/gpu/objc_runtime.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+# The kernels of block learning, which every GPU backend compiles from the same source.
+BLOCK_KERNEL_SOURCES := src/gpu/blocks/block_kernels.elisa src/gpu/blocks/block_tape.elisa src/gpu/blocks/block_wavefront.elisa src/gpu/blocks/block_credit.elisa src/gpu/blocks/block_activity.elisa src/gpu/blocks/block_gradient.elisa src/gpu/blocks/block_scratch.elisa src/gpu/blocks/block_layout.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 
 build/metal_host.o: $(METAL_HOST_SOURCES)
 	mkdir -p build
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
 
 # The kernels stay in Metal Shading Language and are compiled on the device from these files.
-src/elisa_latent_equilibrium/_metal.dylib: build/metal_host.o src/gpu/layout.h src/gpu/training.h src/gpu/kernels.h
+src/elisa_latent_equilibrium/_metal.dylib: build/metal_host.o src/gpu/layout.h src/gpu/training.h src/gpu/kernels.h build/block_kernels.metal
 	$(CC) -dynamiclib -o "$@" "$<" -framework Foundation -framework Metal
 	mkdir -p src/elisa_latent_equilibrium/_metal_sources
-	cp src/gpu/layout.h src/gpu/training.h src/gpu/kernels.h src/elisa_latent_equilibrium/_metal_sources/
+	cp src/gpu/layout.h src/gpu/training.h src/gpu/kernels.h build/block_kernels.metal src/elisa_latent_equilibrium/_metal_sources/
+
+# The block kernels are written in Elisa and compiled to Metal Shading Language, which the device compiles like the rest.
+build/block_kernels.metal: $(BLOCK_KERNEL_SOURCES)
+	mkdir -p build
+	"$(ELISAC)" -Wnever-leak=strict -emit msl -o "$@" "$<"
 
 # The GPU host and kernels the CUDA and ROCm backends share.
 GPU_HOST_SOURCES := src/gpu/gpu_session.elisa src/gpu/gpu_host.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
-GPU_KERNEL_SOURCES := src/gpu/gpu_kernels.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+GPU_KERNEL_SOURCES := src/gpu/gpu_kernels.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 
 # Where the CUDA toolkit keeps cuBLAS.
 CUDA_LIBRARIES ?= /usr/local/cuda/lib64

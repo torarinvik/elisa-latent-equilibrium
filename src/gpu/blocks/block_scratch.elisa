@@ -1,0 +1,20 @@
+"""
+The memory each block of threads shares while a block kernel runs. Every
+kernel has the same amount; each uses it in its own way.
+"""
+include "std:gpu.elisa"
+
+# How many values a block of threads shares.
+const SCRATCH_VALUES: u32 = 1024
+
+global mutable scratch: BlockShared[array[f32, 1024]]
+
+module BlockScratch:
+    public:
+        def read(place: u32) -> f32 can[Global.Read]:
+            can Global.Read:
+                return scratch.value[place]
+
+        def write(place: u32, value: f32) -> void can[Global.Write]:
+            can Global.Write:
+                scratch.value[place] <- value

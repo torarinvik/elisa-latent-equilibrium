@@ -158,6 +158,16 @@ class MultilayerGLE:
               pal_rate: float = 0.0, pal_decay: float | None = None,
               pal_seed: SupportsIndex = 0, record_layer: SupportsIndex, vectorized: bool = False,
               threads: SupportsIndex | None = None) -> tuple[float, memoryview]: ...
+    def train_blocks(self, inputs: Iterable[_Matrix] | Buffer, targets: Iterable[_Matrix] | Buffer, *,
+                     block: int, dt: float, tau_m: float, tau_r: float, eta: float,
+                     boundary: Literal["zero", "calibrated"] = "calibrated", forgetting: float = 0.99,
+                     whiten: float = 0.0, whiten_cut: float | None = None, whiten_band: float = 0.0,
+                     weight_decay: float = 0.0, optimizer: Literal["sgd", "adam", "gauss_newton"] = "sgd",
+                     momentum: float = 0.0, nesterov: bool = False, betas: tuple[float, float] | None = None,
+                     epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
+                     trust: bool = False, probe_seed: SupportsIndex = 0, probe_every: int = 4,
+                     damping_floor: float = 0.01,
+                     step_bound: float | None = 0.005) -> float: ...
     def state_dict(self) -> _Checkpoint: ...
     @classmethod
     def from_state_dict(cls, checkpoint: _Checkpoint, *, device: _Device = "cpu") -> MultilayerGLE: ...
@@ -220,6 +230,17 @@ class GLEPopulation:
               pal_seed: SupportsIndex = 0, threads: SupportsIndex | None = None) -> tuple[float, ...]: ...
     def to_device(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
                   targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer) -> tuple[DeviceChunk, DeviceChunk]: ...
+    def train_blocks(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
+                     targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *,
+                     block: int, dt: float, tau_m: float, tau_r: float, eta: float,
+                     boundary: Literal["zero", "calibrated"] = "calibrated", forgetting: float = 0.99,
+                     whiten: float = 0.0, whiten_cut: float | None = None, whiten_band: float = 0.0,
+                     weight_decay: float = 0.0, optimizer: Literal["sgd", "adam", "gauss_newton"] = "sgd",
+                     momentum: float = 0.0, nesterov: bool = False, betas: tuple[float, float] | None = None,
+                     epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
+                     trust: bool = False, probe_seed: SupportsIndex = 0, probe_every: int = 4,
+                     damping_floor: float = 0.01,
+                     step_bound: float | None = 0.005) -> tuple[float, ...]: ...
     def fit(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
             targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, epochs: SupportsIndex, dt: float,
             tau_m: float, tau_r: float, eta: float, chunk_steps: SupportsIndex | None = None,

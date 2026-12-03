@@ -18,7 +18,7 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 | Device | Requirements | Build | Run the regression example |
 | --- | --- | --- | --- |
 | CPU | Elisa Stage1 with Python module support and CPython development headers | `make` | `python3 -m examples.regression --device cpu` |
-| Metal | Apple Silicon Mac with Xcode Command Line Tools and Elisa Stage1 | `make metal` | `python3 -m examples.regression --device metal` |
+| Metal | Apple Silicon Mac with Xcode Command Line Tools and an Elisa Stage1 that supports `-emit msl` | `make metal` | `python3 -m examples.regression --device metal` |
 | CUDA | Linux with an NVIDIA GPU, the CUDA toolkit's cuBLAS, a C compiler to link, and an Elisa Stage1 that supports `-emit ptx` | `make cuda` | `python3 -m examples.regression --device cuda` |
 | ROCm | Linux with an AMD GPU ROCm supports, ROCm's HIP and hipBLAS, a C compiler to link, and an Elisa Stage1 that supports `-emit hsaco` | `make rocm` | `python3 -m examples.regression --device rocm` |
 
@@ -336,6 +336,41 @@ so it is not local in space. With PAL it is, as the VLE paper proposes.
 Without `eta_backward`, backward weights stay fixed, which is feedback
 alignment.
 
+Enhanced Variational Latent Equilibrium (EVLE) trains the same layers
+from exact credit over blocks of steps. It keeps a block's activity and
+carries errors through the transposed forward weights, so it is local
+neither in time nor in space. See
+[Learn from exact credit over blocks](#learn-from-exact-credit-over-blocks).
+
+## Learn from exact credit over blocks
+
+`train_blocks()` holds the weights still for `block` steps, runs the
+exact reverse of those steps, and then moves the weights once. It runs on
+Metal, for networks whose layers have no backward weights; a
+`GLEPopulation` trains all of its networks in the same launches (see
+[Train many networks together](#train-many-networks-together)).
+
+```python
+from elisa_latent_equilibrium import MultilayerGLE
+
+model = MultilayerGLE.from_widths(32, (1, 53, 53, 10), output_activation="softmax", device="metal")
+model.reset_state()
+loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=0.05, eta=0.002,
+                          optimizer="adam")
+# Gauss-Newton steps: each layer's step bounded, the curvature probed every fourth block.
+loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=0.05, eta=1.0,
+                          optimizer="gauss_newton")
+```
+
+[Block learning](docs/block_learning.md) describes every setting: the
+boundary, whitening and its band, the optimizers and the Gauss-Newton step.
+
+A chunk longer than `block` is a run of blocks, each stepping in turn;
+the last may be shorter. The gains of the calibrated boundary stay with
+the network between calls, and the first block after `reset_state()` does
+not fit them. `train_blocks()` returns the mean squared error of the
+chunk, each block measured before its own step.
+
 ## Activations, time constants and learned feedback
 
 A layer is linear by default, takes its time constants from each call, and
@@ -374,7 +409,8 @@ classify sequences that arrive one value per step. Pass `--data` with the
 MNIST-1D pickle its authors publish to train on that instead of the
 built-in shapes, and `--device` to pick where it runs. Every step takes a
 gradient step, carried by momentum or taken by Adam when a call asks; the
-example takes plain steps.
+example takes plain steps, or with `--blocks` and `--device metal` learns
+from exact credit over blocks with Gauss-Newton steps.
 
 ### Phaseless Alignment Learning
 
@@ -433,7 +469,11 @@ own; the networks share one count of Adam steps.
 `to_device(inputs, targets)` packs a chunk once and keeps it on the
 population's device as two `DeviceChunk`s, which `train()` takes in place of
 buffers: a chunk trained on again and again then crosses to a CUDA or ROCm
-device once rather than with every call.
+device once rather than with every call. On Metal,
+`train_blocks()` trains every network with exact credit over blocks, as
+`MultilayerGLE.train_blocks()` does, with gains, moments and Gauss-Newton
+curvature of its own, and returns one loss per network; the trust region
+keeps or refuses each network's Gauss-Newton step by its own loss.
 `GLEPopulation.from_widths(count, batch, widths, seed=0)` builds `count`
 networks as `MultilayerGLE.from_widths` does, each from its own seeds, for
 an ensemble or a sweep over starting weights. `state_dicts()` and `GLEPopulation.from_state_dicts()` save and restore the
@@ -471,8 +511,8 @@ slower core holds a network for a few steps rather than a whole chunk.
 | Name | What it does |
 | --- | --- |
 | `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
-| `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
-| `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `to_device`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts`, `load_state_dicts` |
+| `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `train_blocks`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
+| `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `train_blocks`, `to_device`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts`, `load_state_dicts` |
 | `FitHistory` | What `fit` returns: each pass's loss, with `validation`, `scores`, `best_epoch` and `seconds` |
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |
 | `available_devices()` | The devices that can train here, `"cpu"` first |

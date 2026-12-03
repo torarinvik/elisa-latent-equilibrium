@@ -125,6 +125,88 @@ learns a bias or a small layer's weights, loads sixteen values before
 adding any. Each sum still adds its terms in order, so the bits match
 taking the items one at a time.
 
+### Block learning on Metal
+
+`train_blocks()` runs kernels written in Elisa
+([`src/gpu/blocks/block_kernels.elisa`](../src/gpu/blocks/block_kernels.elisa)), which
+the compiler writes as Metal Shading Language with `-emit msl`. They
+share the neurons' arithmetic with the CUDA and ROCm kernels
+([`src/gpu/training.elisa`](../src/gpu/training.elisa)). The host
+([`src/gpu/metal_blocks.elisa`](../src/gpu/metal_blocks.elisa)) encodes a
+whole chunk in one command buffer, and each block takes at most one
+dispatch per phase. Each dispatch covers every network of a population:
+the table of layers holds each block's layers network by network, each
+entry pointing at its network's state and its share of the block buffer,
+and a thread finds its network from its place in the launch.
+
+1. The forward pass takes every sample through the block's steps and
+   tapes each layer's rates. One threadgroup has one sample. Where no
+   error neuron hears from the layer above, as with the zero boundary, and
+   the network has at most 1,024 neurons and the device allows a thread
+   for each in one threadgroup, the pass runs as a wavefront
+   ([`src/gpu/blocks/block_wavefront.elisa`](../src/gpu/blocks/block_wavefront.elisa)):
+   a thread per neuron, and every layer advances at once, each a step
+   behind the layer below. Each tick every layer reads the rates the layer
+   below left in the threadgroup's memory on the tick before. Where two
+   ticks' rates of every neuron fit there, the ticks take turns and each
+   neuron leaves its rate as it computes it; a network of more than 512
+   neurons keeps one rate per neuron, which each neuron leaves after the
+   tick's first barrier. A block of S steps through L layers then takes
+   S + L − 1 rounds of barriers rather than S × L.
+   Otherwise its threads share out each layer's neurons and meet at a
+   barrier before the next layer reads what they wrote, the layer's rates
+   passing up through the threadgroup's memory too; a layer wider than 256
+   neurons is read from the tape. Before the pass a thread per weight
+   copies each layer's weights transposed, input by input, so that the
+   threads summing neighbouring neurons' inputs read neighbouring weights.
+2. The reverse walks the tape backwards and leaves every neuron's credit
+   at every step. It starts from the boundary: zero, or the error
+   neurons' estimate times each neuron's gain. Where the network fits a
+   wavefront it runs as one from the output layer down, each layer a step
+   behind the layer above; otherwise layer by layer. Either way each
+   layer's credits reach the layer below through the threadgroup's
+   memory, and both orders give the same bits.
+3. Calibration fits each neuron's gain to what this block's reverse found
+   for the last step of the block before.
+4. Whitening filters each neuron's credit along the block, one thread per
+   sample and neuron.
+5. The gradient sums credit times input over the block and the batch as a
+   matrix product per layer ([`src/gpu/blocks/block_gradient.elisa`](../src/gpu/blocks/block_gradient.elisa)),
+   with the biases as one more input that is always one. A threadgroup of
+   64 threads computes one of eight parts of a tile of 16 outputs by 16
+   inputs: the part's eighth of the block's steps and samples passes
+   through the threadgroup's memory 32 at a time, and each thread adds up
+   a square of two by two. A thread per parameter then adds the eight
+   parts in order and divides by the batch.
+6. The step moves the parameters, plainly, along their velocities or by
+   Adam.
+
+A chunk that leaves the weights still, as `predict`, `evaluate` and any
+call with `eta=0` and no momentum, Adam or alignment do, runs only the
+forward pass, in blocks of 64 steps, with every layer's error neurons
+hearing from the layer above. It ends in the same state as running the
+chunk step by step, with one dispatch per block rather than per step.
+
+Each network's gradient, sums for the gains and the gains themselves stay
+in a block buffer between calls, every network's first. Each network's
+samples' features, adjoints and losses follow, then its transposed
+weights, and the tapes come last,
+tape by tape and network by network within a tape. A call allocates only
+the tapes it uses: the rates always, the credits where it reverses, whitens
+or sums a gradient, and the smoothed credits where whitening lifts the
+credits above them. Since the tapes come last in that order, what a call
+leaves for the next one stays where the next one reads it, whichever tapes
+either holds. The host reads each network's gradient out and writes its
+step back for Gauss-Newton, whose matrices it keeps in NumPy, one pair of
+factors per network, and takes every network's step for a layer in one
+batched product, with the inverted factors kept until a probe or a change
+of damping; a probe reruns the reverse on random output errors
+over the tape already there, drawn by each value's place on its own
+network's tape of rates, so a network probes in a population as it would
+alone and the same way whatever else the buffer holds.
+The trust region replays every network's block at once and keeps or
+refuses each network's step by that network's own loss.
+
 ## CUDA and ROCm
 
 The CUDA and ROCm backends are written in Elisa and share their host and

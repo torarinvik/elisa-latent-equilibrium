@@ -1,0 +1,126 @@
+"""
+What the hosts and the kernels of block learning share: where a layer keeps
+its share of the block buffer, and what one phase of one block is told. The
+hosts pass these structs to kernels by value or in a table, so every field
+is 32 bits wide.
+"""
+include "../layout.elisa"
+
+# The outputs and inputs one tile of a layer's gradient covers; the biases count as one more input.
+const GRADIENT_TILE: u32 = 16
+
+# How many parts a tile's steps and samples are split into, each summed by a block of threads of its own.
+const GRADIENT_PARTS: u32 = 8
+
+module GradientTiles:
+    public:
+        # How many tiles across a layer with `inputs` inputs has.
+        def columns(inputs: u32) -> u32:
+            (inputs + 1 + GRADIENT_TILE - 1) / GRADIENT_TILE
+
+        # How many tiles the gradient of a layer with `outputs` neurons and `inputs` inputs has.
+        def count(outputs: u32, inputs: u32) -> u32:
+            ((outputs + GRADIENT_TILE - 1) / GRADIENT_TILE) * columns(inputs)
+
+# The most neurons a network may have for its block passes to run as wavefronts: one value of every neuron fills the memory a block of threads shares.
+const WAVEFRONT_NEURONS: u32 = 1024
+
+# The threads a wavefront's block of threads comes in: one SIMD group's worth.
+const WAVEFRONT_GROUP: u32 = 32
+
+# What the reverse starts from after a block's last step: nothing, or each error neuron's estimate of what later steps owe its membrane, scaled by a fitted gain.
+const ZERO_BOUNDARY: u32 = 0
+const CALIBRATED_BOUNDARY: u32 = 1
+
+"""
+Where a layer keeps its share of the block buffer. The tapes hold one value
+per step, sample and neuron: the rates, the credits, and the credits
+smoothed. The adjoint is what later steps owe each membrane. The feature is
+the error neurons' estimate of the adjoint after the block, and the earlier
+feature that of the block before. Each neuron's gain is its sum of products
+of feature and adjoint over its sum of squared features. The gradient holds
+one value for each weight, then one for each bias. The partial gradients
+hold the same sums for each part of the block's steps and samples, one
+network's worth after another. The transposed weights
+are a copy of the layer's weights made at the start of each block, input by
+input, so that the forward pass's neighbouring threads, which take
+neighbouring neurons, read neighbouring values.
+"""
+struct BlockParts:
+    rates: u32
+    credits: u32
+    smooth: u32
+    adjoint: u32
+    feature: u32
+    earlier_feature: u32
+    products: u32
+    squares: u32
+    gains: u32
+    gradient: u32
+    partials: u32
+    transposed: u32
+
+"""
+One layer's part in one block: its work on the block's first step, the
+block's Adam step, its parts of the block buffer, and how many neurons and
+parameters the layers below it have.
+"""
+struct BlockLayer:
+    call: Dispatch
+    adam: AdamCall
+    parts: BlockParts
+    first_neuron: u32
+    first_parameter: u32
+
+"""
+How a block's credits are whitened. Each frequency of a credit is scaled by
+one plus the square of frequency times `strength` times the membrane time
+constant, over one plus the square of frequency times `cut`; a positive
+`band` then smooths the result with that time constant.
+"""
+struct Whitening:
+    strength: f32
+    cut: f32
+    band: f32
+
+"""
+How many networks of one shape a block's launches train side by side. The
+table holds each block's layers network by network, and each network's
+losses lie `loss_stride` values after the network's before it, its tapes
+`tape_stride` after. The first network's tape of rates starts at
+`rates_tape`. `network` is the network a call describes: the first, as the
+host passes it, until a kernel moves the call to its own network.
+"""
+struct BlockPopulation:
+    networks: u32
+    loss_stride: u32
+    tape_stride: u32
+    rates_tape: u32
+    network: u32
+
+"""
+One phase of one block, as the first network sees it. `first_layer` is
+where the block's layers start in the table and `losses` where the block
+buffer keeps each sample's summed squared failure. The recorded layer's
+rates of one step lie `capture_stride` after those of the step before. A
+probe runs the reverse on noise from stream `key` in place of the output
+errors. `forgetting` weighs the gains' earlier sums down.
+"""
+struct BlockCall:
+    first_layer: u32
+    layer_count: u32
+    steps: u32
+    input_stride: u32
+    signal_stride: u32
+    neurons: u32
+    parameters: u32
+    losses: u32
+    boundary: u32
+    feeds_back: u32
+    capture_stride: u32
+    probing: u32
+    key: u32
+    learns_gains: u32
+    forgetting: f32
+    whitening: Whitening
+    population: BlockPopulation

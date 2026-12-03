@@ -47,6 +47,31 @@ class DescriptionTests(unittest.TestCase):
             self.assertTrue(hasattr(package, name), name)
             self.assertRegex(stub, rf"(?m)^(class|def) {name}\b", name)
 
+    def test_the_stub_gives_each_method_the_defaults_it_has(self):
+        """Every default the stub writes as a literal is the default of the same parameter in the code."""
+        import ast
+        import inspect
+        import elisa_latent_equilibrium as package
+        stub = ast.parse((Path(package.__file__).with_name("__init__.pyi")).read_text())
+        for owner in (node for node in stub.body if isinstance(node, ast.ClassDef) and hasattr(package, node.name)):
+            implementation = getattr(package, owner.name)
+            for method in (node for node in owner.body if isinstance(node, ast.FunctionDef)
+                           and callable(getattr(implementation, node.name, None))):
+                positional = list(zip(method.args.args[len(method.args.args) - len(method.args.defaults):],
+                                      method.args.defaults))
+                keyword = [(argument, default) for argument, default in zip(method.args.kwonlyargs, method.args.kw_defaults)
+                           if default is not None]
+                parameters = inspect.signature(getattr(implementation, method.name)).parameters
+                # A method that passes keyword options on checks them where it passes them.
+                forwarded = any(parameter.kind == parameter.VAR_KEYWORD for parameter in parameters.values())
+                for argument, default in positional + keyword:
+                    if forwarded and argument.arg not in parameters:
+                        continue
+                    with contextlib.suppress(ValueError):
+                        value = ast.literal_eval(default)
+                        self.assertEqual(parameters[argument.arg].default, value,
+                                         f"{owner.name}.{method.name}({argument.arg})")
+
     def test_repr_names_the_shape_and_device(self):
         self.assertEqual(repr(DenseGLE.initialized(BATCH, 3, 5, activation="tanh", seed=0)),
                          "DenseGLE(batch=2, inputs=3, outputs=5, activation='tanh')")
