@@ -250,7 +250,10 @@ operand: one finds each block of threads' largest magnitude, one folds
 those into the power and its inverse, kept on the device, and one writes
 the narrowed copy. The rates of a hyperbolic tangent or logistic layer lie
 within one in magnitude, so a layer above one takes its inputs' power as
-the one a magnitude of one gives, and narrows them in a single launch.
+the one a magnitude of one gives, and narrows them in a single launch. The
+reverse scan that tapes a layer's credits leaves each block of threads'
+largest credit magnitude beside the scales, so the narrowing of those
+credits that follows it skips the launch that would search them.
 Multiplying by a power of two changes no normal half's digits, so these
 copies keep as many bits as a power found from the rates would leave. A
 last launch multiplies the two operands' inverses into the scales the

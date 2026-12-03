@@ -17,6 +17,29 @@ module BlockScratch:
             can Global.Write:
                 scratch.value[place] <- value
 
+        """
+        The largest of every thread's `own` in this block of threads, which
+        every thread returns. The block's threads are a power of two, at most
+        VALUES of them; each halving folds the upper half of what is left
+        into the lower.
+        """
+        def largest(own: f32) -> f32 can[Global.Read, Global.Write]:
+            requires Gpu::threads_per_block() <= VALUES
+            (write(Gpu::thread_in_block(), own) can Global.Write)
+            Gpu::block_barrier()
+            _ = for level in 0..<HALVINGS |width: u32 = Gpu::threads_per_block()| -> width:
+                if Gpu::thread_in_block() < width / 2:
+                    (write(Gpu::thread_in_block(), larger(read(Gpu::thread_in_block()), read(Gpu::thread_in_block() + width / 2))) can Global{Read, Write})
+                Gpu::block_barrier()
+                width <- width / 2
+            (read(0) can Global.Read)
+
     private:
+        # How many halvings take VALUES values to one.
+        const HALVINGS: u32 = 10
+
+        def larger(left: f32, right: f32) -> f32:
+            left if left > right else right
+
         # The memory a block of threads shares, VALUES values long.
         global mutable scratch: BlockShared[array[f32, 1024]]

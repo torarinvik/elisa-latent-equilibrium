@@ -17,7 +17,8 @@ as single precision does.
 Narrowing one operand takes three launches: `largest` leaves each block of
 threads' largest magnitude among the scales, `scale` folds those into the
 operand's power of two and its inverse, kept in the operand's slot, and
-`narrow` or `split` writes the narrowed values. A narrowing whose power is
+`narrow` or `split` writes the narrowed values. Credits a reverse scan has
+just taped skip `largest`: the scan left its blocks' largest magnitudes. A narrowing whose power is
 known before its values are, as for values within one in magnitude, takes
 `narrow` or `split` alone, whose first thread keeps that power and its
 inverse in the slot. `alpha` multiplies two operands' inverses into the
@@ -56,7 +57,7 @@ module HalfScaling:
 
 module HalfKernels:
     public:
-        # Leaves this block of threads' largest magnitude among the operand's values, each thread taking every values a grid apart.
+        # Leaves this block of threads' largest magnitude among the operand's values, each thread taking every values a grid apart, in the narrowing's region of the scales.
         def largest(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing) -> void can[Global.Read, Global.Write]:
             folded: f32 =
                 own: f32 =
@@ -64,9 +65,9 @@ module HalfKernels:
                     for round in 0..<rounds |found: f32 = 0.0| -> found:
                         index: u32 = Gpu::thread_in_grid() + round * Gpu::threads_in_grid()
                         found <- larger(found, Gpu::absolute(source[index])) if index < narrowing.count else found
-                (folded_in_block(own) can Global{Read, Write})
+                (BlockScratch::largest(own) can Global{Read, Write})
             if Gpu::thread_in_block() == 0:
-                scales[Gpu::block_in_grid()] <- folded
+                scales[narrowing.found + Gpu::block_in_grid()] <- folded
 
         # Folds the blocks' largest magnitudes into the operand's power of two and its inverse, on one block of threads.
         def scale(scales: mutable f32&, narrowing: HalfLayout::Narrowing) -> void can[Global.Read, Global.Write]:
@@ -75,8 +76,8 @@ module HalfKernels:
                     rounds: u32 = (narrowing.blocks + Gpu::threads_per_block() - 1) / Gpu::threads_per_block()
                     for round in 0..<rounds |found: f32 = 0.0| -> found:
                         index: u32 = Gpu::thread_in_block() + round * Gpu::threads_per_block()
-                        found <- larger(found, scales[index]) if index < narrowing.blocks else found
-                (folded_in_block(own) can Global{Read, Write})
+                        found <- larger(found, scales[narrowing.found + index]) if index < narrowing.blocks else found
+                (BlockScratch::largest(own) can Global{Read, Write})
             if Gpu::thread_in_block() == 0:
                 scales[narrowing.slot] <- HalfScaling::power_for(folded)
                 scales[narrowing.slot + 1] <- 1.0 / HalfScaling::power_for(folded)
@@ -123,20 +124,6 @@ module HalfKernels:
 
         def larger(left: f32, right: f32) -> f32:
             left if left > right else right
-
-        # The largest of every thread's `own` in this block of threads, which every thread returns.
-        def folded_in_block(own: f32) -> f32 can[Global.Read, Global.Write]:
-            (BlockScratch::write(Gpu::thread_in_block(), own) can Global.Write)
-            Gpu::block_barrier()
-            _ = for level in 0..<HALVINGS |width: u32 = HalfLayout::THREADS| -> width:
-                if Gpu::thread_in_block() < width / 2:
-                    (BlockScratch::write(Gpu::thread_in_block(), larger(BlockScratch::read(Gpu::thread_in_block()), BlockScratch::read(Gpu::thread_in_block() + width / 2))) can Global{Read, Write})
-                Gpu::block_barrier()
-                width <- width / 2
-            (BlockScratch::read(0) can Global.Read)
-
-        # How many halvings take HalfLayout::THREADS values to one.
-        const HALVINGS: u32 = 9
 
 @callconv(gpu_kernel)
 def block_half_largest_entry(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void:

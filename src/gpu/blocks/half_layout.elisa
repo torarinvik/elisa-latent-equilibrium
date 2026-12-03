@@ -10,13 +10,15 @@ module HalfLayout:
         """
         One narrowing: how many values its operand has, the slot of the scales
         buffer its power of two and inverse go to, how many blocks of threads
-        its largest magnitude was found by, and its power of two where that is
-        known before its values are, else zero.
+        its largest magnitude was found by and the slot their largest
+        magnitudes start at, and its power of two where that is known before
+        its values are, else zero.
         """
         struct Narrowing:
             count: u32
             slot: u32
             blocks: u32
+            found: u32
             power: f32
 
         # Two operands' slots, whose inverses' product a product's scales are made from.
@@ -25,18 +27,23 @@ module HalfLayout:
             second: u32
 
         """
-        The scales buffer: each block of threads' largest magnitude from value
-        zero on; then the product's scale, a zero and a one that a product
-        multiplies what it keeps of its result by, and the scale of a product
-        that reads low halves; then two values for each operand's slot.
+        The scales buffer: from `LARGEST` on, each block of threads' largest
+        magnitude as a narrowing finds them; from `SCANNED` on, each block of
+        threads' largest magnitude among the credits a reverse scan tapes,
+        network by network; each region holds `LARGEST_BLOCKS` of them. Then
+        the product's scale, a zero and a one that a product multiplies what
+        it keeps of its result by, and the scale of a product that reads low
+        halves; then two values for each operand's slot.
         """
         const module Slots:
+            LARGEST: u32 = 0
             LARGEST_BLOCKS: u32 = 1024
-            PRODUCT_SCALE: u32 = 1024
-            ZERO: u32 = 1025
-            ONE: u32 = 1026
-            LOW_SCALE: u32 = 1027
-            FIRST_OPERAND: u32 = 1028
+            SCANNED: u32 = 1024
+            PRODUCT_SCALE: u32 = 2048
+            ZERO: u32 = 2049
+            ONE: u32 = 2050
+            LOW_SCALE: u32 = 2051
+            FIRST_OPERAND: u32 = 2052
 
         """
         A split operand's low half holds what its high half misses, raised by

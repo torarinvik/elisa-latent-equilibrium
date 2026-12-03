@@ -36,6 +36,7 @@ include "./block_layout.elisa"
 include "./block_scratch.elisa"
 include "./block_tape.elisa"
 include "./block_credit.elisa"
+include "./half_layout.elisa"
 
 module SpanSegments:
     public:
@@ -298,9 +299,10 @@ module ReverseSpan:
         to where its credit goes, with what its membrane is owed, and tapes
         its credit. The thread of the first segment leaves what the neuron
         owes the steps before the block. `group` is this block of threads'
-        place in its network's scan.
+        place in its network's scan. Returns the largest magnitude among the
+        credits this thread taped.
         """
-        def run(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, group: u32) -> void can[Global.Read, Global.Write]:
+        def run(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, group: u32) -> f32 can[Global.Read, Global.Write]:
             requires block.span.layer < block.layer_count and block.steps > 0
             layer: BlockLayout::Layer = SpanScan::layer_of(block, layers)
             seat: SpanScan::Seat = SpanScan::of(block, SpanScan::lines(block, layers), group)
@@ -310,8 +312,21 @@ module ReverseSpan:
                 if seat.taking:
                     (sketch(state, chunk, block, layer, tape, seat) can Global.Write)
                 Gpu::block_barrier()
-            if seat.taking:
-                (take(state, chunk, block, layer, tape, seat) can Global.Read)
+            (take(state, chunk, block, layer, tape, seat) can Global.Read) if seat.taking else 0.0
+
+        """
+        Where the span asks for it, leaves the largest of this block of
+        threads' `largest` magnitudes in the scales of half-precision
+        products, at slot HalfLayout::Slots::SCANNED plus the block of
+        threads' place in the grid, so that the narrowing of the credits that
+        follows need not search them. Every thread of the block takes part.
+        """
+        def leave_largest(scales: mutable f32&, block: BlockLayout::Block, largest: f32) -> void can[Global.Read, Global.Write]:
+            if block.span.leaves == ScanGroups::Leaves.Largest:
+                Gpu::block_barrier()
+                folded: f32 = (BlockScratch::largest(largest) can Global{Read, Write})
+                if Gpu::thread_in_block() == 0:
+                    scales[HalfLayout::Slots::SCANNED + Gpu::block_in_grid()] <- folded
 
     private:
         # How much of a neuron's prospective error its credit takes, and how much of what its membrane is owed.
@@ -322,6 +337,11 @@ module ReverseSpan:
         def shares_of(state: mutable f32&, call: Layout::Dispatch, output: u32) -> Shares:
             membrane_time: f32 = Training::time_of(state, call.layer.tau_m, output, call.tau_m)
             Shares{lookahead: Training::time_of(state, call.layer.tau_r, output, call.tau_r) / membrane_time, leak: call.dt / membrane_time}
+
+        # What a neuron's membrane is owed before a segment of its reverse, and the largest magnitude among the credits the segment works out.
+        struct Owed:
+            adjoint: f32
+            largest: f32
 
         # One neuron's reverse over one segment: what its membrane is owed after the segment's last step, and whether its credits are taped.
         struct Stretch:
@@ -339,44 +359,50 @@ module ReverseSpan:
             if seat.segment.place == 0:
                 (BlockScratch::write(boundary_place(seat), tape[layer.parts.adjoint + seat.index]) can Global.Write)
             can Global.Write:
-                BlockScratch::write(seat.segment.place * seat.lines + seat.within, credited(chunk, block, layer, tape, Stretch{seat: seat, shares: shares_of(state, layer.call, seat.index % layer.call.layer.outputs), start: 0.0, taping: false}))
+                BlockScratch::write(seat.segment.place * seat.lines + seat.within, credited(chunk, block, layer, tape, Stretch{seat: seat, shares: shares_of(state, layer.call, seat.index % layer.call.layer.outputs), start: 0.0, taping: false}).adjoint)
 
-        # Takes the seat's segment for good, from what the segments after it owe.
-        def take(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat) -> void can[Global.Read]:
-            adjoint: f32 = |state, chunk, tape|
+        # Takes the seat's segment for good, from what the segments after it owe, and returns the largest magnitude among the credits it tapes.
+        def take(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat) -> f32 can[Global.Read]:
+            owed: Owed = |state, chunk, tape|
                 shares: Shares = shares_of(state, layer.call, seat.index % layer.call.layer.outputs)
                 credited(chunk, block, layer, tape, Stretch{seat: seat, shares: shares, start: (owed_after(block, seat, shares) can Global.Read) if seat.segment.count > 1 else tape[layer.parts.adjoint + seat.index], taping: true})
             if seat.segment.place == 0:
-                tape[layer.parts.adjoint + seat.index] <- adjoint
+                tape[layer.parts.adjoint + seat.index] <- owed.adjoint
+            owed.largest
 
         """
-        What the neuron's membrane is owed before the segment's first step;
-        where the stretch tapes, each step's credit replaces what the neuron
-        was shown. Below the output layer the steps go in runs whose rates
-        and carried credits load at once.
+        What the neuron's membrane is owed before the segment's first step,
+        and the largest magnitude among the segment's credits; where the
+        stretch tapes, each step's credit replaces what the neuron was shown.
+        Below the output layer the steps go in runs whose rates and carried
+        credits load at once.
         """
-        def credited(chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, stretch: Stretch) -> f32:
+        def credited(chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, stretch: Stretch) -> Owed:
             return credited_at_output(chunk, block, layer, tape, stretch) if block.span.layer + 1 == block.layer_count
             count: u32 = stretch.seat.segment.last - stretch.seat.segment.first
             stride: u32 = layer.call.batch * layer.call.layer.outputs
-            for run in 0..<RunLoads::runs(count) |adjoint: f32 = stretch.start, tape| -> adjoint:
+            for run in 0..<RunLoads::runs(count) |owed: Owed = Owed{adjoint: stretch.start, largest: 0.0}, tape| -> owed:
                 taken: u32 = run * ScanGroups::LOADS_AHEAD
                 rates: f32[ScanGroups::LOADS_AHEAD] = RunLoads::backward(tape, layer.parts.rates + stretch.seat.index, stride, stretch.seat.segment.last - taken, count - taken)
                 carried: f32[ScanGroups::LOADS_AHEAD] = RunLoads::backward(tape, layer.parts.credits + stretch.seat.index, stride, stretch.seat.segment.last - taken, count - taken)
-                for ahead in 0..<ScanGroups::LOADS_AHEAD |adjoint, tape|:
+                for ahead in 0..<ScanGroups::LOADS_AHEAD |owed, tape|:
                     if taken + ahead < count:
-                        prospective: f32 = Rates::slope(layer.call.layer.activation, rates[ahead]) * carried[ahead]
-                        if stretch.taping:
-                            tape[layer.parts.credits + place_at(layer, stretch.seat, stretch.seat.segment.last - 1 - taken - ahead)] <- stretch.shares.lookahead * prospective + stretch.shares.leak * adjoint
-                        adjoint <- (1.0 - stretch.shares.lookahead) * prospective + (1.0 - stretch.shares.leak) * adjoint
+                        owed <- stepped(tape, layer, stretch, stretch.seat.segment.last - 1 - taken - ahead, Rates::slope(layer.call.layer.activation, rates[ahead]) * carried[ahead], owed)
 
         # As `credited`, at the output layer, whose neurons are shown their targets, probes or the caller's error signals, a step at a time.
-        def credited_at_output(chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, stretch: Stretch) -> f32:
-            for taken in 0..<stretch.seat.segment.last - stretch.seat.segment.first |adjoint: f32 = stretch.start, tape| -> adjoint:
-                prospective: f32 = prospective_at(chunk, block, layer, tape, stretch.seat, stretch.seat.segment.last - 1 - taken)
-                if stretch.taping:
-                    tape[layer.parts.credits + place_at(layer, stretch.seat, stretch.seat.segment.last - 1 - taken)] <- stretch.shares.lookahead * prospective + stretch.shares.leak * adjoint
-                adjoint <- (1.0 - stretch.shares.lookahead) * prospective + (1.0 - stretch.shares.leak) * adjoint
+        def credited_at_output(chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, stretch: Stretch) -> Owed:
+            for taken in 0..<stretch.seat.segment.last - stretch.seat.segment.first |owed: Owed = Owed{adjoint: stretch.start, largest: 0.0}, tape| -> owed:
+                owed <- stepped(tape, layer, stretch, stretch.seat.segment.last - 1 - taken, prospective_at(chunk, block, layer, tape, stretch.seat, stretch.seat.segment.last - 1 - taken), owed)
+
+        # One step `step` of the reverse with the neuron's prospective error `prospective` there: its credit, taped where the stretch tapes, and what the membrane is then owed.
+        def stepped(tape: mutable f32&, layer: BlockLayout::Layer, stretch: Stretch, step: u32, prospective: f32, owed: Owed) -> Owed:
+            credit: f32 = stretch.shares.lookahead * prospective + stretch.shares.leak * owed.adjoint
+            if stretch.taping:
+                tape[layer.parts.credits + place_at(layer, stretch.seat, step)] <- credit
+            Owed{adjoint: (1.0 - stretch.shares.lookahead) * prospective + (1.0 - stretch.shares.leak) * owed.adjoint, largest: larger(owed.largest, Gpu::absolute(credit))}
+
+        def larger(left: f32, right: f32) -> f32:
+            left if left > right else right
 
         # Where the seat's neuron lies at one step on a tape of its layer, counted from the tape's start.
         def place_at(layer: BlockLayout::Layer, seat: SpanScan::Seat, step: u32) -> u32:

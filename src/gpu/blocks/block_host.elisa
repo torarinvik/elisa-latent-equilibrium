@@ -298,7 +298,7 @@ module BlockTable:
                 forgetting: plan.forgetting,
                 whitening: plan.whitening,
                 population: BlockLayout::Population{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes), rates_tape: BlockBuffer::tapes_start(sizes), tape_stride: BlockBuffer::tape_length(sizes), network: 0},
-                span: ScanGroups::Span{layer: 0, segments: 1},
+                span: ScanGroups::Span{layer: 0, segments: 1, leaves: ScanGroups::Leaves.Credits},
                 split: GradientParts::Split{parts: GradientParts::used(steps_in(chunk, plan, block) * chunk.batch, part_rows(plan, sizes)), rows: part_rows(plan, sizes)} if BlockPhases::spans(plan) else GradientParts::Split{parts: GradientTiles::PARTS, rows: 0}
             }
 

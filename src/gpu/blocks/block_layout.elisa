@@ -31,12 +31,23 @@ module ScanGroups:
         const LOADS_AHEAD: u32 = 8
 
         """
+        What a reverse scan leaves besides the credits it tapes: nothing more,
+        or each block of threads' largest credit magnitude, in the scales of
+        half-precision products, for the narrowing of the credits that follows.
+        """
+        const enum Leaves of u32:
+            Credits = 0
+            Largest = 1
+
+        """
         A span's launch: the layer it works on, `layer` places above the block's
-        first, and how many segments its scan takes each neuron's steps in.
+        first, how many segments its scan takes each neuron's steps in, and what
+        a reverse scan leaves.
         """
         struct Span:
             layer: u32
             segments: u32
+            leaves: Leaves
 
         """
         How many blocks of `threads` threads a span's scan of `lines`
