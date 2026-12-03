@@ -56,12 +56,12 @@ module SpanProducts:
         below, times the layer's weights transposed.
         """
         def drive(trainer: Host::Trainer&, between: Commands::Buffer[Between], layer: BlockLayout::Layer, below: BlockLayout::Layer, rows: u32) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            Commands::multiply(trainer.device, move between, Matrices::plain(inputs_of(trainer, layer, below, 0, rows)), Matrices::transposed(weights_of(trainer, layer)), on_tape(trainer, layer.parts.rates, rows, layer.call.layer.outputs))
+            Commands::multiply(trainer.device, move between, Matrices::plain(inputs_of(trainer, layer, below, 0, rows)), Matrices::transposed(weights_of(trainer, layer)), Matrices::packed_single(trainer.blocks, layer.parts.rates, rows, layer.call.layer.outputs))
 
         # Leaves what a layer's neurons are shown for `rows` rows where its credits go on the tape: the taped credits of the layer above times that layer's weights.
         def carry(trainer: Host::Trainer&, between: Commands::Buffer[Between], layer: BlockLayout::Layer, upper: BlockLayout::Layer, rows: u32) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires upper.call.layer.inputs == layer.call.layer.outputs
-            Commands::multiply(trainer.device, move between, Matrices::plain(on_tape(trainer, upper.parts.credits, rows, upper.call.layer.outputs)), Matrices::plain(weights_of(trainer, upper)), on_tape(trainer, layer.parts.credits, rows, layer.call.layer.outputs))
+            Commands::multiply(trainer.device, move between, Matrices::plain(Matrices::packed_single(trainer.blocks, upper.parts.credits, rows, upper.call.layer.outputs)), Matrices::plain(weights_of(trainer, upper)), Matrices::packed_single(trainer.blocks, layer.parts.credits, rows, layer.call.layer.outputs))
 
         """
         Leaves the partial gradients of a layer's weights over `rows` rows,
@@ -73,20 +73,16 @@ module SpanProducts:
             requires split.rows > 0 and split.parts == GradientParts::used(rows, split.rows)
             for part in 0..<split.parts |parted: Commands::Buffer[Between] = move between| -> parted:
                 taken: u32 = split.rows if (part + 1) * split.rows <= rows else rows - part * split.rows
-                parted <- Commands::multiply(trainer.device, move parted, Matrices::transposed(on_tape(trainer, layer.parts.credits + part * split.rows * layer.call.layer.outputs, taken, layer.call.layer.outputs)), Matrices::plain(inputs_of(trainer, layer, below, part * split.rows, taken)), Matrices::Matrix{buffer: trainer.blocks, first: layer.parts.partials + part * parameters, rows: layer.call.layer.outputs, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs, element: Matrices::Element.Single})
+                parted <- Commands::multiply(trainer.device, move parted, Matrices::transposed(Matrices::packed_single(trainer.blocks, layer.parts.credits + part * split.rows * layer.call.layer.outputs, taken, layer.call.layer.outputs)), Matrices::plain(inputs_of(trainer, layer, below, part * split.rows, taken)), Matrices::packed_single(trainer.blocks, layer.parts.partials + part * parameters, layer.call.layer.outputs, layer.call.layer.inputs))
 
     private:
         # A layer's weights, a row of its inputs' weights for each of its neurons.
         def weights_of(trainer: Host::Trainer&, layer: BlockLayout::Layer) -> Matrices::Matrix:
-            Matrices::Matrix{buffer: trainer.state, first: layer.call.layer.weights, rows: layer.call.layer.outputs, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs, element: Matrices::Element.Single}
+            Matrices::packed_single(trainer.state, layer.call.layer.weights, layer.call.layer.outputs, layer.call.layer.inputs)
 
         # A layer's inputs over `rows` rows from row `row` of the block on: the chunk's frames in the first layer, else the taped rates of the layer below.
         def inputs_of(trainer: Host::Trainer&, layer: BlockLayout::Layer, below: BlockLayout::Layer, row: u32, rows: u32) -> Matrices::Matrix:
-            Matrices::Matrix{buffer: trainer.chunk, first: layer.call.input + row * layer.call.layer.inputs, rows: rows, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs, element: Matrices::Element.Single} if layer.call.external_input != 0 else on_tape(trainer, below.parts.rates + row * layer.call.layer.inputs, rows, layer.call.layer.inputs)
-
-        # `rows` rows of `columns` values each on the block buffer's tapes, from value `first` on.
-        def on_tape(trainer: Host::Trainer&, first: u32, rows: u32, columns: u32) -> Matrices::Matrix:
-            Matrices::Matrix{buffer: trainer.blocks, first: first, rows: rows, columns: columns, stride: columns, element: Matrices::Element.Single}
+            Matrices::packed_single(trainer.chunk, layer.call.input + row * layer.call.layer.inputs, rows, layer.call.layer.inputs) if layer.call.external_input != 0 else Matrices::packed_single(trainer.blocks, below.parts.rates + row * layer.call.layer.inputs, rows, layer.call.layer.inputs)
 
 module SpanPasses:
     public:

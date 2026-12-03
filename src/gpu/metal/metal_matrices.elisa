@@ -55,6 +55,10 @@ module Matrices:
         def transposed(matrix: Matrix) -> Factor:
             Factor{matrix: matrix, transposed: true}
 
+        # A matrix of `rows` rows of `columns` single-precision values each in the Metal buffer `buffer`, from value `first` on, each row right after the one before it.
+        def packed_single(buffer: uintptr, first: u32, rows: u32, columns: u32) -> Matrix:
+            Matrix{buffer: buffer, first: first, rows: rows, columns: columns, stride: columns, element: Element.Single}
+
         # Whether `left` times `right` has the shape of `result`, each matrix's rows end before the next row starts, and both factors hold values of one kind while the result holds single-precision values.
         def multipliable(left: Factor, right: Factor, result: Matrix) -> bool:
             shaped: bool = rows_of(left) == result.rows and columns_of(right) == result.columns and columns_of(left) == rows_of(right)

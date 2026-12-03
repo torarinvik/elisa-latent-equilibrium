@@ -55,7 +55,7 @@ module HalfProducts:
                 # Joined rows hold each input's high half and then its low half, so a joined product sums over twice as many halves.
                 inner: u32 = place.stride if plain else 2 * place.stride
                 between: Commands::Buffer[Between] = Commands::pause(move recording)
-                Commands::resume(trainer, Commands::multiply(trainer.device, move between, Matrices::plain(halves_of(trainer, place.inputs.high if plain else place.inputs.joined, rows, inner, inner)), Matrices::transposed(halves_of(trainer, place.weights, layer.call.layer.outputs, inner, 2 * place.stride)), on_tape(trainer, layer.parts.rates, rows, layer.call.layer.outputs)))
+                Commands::resume(trainer, Commands::multiply(trainer.device, move between, Matrices::plain(halves_of(trainer, place.inputs.high if plain else place.inputs.joined, rows, inner, inner)), Matrices::transposed(halves_of(trainer, place.weights, layer.call.layer.outputs, inner, 2 * place.stride)), Matrices::packed_single(trainer.blocks, layer.parts.rates, rows, layer.call.layer.outputs)))
             unscaled(trainer, move multiplied, HalfLayout::Unscaling{first: place.slot + HalfPlaces::LayerSlots::WEIGHTS, second: place.slot + HalfPlaces::LayerSlots::INPUTS, count: rows * layer.call.layer.outputs, run: rows * layer.call.layer.outputs, stride: rows * layer.call.layer.outputs}, layer.parts.rates)
 
         """
@@ -72,7 +72,7 @@ module HalfProducts:
             narrow_credits(trainer, &recording, upper, upper_place, rows, found)
             multiplied: Commands::Buffer[Recording] =
                 between: Commands::Buffer[Between] = Commands::pause(move recording)
-                Commands::resume(trainer, Commands::multiply(trainer.device, move between, Matrices::plain(halves_of(trainer, upper_place.credits, rows, upper.call.layer.outputs, upper.call.layer.outputs)), Matrices::plain(halves_of(trainer, upper_place.weights, upper.call.layer.outputs, upper.call.layer.inputs, 2 * upper_place.stride)), on_tape(trainer, layer.parts.credits, rows, layer.call.layer.outputs)))
+                Commands::resume(trainer, Commands::multiply(trainer.device, move between, Matrices::plain(halves_of(trainer, upper_place.credits, rows, upper.call.layer.outputs, upper.call.layer.outputs)), Matrices::plain(halves_of(trainer, upper_place.weights, upper.call.layer.outputs, upper.call.layer.inputs, 2 * upper_place.stride)), Matrices::packed_single(trainer.blocks, layer.parts.credits, rows, layer.call.layer.outputs)))
             unscaled(trainer, move multiplied, HalfLayout::Unscaling{first: upper_place.slot + HalfPlaces::LayerSlots::WEIGHTS, second: upper_place.slot + HalfPlaces::LayerSlots::CREDITS, count: rows * layer.call.layer.outputs, run: rows * layer.call.layer.outputs, stride: rows * layer.call.layer.outputs}, layer.parts.credits)
 
         """
@@ -96,7 +96,7 @@ module HalfProducts:
             multiplied: Commands::Buffer[Recording] =
                 parted: Commands::Buffer[Between] = for part in 0..<split.parts |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
                     taken: u32 = split.rows if (part + 1) * split.rows <= rows else rows - part * split.rows
-                    between <- Commands::multiply(trainer.device, move between, Matrices::transposed(halves_of(trainer, place.credits + part * split.rows * outputs, taken, outputs, outputs)), Matrices::plain(halves_of(trainer, place.inputs.high + part * split.rows * place.stride, taken, inputs, place.stride)), Matrices::Matrix{buffer: trainer.blocks, first: layer.parts.partials + part * parameters, rows: outputs, columns: inputs, stride: inputs, element: Matrices::Element.Single})
+                    between <- Commands::multiply(trainer.device, move between, Matrices::transposed(halves_of(trainer, place.credits + part * split.rows * outputs, taken, outputs, outputs)), Matrices::plain(halves_of(trainer, place.inputs.high + part * split.rows * place.stride, taken, inputs, place.stride)), Matrices::packed_single(trainer.blocks, layer.parts.partials + part * parameters, outputs, inputs))
                 Commands::resume(trainer, move parted)
             unscaled(trainer, move multiplied, HalfLayout::Unscaling{first: place.slot + HalfPlaces::LayerSlots::INPUTS, second: place.slot + HalfPlaces::LayerSlots::CREDITS, count: split.parts * outputs * inputs, run: outputs * inputs, stride: parameters}, layer.parts.partials)
 
@@ -166,10 +166,6 @@ module HalfProducts:
         # A matrix of halves in the half buffer: `rows` rows of `columns` halves each, from half `first` on, each row `stride` halves after the one before.
         def halves_of(trainer: Host::Trainer&, first: u32, rows: u32, columns: u32, stride: u32) -> Matrices::Matrix:
             Matrices::Matrix{buffer: trainer.spans.halves, first: first, rows: rows, columns: columns, stride: stride, element: Matrices::Element.Half}
-
-        # `rows` rows of `columns` single-precision values each on the block buffer's tapes, from value `first` on.
-        def on_tape(trainer: Host::Trainer&, first: u32, rows: u32, columns: u32) -> Matrices::Matrix:
-            Matrices::Matrix{buffer: trainer.blocks, first: first, rows: rows, columns: columns, stride: columns, element: Matrices::Element.Single}
 
         # Half `index` of the half buffer, where a kernel finds it.
         def half_place(trainer: Host::Trainer&, index: u32) -> Commands::Place:
