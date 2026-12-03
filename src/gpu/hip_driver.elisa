@@ -18,6 +18,7 @@ extern hipModuleLoadData(loaded: mutable uintptr&, image: uintptr) -> i32
 extern hipModuleGetFunction(kernel: mutable uintptr&, loaded: uintptr, name: cstr) -> i32
 extern hipModuleUnload(loaded: uintptr) -> i32
 extern hipFuncGetAttribute(value: mutable i32&, attribute: i32, kernel: uintptr) -> i32
+extern hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(blocks: mutable i32&, kernel: uintptr, threads: i32, shared_bytes: usize) -> i32
 
 extern hipMalloc(address: mutable uintptr&, bytes: usize) -> i32
 extern hipFree(address: uintptr) -> i32
@@ -136,6 +137,10 @@ module Driver:
         # The most threads a block of `kernel` may have on the device, given the registers and shared memory it uses.
         def thread_limit(limit: mutable i32&, kernel: uintptr) -> i32:
             hipFuncGetAttribute(limit, MAX_THREADS_PER_BLOCK_ATTRIBUTE, kernel)
+
+        # How many blocks of `threads` threads of `kernel` one compute unit runs at once, given the registers and shared memory each uses.
+        def resident_blocks(blocks: mutable i32&, kernel: uintptr, threads: u32) -> i32:
+            hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(blocks, kernel, threads.i32(), 0)
 
         def allocate(address: mutable uintptr&, bytes: usize) -> i32:
             hipMalloc(address, bytes)

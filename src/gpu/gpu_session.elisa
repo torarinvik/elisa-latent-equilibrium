@@ -361,6 +361,7 @@ module Session:
             status <- Driver::find_kernel(&blocks.step, blocks.loaded, "block_step") if status == 0
             status <- thread_limit(&blocks.forward_wavefront_limit, blocks.forward_wavefront) if status == 0
             status <- thread_limit(&blocks.reverse_wavefront_limit, blocks.reverse_wavefront) if status == 0
+            status <- scan_residency(&blocks.spans.resident, blocks.spans.forward, blocks.spans.reverse) if status == 0
             status
 
         def thread_limit(limit: mutable u32&, kernel: uintptr) -> i32:
@@ -369,6 +370,17 @@ module Session:
                 (status: Driver::thread_limit(&value, kernel), value: value)
             limit[0] <- queried.value.u32() if queried.value > 0 else 0
             queried.status
+
+        # How many blocks of a scan's threads one multiprocessor or compute unit runs at once: the fewer of the forward and the reverse scan's, and at least one.
+        def scan_residency(resident: mutable u32&, forward: uintptr, reverse: uintptr) -> i32:
+            forward_blocks: (status: i32, count: i32) = resident_blocks_of(forward)
+            reverse_blocks: (status: i32, count: i32) = resident_blocks_of(reverse)
+            resident[0] <- (forward_blocks.count if forward_blocks.count < reverse_blocks.count else reverse_blocks.count).u32() if forward_blocks.count > 0 and reverse_blocks.count > 0 else 1
+            forward_blocks.status if forward_blocks.status != 0 else reverse_blocks.status
+
+        def resident_blocks_of(kernel: uintptr) -> (status: i32, count: i32):
+            count: mutable i32 = 0
+            (status: Driver::resident_blocks(&count, kernel, ScanBlocks::THREADS), count: count)
 
         # The grid-wide barrier grows too costly beyond one block per multiprocessor or compute unit.
         def read_block_limit(trainer: mutable Host::Trainer&) -> i32:

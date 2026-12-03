@@ -15,16 +15,13 @@ include "./gpu_host.elisa"
 include "./blocks/block_host.elisa"
 
 """
-The sizes of a span's scans: the threads of a block; the fewest lines a
-block of threads takes, so that a segment's threads read a run of
-neighbouring values; and how many threads a scan aims to keep busy, for
-where it has fewer lines each line's steps are shared out among several
-threads.
+The sizes of a span's scans: the threads of a block, and the fewest lines
+a block of threads takes, so that a segment's threads read a run of
+neighbouring values.
 """
 const module ScanBlocks:
     THREADS: u32 = 512
     FEWEST_LINES: u32 = 8
-    THREADS_WANTED: u32 = 65536
 
 module BlockStart:
     public:
@@ -103,7 +100,7 @@ module SpanLaunch:
             spanned: i32 = for place in 0..<call.layer_count |status: i32 = 0| -> status:
                 status <- multiplied(trainer, products, sizes, spanned_call(trainer, sizes, call, place), Multiply.Drives) if status == 0
                 status <- scan(trainer, trainer.kernels.blocks.spans.forward, sizes, sizes.batch * width(trainer, call, place), spanned_call(trainer, sizes, call, place)) if status == 0
-            scan(trainer, trainer.kernels.blocks.spans.loss, sizes, sizes.batch, with_segments(call, call.layer_count - 1, sizes.networks * sizes.batch)) if spanned == 0 else spanned
+            scan(trainer, trainer.kernels.blocks.spans.loss, sizes, sizes.batch, with_segments(call, call.layer_count - 1, sizes.networks * sizes.batch, room(trainer))) if spanned == 0 else spanned
 
         """
         The reverse as a span, layer by layer from the output down: below
@@ -140,16 +137,27 @@ module SpanLaunch:
 
         # The block's call for a span's work on the layer `place` places above its first.
         def spanned_call(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Block, place: u32) -> BlockLayout::Block can[Unsafe.PointerCast]:
-            with_segments(call, place, sizes.networks * sizes.batch * width(trainer, call, place))
+            with_segments(call, place, sizes.networks * sizes.batch * width(trainer, call, place), room(trainer))
 
-        # The block's call for a scan of `lines` lines in all at the layer `place` places above its first, each line's steps in as many segments as keep about ScanBlocks::THREADS_WANTED threads busy.
-        def with_segments(call: BlockLayout::Block, place: u32, lines: u32) -> BlockLayout::Block:
-            BlockLayout::Block{..call, span: ScanGroups::Span{layer: place, segments: segments_for(lines, call.steps)}}
+        # How many of a scan's threads the device runs at once.
+        def room(trainer: Host::Trainer&) -> u32:
+            trainer.resident_blocks * trainer.kernels.blocks.spans.resident * ScanBlocks::THREADS
 
-        # The largest power of two of segments that leaves a block of threads ScanBlocks::FEWEST_LINES lines and every segment ScanGroups::SEGMENT_STEPS steps, and asks for no more than ScanBlocks::THREADS_WANTED threads.
-        def segments_for(lines: u32, steps: u32) -> u32:
+        # The block's call for a scan of `lines` lines in all at the layer `place` places above its first, each line's steps in as many segments as the device's `room` for threads holds.
+        def with_segments(call: BlockLayout::Block, place: u32, lines: u32, room: u32) -> BlockLayout::Block:
+            BlockLayout::Block{..call, span: ScanGroups::Span{layer: place, segments: segments_for(lines, call.steps, room)}}
+
+        """
+        The largest power of two of segments that leaves a block of threads
+        ScanBlocks::FEWEST_LINES lines and every segment
+        ScanGroups::SEGMENT_STEPS steps, and asks for no more threads than
+        the device runs at once. A segment's steps are read twice, once to
+        find what it alone leaves and once for good, so more segments pay
+        only where the lines alone leave the device idle.
+        """
+        def segments_for(lines: u32, steps: u32, room: u32) -> u32:
             for doubling in 0..<ScanBlocks::THREADS / ScanBlocks::FEWEST_LINES |segments: u32 = 1| -> segments:
-                segments <- 2 * segments if 2 * segments * ScanBlocks::FEWEST_LINES <= ScanBlocks::THREADS and 2 * segments * ScanGroups::SEGMENT_STEPS <= steps and 2 * segments * lines <= ScanBlocks::THREADS_WANTED else segments
+                segments <- 2 * segments if 2 * segments * ScanBlocks::FEWEST_LINES <= ScanBlocks::THREADS and 2 * segments * ScanGroups::SEGMENT_STEPS <= steps and 2 * segments * lines <= room else segments
 
         # Launches a scan of every network's `lines` lines.
         def scan(trainer: Host::Trainer&, kernel: uintptr, sizes: BlockHost::Sizes, lines: u32, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:

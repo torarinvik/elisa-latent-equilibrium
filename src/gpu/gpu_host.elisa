@@ -37,12 +37,13 @@ module Buffers:
 
 module KernelSets:
     public:
-        # The kernels of a block's passes as spans: each layer's scan forward, the output layer's finish, each layer's scan in reverse, and the biases' share of the gradient.
+        # The kernels of a block's passes as spans: each layer's scan forward, the output layer's finish, each layer's scan in reverse, and the biases' share of the gradient; and how many blocks of a scan's threads one multiprocessor or compute unit runs at once.
         struct Spans:
             forward: mutable uintptr
             loss: mutable uintptr
             reverse: mutable uintptr
             bias: mutable uintptr
+            resident: mutable u32
 
         # The kernels of the Gauss-Newton step: a gradient's copy to its layers' matrices, a step's summed squares, the bounded step's copy back, and, for narrow layers, the step's two products and a probe's fold.
         struct Newton:

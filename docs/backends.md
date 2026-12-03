@@ -217,7 +217,11 @@ a start of nothing, the threads meet at a barrier, and each then starts
 from what the segments before it left and takes its own steps for good. A
 block of threads takes at least 8 neighbouring neurons, a segment's
 threads side by side, so neighbouring threads read neighbouring values of
-each step.
+each step. Each segment reads its steps twice, so a scan takes only as
+many segments as leave all of its threads running at once: the driver
+says how many of its blocks of threads a multiprocessor runs together,
+and a layer whose neurons and samples fill the GPU alone keeps one thread
+per neuron.
 
 Spans take a few launches per layer whatever the block's length, where a
 wavefront's rounds of barriers grow with it. Shorter blocks, and blocks

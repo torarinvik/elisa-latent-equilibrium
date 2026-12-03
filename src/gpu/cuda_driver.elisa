@@ -20,6 +20,7 @@ extern cuModuleLoadData(loaded: mutable uintptr&, image: uintptr) -> i32
 extern cuModuleGetFunction(kernel: mutable uintptr&, loaded: uintptr, name: cstr) -> i32
 extern cuModuleUnload(loaded: uintptr) -> i32
 extern cuFuncGetAttribute(value: mutable i32&, attribute: i32, kernel: uintptr) -> i32
+extern cuOccupancyMaxActiveBlocksPerMultiprocessor(blocks: mutable i32&, kernel: uintptr, threads: i32, shared_bytes: usize) -> i32
 
 extern cuMemAlloc_v2(address: mutable uintptr&, bytes: usize) -> i32
 extern cuMemFree_v2(address: uintptr) -> i32
@@ -139,6 +140,10 @@ module Driver:
         # The most threads a block of `kernel` may have on the device, given the registers and shared memory it uses.
         def thread_limit(limit: mutable i32&, kernel: uintptr) -> i32:
             cuFuncGetAttribute(limit, MAX_THREADS_PER_BLOCK_ATTRIBUTE, kernel)
+
+        # How many blocks of `threads` threads of `kernel` one multiprocessor runs at once, given the registers and shared memory each uses.
+        def resident_blocks(blocks: mutable i32&, kernel: uintptr, threads: u32) -> i32:
+            cuOccupancyMaxActiveBlocksPerMultiprocessor(blocks, kernel, threads.i32(), 0)
 
         def allocate(address: mutable uintptr&, bytes: usize) -> i32:
             cuMemAlloc_v2(address, bytes)
