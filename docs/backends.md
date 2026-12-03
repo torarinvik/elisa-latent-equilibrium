@@ -140,6 +140,18 @@ outcome of one that has not completed. Phase timing commits each timed
 piece in a buffer of its own and reads the pieces' times only once the
 chunk's buffer, committed after them all, has completed.
 
+Matrix products, which Metal Performance Shaders takes
+([`src/gpu/metal/metal_matrices.elisa`](../src/gpu/metal/metal_matrices.elisa)),
+and copies between buffers are encoded into the command buffer itself, and
+Metal stops the process if anything is encoded there while a compute
+encoder is open. So a recording buffer may pause, which ends its encoder
+and leaves it in a fourth state, between encoders, that takes products and
+copies but no dispatch; it then resumes recording with a new encoder that
+has the trainer's buffers bound again. The compiler refuses a product
+encoded while an encoder is open and a dispatch recorded while none is.
+The device runs everything in one command buffer in the order it was
+encoded.
+
 ### Block learning
 
 `train_blocks()` runs kernels written in Elisa

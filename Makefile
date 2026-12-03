@@ -29,7 +29,7 @@ sanitize-cuda: cuda
 .PHONY: metal
 metal: src/elisa_latent_equilibrium/_metal.dylib
 
-METAL_HOST_SOURCES := src/gpu/metal/metal.elisa src/gpu/metal/metal_host.elisa src/gpu/metal/metal_kernels.elisa src/gpu/metal/metal_schedule.elisa src/gpu/metal/metal_commands.elisa src/gpu/metal/metal_blocks.elisa src/gpu/blocks/block_host.elisa src/gpu/blocks/block_layout.elisa src/gpu/metal/objc_runtime.elisa src/gpu/host_views.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+METAL_HOST_SOURCES := src/gpu/metal/metal.elisa src/gpu/metal/metal_host.elisa src/gpu/metal/metal_kernels.elisa src/gpu/metal/metal_schedule.elisa src/gpu/metal/metal_commands.elisa src/gpu/metal/metal_matrices.elisa src/gpu/metal/metal_blocks.elisa src/gpu/blocks/block_host.elisa src/gpu/blocks/block_layout.elisa src/gpu/metal/objc_runtime.elisa src/gpu/host_views.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 # The kernels of block learning, which every GPU backend compiles from the same source.
 BLOCK_KERNEL_SOURCES := src/gpu/blocks/block_kernels.elisa src/gpu/blocks/block_examples.elisa src/gpu/blocks/block_halves.elisa src/gpu/blocks/half_layout.elisa src/gpu/blocks/block_tape.elisa src/gpu/blocks/block_wavefront.elisa src/gpu/blocks/block_span.elisa src/gpu/newton/newton_kernels.elisa src/gpu/newton/newton_inverse.elisa src/gpu/newton/newton_layout.elisa src/gpu/blocks/block_credit.elisa src/gpu/blocks/block_activity.elisa src/gpu/blocks/block_gradient.elisa src/gpu/blocks/block_scratch.elisa src/gpu/blocks/block_layout.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 
@@ -39,7 +39,7 @@ build/metal_host.o: $(METAL_HOST_SOURCES)
 
 # The kernels stay in Metal Shading Language and are compiled on the device from these files.
 src/elisa_latent_equilibrium/_metal.dylib: build/metal_host.o src/gpu/layout.h src/gpu/training.h src/gpu/kernels.h build/block_kernels.metal
-	$(CC) -dynamiclib -o "$@" "$<" -framework Foundation -framework Metal
+	$(CC) -dynamiclib -o "$@" "$<" -framework Foundation -framework Metal -framework MetalPerformanceShaders
 	mkdir -p src/elisa_latent_equilibrium/_metal_sources
 	cp src/gpu/layout.h src/gpu/training.h src/gpu/kernels.h build/block_kernels.metal src/elisa_latent_equilibrium/_metal_sources/
 

@@ -5,6 +5,7 @@ phase. The block buffer's layout and the table are those of
 `blocks/block_host.elisa`, which the CUDA and ROCm host shares.
 """
 include "./metal_commands.elisa"
+include "./metal_matrices.elisa"
 include "../blocks/block_host.elisa"
 
 module Blocks:

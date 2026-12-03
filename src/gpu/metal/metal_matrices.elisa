@@ -1,0 +1,81 @@
+"""
+Matrix products on Metal, which Metal Performance Shaders takes.
+
+Metal Performance Shaders encodes a product into a command buffer as work
+of its own, so a product goes between compute encoders, into a
+`Commands::Buffer[Between]`. It reads a matrix row by row from a Metal
+buffer: its rows and columns, where it starts in the buffer, and how far
+apart its rows start. Each product is made, encoded and let go of at once;
+the command buffer holds on to the Metal buffers it reads and writes until
+the device has run it.
+"""
+include "./metal_commands.elisa"
+
+extern MPSSupportsMTLDevice(device: uintptr) -> bool
+
+# Metal Performance Shaders' name for this is MPSDataTypeFloat32.
+const module MatrixNames:
+    SINGLE: usize = 0x10000020
+
+module Matrices:
+    public:
+        """
+        A matrix of single-precision values in the Metal buffer `buffer`:
+        `rows` rows of `columns` values each, the first row `first` values
+        into the buffer and each later row `stride` values after the one
+        before it.
+        """
+        struct Matrix:
+            buffer: uintptr
+            first: u32
+            rows: u32
+            columns: u32
+            stride: u32
+
+        # How a product reads one of its two factors: `matrix` as it stands, or its transpose where `transposed`.
+        struct Factor:
+            matrix: Matrix
+            transposed: bool
+
+        # Whether Metal Performance Shaders takes products on `device`.
+        def supported(device: uintptr) -> bool:
+            MPSSupportsMTLDevice(device)
+
+        # The factor that reads `matrix` as it stands.
+        def plain(matrix: Matrix) -> Factor:
+            Factor{matrix: matrix, transposed: false}
+
+        # The factor that reads the transpose of `matrix`.
+        def transposed(matrix: Matrix) -> Factor:
+            Factor{matrix: matrix, transposed: true}
+
+        # Encodes into the buffer the product `left` times `right`, written over `result`, on `device`.
+        def multiply(device: uintptr, buffer: Commands::Buffer[Between]&, left: Factor, right: Factor, result: Matrix) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires rows_of(left) == result.rows and columns_of(right) == result.columns and columns_of(left) == rows_of(right)
+            requires fits(left.matrix) and fits(right.matrix) and fits(result)
+            product: uintptr = Objc::send_object_flags_counts_floats(Objc::call(Objc::class_named("MPSMatrixMultiplication"), "alloc"), Objc::selector("initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:"), device, (first: left.transposed, second: right.transposed), (first: result.rows.usize(), second: result.columns.usize(), third: columns_of(left).usize()), (first: 1.0, second: 0.0))
+            _ =
+                operands: (left: uintptr, right: uintptr, result: uintptr) = (left: described(left.matrix), right: described(right.matrix), result: described(result))
+                _ = Objc::send_four(product, Objc::selector("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:"), Commands::commands_of(buffer), operands.left, operands.right, operands.result)
+                Objc::release(operands.result)
+                Objc::release(operands.right)
+                Objc::release(operands.left)
+            Objc::release(product)
+
+    private:
+        # How many rows a product reads `factor` as having.
+        def rows_of(factor: Factor) -> u32:
+            factor.matrix.columns if factor.transposed else factor.matrix.rows
+
+        # How many columns a product reads `factor` as having.
+        def columns_of(factor: Factor) -> u32:
+            factor.matrix.rows if factor.transposed else factor.matrix.columns
+
+        # Whether each of the matrix's rows ends before the next one starts.
+        def fits(matrix: Matrix) -> bool:
+            matrix.rows > 0 and matrix.columns > 0 and matrix.columns <= matrix.stride
+
+        # A new Metal Performance Shaders matrix that reads `matrix` from its buffer; the caller lets go of it.
+        def described(matrix: Matrix) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            descriptor: uintptr = Objc::send_four(Objc::class_named("MPSMatrixDescriptor"), Objc::selector("matrixDescriptorWithRows:columns:rowBytes:dataType:"), matrix.rows.usize(), matrix.columns.usize(), matrix.stride.usize() * size_of(f32), MatrixNames::SINGLE)
+            Objc::send_three(Objc::call(Objc::class_named("MPSMatrix"), "alloc"), Objc::selector("initWithBuffer:offset:descriptor:"), matrix.buffer, matrix.first.usize() * size_of(f32), descriptor)

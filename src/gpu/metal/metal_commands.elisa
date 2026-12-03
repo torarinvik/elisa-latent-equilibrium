@@ -13,6 +13,15 @@ being moved into the call that takes it there. A dispatch into a buffer
 past recording, a wait for one not committed, or a read of the status of
 one not completed does not compile. The buffer is linear, so every buffer
 begun is taken through to its end.
+
+Work that Metal Performance Shaders encodes, and copies, go into the
+command buffer itself, between compute encoders: Metal ends the process if
+anything else is encoded while a compute encoder is open. So a recording
+buffer may also pause, ending its encoder, into the state
+`Commands::Buffer[Between]`, which takes such work and no dispatch, and
+resume, with a new encoder that has the trainer's buffers bound, to
+record dispatches again. The device runs everything encoded into one
+buffer in order.
 """
 include "./metal_host.elisa"
 
@@ -20,12 +29,17 @@ module Commands:
     public:
         """
         One command buffer and its compute encoder, zero where the device
-        could not make one. Only this module makes a buffer or moves it on.
+        could not make one. Between encoders, `encoder` is the one last
+        ended, so that a buffer that once had no encoder never opens
+        another and is found out once it completes. Only this module makes
+        a buffer or moves it on.
         """
-        linear struct Buffer[state Recording | Committed | Completed]:
+        linear struct Buffer[state Recording | Between | Committed | Completed]:
             commands: uintptr
             encoder: uintptr
             transitions:
+                Recording -> Between
+                Between -> Recording
                 Recording -> Committed
                 Committed -> Completed
 
@@ -41,12 +55,32 @@ module Commands:
         # A new command buffer on the trainer's queue, recording through a compute encoder that has the trainer's buffers bound.
         def begin(trainer: Host::Trainer&) -> Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             commands: uintptr = Objc::call(trainer.queue, "commandBuffer")
-            encoder: uintptr = Objc::call(commands, "computeCommandEncoder")
-            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.state, 0, ArgumentSlots::STATE)
-            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.chunk, 0, ArgumentSlots::CHUNK)
-            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.schedule, 0, ArgumentSlots::SCHEDULE)
-            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.blocks, 0, ArgumentSlots::BLOCKS)
-            Buffer[Recording]{commands: commands, encoder: encoder}
+            Buffer[Recording]{commands: commands, encoder: bound(trainer, Objc::call(commands, "computeCommandEncoder"))}
+
+        # Ends the buffer's encoder, so that other work may be encoded into the buffer.
+        def pause(buffer: Buffer[Recording]) -> Buffer[Between]:
+            _ = Objc::call(buffer.encoder, "endEncoding")
+            transition[Between](move buffer)
+
+        # Records into the buffer again through a new compute encoder that has the trainer's buffers bound; none where the buffer once had none.
+        def resume(trainer: Host::Trainer&, buffer: Buffer[Between]) -> Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            reopened: Buffer[Between] = Buffer[Between]{commands: buffer.commands, encoder: bound(trainer, Objc::call(buffer.commands, "computeCommandEncoder") if buffer.encoder != 0 else 0)}
+            _ = move buffer
+            transition[Recording](move reopened)
+
+        # The Metal command buffer that work between encoders is encoded into.
+        def commands_of(buffer: Buffer[Between]&) -> uintptr:
+            buffer.commands
+
+        """
+        Copies `bytes` bytes from `source_offset` bytes into Metal buffer
+        `source` to `destination_offset` bytes into `destination`, through
+        a copy encoder of its own.
+        """
+        def copy(buffer: Buffer[Between]&, source: uintptr, source_offset: usize, destination: uintptr, destination_offset: usize, bytes: usize) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            copier: uintptr = Objc::call(buffer.commands, "blitCommandEncoder")
+            _ = Objc::send_five(copier, Objc::selector("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), source, source_offset, destination, destination_offset, bytes)
+            _ = Objc::call(copier, "endEncoding")
 
         """
         Records a run of `pipeline` over `count` threads with the `bytes` of
@@ -109,6 +143,14 @@ module Commands:
             Objc::send_for_seconds(commands, Objc::selector("GPUEndTime")) - Objc::send_for_seconds(commands, Objc::selector("GPUStartTime"))
 
     private:
+        # The compute encoder `encoder`, with the trainer's buffers bound where its kernels find them.
+        def bound(trainer: Host::Trainer&, encoder: uintptr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.state, 0, ArgumentSlots::STATE)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.chunk, 0, ArgumentSlots::CHUNK)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.schedule, 0, ArgumentSlots::SCHEDULE)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.blocks, 0, ArgumentSlots::BLOCKS)
+            encoder
+
         # Metal's MTLSize.
         struct Extent:
             width: usize
