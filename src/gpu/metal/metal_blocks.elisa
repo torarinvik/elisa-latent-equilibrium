@@ -101,14 +101,14 @@ module Blocks:
             if BlockPhases::asks(plan, BlockPhases::REVERSE):
                 encoded <- reverse_pass(trainer, move encoded, plan, sizes, call)
             if BlockPhases::asks(plan, BlockPhases::CALIBRATE):
-                dispatch(trainer, &encoded, trainer.pipelines.blocks.calibrate, &call, sizes.networks * sizes.neurons)
+                BlockLaunch::dispatch(trainer, &encoded, trainer.pipelines.blocks.calibrate, &call, sizes.networks * sizes.neurons)
             if BlockPhases::asks(plan, BlockPhases::WHITEN):
-                dispatch(trainer, &encoded, trainer.pipelines.blocks.whiten, &call, sizes.networks * sizes.batch * sizes.neurons)
+                BlockLaunch::dispatch(trainer, &encoded, trainer.pipelines.blocks.whiten, &call, sizes.networks * sizes.batch * sizes.neurons)
             if BlockPhases::asks(plan, BlockPhases::GRADIENT):
                 encoded <- partial_gradients(trainer, move encoded, plan, sizes, call)
-                dispatch(trainer, &encoded, trainer.pipelines.blocks.gather, &call, sizes.networks * sizes.parameters)
+                BlockLaunch::dispatch(trainer, &encoded, trainer.pipelines.blocks.gather, &call, sizes.networks * sizes.parameters)
             if BlockPhases::asks(plan, BlockPhases::STEP):
-                dispatch(trainer, &encoded, trainer.pipelines.blocks.step, &call, sizes.networks * sizes.parameters)
+                BlockLaunch::dispatch(trainer, &encoded, trainer.pipelines.blocks.step, &call, sizes.networks * sizes.parameters)
             (move encoded)
 
         # The forward pass: as a span where the settled plan says so, else a pass with a threadgroup per sample.
@@ -122,11 +122,11 @@ module Blocks:
         else a layer at a time.
         """
         def per_sample_forward(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            dispatch(trainer, &recording, trainer.pipelines.blocks.transpose, &call, sizes.networks * BlockBuffer::weight_count(sizes))
+            BlockLaunch::dispatch(trainer, &recording, trainer.pipelines.blocks.transpose, &call, sizes.networks * BlockBuffer::weight_count(sizes))
             kernels: Host::PerSamplePipelines = trainer.pipelines.blocks.per_sample
             match Wavefronts::pass_for(sizes, widest(kernels.forward_wavefront)) if plan.feeds_back == 0 and plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime:
-                Wavefronts::Pass.Wavefront(width): dispatch(trainer, &recording, Host::Pipeline{state: kernels.forward_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
-                Wavefronts::Pass.LayerAtATime: dispatch(trainer, &recording, kernels.forward, &call, sizes.networks * sizes.batch * kernels.forward.width)
+                Wavefronts::Pass.Wavefront(width): BlockLaunch::dispatch(trainer, &recording, Host::Pipeline{state: kernels.forward_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
+                Wavefronts::Pass.LayerAtATime: BlockLaunch::dispatch(trainer, &recording, kernels.forward, &call, sizes.networks * sizes.batch * kernels.forward.width)
             (move recording)
 
         # The reverse: as a span where the settled plan says so, else with a threadgroup per sample, as a wavefront where the network fits one and a layer at a time where not.
@@ -137,8 +137,8 @@ module Blocks:
         def per_sample_reverse(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: Host::PerSamplePipelines = trainer.pipelines.blocks.per_sample
             match Wavefronts::pass_for(sizes, widest(kernels.reverse_wavefront)) if plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime:
-                Wavefronts::Pass.Wavefront(width): dispatch(trainer, &recording, Host::Pipeline{state: kernels.reverse_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
-                Wavefronts::Pass.LayerAtATime: dispatch(trainer, &recording, kernels.reverse, &call, sizes.networks * sizes.batch * kernels.reverse.width)
+                Wavefronts::Pass.Wavefront(width): BlockLaunch::dispatch(trainer, &recording, Host::Pipeline{state: kernels.reverse_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
+                Wavefronts::Pass.LayerAtATime: BlockLaunch::dispatch(trainer, &recording, kernels.reverse, &call, sizes.networks * sizes.batch * kernels.reverse.width)
             (move recording)
 
         # Every parameter's partial gradients: a span's products where the settled plan says so, else a threadgroup per part of each tile.
@@ -147,12 +147,8 @@ module Blocks:
 
         # Every parameter's partial gradients, a threadgroup per part of each tile.
         def tiled_gradients(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            dispatch(trainer, &recording, trainer.pipelines.blocks.gradient, &call, sizes.networks * sizes.tiles * GradientTiles::PARTS * trainer.pipelines.blocks.gradient.width)
+            BlockLaunch::dispatch(trainer, &recording, trainer.pipelines.blocks.gradient, &call, sizes.networks * sizes.tiles * GradientTiles::PARTS * trainer.pipelines.blocks.gradient.width)
             (move recording)
-
-        # Launches whole threadgroups, as many as hold `threads` threads.
-        def dispatch(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, call: BlockLayout::Block&, threads: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            BlockLaunch::dispatch(trainer, recording, pipeline, call, threads)
 
 module BlockRun:
     public:
