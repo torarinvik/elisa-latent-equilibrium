@@ -66,9 +66,12 @@ class BlockMethods:
         operand rounded alone, as PyTorch's automatic mixed precision does,
         so its forward products take half as long. The tapes, the scans
         along time and the step stay in single precision. "single" keeps
-        every product in single precision. Blocks that run as wavefronts or
-        a layer at a time take no matrix products, so the precision does not
-        change them.
+        every product in single precision. The passes of blocks that run as
+        wavefronts or a layer at a time take no matrix products, so the
+        precision leaves those passes as they are; with
+        optimizer="gauss_newton" on CUDA and ROCm, the products that fold a
+        probe into a wide layer's factors and those of its step read
+        half-precision operands whatever the passes.
         """
         return train_blocks(self, inputs, targets, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta,
                             boundary=boundary, forgetting=forgetting, whiten=whiten, whiten_cut=whiten_cut,
