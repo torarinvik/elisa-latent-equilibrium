@@ -345,10 +345,16 @@ def block_span_forward_entry(state: mutable f32&, chunk: mutable f32&, block: Bl
         ForwardSpan::run(state, BlockTape::for_network(block, member.network), layers, tape, member.index)
 
 @callconv(gpu_kernel)
+def block_span_finish_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
+    member: BlockTape::Member = BlockTape::member(Gpu::thread_in_grid(), block.steps * BlockTape::batch_of(block, layers))
+    if member.network < block.population.networks:
+        SpanFinish::run(chunk, BlockTape::for_network(block, member.network), layers, tape, member.index)
+
+@callconv(gpu_kernel)
 def block_span_loss_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
     member: BlockTape::Member = BlockTape::member(Gpu::block_in_grid(), SpanScan::groups(block, BlockTape::batch_of(block, layers)))
     can Global{Read, Write}:
-        SpanLoss::run(state, chunk, BlockTape::for_network(block, member.network), layers, tape, member.index)
+        SpanLoss::run(state, BlockTape::for_network(block, member.network), layers, tape, member.index)
 
 @callconv(gpu_kernel)
 def block_span_reverse_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
@@ -404,6 +410,7 @@ export fn block_forward_wavefront(state: mutable f32&, chunk: mutable f32&, bloc
 export fn block_reverse(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_reverse_entry
 export fn block_reverse_wavefront(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_reverse_wavefront_entry
 export fn block_span_forward(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_span_forward_entry
+export fn block_span_finish(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_span_finish_entry
 export fn block_span_loss(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_span_loss_entry
 export fn block_span_reverse(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_span_reverse_entry
 export fn block_span_bias(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_span_bias_entry

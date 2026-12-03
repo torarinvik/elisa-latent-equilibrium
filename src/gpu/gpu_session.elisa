@@ -341,6 +341,7 @@ module Session:
             status <- Driver::find_kernel(&blocks.reverse, blocks.loaded, "block_reverse") if status == 0
             status <- Driver::find_kernel(&blocks.reverse_wavefront, blocks.loaded, "block_reverse_wavefront") if status == 0
             status <- Driver::find_kernel(&blocks.spans.forward, blocks.loaded, "block_span_forward") if status == 0
+            status <- Driver::find_kernel(&blocks.spans.finish, blocks.loaded, "block_span_finish") if status == 0
             status <- Driver::find_kernel(&blocks.spans.loss, blocks.loaded, "block_span_loss") if status == 0
             status <- Driver::find_kernel(&blocks.spans.reverse, blocks.loaded, "block_span_reverse") if status == 0
             status <- Driver::find_kernel(&blocks.spans.bias, blocks.loaded, "block_span_bias") if status == 0

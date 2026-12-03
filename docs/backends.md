@@ -201,7 +201,10 @@ or hipBLAS multiplies the layer's weights with the taped rates of the
 layer below for every step and sample at once, which leaves every neuron's
 weighted inputs where its rates go. A launch then scans each neuron of
 each sample through the steps: its soma follows its weighted inputs by a
-first-order linear recurrence, with nothing left to sum. The reverse takes
+first-order linear recurrence, with nothing left to sum. A softmax output
+layer's rates and every step's squared failures depend on no other step,
+so a thread for each step of each sample takes them, and a scan of the
+samples only adds up each one's failures in order. The reverse takes
 the layers from the output down the same way, a multiply carrying the
 layer above's credits through its weights and a scan joining them with
 what each membrane is owed. The gradient is one batched multiply per

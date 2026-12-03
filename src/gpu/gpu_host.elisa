@@ -37,9 +37,10 @@ module Buffers:
 
 module KernelSets:
     public:
-        # The kernels of a block's passes as spans: each layer's scan forward, the output layer's finish, each layer's scan in reverse, and the biases' share of the gradient; and how many blocks of a scan's threads one multiprocessor or compute unit runs at once.
+        # The kernels of a block's passes as spans: each layer's scan forward, the output layer's finish of every step and its scan of the losses, each layer's scan in reverse, and the biases' share of the gradient; and how many blocks of a scan's threads one multiprocessor or compute unit runs at once.
         struct Spans:
             forward: mutable uintptr
+            finish: mutable uintptr
             loss: mutable uintptr
             reverse: mutable uintptr
             bias: mutable uintptr

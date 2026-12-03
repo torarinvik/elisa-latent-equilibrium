@@ -93,13 +93,15 @@ module SpanLaunch:
         The forward pass as a span, layer by layer from the first up: a
         multiply per network leaves every neuron's weighted inputs at every
         step of every sample where its rates go, and a launch scans each
-        neuron of each sample through the steps. A scan of the samples
-        then finishes the output layer.
+        neuron of each sample through the steps. A thread for each step of
+        each sample then finishes the output layer, and a scan of the
+        samples adds up their losses.
         """
         def forward(trainer: Host::Trainer&, products: BlockHost::Products, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
-            spanned: i32 = for place in 0..<call.layer_count |status: i32 = 0| -> status:
+            spanned: mutable i32 = for place in 0..<call.layer_count |status: i32 = 0| -> status:
                 status <- multiplied(trainer, products, sizes, spanned_call(trainer, sizes, call, place), Multiply.Drives) if status == 0
                 status <- scan(trainer, trainer.kernels.blocks.spans.forward, sizes, sizes.batch * width(trainer, call, place), spanned_call(trainer, sizes, call, place)) if status == 0
+            spanned <- BlockStart::spread(trainer, trainer.kernels.blocks.spans.finish, sizes.networks * call.steps * sizes.batch, call) if spanned == 0
             scan(trainer, trainer.kernels.blocks.spans.loss, sizes, sizes.batch, with_segments(call, call.layer_count - 1, sizes.networks * sizes.batch, room(trainer))) if spanned == 0 else spanned
 
         """

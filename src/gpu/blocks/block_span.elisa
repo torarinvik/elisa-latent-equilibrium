@@ -118,7 +118,7 @@ module ForwardSpan:
         Takes one neuron of one sample through this thread's segment of the
         block's steps, from its weighted inputs, which lie where its rates
         go, and tapes its rates, a softmax neuron its potentials, which
-        `SpanLoss::run` turns into rates. The thread of the last segment
+        `SpanFinish::run` turns into rates. The thread of the last segment
         leaves the soma and the last rate in the model state for the block
         after. `group` is this block of threads' place in its network's scan.
         """
@@ -180,35 +180,29 @@ module ForwardSpan:
                     carried <- decay * carried + BlockScratch::read(before * seat.lines + seat.within)
                 return soma
 
-module SpanLoss:
+module SpanFinish:
     public:
         """
-        Finishes the output layer's span for one sample over this thread's
-        segment of the block's steps: a softmax layer's taped potentials
-        become rates that sum to one, and a supervised layer's squared
-        failures join the sample's loss, segment by segment in order. The
-        thread of the first segment also leaves the last step's rates in
-        the model state. `group` is this block of threads' place in its
-        network's scan of the batch.
+        Finishes one step of one sample of the output layer's span: a
+        softmax layer's taped potentials become rates that sum to one, and
+        the step's squared failures, zero where the layer is not
+        supervised, wait for `SpanLoss::run` on the output layer's tape of
+        credits, which the reverse fills only later. Element `index` counts
+        through the block's steps, and within a step through its samples,
+        so every step is finished at once.
         """
-        def run(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, group: u32) -> void can[Global.Read, Global.Write]:
-            requires block.layer_count > 0 and block.steps > 0
+        def run(chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, index: u32) -> void:
+            requires block.layer_count > 0 and index < block.steps * BlockTape::batch_of(block, layers)
             top: BlockLayout::Layer = layers[block.first_layer + block.layer_count - 1]
-            seat: SpanScan::Seat = SpanScan::of(block, top.call.batch, group)
-            if seat.taking:
-                (BlockScratch::write(seat.segment.place * seat.lines + seat.within, finished(chunk, block, top, tape, seat)) can Global.Write)
-            Gpu::block_barrier()
-            if seat.taking and seat.segment.place == 0:
-                tape[block.losses + seat.index] <- (with_segments(tape[block.losses + seat.index], seat) can Global.Read)
-                for output in 0..<top.call.layer.outputs |state|:
-                    state[top.call.layer.rates + seat.index * top.call.layer.outputs + output] <- tape[BlockTape::taped(top.parts.rates, top.call, block.steps - 1, seat.index) + output]
+            step: u32 = index / top.call.batch
+            sample: u32 = index % top.call.batch
+            tape[failures_at(top, step, sample)] <- finish_step(chunk, top, tape, BlockTape::taped(top.parts.rates, top.call, step, sample), BlockTape::at_step(top, block, step).signal + sample * top.call.layer.outputs)
+
+        # Where one step's squared failures of one sample wait on the output layer's tape of credits.
+        def failures_at(top: BlockLayout::Layer, step: u32, sample: u32) -> u32:
+            top.parts.credits + step * top.call.batch + sample
 
     private:
-        # Finishes the seat's steps of its sample and returns their squared failures, added in order.
-        def finished(chunk: mutable f32&, block: BlockLayout::Block, top: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat) -> f32:
-            for step in seat.segment.first..<seat.segment.last |failures: f32 = 0.0, tape| -> failures:
-                failures <- failures + finish_step(chunk, top, tape, BlockTape::taped(top.parts.rates, top.call, step, seat.index), BlockTape::at_step(top, block, step).signal + seat.index * top.call.layer.outputs)
-
         # One step of one sample, whose outputs start at `first` on the tape and whose targets at `target` in the chunk. Returns its squared failures.
         def finish_step(chunk: mutable f32&, top: BlockLayout::Layer, tape: mutable f32&, first: u32, target: u32) -> f32:
             if top.call.layer.activation == Layout::Activation.Softmax:
@@ -216,13 +210,6 @@ module SpanLoss:
             return 0.0 if top.call.supervised == 0
             for output in 0..<top.call.layer.outputs |total: f32 = 0.0| -> total:
                 total <- total + (chunk[target + output] - tape[first + output]) * (chunk[target + output] - tape[first + output])
-
-        # `loss` with the squared failures the segments of the seat's sample left in shared memory, added in order.
-        def with_segments(loss: f32, seat: SpanScan::Seat) -> f32 can[Global.Read]:
-            can Global.Read:
-                total: f32 = for place in 0..<seat.segment.count |sum: f32 = loss| -> sum:
-                    sum <- sum + BlockScratch::read(place * seat.lines + seat.within)
-                return total
 
         # Turns `count` taped potentials from `first` on into rates that sum to one, as `Training::normalise` does in the model state.
         def normalise(tape: mutable f32&, first: u32, count: u32) -> void:
@@ -235,6 +222,41 @@ module SpanLoss:
                     sum <- sum + tape[first + output]
             for output in 0..<count |tape|:
                 tape[first + output] <- tape[first + output] * (1.0 / total)
+
+module SpanLoss:
+    public:
+        """
+        Adds up one sample's squared failures, which `SpanFinish::run` left
+        for each step, over this thread's segment of the block's steps, and
+        joins them to the sample's loss segment by segment in order. The
+        thread of the first segment also leaves the last step's rates in
+        the model state. `group` is this block of threads' place in its
+        network's scan of the batch.
+        """
+        def run(state: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, group: u32) -> void can[Global.Read, Global.Write]:
+            requires block.layer_count > 0 and block.steps > 0
+            top: BlockLayout::Layer = layers[block.first_layer + block.layer_count - 1]
+            seat: SpanScan::Seat = SpanScan::of(block, top.call.batch, group)
+            if seat.taking:
+                (BlockScratch::write(seat.segment.place * seat.lines + seat.within, summed(top, tape, seat)) can Global.Write)
+            Gpu::block_barrier()
+            if seat.taking and seat.segment.place == 0:
+                tape[block.losses + seat.index] <- (with_segments(tape[block.losses + seat.index], seat) can Global.Read)
+                for output in 0..<top.call.layer.outputs |state|:
+                    state[top.call.layer.rates + seat.index * top.call.layer.outputs + output] <- tape[BlockTape::taped(top.parts.rates, top.call, block.steps - 1, seat.index) + output]
+
+    private:
+        # The seat's sample's squared failures over its segment's steps, added in order.
+        def summed(top: BlockLayout::Layer, tape: f32&, seat: SpanScan::Seat) -> f32:
+            for step in seat.segment.first..<seat.segment.last |failures: f32 = 0.0| -> failures:
+                failures <- failures + tape[SpanFinish::failures_at(top, step, seat.index)]
+
+        # `loss` with the squared failures the segments of the seat's sample left in shared memory, added in order.
+        def with_segments(loss: f32, seat: SpanScan::Seat) -> f32 can[Global.Read]:
+            can Global.Read:
+                total: f32 = for place in 0..<seat.segment.count |sum: f32 = loss| -> sum:
+                    sum <- sum + BlockScratch::read(place * seat.lines + seat.within)
+                return total
 
 module ReverseSpan:
     public:
