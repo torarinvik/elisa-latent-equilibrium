@@ -38,3 +38,5 @@
   ​	print(foo) ´´´elisa
 
 * Use implicit return for last expressions in functions
+
+* Always use views rather than pointers unless you have a valid reason to use pointers instead
