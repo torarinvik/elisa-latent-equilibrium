@@ -226,6 +226,11 @@ every block does on Metal. The sums of a product are not taken in the
 order of a pass a layer at a time, so spans agree with the other passes to
 rounding and not to the bit.
 
+`run_blocks()` asks for the forward pass alone with a layer recorded. A
+pass a layer at a time and a wavefront write that layer's rates to the
+chunk buffer step by step; a span leaves them on its tape of rates, in the
+same order, and the host copies them from there after each block.
+
 On Metal, a chunk that leaves the weights still, as `predict`, `evaluate`
 and any call with `eta=0` and no momentum, Adam or alignment do, runs only
 the forward pass, in blocks of 64 steps, with every layer's error neurons

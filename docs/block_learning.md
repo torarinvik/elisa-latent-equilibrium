@@ -42,3 +42,24 @@ while `damping_floor` is at least 0.001. After a probe or a change of
 damping the host inverts the factors, or, for layers of 256 neurons or
 inputs and more, the device's solver library does; [the backends'
 notes](backends.md#block-learning) say how.
+
+## A forward pass in blocks
+
+`run_blocks()` on a `MultilayerGLE` advances the network over inputs in
+blocks and returns a layer's rates, without targets and without moving a
+weight. Each block is the forward pass `train_blocks()` tapes, so it costs
+what that pass costs: where the backend takes a block's layers as spans, a
+long sequence takes a few launches per layer however many steps it has.
+That makes it the way to score a network trained in blocks:
+
+```python
+model.reset_state()
+rates = model.run_blocks(inputs, block=len(inputs), dt=0.05, tau_m=0.05, tau_r=0.05)
+```
+
+`rates` is a read-only FP32 snapshot of shape `(steps, batch, width)` of
+the layer `record_layer` selects, the output layer by default. It agrees
+with `run()` on silent signals with `record_layer` set, to rounding. The
+network's state moves on over the sequence, so `reset_state()` starts the
+next one afresh.
+

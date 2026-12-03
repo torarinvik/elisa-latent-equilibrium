@@ -4,7 +4,7 @@ from array import array
 from operator import index
 from types import SimpleNamespace
 
-from ._blocks import BlockLearner, train_blocks
+from ._blocks import BlockLearner, run_blocks, train_blocks
 from ._arguments import (_alignment, _buffer, _check_time_constants, _eta_scale, _finite_fp32, _matrix,
                          _step_parameters, _thread_count, _time_constants, _weight_keep)
 from ._descent import (_check_moments, _descent, _restore_moments, _start_entry_moments, _start_layer_moments,
@@ -424,6 +424,19 @@ class MultilayerGLE(NetworkWorkflow):
                             momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon, damping=damping,
                             curvature_decay=curvature_decay, trust=trust, probe_seed=probe_seed,
                             probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound)
+
+    def run_blocks(self, inputs, *, block, dt, tau_m, tau_r, record_layer=-1):
+        """Advance over inputs in blocks of `block` steps, on a GPU, and return a layer's rates.
+
+        Nothing is taught and no weight moves: each block is the forward
+        pass train_blocks() tapes, so on a backend that takes a block's
+        layers as spans, scoring a long sequence costs a few launches per
+        layer. Returns a read-only FP32 snapshot of the rates of the layer
+        record_layer selects, the last by default, with shape (steps,
+        batch, selected width). The network's state moves on over the
+        sequence as in run(); reset_state() starts the next one afresh.
+        """
+        return run_blocks(self, inputs, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, record_layer=record_layer)
 
     def _models(self, dt):
         """One model per layer for the CPU backend, or none when every layer is plain."""

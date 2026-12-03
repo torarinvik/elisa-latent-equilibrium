@@ -7,6 +7,7 @@ is left out, or estimated by the layers' error neurons with a gain per
 neuron that later blocks fit.
 """
 from array import array
+from operator import index
 
 from ._arguments import _finite_fp32, _step_parameters, _weight_keep
 from ._curvature import Curvature, preconditioner_for
@@ -208,6 +209,40 @@ def train_blocks(model, inputs, targets, **options):
     if steps == 0 or len(wanted) != steps * first.batch * last.outputs:
         raise ValueError("inputs and targets must contain the same number of frames, and at least one")
     return _train(model, frames, wanted, first.batch, steps, **options)
+
+
+def run_blocks(model, inputs, *, block, dt, tau_m, tau_r, record_layer):
+    """What `MultilayerGLE.run_blocks` does, for the model it is called on."""
+    from . import _sequence_buffer
+    gpu, first, last = model._gpu, model._layers[0], model._layers[-1]
+    if gpu is None or not gpu.learns_blocks:
+        raise RuntimeError("block passes run on a GPU backend that has the block kernels")
+    recorded = _recorded_layer(len(model._layers), record_layer)
+    frames = _sequence_buffer(inputs, first.batch, first.inputs, "inputs")
+    steps = len(frames) // (first.batch * first.inputs)
+    if steps == 0:
+        raise ValueError("inputs must contain at least one frame")
+    _, *integration = _step_parameters(1, dt, tau_m, tau_r, 0.0)
+    settings = _settings(block, "zero", 1.0, 0.0, None, 0.0, integration[0])
+    width = model._layers[recorded].outputs
+    trajectory = array("f", bytes(4 * steps * first.batch * width))
+    silence = array("f", bytes(4 * steps * first.batch * last.outputs))
+    # Nothing is taught: the signals are silent, no phase follows the tapes, and no weight decays.
+    plan = BlockPlan(phases=_TAPE, continues=0, probing=0, seed=0, feeds_back=0, supervised=0, record_layer=recorded,
+                     passes=_PASSES, **settings)
+    gpu.run_blocks(frames, silence, first.batch, steps, (*integration, 1.0), plan, trajectory=trajectory)
+    model._steps += steps
+    model._block_learner.continues = False
+    return memoryview(trajectory).toreadonly().cast("B").cast("f", (steps, first.batch, width))
+
+
+def _recorded_layer(layer_count, record_layer):
+    """The place of the layer `record_layer` selects, counted from the end where it is negative."""
+    place = index(record_layer)
+    place += layer_count if place < 0 else 0
+    if not 0 <= place < layer_count:
+        raise IndexError("record_layer is out of range")
+    return place
 
 
 def train_population_blocks(population, inputs, targets, **options):

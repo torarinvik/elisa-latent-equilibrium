@@ -117,7 +117,10 @@ module BlockRun:
         network. Returns zero on success, else the status of the call that
         failed. `losses` receives each network's mean squared failure over
         the chunk where the blocks were taped, and `trajectory`, where it is
-        not zero, the recorded layer's rates at every step.
+        not zero, the recorded layer's rates at every step. A pass a layer
+        at a time and a wavefront write those to the chunk buffer step by
+        step; a span leaves them on the tapes, from where they are copied
+        after each block.
         """
         def run(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, inputs: uintptr, signals: uintptr, losses: mutable f32&, trajectory: uintptr) -> i32 can[Unsafe.PointerCast]:
             requires plan.length > 0 and chunk.steps > 0
@@ -129,6 +132,7 @@ module BlockRun:
             status <- zero_losses(trainer, sizes) if status == 0 and BlockPhases::asks(plan, BlockPhases::TAPES)
             for block in 0..<BlockTable::count(chunk, plan) |status|:
                 status <- BlockLaunch::block(trainer, plan, sizes, BlockTable::call_for(chunk, plan, sizes, block)) if status == 0
+                status <- keep_taped_rates(trainer, layers, chunk, sizes, block, BlockTable::call_for(chunk, plan, sizes, block).steps) if status == 0 and records_from_tapes(chunk, plan)
             status <- read_losses(trainer, chunk, sizes, losses) if status == 0
             status <- Driver::copy_to_host(trajectory, Buffer::float_at(&trainer.workspace.chunk, chunk.capture_offset), Plan::capture_count(chunk) * size_of(f32)) if status == 0 and trajectory != 0 and chunk.capture_stride != 0
             # A failed chunk may leave work queued. Let it drain before reporting.
@@ -137,6 +141,21 @@ module BlockRun:
             status
 
     private:
+        # Whether the recorded layer's rates are taken from the tapes: a span tapes them and writes nothing to the chunk buffer.
+        def records_from_tapes(chunk: Layout::ChunkPlan, plan: BlockHost::Plan) -> bool:
+            chunk.capture_stride != 0 and chunk.record_layer < chunk.layer_count and BlockPhases::spans(plan) and BlockPhases::asks(plan, BlockPhases::TAPES)
+
+        """
+        Queues the copy of the recorded layer's rates over block `block`,
+        of `steps` steps, from each network's tape of rates to the chunk
+        buffer. The tape keeps a layer's rates step by step and sample by
+        sample, as the chunk buffer keeps the recorded ones.
+        """
+        def keep_taped_rates(trainer: Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes, block: u32, steps: u32) -> i32:
+            requires chunk.record_layer < chunk.layer_count
+            for network in 0..<sizes.networks |status: i32 = 0| -> status:
+                status <- Driver::copy_on_device_async(Buffer::float_at(&trainer.workspace.chunk, chunk.capture_offset + (network * chunk.steps + block * sizes.steps) * chunk.capture_stride), Buffer::float_at(&trainer.workspace.blocks.values, BlockBuffer::parts_of(layers, sizes, chunk.record_layer, network).rates), (steps * chunk.capture_stride).usize() * size_of(f32), trainer.stream) if status == 0
+
         # Starts each network's samples' losses at zero.
         def zero_losses(trainer: Host::Trainer&, sizes: BlockHost::Sizes) -> i32:
             status: mutable i32 = 0
