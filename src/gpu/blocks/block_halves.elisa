@@ -9,9 +9,10 @@ precision allows; a value past the largest finite half is held at it.
 
 An operand may instead be split in two: a high half, as narrowing leaves
 it, and a low half that holds what the high half misses, raised by
-`HalfLayout::Split::RAISE`. A product of split operands sums the high
-halves' product with each operand's low halves times the other's high
-halves, which together come close to the single-precision product.
+`HalfLayout::Split::RAISE`. A product of a narrowed operand and a split one
+sums the narrowed halves times the split operand's high halves and times
+its low halves, which together keep the split operand's values as closely
+as single precision does.
 
 Narrowing one operand takes three launches: `largest` leaves each block of
 threads' largest magnitude among the scales, `scale` folds those into the

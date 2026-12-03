@@ -258,23 +258,23 @@ product reads, so the host never waits for a power.
 
 A half keeps eleven significant bits. A nearly saturated neuron's rate
 tells what it does by how far it stays from its bound, of which a half
-keeps only a few bits, so the forward pass's products split each operand
-in two: high halves, the narrowed copy, and low halves that hold what the
-high halves missed, multiplied by 2,048 so that they keep all of a half's
-bits. Each such product is three products of the matrix library summed
-into one result: each operand's low halves times the other's high halves,
-at the scale divided by 2,048, then the high halves' product. Only the low
-halves' own product is left out, about a four-millionth of the whole, so
-the rates come close to those of single precision while the matrix units
-still take every term. The reverse's and the gradient's products, whose
-credits and sums learning tolerates rounding in, read the high halves
-alone, at a third of the cost.
+keeps only a few bits, so the forward pass's products split each layer's
+inputs in two: high halves, the narrowed copy, and low halves that hold
+what the high halves missed, multiplied by 2,048 so that they keep all of
+a half's bits. Each such product is two products of the matrix library
+summed into one result: the weights' halves times the inputs' low halves,
+at the scale divided by 2,048, then times their high halves. The inputs
+thus reach the next layer as closely as single precision keeps them,
+while the matrix units take every term. A weight's last bits carry no
+such meaning, so the weights are narrowed to high halves alone, as are
+the operands of the reverse's and the gradient's products, whose credits
+and sums learning tolerates rounding in, at half the cost.
 
 The forward pass splits each layer's inputs, the reverse narrows the
 credits it carries down, and the gradient narrows only what neither left
-it; every product narrows or splits the weights it reads. Only the high
-halves of each layer's inputs are kept from the forward pass to the
-gradient. The low halves of the inputs, the credits and the weights each
+it; every product narrows the weights it reads. Only the high halves of
+each layer's inputs are kept from the forward pass to the gradient. The
+low halves of the inputs, the credits and the weights each
 take one region, with room for the largest layer, that every layer and
 network uses in turn, since the products run one after another and the
 gradient reads a layer's credits right after the carry narrows them.

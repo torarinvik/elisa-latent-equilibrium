@@ -1,6 +1,6 @@
 """Half-precision matrix products in block learning: they learn as single-precision ones do, to half precision, and
-the forward pass's products, which split each operand in two halves, come close to single precision."""
-from math import sin
+the forward pass's products, which split each layer's inputs in two halves, keep the inputs to single precision."""
+from math import frexp, ldexp, sin
 import unittest
 
 from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
@@ -11,9 +11,11 @@ BATCH, WIDTHS, STEPS = 4, (3, 48, 32, 5), 80
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 # A half-precision operand keeps eleven significant bits, so sums of products agree to about one part in a thousand.
 RELATIVE = 5e-3
-# A split operand's two halves keep twenty-two, so products of split operands differ from single-precision ones by
-# little more than the order in which their terms are summed.
+# Split inputs' two halves keep twenty-two, so where the weights fit in one half, the forward pass's products differ
+# from single-precision ones by little more than the order in which their terms are summed.
 SPLIT_RELATIVE = 2e-6
+# The significant bits of a half.
+HALF_BITS = 11
 
 
 # Operands this small are subnormal in half precision, where only a few bits remain, unless scaled up first.
@@ -33,6 +35,16 @@ def targets_of(network=0, size=1.):
 def parameters(checkpoint):
     """Every weight and bias of one network's checkpoint, in order."""
     return [value for layer in checkpoint["layers"] for name in ("weights", "bias") for value in layer[name]]
+
+
+def held_by_halves(checkpoint):
+    """The checkpoint with every weight rounded to the significant bits of a half, so that half precision, scaled
+    by a power of two, holds each one exactly."""
+    def rounded(value):
+        fraction, exponent = frexp(value)
+        return ldexp(round(ldexp(fraction, HALF_BITS)), exponent - HALF_BITS)
+    return {**checkpoint, "layers": [{**layer, "weights": [rounded(value) for value in layer["weights"]]}
+                                     for layer in checkpoint["layers"]]}
 
 
 def trained(matrix_precision, size=1., **choice):
@@ -75,12 +87,13 @@ class MatrixPrecision(unittest.TestCase):
         self.assert_close(weights, expected_weights, "parameters")
 
     def test_a_forward_pass_with_half_products_records_the_rates_of_single_products(self):
-        """Every product of a forward pass splits its operands, so the rates agree far more closely than the
-        eleven bits of one half would allow, for tiny inputs as for usual ones."""
+        """Every product of a forward pass splits its inputs, so with weights that halves hold exactly, the rates
+        agree far more closely than the eleven bits of one half would allow, for tiny inputs as for usual ones."""
+        checkpoint = held_by_halves(MultilayerGLE.from_widths(BATCH, WIDTHS, seed=1).state_dict())
         for size, layer in ((1., 1), (1., 2), (TINY, 2)):
             recorded = []
             for matrix_precision in ("half", "single"):
-                model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=1, device=BLOCK_DEVICE)
+                model = MultilayerGLE.from_state_dict(checkpoint, device=BLOCK_DEVICE)
                 rates = model.run_blocks(inputs_of(size=size), block=STEPS, record_layer=layer,
                                          matrix_precision=matrix_precision, **INTEGRATION)
                 recorded.append([value for step in rates.tolist() for sample in step for value in sample])
