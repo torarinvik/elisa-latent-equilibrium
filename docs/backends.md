@@ -461,6 +461,19 @@ GPUs, HIP, hipBLAS and rocSOLVER
 [`src/gpu/rocm.elisa`](../src/gpu/rocm.elisa) each pair one driver with
 the host.
 
+The host queues copies and launches on a trainer's stream and goes on
+while the device runs them. Until the stream has run them, host memory a
+copy fills still holds its old values, and host memory a copy reads must
+not change. So work queued has a type of its own
+([`src/gpu/gpu_queue.elisa`](../src/gpu/gpu_queue.elisa)), queued or
+arrived. Only waiting for the stream turns queued work into arrived work,
+and whatever reads the losses, solver reports or event times that copies
+and launches leave takes the arrived work. The compiler then refuses a
+read before the wait, and since queued work must be used up, it also
+refuses an entry point that returns before waiting. The wait happens
+even after a failure, so a failed chunk's leftover work has drained
+before the trainer is used again.
+
 The kernels ([`src/gpu/gpu_kernels.elisa`](../src/gpu/gpu_kernels.elisa))
 use the standard library's GPU module, so the same source compiles for
 both. For CUDA they are compiled to PTX, which the NVIDIA driver compiles

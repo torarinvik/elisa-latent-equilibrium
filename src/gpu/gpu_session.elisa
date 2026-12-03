@@ -29,8 +29,9 @@ module Phases:
                 destroy_each((events.cast[uintptr&] can Unsafe.PointerCast), count)
                 free(events)
 
-        # Adds each phase's duration, summed over layers, to `phase_seconds`.
-        def collect(events: uintptr&, plan: Layout::ChunkPlan, phase_seconds: mutable f64&) -> i32:
+        # Adds each phase's duration, summed over layers, to `phase_seconds`, once the work that recorded the events has arrived.
+        def collect(events: uintptr&, plan: Layout::ChunkPlan, phase_seconds: mutable f64&, arrived: Queue::Work[Arrived]&) -> i32:
+            requires Queue::status_of(arrived) == 0
             status: mutable i32 = 0
             for index in 0..<plan.layer_count |status, phase_seconds|:
                 for phase in 0..<Matrices::phase_count(plan) |status, phase_seconds|:
@@ -430,19 +431,17 @@ module Session:
             Buffer::bytes[f32](&blocks.values) + Buffer::bytes[f32](&blocks.curvature) + Buffer::bytes[f32](&blocks.solver_work) + Buffer::bytes[BlockLayout::Layer](&blocks.table) + Buffer::bytes[u32](&blocks.batches) + Buffer::bytes[u16](&blocks.halves) + Buffer::bytes[f32](&blocks.scales)
 
         def run_plan(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan, source: ChunkSource, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr) -> i32 can[Unsafe.PointerCast]:
-            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
-            status <- upload(trainer, layers, plan, source) if status == 0
-            status <- Driver::record_event(trainer.start, trainer.stream) if status == 0
-            status <- execute(trainer, layers, plan, phase_seconds) if status == 0
-            status <- queue_losses(trainer, plan) if status == 0 and plan.supervised != 0
-            status <- Driver::record_event(trainer.end, trainer.stream) if status == 0
-            status <- Driver::synchronize_event(trainer.end) if status == 0
-            status <- download(trainer, plan, losses, trajectory, gpu_seconds) if status == 0
-            # A failed chunk may leave work queued. Let it drain before reporting.
-            if status != 0:
-                _ = Driver::synchronize_stream(trainer.stream)
+            arrived: Queue::Work[Arrived] =
+                status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+                status <- upload(trainer, layers, plan, source) if status == 0
+                status <- Driver::record_event(trainer.start, trainer.stream) if status == 0
+                status <- execute(trainer, layers, plan, phase_seconds) if status == 0
+                status <- queue_losses(trainer, plan) if status == 0 and plan.supervised != 0
+                status <- Driver::record_event(trainer.end, trainer.stream) if status == 0
+                Queue::waited(Queue::queued(trainer.stream, status))
             memory_bytes[0] <- workspace_bytes(&trainer.workspace).u64()
-            status
+            status: i32 = download(trainer, plan, losses, trajectory, gpu_seconds, &arrived)
+            Queue::finished(move arrived, status)
 
         def upload(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan, source: ChunkSource) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = Buffer::reserve[f32](&trainer.workspace.chunk, plan.capture_offset.usize() + Plan::capture_count(plan))
@@ -478,18 +477,24 @@ module Session:
 
         def timed_run(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan, phase_seconds: mutable f64&, events: uintptr) -> i32 can[Unsafe.PointerCast]:
             return Message::MATRIX_FAILURE if events == 0
-            status: mutable i32 = Matrices::run(trainer, layers, plan, events)
-            status <- Phases::collect((events.cast[uintptr&] can Unsafe.PointerCast), plan, phase_seconds) if status == 0
-            Phases::destroy(events, event_count(plan))
-            status
+            arrived: Queue::Work[Arrived] = Queue::waited(Queue::queued(trainer.stream, Matrices::run(trainer, layers, plan, events)))
+            status: i32 =
+                collected: i32 = Phases::collect((events.cast[uintptr&] can Unsafe.PointerCast), plan, phase_seconds, &arrived) if Queue::status_of(&arrived) == 0 else Queue::status_of(&arrived)
+                Phases::destroy(events, event_count(plan))
+                collected
+            Queue::finished(move arrived, status)
 
-        def download(trainer: Host::Trainer&, plan: Layout::ChunkPlan, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&) -> i32 can[Unsafe.PointerCast]:
-            status: mutable i32 = read_seconds(trainer, gpu_seconds)
-            status <- read_losses(trainer, plan, losses) if status == 0 and plan.supervised != 0
+        # Once the chunk's work has arrived, hands out its time on the device, its losses and its recorded rates. Returns the work's status where it failed.
+        def download(trainer: Host::Trainer&, plan: Layout::ChunkPlan, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, arrived: Queue::Work[Arrived]&) -> i32 can[Unsafe.PointerCast]:
+            return Queue::status_of(arrived) if Queue::status_of(arrived) != 0
+            status: mutable i32 = read_seconds(trainer, gpu_seconds, arrived)
+            status <- read_losses(trainer, plan, losses, arrived) if status == 0 and plan.supervised != 0
             status <- Driver::copy_to_host(trajectory, Buffer::float_at(&trainer.workspace.chunk, plan.capture_offset), Plan::capture_count(plan) * size_of(f32)) if status == 0 and plan.capture_stride != 0
             status
 
-        def read_seconds(trainer: Host::Trainer&, gpu_seconds: mutable f64&) -> i32:
+        # The device's time between the events that bracket the chunk, which the arrived work recorded.
+        def read_seconds(trainer: Host::Trainer&, gpu_seconds: mutable f64&, arrived: Queue::Work[Arrived]&) -> i32:
+            requires Queue::status_of(arrived) == 0
             elapsed: (status: i32, seconds: f64) = Phases::seconds_between(trainer.start, trainer.end)
             gpu_seconds[0] <- elapsed.seconds
             elapsed.status
@@ -500,8 +505,9 @@ module Session:
             status <- Driver::copy_to_host_async(trainer.workspace.loss_totals.address, trainer.workspace.losses.address, plan.network_count.usize() * size_of(f64), trainer.stream) if status == 0
             status
 
-        # Each loss is the mean squared error over every output of every step of one network.
-        def read_losses(trainer: Host::Trainer&, plan: Layout::ChunkPlan, losses: mutable f32&) -> i32 can[Unsafe.PointerCast]:
+        # Each loss is the mean squared error over every output of every step of one network, from the summed errors the arrived work copied to the host.
+        def read_losses(trainer: Host::Trainer&, plan: Layout::ChunkPlan, losses: mutable f32&, arrived: Queue::Work[Arrived]&) -> i32 can[Unsafe.PointerCast]:
+            requires Queue::status_of(arrived) == 0
             for network in 0..<plan.network_count |losses|:
                 losses[network] <- (Pinned::double_at(&trainer.workspace.loss_totals, network) / (plan.signal_stride.f64() * plan.steps.f64())).f32()
             0

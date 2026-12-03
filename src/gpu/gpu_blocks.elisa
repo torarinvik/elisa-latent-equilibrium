@@ -21,7 +21,8 @@ module BlockStore:
         Makes `store` hold at least `values` values. A new buffer starts as
         zeroes and takes the first `kept` values of the one it replaces, so
         what the networks keep from call to call outlives a longer chunk.
-        The stream has drained when a new buffer takes over.
+        The stream has drained when a new buffer takes over, so the old one
+        is freed only once nothing queued reads it.
         """
         def reserve(store: mutable Buffers::Device[f32]&, stream: uintptr, values: usize, kept: usize) -> i32:
             ensure result != 0 or store.count >= values
@@ -31,8 +32,7 @@ module BlockStore:
                 status: mutable i32 = Driver::allocate(&larger, values * size_of(f32))
                 status <- Driver::zero_async(larger, values * size_of(f32), stream) if status == 0
                 status <- Driver::copy_on_device_async(larger, store.address, smaller(kept, store.count) * size_of(f32), stream) if status == 0 and store.address != 0 and kept > 0
-                status <- Driver::synchronize_stream(stream) if status == 0
-                (status: status, address: larger)
+                (status: Queue::outcome(Queue::waited(Queue::queued(stream, status))), address: larger)
             if filled.status == 0:
                 Buffer::release[f32](store)
                 store.address <- filled.address
@@ -134,21 +134,20 @@ module BlockRun:
         def run(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, inputs: uintptr, signals: uintptr, losses: mutable f32&, trajectory: uintptr) -> i32 can[Unsafe.PointerCast]:
             requires plan.length > 0 and chunk.steps > 0
             sizes: BlockHost::Sizes = BlockBuffer::sizes(layers, chunk, plan)
-            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
-            status <- BlockStore::reserve(&trainer.workspace.blocks.values, trainer.stream, BlockBuffer::value_count(sizes).usize(), BlockBuffer::tapes_start(sizes).usize()) if status == 0
-            status <- BlockStore::reserve_halves(trainer, layers, chunk, sizes) if status == 0 and plan.products == BlockHost::Products.Half and BlockPhases::spans(plan)
-            status <- BlockStore::stage_chunk(trainer, chunk, inputs, signals) if status == 0
-            status <- BlockStore::stage_table(&trainer.workspace.blocks, trainer.stream, layers, chunk, plan) if status == 0
-            status <- zero_losses(trainer, sizes) if status == 0 and BlockPhases::asks(plan, BlockPhases::TAPES)
-            for block in 0..<BlockTable::count(chunk, plan) |status|:
-                status <- BlockLaunch::block(trainer, plan, sizes, BlockTable::call_for(chunk, plan, sizes, block)) if status == 0
-                status <- keep_taped_rates(trainer, layers, chunk, sizes, block, BlockTable::call_for(chunk, plan, sizes, block).steps) if status == 0 and records_from_tapes(chunk, plan)
-            status <- read_losses(trainer, chunk, sizes, losses) if status == 0
-            status <- Driver::copy_to_host(trajectory, Buffer::float_at(&trainer.workspace.chunk, chunk.capture_offset), Plan::capture_count(chunk) * size_of(f32)) if status == 0 and trajectory != 0 and chunk.capture_stride != 0
-            # A failed chunk may leave work queued. Let it drain before reporting.
-            if status != 0:
-                _ = Driver::synchronize_stream(trainer.stream)
-            status
+            arrived: Queue::Work[Arrived] =
+                status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+                status <- BlockStore::reserve(&trainer.workspace.blocks.values, trainer.stream, BlockBuffer::value_count(sizes).usize(), BlockBuffer::tapes_start(sizes).usize()) if status == 0
+                status <- BlockStore::reserve_halves(trainer, layers, chunk, sizes) if status == 0 and plan.products == BlockHost::Products.Half and BlockPhases::spans(plan)
+                status <- BlockStore::stage_chunk(trainer, chunk, inputs, signals) if status == 0
+                status <- BlockStore::stage_table(&trainer.workspace.blocks, trainer.stream, layers, chunk, plan) if status == 0
+                status <- zero_losses(trainer, sizes) if status == 0 and BlockPhases::asks(plan, BlockPhases::TAPES)
+                for block in 0..<BlockTable::count(chunk, plan) |status|:
+                    status <- BlockLaunch::block(trainer, plan, sizes, BlockTable::call_for(chunk, plan, sizes, block)) if status == 0
+                    status <- keep_taped_rates(trainer, layers, chunk, sizes, block, BlockTable::call_for(chunk, plan, sizes, block).steps) if status == 0 and records_from_tapes(chunk, plan)
+                status <- queue_losses(trainer, sizes) if status == 0
+                Queue::waited(Queue::queued(trainer.stream, status))
+            status: i32 = handed_out(trainer, chunk, sizes, losses, trajectory, &arrived)
+            Queue::finished(move arrived, status)
 
     private:
         # Whether the recorded layer's rates are taken from the tapes: a span tapes them and writes nothing to the chunk buffer.
@@ -173,20 +172,24 @@ module BlockRun:
                 status <- Driver::zero_async(Buffer::float_at(&trainer.workspace.blocks.values, BlockBuffer::losses(sizes, network)), sizes.batch.usize() * size_of(f32), trainer.stream) if status == 0
             status
 
-        """
-        Copies each network's samples' losses behind the chunk's last block,
-        waits for them, and hands out each network's mean squared failure:
-        its samples' losses added in order, over its outputs of every step.
-        """
-        def read_losses(trainer: mutable Host::Trainer&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes, losses: mutable f32&) -> i32 can[Unsafe.PointerCast]:
+        # Queues the copy of each network's samples' losses behind the chunk's last block, into host memory kept for them.
+        def queue_losses(trainer: mutable Host::Trainer&, sizes: BlockHost::Sizes) -> i32:
             status: mutable i32 = Pinned::reserve[f32](&trainer.workspace.blocks.losses, (sizes.networks * sizes.batch).usize())
             for network in 0..<sizes.networks |status|:
                 status <- Driver::copy_to_host_async(trainer.workspace.blocks.losses.address + (network * sizes.batch).usize() * size_of(f32), Buffer::float_at(&trainer.workspace.blocks.values, BlockBuffer::losses(sizes, network)), sizes.batch.usize() * size_of(f32), trainer.stream) if status == 0
-            status <- Driver::synchronize_stream(trainer.stream) if status == 0
-            if status == 0:
-                for network in 0..<sizes.networks |losses|:
-                    losses[network] <- summed(&trainer.workspace.blocks.losses, network * sizes.batch, sizes.batch) / (chunk.signal_stride * chunk.steps).f32()
             status
+
+        """
+        Once the chunk's work has arrived, hands out each network's mean
+        squared failure, its samples' losses added in order over its outputs
+        of every step, and copies the recorded rates out. Returns the work's
+        status where it failed, else that of the copy.
+        """
+        def handed_out(trainer: Host::Trainer&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes, losses: mutable f32&, trajectory: uintptr, arrived: Queue::Work[Arrived]&) -> i32 can[Unsafe.PointerCast]:
+            return Queue::status_of(arrived) if Queue::status_of(arrived) != 0
+            for network in 0..<sizes.networks |losses|:
+                losses[network] <- summed(&trainer.workspace.blocks.losses, network * sizes.batch, sizes.batch) / (chunk.signal_stride * chunk.steps).f32()
+            Driver::copy_to_host(trajectory, Buffer::float_at(&trainer.workspace.chunk, chunk.capture_offset), Plan::capture_count(chunk) * size_of(f32)) if trajectory != 0 and chunk.capture_stride != 0 else 0
 
         # Adds `count` values from value `first` on, in order.
         def summed(values: Buffers::Pinned[f32]&, first: u32, count: u32) -> f32 can[Unsafe.PointerCast]:

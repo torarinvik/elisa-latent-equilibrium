@@ -193,7 +193,7 @@ module NewtonTurns:
                 reserved: i32 = Pinned::reserve[u32](&trainer.workspace.blocks.reports, (call.networks * each).usize())
                 for network in 0..<call.networks |status: i32 = reserved| -> status:
                     status <- Driver::copy_to_host_async(trainer.workspace.blocks.reports.address + (network * each).usize() * size_of(u32), Buffer::float_at(&trainer.workspace.blocks.curvature, NewtonLayout::statuses(call, network)), each.usize() * size_of(u32), trainer.stream) if status == 0
-            Driver::synchronize_stream(trainer.stream) if copied == 0 else copied
+            Queue::outcome(Queue::waited(Queue::queued(trainer.stream, copied)))
 
         # The step's products and its bound, then the block's step.
         def stepped(trainer: mutable Host::Trainer&, turn: Sequences::Turn, schedule: Sequences::Schedule) -> i32 can[Unsafe.PointerCast]:
@@ -224,7 +224,9 @@ module SequenceRun:
                 for block in 0..<chunk.steps / plan.length |progress: Sequences::Taken = Sequences::Taken{status: started, outcome: Sequences::Outcome{blocks: 0, probes: 0, refused: 0}}| -> progress:
                     progress <- next(trainer, Sequences::Turn{chunk: chunk, plan: plan, sizes: sizes, block: block}, given, schedule, progress.outcome) if progress.status == 0 and progress.outcome.refused == 0
             found.outcome <- taken.outcome
-            drained(trainer, read_losses(trainer, chunk, plan, found) if taken.status == 0 else taken.status)
+            arrived: Queue::Work[Arrived] = Queue::waited(Queue::queued(trainer.stream, taken.status))
+            status: i32 = read_losses(trainer, chunk, plan, found, &arrived)
+            Queue::finished(move arrived, status)
 
     private:
         # The block buffer reserved, with room for half-precision operands where the plan asks for them, the chunk staged or gathered and the table staged, and room for every block's losses, the losses starting at zero.
@@ -278,22 +280,15 @@ module SequenceRun:
             NewtonTurns::taken(trainer, turn, given, schedule, outcome)
 
         """
-        Waits for the losses of every block of the chunk and hands out each
-        block's mean squared failure for each network: its samples' losses
-        added in order, over its outputs of every step.
+        Once the chunk's work has arrived, hands out each block's mean
+        squared failure for each network: its samples' losses added in
+        order, over its outputs of every step. Returns the work's status.
         """
-        def read_losses(trainer: Host::Trainer&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, found: mutable Sequences::Found&) -> i32 can[Unsafe.PointerCast]:
-            status: i32 = Driver::synchronize_stream(trainer.stream)
-            if status == 0:
+        def read_losses(trainer: Host::Trainer&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, found: mutable Sequences::Found&, arrived: Queue::Work[Arrived]&) -> i32 can[Unsafe.PointerCast]:
+            if Queue::status_of(arrived) == 0:
                 for place in 0..<chunk.steps / plan.length * chunk.network_count |found|:
                     found.losses[place.usize()] <- summed(&trainer.workspace.blocks.losses, place * chunk.batch, chunk.batch) / (chunk.signal_stride * plan.length).f32()
-            status
-
-        # `status`, once the stream has drained where it is a failure: a failed call may leave work queued.
-        def drained(trainer: Host::Trainer&, status: i32) -> i32:
-            if status != 0:
-                _ = Driver::synchronize_stream(trainer.stream)
-            status
+            Queue::status_of(arrived)
 
         # Adds `count` values from value `first` on, in order.
         def summed(values: Buffers::Pinned[f32]&, first: u32, count: u32) -> f32 can[Unsafe.PointerCast]:

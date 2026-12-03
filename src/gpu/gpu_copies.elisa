@@ -52,19 +52,17 @@ module Copies:
             trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
             copied_over(trainer, &trainer.workspace.blocks.curvature, first, source, "the curvature buffer holds fewer values than given", message)
 
-        # Copies `count` values from host memory `source` to device address `destination` behind the work queued before, and waits for the copy.
+        # Copies `count` values from host memory `source` to device address `destination` behind the work queued before, and waits for the copy, so the caller may change `source` once it returns.
         def copied_in(trainer: Host::Trainer&, destination: uintptr, source: uintptr, count: usize) -> i32:
             status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
             status <- Driver::copy_to_device_async(destination, source, count * size_of(f32), trainer.stream) if status == 0
-            status <- Driver::synchronize_stream(trainer.stream) if status == 0
-            status
+            Queue::outcome(Queue::waited(Queue::queued(trainer.stream, status)))
 
-        # Copies `count` values from device address `source` to host memory `destination` behind the work queued before, and waits for the copy.
+        # Copies `count` values from device address `source` to host memory `destination` behind the work queued before, and waits for the copy, so the caller may read `destination` once it returns.
         def copied_out(trainer: Host::Trainer&, destination: uintptr, source: uintptr, count: usize) -> i32:
             status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
             status <- Driver::copy_to_host_async(destination, source, count * size_of(f32), trainer.stream) if status == 0
-            status <- Driver::synchronize_stream(trainer.stream) if status == 0
-            status
+            Queue::outcome(Queue::waited(Queue::queued(trainer.stream, status)))
 
     private:
         # Copies `source` over `buffer` from value `first` on where it fits there, else refuses with `refusal`. Returns one on success.

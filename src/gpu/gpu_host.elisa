@@ -14,6 +14,7 @@ runs on the same state with kernels of its own.
 include "./layout.elisa"
 include "./blocks/block_layout.elisa"
 include "./host_views.elisa"
+include "./gpu_queue.elisa"
 
 extern malloc(size: usize) -> uintptr
 extern free(address: uintptr) -> void
@@ -462,7 +463,6 @@ module Matrices:
                 for index in 0..<plan.layer_count |status|:
                     status <- layer_step(trainer, Layout::dispatch_for(layers, plan, index, step), plan, step, phase_events(events, plan, index, step)) if status == 0
             status <- add_losses(trainer, plan) if status == 0 and plan.supervised != 0 and plan.steps != 0
-            status <- Driver::synchronize_stream(trainer.stream) if status == 0
             status
 
         # How many phases a layer has: forward, feedback and, when learning, the update.
