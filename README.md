@@ -346,7 +346,7 @@ neither in time nor in space. See
 
 `train_blocks()` holds the weights still for `block` steps, runs the
 exact reverse of those steps, and then moves the weights once. It runs on
-Metal, for networks whose layers have no backward weights; a
+Metal, CUDA and ROCm, for networks whose layers have no backward weights; a
 `GLEPopulation` trains all of its networks in the same launches (see
 [Train many networks together](#train-many-networks-together)).
 
@@ -409,7 +409,7 @@ classify sequences that arrive one value per step. Pass `--data` with the
 MNIST-1D pickle its authors publish to train on that instead of the
 built-in shapes, and `--device` to pick where it runs. Every step takes a
 gradient step, carried by momentum or taken by Adam when a call asks; the
-example takes plain steps, or with `--blocks` and `--device metal` learns
+example takes plain steps, or with `--blocks` and a GPU `--device` learns
 from exact credit over blocks with Gauss-Newton steps.
 
 ### Phaseless Alignment Learning
@@ -469,7 +469,7 @@ own; the networks share one count of Adam steps.
 `to_device(inputs, targets)` packs a chunk once and keeps it on the
 population's device as two `DeviceChunk`s, which `train()` takes in place of
 buffers: a chunk trained on again and again then crosses to a CUDA or ROCm
-device once rather than with every call. On Metal,
+device once rather than with every call. On a GPU,
 `train_blocks()` trains every network with exact credit over blocks, as
 `MultilayerGLE.train_blocks()` does, with gains, moments and Gauss-Newton
 curvature of its own, and returns one loss per network; the trust region

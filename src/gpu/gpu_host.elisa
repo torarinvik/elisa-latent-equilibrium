@@ -8,9 +8,11 @@ The kernels arrive compiled from `gpu_kernels.elisa`: as PTX text, which the
 CUDA driver compiles for the installed GPU, or as an AMD code object. A chunk
 runs either as one cooperative launch or, for wide layers, as matrix
 multiplies with small kernels in between. This file needs no Elisa runtime:
-it allocates with the C allocator only.
+it allocates with the C allocator only. Block learning, in `gpu_blocks.elisa`,
+runs on the same state with kernels of its own.
 """
 include "./layout.elisa"
+include "./blocks/block_layout.elisa"
 
 extern malloc(size: usize) -> uintptr
 extern free(address: uintptr) -> void
@@ -41,7 +43,25 @@ struct PinnedBuffer[Element]:
     address: mutable uintptr
     count: mutable usize
 
-# The kernels of `gpu_kernels.elisa`, loaded from their compiled form.
+"""
+The kernels of block learning, one for each phase of a block, and the most
+threads a block of each wavefront kernel may have on the device.
+"""
+struct BlockKernels:
+    transpose: mutable uintptr
+    forward: mutable uintptr
+    forward_wavefront: mutable uintptr
+    reverse: mutable uintptr
+    reverse_wavefront: mutable uintptr
+    calibrate: mutable uintptr
+    whiten: mutable uintptr
+    gradient: mutable uintptr
+    gather: mutable uintptr
+    step: mutable uintptr
+    forward_wavefront_limit: mutable u32
+    reverse_wavefront_limit: mutable u32
+
+# The kernels of `gpu_kernels.elisa`, loaded from their compiled form, with those of block learning.
 struct Kernels:
     loaded: mutable uintptr
     train_chunk: mutable uintptr
@@ -50,6 +70,19 @@ struct Kernels:
     step_weights: mutable uintptr
     sum_step_squares: mutable uintptr
     add_step_sums: mutable uintptr
+    blocks: mutable BlockKernels
+
+"""
+What block learning keeps on the device: the block buffer, which holds what
+the networks keep from call to call, then each call's share and the tapes;
+the table of every block's layers; and the host's page-locked copies of the
+table, which the host fills, and of the samples' losses.
+"""
+struct BlockWorkspace:
+    values: mutable DeviceBuffer[f32]
+    table: mutable DeviceBuffer[BlockLayer]
+    staged_table: mutable PinnedBuffer[BlockLayer]
+    losses: mutable PinnedBuffer[f32]
 
 struct Workspace:
     state: mutable DeviceBuffer[f32]
@@ -69,6 +102,7 @@ struct Workspace:
     arrivals: mutable DeviceBuffer[i64]
     # The host's copy of `losses`, which a chunk queues behind its last kernel.
     loss_totals: mutable PinnedBuffer[f64]
+    blocks: mutable BlockWorkspace
 
 struct Trainer:
     device: mutable i32
@@ -142,6 +176,11 @@ module Pinned:
             requires index.usize() < buffer.count
             (buffer.address.cast[f64&] can Unsafe.PointerCast)[index]
 
+        # Element `index` of a buffer of 32-bit floats.
+        def float_at(buffer: PinnedBuffer[f32]&, index: u32) -> f32 can[Unsafe.PointerCast]:
+            requires index.usize() < buffer.count
+            (buffer.address.cast[f32&] can Unsafe.PointerCast)[index]
+
 module Message:
     public:
         # Writes "<driver>: <driver's description of status>" for the caller.
@@ -152,6 +191,11 @@ module Message:
                 finish(message, append(message, named, "a matrix multiply or an unknown driver call failed"))
             else:
                 finish(message, append_c_text(message, named, text.cast[u8&] can Unsafe.PointerCast))
+
+        # Writes "<driver>: <text>" for the caller and returns zero, an entry point's failure.
+        def fail(message: mutable u8&, text: sview) -> i32:
+            finish(message, append(message, append(message, append(message, 0, Driver::name()), ": "), text))
+            0
 
     private:
         # Copies `text` to `message` at `offset` and returns the offset after it.

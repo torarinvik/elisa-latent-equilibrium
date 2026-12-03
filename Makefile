@@ -37,9 +37,9 @@ build/block_kernels.metal: $(BLOCK_KERNEL_SOURCES)
 	mkdir -p build
 	"$(ELISAC)" -Wnever-leak=strict -emit msl -o "$@" "$<"
 
-# The GPU host and kernels the CUDA and ROCm backends share.
-GPU_HOST_SOURCES := src/gpu/gpu_session.elisa src/gpu/gpu_host.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
-GPU_KERNEL_SOURCES := src/gpu/gpu_kernels.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+# The GPU host and kernels the CUDA and ROCm backends share; their kernels include the block kernels.
+GPU_HOST_SOURCES := src/gpu/gpu_session.elisa src/gpu/gpu_host.elisa src/gpu/gpu_blocks.elisa src/gpu/blocks/block_host.elisa src/gpu/blocks/block_layout.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+GPU_KERNEL_SOURCES := src/gpu/gpu_kernels.elisa $(BLOCK_KERNEL_SOURCES)
 
 # Where the CUDA toolkit keeps cuBLAS.
 CUDA_LIBRARIES ?= /usr/local/cuda/lib64

@@ -2,8 +2,9 @@
 
 `train_blocks()` on a `MultilayerGLE` or a `GLEPopulation` holds the
 weights still for `block` steps, runs the exact reverse of those steps,
-and then moves the weights once. [Backends](backends.md) describes how
-the Metal kernels run a block.
+and then moves the weights once. It runs on Metal, CUDA and ROCm.
+[Backends](backends.md#block-learning) describes how the GPU kernels run a
+block.
 
 ## Settings
 

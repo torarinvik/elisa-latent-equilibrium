@@ -19,6 +19,7 @@ extern cuCtxSetCurrent(context: uintptr) -> i32
 extern cuModuleLoadData(loaded: mutable uintptr&, image: uintptr) -> i32
 extern cuModuleGetFunction(kernel: mutable uintptr&, loaded: uintptr, name: cstr) -> i32
 extern cuModuleUnload(loaded: uintptr) -> i32
+extern cuFuncGetAttribute(value: mutable i32&, attribute: i32, kernel: uintptr) -> i32
 
 extern cuMemAlloc_v2(address: mutable uintptr&, bytes: usize) -> i32
 extern cuMemFree_v2(address: uintptr) -> i32
@@ -92,6 +93,10 @@ module Driver:
 
         def unload_module(loaded: uintptr) -> i32:
             cuModuleUnload(loaded)
+
+        # The most threads a block of `kernel` may have on the device, given the registers and shared memory it uses.
+        def thread_limit(limit: mutable i32&, kernel: uintptr) -> i32:
+            cuFuncGetAttribute(limit, MAX_THREADS_PER_BLOCK_ATTRIBUTE, kernel)
 
         def allocate(address: mutable uintptr&, bytes: usize) -> i32:
             cuMemAlloc_v2(address, bytes)
@@ -178,6 +183,7 @@ module Driver:
     private:
         const STREAM_NON_BLOCKING: u32 = 1
         const MULTIPROCESSOR_COUNT_ATTRIBUTE: i32 = 16
+        const MAX_THREADS_PER_BLOCK_ATTRIBUTE: i32 = 0
         const KEEP_OPERATION: i32 = 0
         const TRANSPOSE_OPERATION: i32 = 1
 

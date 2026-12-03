@@ -3,8 +3,10 @@ The C interface the CUDA and ROCm backends share: create a trainer, run
 chunks on it, read its state back, and destroy it. Every entry point makes
 the trainer's device current first, because Python may call from any
 thread. The backend's entry file includes its `Driver` before this file.
+Block learning runs chunks block by block on the same trainer.
 """
 include "./gpu_host.elisa"
+include "./gpu_blocks.elisa"
 
 extern calloc(count: usize, size: usize) -> uintptr
 
@@ -122,7 +124,55 @@ module Session:
             if address != 0 and Driver::make_current(trainer.device, trainer.context) == 0:
                 _ = Driver::release(address)
 
+        # Copies `count` values from `source` over the packed model state from value `first` on. Returns one on success.
+        def write(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Trainer& = handle.cast[Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "the model state holds fewer values than given") if first.usize() + count.usize() > trainer.workspace.state.count
+            reported(message, copied_in(trainer, Buffer::float_at(&trainer.workspace.state, first), source, count))
+
+        # Copies `count` values of the block buffer, from value `first` on, to `destination`. Returns one on success.
+        def read_blocks(handle: uintptr, destination: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Trainer& = handle.cast[Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "the block buffer holds fewer values than asked for") if first.usize() + count.usize() > trainer.workspace.blocks.values.count
+            reported(message, copied_out(trainer, destination, Buffer::float_at(&trainer.workspace.blocks.values, first), count))
+
+        # Copies `count` values from `source` over the block buffer from value `first` on. Returns one on success.
+        def write_blocks(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Trainer& = handle.cast[Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "the block buffer holds fewer values than given") if first.usize() + count.usize() > trainer.workspace.blocks.values.count
+            reported(message, copied_in(trainer, Buffer::float_at(&trainer.workspace.blocks.values, first), source, count))
+
+        """
+        Runs the phases `plan` asks of every block of one chunk of each of
+        `network_count` networks. Returns one on success, else zero with
+        `message` describing the failure. `losses` receives each network's
+        mean squared failure over the chunk where the blocks were taped.
+        """
+        def run_blocks(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockPlan&, losses: mutable f32&, trajectory: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            return Message::fail(message, "a block needs at least one step") if plan[0].length == 0 or steps == 0
+            chunk: ChunkPlan = planned(handle, layers, layer_count, network_count, batch, steps, plan[0].record_layer, plan[0].supervised, dt, tau_m, tau_r, eta, 0.0, weight_keep, AlignmentPlan{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0})
+            reported(message, BlockRun::run((handle.cast[mutable Trainer&] can Unsafe.PointerCast), layers, chunk, plan[0], inputs, signals, losses, trajectory))
+
     private:
+        # One where `status` is success, else zero with `message` describing the failure.
+        def reported(message: mutable u8&, status: i32) -> i32 can[Unsafe.PointerCast]:
+            Message::describe(message, status) if status != 0
+            1 if status == 0 else 0
+
+        # Copies `count` values from host memory `source` to device address `destination` behind the work queued before, and waits for the copy.
+        def copied_in(trainer: Trainer&, destination: uintptr, source: uintptr, count: u32) -> i32:
+            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+            status <- Driver::copy_to_device_async(destination, source, count.usize() * size_of(f32), trainer.stream) if status == 0
+            status <- Driver::synchronize_stream(trainer.stream) if status == 0
+            status
+
+        # Copies `count` values from device address `source` to host memory `destination` behind the work queued before, and waits for the copy.
+        def copied_out(trainer: Trainer&, destination: uintptr, source: uintptr, count: u32) -> i32:
+            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+            status <- Driver::copy_to_host_async(destination, source, count.usize() * size_of(f32), trainer.stream) if status == 0
+            status <- Driver::synchronize_stream(trainer.stream) if status == 0
+            status
+
         def run_from(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, source: ChunkSource, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
             status: i32 = run_plan((handle.cast[mutable Trainer&] can Unsafe.PointerCast), layers, planned(handle, layers, layer_count, network_count, batch, steps, record_layer, supervised, dt, tau_m, tau_r, eta, eta_backward, weight_keep, AlignmentPlan{deviation: deviation, rate: alignment_rate, decay: decay, seed: seed, first_step: first_step}), source, losses, trajectory, gpu_seconds, memory_bytes, phase_seconds)
             Message::describe(message, status) if status != 0
@@ -174,7 +224,31 @@ module Session:
             status <- Driver::find_kernel(&kernels.step_weights, kernels.loaded, "step_weights") if status == 0
             status <- Driver::find_kernel(&kernels.sum_step_squares, kernels.loaded, "sum_step_squares") if status == 0
             status <- Driver::find_kernel(&kernels.add_step_sums, kernels.loaded, "add_step_sums") if status == 0
+            status <- load_block_kernels(&kernels.blocks, kernels.loaded) if status == 0
             status
+
+        # The block kernels share the module of the others; a wavefront's widest block depends on the kernel and the device.
+        def load_block_kernels(blocks: mutable BlockKernels&, loaded: uintptr) -> i32:
+            status: mutable i32 = Driver::find_kernel(&blocks.transpose, loaded, "block_transpose")
+            status <- Driver::find_kernel(&blocks.forward, loaded, "block_forward") if status == 0
+            status <- Driver::find_kernel(&blocks.forward_wavefront, loaded, "block_forward_wavefront") if status == 0
+            status <- Driver::find_kernel(&blocks.reverse, loaded, "block_reverse") if status == 0
+            status <- Driver::find_kernel(&blocks.reverse_wavefront, loaded, "block_reverse_wavefront") if status == 0
+            status <- Driver::find_kernel(&blocks.calibrate, loaded, "block_calibrate") if status == 0
+            status <- Driver::find_kernel(&blocks.whiten, loaded, "block_whiten") if status == 0
+            status <- Driver::find_kernel(&blocks.gradient, loaded, "block_gradient") if status == 0
+            status <- Driver::find_kernel(&blocks.gather, loaded, "block_gather") if status == 0
+            status <- Driver::find_kernel(&blocks.step, loaded, "block_step") if status == 0
+            status <- thread_limit(&blocks.forward_wavefront_limit, blocks.forward_wavefront) if status == 0
+            status <- thread_limit(&blocks.reverse_wavefront_limit, blocks.reverse_wavefront) if status == 0
+            status
+
+        def thread_limit(limit: mutable u32&, kernel: uintptr) -> i32:
+            queried: (status: i32, value: i32) =
+                value: mutable i32 = 0
+                (status: Driver::thread_limit(&value, kernel), value: value)
+            limit[0] <- queried.value.u32() if queried.value > 0 else 0
+            queried.status
 
         # The grid-wide barrier grows too costly beyond one block per multiprocessor or compute unit.
         def read_block_limit(trainer: mutable Trainer&) -> i32:
@@ -223,9 +297,13 @@ module Session:
             Buffer::release[f64](&workspace.losses)
             Buffer::release[i64](&workspace.arrivals)
             Pinned::release[f64](&workspace.loss_totals)
+            Buffer::release[f32](&workspace.blocks.values)
+            Buffer::release[BlockLayer](&workspace.blocks.table)
+            Pinned::release[BlockLayer](&workspace.blocks.staged_table)
+            Pinned::release[f32](&workspace.blocks.losses)
 
         def workspace_bytes(workspace: Workspace&) -> usize:
-            Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[f32](&workspace.gradients) + Buffer::bytes[LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.element_sums) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals)
+            Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[f32](&workspace.gradients) + Buffer::bytes[LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.element_sums) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals) + Buffer::bytes[f32](&workspace.blocks.values) + Buffer::bytes[BlockLayer](&workspace.blocks.table)
 
         # The stream runs these in order with the chunks around them.
         def zero_ranges(trainer: Trainer&, ranges: u32&, range_count: u32) -> i32:
@@ -323,4 +401,8 @@ export fn elisa_gpu_run(handle: uintptr, layers: LayerLayout&, layer_count: u32,
 export fn elisa_gpu_run_networks(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run
 export fn elisa_gpu_keep(handle: uintptr, values: uintptr, count: u32, message: mutable u8&) -> uintptr = Session::keep
 export fn elisa_gpu_release_kept(handle: uintptr, address: uintptr) -> void = Session::release_kept
+export fn elisa_gpu_write(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::write
+export fn elisa_gpu_read_blocks(handle: uintptr, destination: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::read_blocks
+export fn elisa_gpu_write_blocks(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::write_blocks
+export fn elisa_gpu_run_blocks(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockPlan&, losses: mutable f32&, trajectory: uintptr, message: mutable u8&) -> i32 = Session::run_blocks
 export fn elisa_gpu_run_networks_kept(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run_kept

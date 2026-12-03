@@ -17,6 +17,7 @@ extern hipSetDevice(device: i32) -> i32
 extern hipModuleLoadData(loaded: mutable uintptr&, image: uintptr) -> i32
 extern hipModuleGetFunction(kernel: mutable uintptr&, loaded: uintptr, name: cstr) -> i32
 extern hipModuleUnload(loaded: uintptr) -> i32
+extern hipFuncGetAttribute(value: mutable i32&, attribute: i32, kernel: uintptr) -> i32
 
 extern hipMalloc(address: mutable uintptr&, bytes: usize) -> i32
 extern hipFree(address: uintptr) -> i32
@@ -91,6 +92,10 @@ module Driver:
 
         def unload_module(loaded: uintptr) -> i32:
             hipModuleUnload(loaded)
+
+        # The most threads a block of `kernel` may have on the device, given the registers and shared memory it uses.
+        def thread_limit(limit: mutable i32&, kernel: uintptr) -> i32:
+            hipFuncGetAttribute(limit, MAX_THREADS_PER_BLOCK_ATTRIBUTE, kernel)
 
         def allocate(address: mutable uintptr&, bytes: usize) -> i32:
             hipMalloc(address, bytes)
@@ -177,6 +182,7 @@ module Driver:
     private:
         const STREAM_NON_BLOCKING: u32 = 1
         const MULTIPROCESSOR_COUNT_ATTRIBUTE: i32 = 63
+        const MAX_THREADS_PER_BLOCK_ATTRIBUTE: i32 = 0
         const KEEP_OPERATION: i32 = 111
         const TRANSPOSE_OPERATION: i32 = 112
 

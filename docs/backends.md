@@ -125,19 +125,27 @@ learns a bias or a small layer's weights, loads sixteen values before
 adding any. Each sum still adds its terms in order, so the bits match
 taking the items one at a time.
 
-### Block learning on Metal
+### Block learning
 
 `train_blocks()` runs kernels written in Elisa
 ([`src/gpu/blocks/block_kernels.elisa`](../src/gpu/blocks/block_kernels.elisa)), which
-the compiler writes as Metal Shading Language with `-emit msl`. They
-share the neurons' arithmetic with the CUDA and ROCm kernels
-([`src/gpu/training.elisa`](../src/gpu/training.elisa)). The host
+the compiler writes as Metal Shading Language with `-emit msl` for Metal,
+and into the module of the other kernels for CUDA and ROCm. They share the
+neurons' arithmetic with the CUDA and ROCm kernels
+([`src/gpu/training.elisa`](../src/gpu/training.elisa)). The Metal host
 ([`src/gpu/metal_blocks.elisa`](../src/gpu/metal_blocks.elisa)) encodes a
-whole chunk in one command buffer, and each block takes at most one
-dispatch per phase. Each dispatch covers every network of a population:
-the table of layers holds each block's layers network by network, each
-entry pointing at its network's state and its share of the block buffer,
-and a thread finds its network from its place in the launch.
+whole chunk in one command buffer; the CUDA and ROCm host
+([`src/gpu/gpu_blocks.elisa`](../src/gpu/gpu_blocks.elisa)) queues the
+same launches on its stream and waits once, after the chunk's last block.
+Both lay out the block buffer and the table of layers as
+[`src/gpu/blocks/block_host.elisa`](../src/gpu/blocks/block_host.elisa)
+says, and each block takes at most one launch per phase. Each launch
+covers every network of a population: the table of layers holds each
+block's layers network by network, each entry pointing at its network's
+state and its share of the block buffer, and a thread finds its network
+from its place in the launch. A threadgroup below is what CUDA and ROCm
+call a block of threads; there a wavefront's threads are bounded by what
+the kernel itself allows in one block.
 
 1. The forward pass takes every sample through the block's steps and
    tapes each layer's rates. One threadgroup has one sample. Where no
@@ -181,11 +189,13 @@ and a thread finds its network from its place in the launch.
 6. The step moves the parameters, plainly, along their velocities or by
    Adam.
 
-A chunk that leaves the weights still, as `predict`, `evaluate` and any
-call with `eta=0` and no momentum, Adam or alignment do, runs only the
-forward pass, in blocks of 64 steps, with every layer's error neurons
+On Metal, a chunk that leaves the weights still, as `predict`, `evaluate`
+and any call with `eta=0` and no momentum, Adam or alignment do, runs only
+the forward pass, in blocks of 64 steps, with every layer's error neurons
 hearing from the layer above. It ends in the same state as running the
 chunk step by step, with one dispatch per block rather than per step.
+CUDA and ROCm run such a chunk as they run any other, in one launch or as
+matrix multiplies.
 
 Each network's gradient, sums for the gains and the gains themselves stay
 in a block buffer between calls, every network's first. Each network's
@@ -196,7 +206,8 @@ the tapes it uses: the rates always, the credits where it reverses, whitens
 or sums a gradient, and the smoothed credits where whitening lifts the
 credits above them. Since the tapes come last in that order, what a call
 leaves for the next one stays where the next one reads it, whichever tapes
-either holds. The host reads each network's gradient out and writes its
+either holds. A call that needs a longer buffer than the last one gets a
+new buffer of zeroes, which takes over everything before the tapes. The host reads each network's gradient out and writes its
 step back for Gauss-Newton, whose matrices it keeps in NumPy, one pair of
 factors per network, and takes every network's step for a layer in one
 batched product, with the inverted factors kept until a probe or a change

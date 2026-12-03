@@ -75,6 +75,8 @@ def _backend(device):
         except OSError as error:
             raise RuntimeError(f"unable to load the {device} backend; run make {device}: {error}") from error
         _declare(native)
+        if hasattr(native, "elisa_gpu_run_blocks"):
+            _declare_blocks(native)
         compiled = None
         if hasattr(native, "elisa_gpu_compile"):
             native.elisa_gpu_compile.argtypes = [c_char_p, c_void_p]
@@ -89,7 +91,6 @@ def _backend(device):
                 raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
             blocks = library.with_name("_metal_sources") / "block_kernels.metal"
             if hasattr(native, "elisa_gpu_compile_blocks") and blocks.exists():
-                _declare_blocks(native)
                 if not native.elisa_gpu_compile_blocks(compiled, blocks.read_bytes(), error):
                     raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
             # Trainers hold their own references, so the shared kernels can go first at exit.
@@ -124,8 +125,9 @@ def _declare(native):
 
 
 def _declare_blocks(native):
-    """Give the entry points of block learning their C signatures."""
-    native.elisa_gpu_compile_blocks.argtypes = [c_void_p, c_char_p, c_void_p]
+    """Give the entry points of block learning their C signatures. Only Metal compiles the block kernels apart."""
+    if hasattr(native, "elisa_gpu_compile_blocks"):
+        native.elisa_gpu_compile_blocks.argtypes = [c_void_p, c_char_p, c_void_p]
     for name in ("elisa_gpu_write", "elisa_gpu_read_blocks", "elisa_gpu_write_blocks"):
         getattr(native, name).argtypes = [c_void_p, c_void_p, c_uint, c_uint, c_void_p]
     # Layer count is followed by the network count.
@@ -202,6 +204,10 @@ class GPUTraining:
     activation, which the networks share.
     """
 
+    # The backends that run a chunk that leaves the weights still forward in blocks. CUDA and ROCm keep their one
+    # launch or matrix multiplies, which their kernels were shaped for.
+    _FORWARDS_IN_BLOCKS = ("metal",)
+
     def __init__(self, device, layers, states, activations, networks=1):
         self._handle = None
         self._failed = False
@@ -214,6 +220,7 @@ class GPUTraining:
             raise RuntimeError("ROCm requires Linux with a supported AMD GPU and ROCm's HIP and hipBLAS")
         self._library, library, compiled = _backend(device)
         native = self._library
+        self._forwards_in_blocks = device in self._FORWARDS_IN_BLOCKS
 
         initial = array("f")
         offsets = []
@@ -349,7 +356,8 @@ class GPUTraining:
         """Whether a chunk changes nothing but the activity, so that the networks may run it forward in blocks."""
         momentum, _, adam = descent
         quiet = parameters[3] == 0.0 and parameters[4] == 0.0 and momentum == 0.0 and not adam["stepping"]
-        return quiet and self.learns_blocks and alignment["deviation"] == 0.0 and alignment["rate"] == 0.0
+        still = quiet and alignment["deviation"] == 0.0 and alignment["rate"] == 0.0
+        return still and self._forwards_in_blocks and self.learns_blocks
 
     def _run_forward(self, frames, signals, trajectory, record_layer, batch, steps, supervised, parameters):
         """Run a chunk that leaves the weights still with one dispatch per block of steps rather than per step.

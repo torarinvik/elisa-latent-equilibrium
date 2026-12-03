@@ -1,0 +1,165 @@
+"""
+Block learning on CUDA and ROCm: stages the block buffer, the chunk and the
+table of every block's layers on the device, and launches each block's
+phases on the trainer's stream, one launch per phase, in the order the
+Metal host encodes them. The host waits once, after the chunk's last block.
+The block buffer's layout and the table are those of
+`blocks/block_host.elisa`, which the Metal host shares.
+"""
+include "./gpu_host.elisa"
+include "./blocks/block_host.elisa"
+
+# Threads per block of the forward pass and of the reverse a layer at a time, where each block of threads takes one sample.
+const SAMPLE_THREADS: u32 = 64
+# Threads per block of the gradient, where each block of threads takes one part of one tile.
+const TILE_PART_THREADS: u32 = 64
+
+module BlockStore:
+    public:
+        """
+        Makes `store` hold at least `values` values. A new buffer starts as
+        zeroes and takes the first `kept` values of the one it replaces, so
+        what the networks keep from call to call outlives a longer chunk.
+        The stream has drained when a new buffer takes over.
+        """
+        def reserve(store: mutable DeviceBuffer[f32]&, stream: uintptr, values: usize, kept: usize) -> i32:
+            ensure result != 0 or store.count >= values
+            return 0 if values <= store.count
+            filled: (status: i32, address: uintptr) =
+                larger: mutable uintptr = 0
+                status: mutable i32 = Driver::allocate(&larger, values * size_of(f32))
+                status <- Driver::zero_async(larger, values * size_of(f32), stream) if status == 0
+                status <- Driver::copy_on_device_async(larger, store.address, smaller(kept, store.count) * size_of(f32), stream) if status == 0 and store.address != 0 and kept > 0
+                status <- Driver::synchronize_stream(stream) if status == 0
+                (status: status, address: larger)
+            if filled.status == 0:
+                Buffer::release[f32](store)
+                store.address <- filled.address
+                store.count <- values
+            elif filled.address != 0:
+                _ = Driver::release(filled.address)
+            filled.status
+
+        # Where the chunk buffer keeps each network's squared failures of one step: after the frames, the signals and the recorded rates.
+        def squares_offset(chunk: ChunkPlan) -> u32:
+            (chunk.capture_offset.usize() + Plan::capture_count(chunk)).u32()
+
+        # Queues the copy of every network's frames and signals to the chunk buffer, which has room for the squared failures after them.
+        def stage_chunk(trainer: mutable Trainer&, chunk: ChunkPlan, inputs: uintptr, signals: uintptr) -> i32:
+            status: mutable i32 = Buffer::reserve[f32](&trainer.workspace.chunk, squares_offset(chunk).usize() + (chunk.network_count * chunk.signal_stride).usize())
+            status <- Driver::copy_to_device_async(trainer.workspace.chunk.address, inputs, Plan::frame_count(chunk) * size_of(f32), trainer.stream) if status == 0
+            status <- Driver::copy_to_device_async(Buffer::float_at(&trainer.workspace.chunk, chunk.signal_offset), signals, Plan::signal_count(chunk) * size_of(f32), trainer.stream) if status == 0
+            status
+
+        # Writes every block's layers to the host's copy of the table and queues its copy to the device.
+        def stage_table(workspace: mutable BlockWorkspace&, stream: uintptr, layers: LayerLayout&, chunk: ChunkPlan, plan: BlockPlan) -> i32 can[Unsafe.PointerCast]:
+            entries: usize = BlockTable::entry_count(chunk, plan).usize()
+            status: mutable i32 = Pinned::reserve[BlockLayer](&workspace.staged_table, entries)
+            status <- Buffer::reserve[BlockLayer](&workspace.table, entries) if status == 0
+            if status == 0:
+                BlockTable::fill((workspace.staged_table.address.cast[mutable BlockLayer&] can Unsafe.PointerCast), layers, chunk, plan, squares_offset(chunk))
+            Driver::copy_to_device_async(workspace.table.address, workspace.staged_table.address, entries * size_of(BlockLayer), stream) if status == 0 else status
+
+    private:
+        def smaller(left: usize, right: usize) -> usize:
+            left if left < right else right
+
+module BlockLaunch:
+    public:
+        # Launches the phases `plan` asks of one block, for every network, in the order a block runs them.
+        def block(trainer: Trainer&, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> i32 can[Unsafe.PointerCast]:
+            kernels: BlockKernels = trainer.kernels.blocks
+            status: mutable i32 = spread(trainer, kernels.transpose, sizes.networks * BlockBuffer::weight_count(sizes), call) if BlockPhases::asks(plan, TAPES_PHASE) else 0
+            status <- forward_pass(trainer, plan, sizes, call) if status == 0 and BlockPhases::asks(plan, TAPES_PHASE)
+            status <- reverse_pass(trainer, plan, sizes, call) if status == 0 and BlockPhases::asks(plan, REVERSE_PHASE)
+            status <- spread(trainer, kernels.calibrate, sizes.networks * sizes.neurons, call) if status == 0 and BlockPhases::asks(plan, CALIBRATE_PHASE)
+            status <- spread(trainer, kernels.whiten, sizes.networks * sizes.batch * sizes.neurons, call) if status == 0 and BlockPhases::asks(plan, WHITEN_PHASE)
+            status <- launch(trainer, kernels.gradient, sizes.networks * sizes.tiles * GRADIENT_PARTS, TILE_PART_THREADS, call) if status == 0 and BlockPhases::asks(plan, GRADIENT_PHASE)
+            status <- spread(trainer, kernels.gather, sizes.networks * sizes.parameters, call) if status == 0 and BlockPhases::asks(plan, GRADIENT_PHASE)
+            spread(trainer, kernels.step, sizes.networks * sizes.parameters, call) if status == 0 and BlockPhases::asks(plan, STEP_PHASE) else status
+
+    private:
+        # The forward pass, a block of threads per sample: as a wavefront where no error neuron hears from the layer above and the network fits one, else a layer at a time.
+        def forward_pass(trainer: Trainer&, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> i32 can[Unsafe.PointerCast]:
+            kernels: BlockKernels = trainer.kernels.blocks
+            width: u32 = wavefront_width(kernels.forward_wavefront_limit, sizes) if plan.feeds_back == 0 and plan.layer_by_layer == 0 else 0
+            launch(trainer, kernels.forward_wavefront if width != 0 else kernels.forward, sizes.networks * sizes.batch, width if width != 0 else SAMPLE_THREADS, call)
+
+        # The reverse, a block of threads per sample: as a wavefront where the network fits one, else a layer at a time.
+        def reverse_pass(trainer: Trainer&, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> i32 can[Unsafe.PointerCast]:
+            kernels: BlockKernels = trainer.kernels.blocks
+            width: u32 = wavefront_width(kernels.reverse_wavefront_limit, sizes) if plan.layer_by_layer == 0 else 0
+            launch(trainer, kernels.reverse_wavefront if width != 0 else kernels.reverse, sizes.networks * sizes.batch, width if width != 0 else SAMPLE_THREADS, call)
+
+        """
+        How many threads a sample's block of threads takes in a wavefront:
+        one per neuron, in whole warps. Zero where the network does not fit
+        one: where a value of every neuron does not fit in shared memory, or
+        where the kernel allows fewer threads in a block.
+        """
+        def wavefront_width(limit: u32, sizes: BlockSizes) -> u32:
+            width: u32 = (sizes.neurons + WAVEFRONT_GROUP - 1) / WAVEFRONT_GROUP * WAVEFRONT_GROUP
+            width if sizes.neurons <= WAVEFRONT_NEURONS and width <= limit else 0
+
+        # Launches a thread for each of `elements` elements; the threads past the last stay idle.
+        def spread(trainer: Trainer&, kernel: uintptr, elements: u32, call: BlockCall) -> i32 can[Unsafe.PointerCast]:
+            launch(trainer, kernel, Launch::groups(elements), GROUP_THREADS, call)
+
+        # Every block kernel takes the model state, the chunk, the block's call, the table and the block buffer.
+        def launch(trainer: Trainer&, kernel: uintptr, blocks: u32, threads: u32, call: BlockCall) -> i32 can[Unsafe.PointerCast]:
+            launch_call: mutable BlockCall = call
+            Launch::start(trainer, kernel, blocks, threads, (&trainer.workspace.state.address).cast[uintptr], (&trainer.workspace.chunk.address).cast[uintptr], (&launch_call).cast[uintptr], (&trainer.workspace.blocks.table.address).cast[uintptr], (&trainer.workspace.blocks.values.address).cast[uintptr])
+
+module BlockRun:
+    public:
+        """
+        Runs the phases `plan` asks of every block of one chunk of every
+        network. Returns zero on success, else the status of the call that
+        failed. `losses` receives each network's mean squared failure over
+        the chunk where the blocks were taped, and `trajectory`, where it is
+        not zero, the recorded layer's rates at every step.
+        """
+        def run(trainer: mutable Trainer&, layers: LayerLayout&, chunk: ChunkPlan, plan: BlockPlan, inputs: uintptr, signals: uintptr, losses: mutable f32&, trajectory: uintptr) -> i32 can[Unsafe.PointerCast]:
+            requires plan.length > 0 and chunk.steps > 0
+            sizes: BlockSizes = BlockBuffer::sizes(layers, chunk, plan)
+            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+            status <- BlockStore::reserve(&trainer.workspace.blocks.values, trainer.stream, BlockBuffer::value_count(sizes).usize(), BlockBuffer::tapes_start(sizes).usize()) if status == 0
+            status <- BlockStore::stage_chunk(trainer, chunk, inputs, signals) if status == 0
+            status <- BlockStore::stage_table(&trainer.workspace.blocks, trainer.stream, layers, chunk, plan) if status == 0
+            status <- zero_losses(trainer, sizes) if status == 0 and BlockPhases::asks(plan, TAPES_PHASE)
+            for block in 0..<BlockTable::count(chunk, plan) |status|:
+                status <- BlockLaunch::block(trainer, plan, sizes, BlockTable::call_for(chunk, plan, sizes, block)) if status == 0
+            status <- read_losses(trainer, chunk, sizes, losses) if status == 0
+            status <- Driver::copy_to_host(trajectory, Buffer::float_at(&trainer.workspace.chunk, chunk.capture_offset), Plan::capture_count(chunk) * size_of(f32)) if status == 0 and trajectory != 0 and chunk.capture_stride != 0
+            # A failed chunk may leave work queued. Let it drain before reporting.
+            if status != 0:
+                _ = Driver::synchronize_stream(trainer.stream)
+            status
+
+    private:
+        # Starts each network's samples' losses at zero.
+        def zero_losses(trainer: Trainer&, sizes: BlockSizes) -> i32:
+            status: mutable i32 = 0
+            for network in 0..<sizes.networks |status|:
+                status <- Driver::zero_async(Buffer::float_at(&trainer.workspace.blocks.values, BlockBuffer::losses(sizes, network)), sizes.batch.usize() * size_of(f32), trainer.stream) if status == 0
+            status
+
+        """
+        Copies each network's samples' losses behind the chunk's last block,
+        waits for them, and hands out each network's mean squared failure:
+        its samples' losses added in order, over its outputs of every step.
+        """
+        def read_losses(trainer: mutable Trainer&, chunk: ChunkPlan, sizes: BlockSizes, losses: mutable f32&) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = Pinned::reserve[f32](&trainer.workspace.blocks.losses, (sizes.networks * sizes.batch).usize())
+            for network in 0..<sizes.networks |status|:
+                status <- Driver::copy_to_host_async(trainer.workspace.blocks.losses.address + (network * sizes.batch).usize() * size_of(f32), Buffer::float_at(&trainer.workspace.blocks.values, BlockBuffer::losses(sizes, network)), sizes.batch.usize() * size_of(f32), trainer.stream) if status == 0
+            status <- Driver::synchronize_stream(trainer.stream) if status == 0
+            if status == 0:
+                for network in 0..<sizes.networks |losses|:
+                    losses[network] <- summed(&trainer.workspace.blocks.losses, network * sizes.batch, sizes.batch) / (chunk.signal_stride * chunk.steps).f32()
+            status
+
+        # Adds `count` values from value `first` on, in order.
+        def summed(values: PinnedBuffer[f32]&, first: u32, count: u32) -> f32 can[Unsafe.PointerCast]:
+            for index in 0..<count |total: f32 = 0.0| -> total:
+                total <- total + Pinned::float_at(values, first + index)

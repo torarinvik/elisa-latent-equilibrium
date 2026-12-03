@@ -4,10 +4,13 @@ PTX with `-emit ptx` for NVIDIA GPUs and to a code object with `-emit hsaco`
 for AMD GPUs.
 
 `train_chunk` runs a whole chunk in one launch. The remaining kernels serve
-the matrix-multiply path used for wide layers.
+the matrix-multiply path used for wide layers. The kernels of block
+learning, which the Metal backend compiles from the same source, come into
+the same module.
 """
 include "std:gpu.elisa"
 include "./training.elisa"
+include "./blocks/block_kernels.elisa"
 
 """
 Where the single-launch kernel adds up squared errors. `elements` has one

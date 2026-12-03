@@ -1,14 +1,12 @@
-"""Block learning for a population on Metal: every network learns as it would alone."""
+"""Block learning for a population on a GPU: every network learns as it would alone."""
 from array import array
 from math import sin
-from pathlib import Path
-import sys
 import unittest
+from unittest import mock
 
-import elisa_latent_equilibrium
+from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
 from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
 
-KERNELS = Path(elisa_latent_equilibrium.__file__).with_name("_metal_sources") / "block_kernels.metal"
 NETWORKS, BATCH, WIDTHS, STEPS = 3, 3, (2, 7, 3), 12
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 
@@ -41,7 +39,7 @@ def parameters(checkpoint):
     return [value for layer in checkpoint["layers"] for name in ("weights", "bias") for value in layer[name]]
 
 
-@unittest.skipUnless(sys.platform == "darwin" and KERNELS.exists(), "needs the Metal host; build it with `make metal`")
+@unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
 class PopulationBlocks(unittest.TestCase):
     def test_each_network_learns_in_blocks_as_it_would_alone(self):
         settings = [dict(block=5, optimizer="adam"),
@@ -49,8 +47,9 @@ class PopulationBlocks(unittest.TestCase):
                          whiten_band=.2)]
         for setting in settings:
             with self.subTest(**setting):
-                population = GLEPopulation(members(), device="metal")
-                alone = [MultilayerGLE.from_state_dict(member.state_dict(), device="metal") for member in members()]
+                population = GLEPopulation(members(), device=BLOCK_DEVICE)
+                alone = [MultilayerGLE.from_state_dict(member.state_dict(), device=BLOCK_DEVICE)
+                         for member in members()]
                 for _ in range(3):
                     together = population.train_blocks([inputs_of(n) for n in range(NETWORKS)],
                                                        [targets_of(n) for n in range(NETWORKS)], eta=.05,
@@ -65,17 +64,15 @@ class PopulationBlocks(unittest.TestCase):
                         self.assertAlmostEqual(one, other, places=6)
 
     def test_a_population_predicts_in_blocks_as_step_by_step(self):
-        """Predicting leaves the weights still, so it runs forward in blocks; the rates match a step by step run."""
-        population = GLEPopulation(members(output_activation="softmax"), device="metal")
-        backend = type(population._gpu)
-        chosen, results = backend._leaves_weights_still, []
+        """Predicting leaves the weights still, so Metal runs it forward in blocks, and the other backends do when
+        told to; the rates match a step by step run."""
+        population = GLEPopulation(members(output_activation="softmax"), device=BLOCK_DEVICE)
+        backend, results = type(population._gpu), []
         for in_blocks in (False, True):
-            if not in_blocks:
-                backend._leaves_weights_still = lambda *arguments: False
-            try:
+            with (mock.patch.object(backend, "_FORWARDS_IN_BLOCKS", (BLOCK_DEVICE,) if in_blocks else ()),
+                  mock.patch.object(backend, "_run_forward", autospec=True, side_effect=backend._run_forward) as forward):
                 rates = population.predict([inputs_of(n) for n in range(NETWORKS)], from_rest=True, **INTEGRATION)
-            finally:
-                backend._leaves_weights_still = chosen
+            self.assertEqual(forward.called, in_blocks)
             results.append([list(view.cast("B").cast("f")) for view in rates])
         for one, other in zip(*results):
             self.assertLess(max(abs(a - b) for a, b in zip(one, other)), 1e-5)
@@ -90,8 +87,9 @@ class PopulationBlocks(unittest.TestCase):
                 self.assert_networks_step_as_alone(setting)
 
     def assert_networks_step_as_alone(self, setting):
-        population, from_buffers = GLEPopulation(members(), device="metal"), GLEPopulation(members(), device="metal")
-        alone = [MultilayerGLE.from_state_dict(member.state_dict(), device="metal") for member in members()]
+        population = GLEPopulation(members(), device=BLOCK_DEVICE)
+        from_buffers = GLEPopulation(members(), device=BLOCK_DEVICE)
+        alone = [MultilayerGLE.from_state_dict(member.state_dict(), device=BLOCK_DEVICE) for member in members()]
         inputs, targets = [inputs_of(n) for n in range(NETWORKS)], [targets_of(n) for n in range(NETWORKS)]
         for _ in range(3):
             together = population.train_blocks(inputs, targets, **setting, **INTEGRATION)

@@ -1,16 +1,13 @@
-"""Block learning on Metal: the block's loss, its exact gradient, the boundary and the optimizers."""
+"""Block learning on a GPU: the block's loss, its exact gradient, the boundary and the optimizers."""
+from array import array
 import importlib.util
 from math import sin
-from pathlib import Path
-import sys
 import unittest
 from unittest import mock
 
-import elisa_latent_equilibrium
-from elisa_latent_equilibrium import MultilayerGLE, _blocks
+from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
+from elisa_latent_equilibrium import MultilayerGLE, _blocks, _sequence_buffer
 
-HOST = Path(elisa_latent_equilibrium.__file__).with_name("_metal.dylib")
-KERNELS = HOST.with_name("_metal_sources") / "block_kernels.metal"
 BATCH, WIDTHS, STEPS = 3, (2, 7, 3), 12
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 INPUTS = [[[sin(.7 * step + sample + feature) for feature in range(WIDTHS[0])] for sample in range(BATCH)]
@@ -20,7 +17,7 @@ TARGETS = [[[.5 * sin(.3 * step + 2 * sample + output) for output in range(WIDTH
 
 
 def network(seed=0, **options):
-    return MultilayerGLE.from_widths(BATCH, WIDTHS, seed=seed, device="metal", **options)
+    return MultilayerGLE.from_widths(BATCH, WIDTHS, seed=seed, device=BLOCK_DEVICE, **options)
 
 
 def parameters(model):
@@ -33,7 +30,14 @@ def moved(model, layer, name, place, change):
     """A copy of the network at rest with one parameter changed."""
     checkpoint = model.state_dict()
     checkpoint["layers"][layer][name][place] += change
-    return MultilayerGLE.from_state_dict(checkpoint, device="metal")
+    return MultilayerGLE.from_state_dict(checkpoint, device=BLOCK_DEVICE)
+
+
+def kept_values(gpu):
+    """What every network keeps in the block buffer from call to call: its gradient, then its sums and gains."""
+    values = array("f", [0.]) * (gpu.networks * gpu._block_kept)
+    gpu._copy(gpu._library.elisa_gpu_read_blocks, values, 0)
+    return values
 
 
 def block_loss(model, steps=STEPS):
@@ -42,7 +46,7 @@ def block_loss(model, steps=STEPS):
     return model.train_blocks(INPUTS[:steps], TARGETS[:steps], block=steps, eta=0.0, boundary="zero", **INTEGRATION)
 
 
-@unittest.skipUnless(sys.platform == "darwin" and KERNELS.exists(), "needs the Metal host; build it with `make metal`")
+@unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
 class BlockLearning(unittest.TestCase):
     def test_a_block_reports_the_loss_its_steps_have_with_still_weights(self):
         model = network()
@@ -165,7 +169,7 @@ class BlockLearning(unittest.TestCase):
         results = []
         for layer_by_layer in (0, 1):
             with mock.patch.object(_blocks, "_LAYER_BY_LAYER", layer_by_layer):
-                model, losses = MultilayerGLE.from_widths(BATCH, widths, seed=0, device="metal"), []
+                model, losses = MultilayerGLE.from_widths(BATCH, widths, seed=0, device=BLOCK_DEVICE), []
                 for _ in range(3):
                     model.reset_state()
                     losses.append(model.train_blocks(INPUTS, TARGETS, block=5, **choice, **INTEGRATION))
@@ -174,7 +178,7 @@ class BlockLearning(unittest.TestCase):
 
     def test_a_softmax_output_learns_in_blocks(self):
         """Each sample holds its own steady input, and the network learns to name the sample."""
-        model = MultilayerGLE.from_widths(BATCH, WIDTHS, output_activation="softmax", device="metal")
+        model = MultilayerGLE.from_widths(BATCH, WIDTHS, output_activation="softmax", device=BLOCK_DEVICE)
         steady = [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]]
         targets = [[[1.0 if output == sample else 0.0 for output in range(WIDTHS[-1])] for sample in range(BATCH)]
                    for _ in range(STEPS)]
@@ -186,19 +190,16 @@ class BlockLearning(unittest.TestCase):
         self.assertLess(losses[-1], .5 * losses[0])
 
     def test_a_chunk_that_leaves_the_weights_still_runs_forward_in_blocks(self):
-        """Its loss, recorded rates and end state match running it step by step."""
-        backend = type(network()._gpu)
-        results = []
+        """Its loss, recorded rates and end state match running it step by step. Metal runs such a chunk in blocks
+        by itself; the other backends are told to here."""
+        backend, results = type(network()._gpu), []
         for in_blocks in (False, True):
-            model = MultilayerGLE.from_widths(BATCH, WIDTHS, output_activation="softmax", device="metal")
-            chosen = backend._leaves_weights_still
-            if not in_blocks:
-                backend._leaves_weights_still = lambda *arguments: False
-            try:
+            with (mock.patch.object(backend, "_FORWARDS_IN_BLOCKS", (BLOCK_DEVICE,) if in_blocks else ()),
+                  mock.patch.object(backend, "_run_forward", autospec=True, side_effect=backend._run_forward) as forward):
+                model = MultilayerGLE.from_widths(BATCH, WIDTHS, output_activation="softmax", device=BLOCK_DEVICE)
                 loss, rates = model.train(INPUTS, TARGETS, eta=0.0, record_layer=-1, **INTEGRATION)
                 hidden = model.run(INPUTS, TARGETS, eta=0.0, record_layer=0, **INTEGRATION)
-            finally:
-                backend._leaves_weights_still = chosen
+            self.assertEqual(forward.call_count, 2 if in_blocks else 0)
             state = [value for layer in model.state_dict()["layers"] for name in ("soma", "rates", "errors")
                      for value in layer[name]]
             results.append((loss, list(rates.cast("B").cast("f")), list(hidden.cast("B").cast("f")), state))
@@ -207,6 +208,20 @@ class BlockLearning(unittest.TestCase):
         for one, other in zip(values, blocked_values):
             self.assertEqual(len(one), len(other))
             self.assertLess(max(abs(a - b) for a, b in zip(one, other)), 1e-5)
+
+    def test_a_longer_block_keeps_what_each_network_kept_from_the_last_call(self):
+        """A longer block needs a larger block buffer, which takes over every gradient, sum and gain the networks keep
+        from call to call; a call that only tapes leaves them as they were."""
+        model = network()
+        model.reset_state()
+        model.train_blocks(INPUTS[:4], TARGETS[:4], block=2, eta=.01, **INTEGRATION)
+        before = kept_values(model._gpu)
+        self.assertTrue(any(before[model._gpu.parameter_count:]), "the second block fits gains")
+        settings = _blocks._settings(STEPS, "calibrated", .99, 0.0, None, 0.0, INTEGRATION["dt"])
+        model._gpu.run_blocks(_sequence_buffer(INPUTS, BATCH, WIDTHS[0], "inputs"),
+                              _sequence_buffer(TARGETS, BATCH, WIDTHS[-1], "targets"), BATCH, STEPS,
+                              (*INTEGRATION.values(), 0.0, 1.0), _blocks._plan(settings, _blocks._TAPE, True))
+        self.assertEqual(kept_values(model._gpu), before)
 
     def test_what_block_learning_cannot_do_is_refused(self):
         model = network()
