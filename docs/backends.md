@@ -297,10 +297,11 @@ does not fit is refused with a message rather than read past its end.
 The same holds for every other host buffer on every GPU backend: the
 initial model state a trainer is created from, a kept copy of frames, and
 each read, write and zeroing of the model state, the block buffer and the
-curvature buffer. Each arrives as a view, which
-[`src/gpu/host_views.elisa`](../src/gpu/host_views.elisa) defines, and
-the host checks it against both its own length and the device buffer
-before the copy runs.
+curvature buffer. Each is a view parameter of the exported function, which
+C and Python pass as a pointer and a length, and the host checks it
+against both its own length and the device buffer before the copy runs
+([`src/gpu/host_views.elisa`](../src/gpu/host_views.elisa) holds the
+checks).
 
 With kept examples (`train_examples()`) the call's chunk is not copied
 from the host. The host copies only the example numbers of each

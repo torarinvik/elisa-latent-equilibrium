@@ -1,7 +1,7 @@
 """The GPU hosts refuse host memory that does not fit a copy, the Metal host reports why a trainer could not be
 created, and Metal trainers share the compiled kernels safely."""
 from array import array
-from ctypes import CDLL, byref, c_char_p, c_float, c_uint, c_void_p, create_string_buffer
+from ctypes import CDLL, c_char_p, c_float, c_size_t, c_uint, c_void_p, create_string_buffer
 from pathlib import Path
 import sys
 import unittest
@@ -47,8 +47,8 @@ class HostCopies(unittest.TestCase):
         for ranges in ((self.gpu._count, 1), (0, self.gpu._count + 1), (NEAR_THE_END, 4), (0,)):
             with self.subTest(ranges=ranges):
                 values, message = (c_uint * len(ranges))(*ranges), create_string_buffer(1024)
-                lent = _gpu._View(_gpu._address(values), len(values))
-                self.assertFalse(self.gpu._library.elisa_gpu_zero(self.gpu._handle, byref(lent), message))
+                self.assertFalse(self.gpu._library.elisa_gpu_zero(self.gpu._handle, _gpu._address(values), len(values),
+                                                                  message))
                 self.assertIn("ranges to zero", message.value.decode(errors="replace"))
 
     def test_copies_that_fit_still_run(self):
@@ -62,10 +62,10 @@ class HostCopies(unittest.TestCase):
 class MetalHostFailures(unittest.TestCase):
     def create(self, source, values=(0., 0., 0., 0.)):
         host = CDLL(str(HOST))
-        host.elisa_gpu_create.argtypes = [c_char_p, c_void_p, c_void_p]
+        host.elisa_gpu_create.argtypes = [c_char_p, c_void_p, c_size_t, c_void_p]
         host.elisa_gpu_create.restype = c_void_p
         message, initial = create_string_buffer(1024), (c_float * len(values))(*values)
-        handle = host.elisa_gpu_create(source, byref(_gpu._View(_gpu._address(initial), len(initial))), message)
+        handle = host.elisa_gpu_create(source, _gpu._address(initial), len(initial), message)
         return handle, message.value.decode(errors="replace")
 
     def test_source_that_does_not_compile_reports_the_compiler(self):

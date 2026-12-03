@@ -1,24 +1,12 @@
 """
-Host memory that a caller lends a GPU host, as views that carry their
-length. Each record holds one view, laid out as C lays out a pointer and a
-size_t, so a caller passes a record by reference and the host never reads
-or writes past what was lent. Every GPU host includes this file.
+Checks on host memory that a caller lends a GPU host. The memory arrives as
+views that carry their length: an exported function's view parameter is a
+pointer and a length in C, so the host never reads or writes past what was
+lent. Every GPU host includes this file.
 """
 
 module Views:
     public:
-        # Values the caller lends a call to read.
-        struct Source:
-            values: view[f32]
-
-        # Room the caller lends a call to fill.
-        struct Destination:
-            values: mutable view[f32]
-
-        # Runs of a model state the caller names, as pairs of first value and count.
-        struct Ranges:
-            values: view[u32]
-
         # The most values a model state or a kept copy holds, since the hosts count them in 32 bits.
         const MOST_VALUES: usize = 4294967295
 

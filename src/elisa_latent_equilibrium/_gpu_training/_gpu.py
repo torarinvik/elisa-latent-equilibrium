@@ -93,7 +93,7 @@ def _backend(device):
             native.elisa_gpu_compile.argtypes = [c_char_p, c_void_p]
             native.elisa_gpu_compile.restype = c_void_p
             # The compiled kernels, the initial model state as a view, and the message.
-            native.elisa_gpu_create_compiled.argtypes = [c_void_p, c_void_p, c_void_p]
+            native.elisa_gpu_create_compiled.argtypes = [c_void_p, *_VIEW, c_void_p]
             native.elisa_gpu_create_compiled.restype = c_void_p
             native.elisa_gpu_release_compiled.argtypes = [c_void_p]
             native.elisa_gpu_release_compiled.restype = None
@@ -112,14 +112,14 @@ def _backend(device):
 
 
 def _declare(native):
-    """Give the entry points every backend exports their C signatures. Host memory crosses as a `_View` passed by
-    reference, so the backend checks every copy against the length the view carries."""
-    native.elisa_gpu_create.argtypes = [c_char_p, c_void_p, c_void_p]
+    """Give the entry points every backend exports their C signatures. Host memory crosses as a view, a pointer and
+    a length, so the backend checks every copy against the length the view carries."""
+    native.elisa_gpu_create.argtypes = [c_char_p, *_VIEW, c_void_p]
     native.elisa_gpu_create.restype = c_void_p
     native.elisa_gpu_destroy.argtypes = [c_void_p]
     native.elisa_gpu_destroy.restype = None
-    native.elisa_gpu_read.argtypes = [c_void_p, c_void_p, c_void_p]
-    native.elisa_gpu_zero.argtypes = [c_void_p, c_void_p, c_void_p]
+    native.elisa_gpu_read.argtypes = [c_void_p, *_VIEW, c_void_p]
+    native.elisa_gpu_zero.argtypes = [c_void_p, *_VIEW, c_void_p]
     native.elisa_gpu_run.argtypes = [
         c_void_p, c_void_p, c_uint, c_void_p, c_void_p, c_uint, c_uint,
         c_uint, c_uint, c_float, c_float, c_float, c_float, c_float, c_float,
@@ -130,7 +130,7 @@ def _declare(native):
     native.elisa_gpu_run_networks.argtypes = [
         c_void_p, c_void_p, c_uint, c_uint, *native.elisa_gpu_run.argtypes[3:]]
     if hasattr(native, "elisa_gpu_keep"):
-        native.elisa_gpu_keep.argtypes = [c_void_p, c_void_p, c_void_p]
+        native.elisa_gpu_keep.argtypes = [*_VIEW, c_void_p, c_void_p]
         native.elisa_gpu_keep.restype = c_int
         native.elisa_gpu_release_kept.argtypes = [c_void_p]
         native.elisa_gpu_release_kept.restype = None
@@ -146,12 +146,12 @@ def _declare_blocks(native):
         native.elisa_gpu_load_blocks.argtypes = [c_void_p, c_char_p, c_void_p]
     # Each copy takes the trainer, a view of the host's values, the first device value and the message.
     for name in ("elisa_gpu_write", "elisa_gpu_read_blocks", "elisa_gpu_write_blocks"):
-        getattr(native, name).argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
+        getattr(native, name).argtypes = [c_void_p, *_VIEW, c_uint, c_void_p]
     if hasattr(native, "elisa_gpu_newton"):
         # The move, then the layer count and the network count, then the move's number.
         native.elisa_gpu_newton.argtypes = [c_void_p, c_uint, c_uint, c_uint, c_float, c_void_p]
         for name in ("elisa_gpu_read_curvature", "elisa_gpu_write_curvature"):
-            getattr(native, name).argtypes = [c_void_p, c_void_p, c_uint, c_void_p]
+            getattr(native, name).argtypes = [c_void_p, *_VIEW, c_uint, c_void_p]
         # The layer count and the network count, then the network, its damping and its factors' correction.
         native.elisa_gpu_invert_curvature.argtypes = [c_void_p, c_uint, c_uint, c_uint, c_float, c_float, c_void_p]
     if hasattr(native, "elisa_gpu_train_sequences"):
@@ -186,8 +186,13 @@ def _float_bits(value):
 
 
 class _View(Structure):
-    """Host memory a backend reads or fills, with how many values it holds, as an Elisa `view` lays them out."""
+    """Host memory a backend reads or fills, with how many values it holds, as an Elisa `view` lays them out in a
+    record."""
     _fields_ = [("data", c_void_p), ("len", c_size_t)]
+
+
+# The C parameters of an exported function's view parameter: where its values start, and how many there are.
+_VIEW = [c_void_p, c_size_t]
 
 
 def _view(values):
@@ -237,7 +242,7 @@ class DeviceFrames:
     def __init__(self, library, values):
         self._library, self._count, self._kept = library, len(values), _KeptMemory()
         error, (lent, _owner) = create_string_buffer(1024), _view(values)
-        if not library.elisa_gpu_keep(byref(lent), byref(self._kept), error):
+        if not library.elisa_gpu_keep(lent.data, lent.len, byref(self._kept), error):
             raise RuntimeError(error.value.decode(errors="replace"))
 
     @property
@@ -321,9 +326,9 @@ class GPUTraining:
         self._block_kept = self.parameter_count + 3 * sum(layer.outputs for layer in layers)
         error, (lent, _owner) = create_string_buffer(1024), _view(initial)
         if compiled is not None:
-            self._handle = native.elisa_gpu_create_compiled(compiled, byref(lent), error)
+            self._handle = native.elisa_gpu_create_compiled(compiled, lent.data, lent.len, error)
         else:
-            self._handle = native.elisa_gpu_create(_kernel_source(device, library), byref(lent), error)
+            self._handle = native.elisa_gpu_create(_kernel_source(device, library), lent.data, lent.len, error)
         if not self._handle:
             raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
         self.seconds = 0.
@@ -561,7 +566,7 @@ class GPUTraining:
         where = () if first is None else (first,)
         with self._lock:
             self._check_state()
-            if not entry(self._handle, byref(lent), *where, error):
+            if not entry(self._handle, lent.data, lent.len, *where, error):
                 raise RuntimeError(error.value.decode(errors="replace"))
 
     def reset(self):
@@ -569,8 +574,7 @@ class GPUTraining:
         error = create_string_buffer(1024)
         with self._lock:
             self._check_state()
-            ranges = _View(addressof(self._dynamic), len(self._dynamic))
-            if not self._library.elisa_gpu_zero(self._handle, byref(ranges), error):
+            if not self._library.elisa_gpu_zero(self._handle, addressof(self._dynamic), len(self._dynamic), error):
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))
 
