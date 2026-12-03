@@ -229,8 +229,12 @@ at once rather than one. Only the reverse at the output layer, which works
 out what each step is owed from the targets, takes its steps one at a
 time. Each segment reads its steps twice, so a scan takes only as many
 segments as leave all of its threads running at once: the driver says how
-many of its blocks of threads a multiprocessor runs together, and a layer
-whose neurons and samples fill the GPU alone keeps one thread per neuron.
+many of its blocks of threads a multiprocessor runs together. A scan keeps
+one thread per neuron where that alone keeps the GPU busy. For the
+reverse, whose steps are a multiply and an add, that is where the loads
+its threads keep under way fill the GPU. For the forward pass, whose every
+step also works out an activation, it is only where its threads fill half
+the GPU.
 
 With `matrix_precision="half"` every product of a span reads half-precision
 copies of its operands and sums its terms in single precision into the
