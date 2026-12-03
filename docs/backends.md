@@ -273,10 +273,19 @@ launch for every layer and network, since the matrix library takes longer
 to be asked for so small a product than the product takes. A kernel sums
 each layer's squared
 step, and another writes the step, bounded, back over the gradient in the
-block buffer, where the block's step phase reads it. The host's part is to
-read the factors, invert them damped in double precision, and write the
-inverses back, and only after a probe or a change of damping; between
-those nothing of the step crosses to the host.
+block buffer, where the block's step phase reads it. After a probe or a
+change of damping the inverses are taken anew, and between those nothing
+of the step crosses to the host. For networks of narrower layers the host
+reads the factors, inverts them damped in double precision, and writes the
+inverses back. Once a layer has 256 neurons or inputs, the device's solver
+library inverts them where they lie: a kernel sums the trace of each
+factor over a layer's neurons, another writes the damped factors where the
+inverses go, the solver takes each one's Cholesky decomposition and its
+inverse in the lower triangle, and a kernel mirrors that triangle. The
+solver's reports stay in the curvature buffer; where one says a damped
+factor was not positive definite in single precision, the host inverts
+that network's factors instead. `learner.curvature` reads the factors from
+the device when it is asked for them.
 
 ## CUDA and ROCm
 
@@ -284,9 +293,9 @@ The CUDA and ROCm backends are written in Elisa and share their host and
 kernels. The host
 ([`src/gpu/gpu_session.elisa`](../src/gpu/gpu_session.elisa) and
 [`src/gpu/gpu_host.elisa`](../src/gpu/gpu_host.elisa)) reaches the GPU
-through a `Driver` module: the CUDA driver API and cuBLAS
+through a `Driver` module: the CUDA driver API, cuBLAS and cuSOLVER
 ([`src/gpu/cuda_driver.elisa`](../src/gpu/cuda_driver.elisa)) for NVIDIA
-GPUs, HIP and hipBLAS
+GPUs, HIP, hipBLAS and hipSOLVER
 ([`src/gpu/hip_driver.elisa`](../src/gpu/hip_driver.elisa)) for AMD GPUs.
 [`src/gpu/cuda.elisa`](../src/gpu/cuda.elisa) and
 [`src/gpu/rocm.elisa`](../src/gpu/rocm.elisa) each pair one driver with

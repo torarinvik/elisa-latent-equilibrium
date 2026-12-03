@@ -20,7 +20,7 @@ metal: src/elisa_latent_equilibrium/_metal.dylib
 
 METAL_HOST_SOURCES := src/gpu/metal.elisa src/gpu/metal_host.elisa src/gpu/metal_schedule.elisa src/gpu/metal_blocks.elisa src/gpu/blocks/block_host.elisa src/gpu/blocks/block_layout.elisa src/gpu/objc_runtime.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 # The kernels of block learning, which every GPU backend compiles from the same source.
-BLOCK_KERNEL_SOURCES := src/gpu/blocks/block_kernels.elisa src/gpu/blocks/block_tape.elisa src/gpu/blocks/block_wavefront.elisa src/gpu/blocks/block_span.elisa src/gpu/newton/newton_kernels.elisa src/gpu/newton/newton_layout.elisa src/gpu/blocks/block_credit.elisa src/gpu/blocks/block_activity.elisa src/gpu/blocks/block_gradient.elisa src/gpu/blocks/block_scratch.elisa src/gpu/blocks/block_layout.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+BLOCK_KERNEL_SOURCES := src/gpu/blocks/block_kernels.elisa src/gpu/blocks/block_tape.elisa src/gpu/blocks/block_wavefront.elisa src/gpu/blocks/block_span.elisa src/gpu/newton/newton_kernels.elisa src/gpu/newton/newton_inverse.elisa src/gpu/newton/newton_layout.elisa src/gpu/blocks/block_credit.elisa src/gpu/blocks/block_activity.elisa src/gpu/blocks/block_gradient.elisa src/gpu/blocks/block_scratch.elisa src/gpu/blocks/block_layout.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 
 build/metal_host.o: $(METAL_HOST_SOURCES)
 	mkdir -p build
@@ -55,7 +55,7 @@ build/cuda_host.o: src/gpu/cuda.elisa src/gpu/cuda_driver.elisa $(GPU_HOST_SOURC
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
 
 src/elisa_latent_equilibrium/_cuda.so: build/cuda_host.o
-	$(CC) -shared -o "$@" "$<" -L"$(CUDA_LIBRARIES)" -Wl,-rpath,"$(CUDA_LIBRARIES)" -lcublas -lcuda
+	$(CC) -shared -o "$@" "$<" -L"$(CUDA_LIBRARIES)" -Wl,-rpath,"$(CUDA_LIBRARIES)" -lcublas -lcusolver -lcuda
 
 # Kernel indices are unsigned and bounded by the 32-bit state size the host checks,
 # so wrapping arithmetic drops overflow traps the GPU has no use for.
@@ -81,7 +81,7 @@ build/rocm_host.o: src/gpu/rocm.elisa src/gpu/hip_driver.elisa $(GPU_HOST_SOURCE
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
 
 src/elisa_latent_equilibrium/_rocm.so: build/rocm_host.o
-	$(CC) -shared -o "$@" "$<" -L"$(ROCM_LIBRARIES)" -Wl,-rpath,"$(ROCM_LIBRARIES)" -lhipblas -lamdhip64
+	$(CC) -shared -o "$@" "$<" -L"$(ROCM_LIBRARIES)" -Wl,-rpath,"$(ROCM_LIBRARIES)" -lhipblas -lhipsolver -lamdhip64
 
 src/elisa_latent_equilibrium/_rocm_kernels.hsaco: $(GPU_KERNEL_SOURCES)
 	ELISA_LD_LLD="$(ROCM_LINKER)" "$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(ROCM_KERNEL_TARGET) -emit hsaco -o "$@" "$<"

@@ -8,7 +8,9 @@ layer's two factors, layer by layer, so that a caller reads them in one
 piece; then every layer's two damped inverses in the same order, which a
 caller writes in one piece; then each layer's working matrices, which are
 the gradient held for the step, a gradient being worked on, a product of
-one of them with a factor, and the sum of the squared step.
+one of them with a factor, the sum of the squared step, and the trace of
+the factor over the layer's neurons; and last what the solver reports of
+each layer's inversions.
 """
 include "../blocks/block_layout.elisa"
 
@@ -17,13 +19,19 @@ const module NewtonTarget:
     HELD: u32 = 0
     WORKED: u32 = 1
 
+# What the solver reports of one layer's inversions, a 32-bit integer each and zero for success: the decomposition and the inversion of the factor over its neurons, then those of the factor over its inputs.
+const module NewtonStatuses:
+    EACH: u32 = 2
+    A_LAYER: u32 = 4
+
 module NewtonLayout:
     public:
         """
         Where one layer's matrices start in the curvature buffer: the factor over
         its neurons and that factor's inverse, the factor over its inputs and that
         factor's inverse, the gradient held for the step, the gradient being
-        worked on, a product, and the sum of the squared step.
+        worked on, a product, the sum of the squared step, and the trace of
+        the factor over its neurons.
         """
         struct Parts:
             left: u32
@@ -34,6 +42,7 @@ module NewtonLayout:
             worked: u32
             product: u32
             measure: u32
+            trace: u32
 
         """
         One launch of the Gauss-Newton kernels: where the table holds the first
@@ -42,7 +51,9 @@ module NewtonLayout:
         take and how many all its matrices take, which gradient the launch
         writes, the root mean square a layer's step is bounded to, zero for
         none, and how much of itself a factor keeps when a probe is folded
-        into it.
+        into it. An inversion works on one network: `network`, with its
+        damping relative to the mean curvature and the share of their
+        final weight that the factors' running means have reached.
         """
         struct Call:
             first_layer: u32
@@ -54,6 +65,9 @@ module NewtonLayout:
             target: u32
             bound: f32
             decay: f32
+            network: u32
+            damping: f32
+            correction: f32
 
         # How many values the two factors of the layers at table places `first` up to, not including, `last` take together.
         def factors_in(layers: BlockLayer&, first: u32, last: u32) -> u32:
@@ -63,7 +77,16 @@ module NewtonLayout:
         # How many values the working matrices of the layers at table places `first` up to, not including, `last` take together.
         def work_in(layers: BlockLayer&, first: u32, last: u32) -> u32:
             for position in first..<last |total: u32 = 0| -> total:
-                total <- total + 3 * (layers[position].call.layer.inputs + 1) * layers[position].call.layer.outputs + 1
+                total <- total + 3 * (layers[position].call.layer.inputs + 1) * layers[position].call.layer.outputs + 2
+
+        # How many values one network's matrices and the solver's reports take together, for layers at table places `first` up to, not including, `last`.
+        def stride_of(layers: BlockLayer&, first: u32, last: u32) -> u32:
+            2 * factors_in(layers, first, last) + work_in(layers, first, last) + NewtonStatuses::A_LAYER * (last - first)
+
+        # Where the curvature buffer holds what the solver reports of the inversions of layer `layer` of network `network`.
+        def statuses(call: Call, network: u32, layer: u32) -> u32:
+            requires network < call.networks and layer < call.layer_count
+            (network + 1) * call.stride - NewtonStatuses::A_LAYER * (call.layer_count - layer)
 
         # Where the table holds layer `layer` of network `network`.
         def place(call: Call, network: u32, layer: u32) -> u32:
@@ -83,4 +106,4 @@ module NewtonLayout:
     private:
         # The matrices of a layer of `outputs` neurons and `rows` rows of gradient, whose factors start at `factors`, its inverses `apart` after them, and its working matrices at `work`.
         def placed(factors: u32, work: u32, apart: u32, outputs: u32, rows: u32) -> Parts:
-            Parts{left: factors, left_inverse: factors + apart, right: factors + outputs * outputs, right_inverse: factors + apart + outputs * outputs, held: work, worked: work + rows * outputs, product: work + 2 * rows * outputs, measure: work + 3 * rows * outputs}
+            Parts{left: factors, left_inverse: factors + apart, right: factors + outputs * outputs, right_inverse: factors + apart + outputs * outputs, held: work, worked: work + rows * outputs, product: work + 2 * rows * outputs, measure: work + 3 * rows * outputs, trace: work + 3 * rows * outputs + 1}

@@ -24,6 +24,7 @@ include "./block_credit.elisa"
 include "./block_wavefront.elisa"
 include "./block_span.elisa"
 include "../newton/newton_kernels.elisa"
+include "../newton/newton_inverse.elisa"
 
 module BlockForward:
     public:

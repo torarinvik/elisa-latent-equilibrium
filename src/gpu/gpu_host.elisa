@@ -61,6 +61,12 @@ module KernelSets:
             second: mutable uintptr
             fold: mutable uintptr
 
+        # The kernels around the solver's inversion of a network's damped factors: the trace of each factor over a layer's neurons, the damped factors' copy, and the inverses' mirroring.
+        struct Inverse:
+            trace: mutable uintptr
+            damp: mutable uintptr
+            mirror: mutable uintptr
+
 """
 The kernels of block learning, one for each phase of a block, from their
 own module, which is zero until the trainer first learns in blocks, and the
@@ -75,6 +81,7 @@ struct BlockKernels:
     reverse_wavefront: mutable uintptr
     spans: mutable KernelSets::Spans
     newton: mutable KernelSets::Newton
+    inverse: mutable KernelSets::Inverse
     calibrate: mutable uintptr
     whiten: mutable uintptr
     gradient: mutable uintptr
@@ -98,12 +105,14 @@ struct Kernels:
 What block learning keeps on the device: the block buffer, which holds what
 the networks keep from call to call, then each call's share and the tapes;
 the curvature buffer, which holds the matrices of the Gauss-Newton step;
-the table of every block's layers; and the host's page-locked copies of the
-table, which the host fills, and of the samples' losses.
+what the solver works in while it inverts one of them; the table of every
+block's layers; and the host's page-locked copies of the table, which the
+host fills, and of the samples' losses.
 """
 struct BlockWorkspace:
     values: mutable DeviceBuffer[f32]
     curvature: mutable DeviceBuffer[f32]
+    solver_work: mutable DeviceBuffer[f32]
     table: mutable DeviceBuffer[BlockLayer]
     staged_table: mutable PinnedBuffer[BlockLayer]
     losses: mutable PinnedBuffer[f32]
@@ -136,6 +145,8 @@ struct Trainer:
     start: mutable uintptr
     end: mutable uintptr
     matrices: mutable uintptr
+    # The solver that inverts the Gauss-Newton step's factors, zero until the first inversion.
+    solver: mutable uintptr
     # The widest grid `train_chunk` may use: one block per multiprocessor or compute unit.
     resident_blocks: mutable u32
     # The length of the packed state of all networks together.

@@ -10,7 +10,8 @@ d the damping.
 
 A backend that keeps the matrices on its device takes the products there:
 the device folds each probe into the factors and steps the gradients, and
-the host only inverts the damped factors when they change.
+the host only inverts the damped factors when they change. For wide layers
+the device's solver inverts them too.
 """
 from array import array
 
@@ -21,6 +22,10 @@ _HOLD, _FOLD, _STEP = 0, 1, 2
 # The least damping floor under which the device takes the products: its factors are single precision, and a
 # smaller damping would not cover their rounding.
 DEVICE_DAMPING_FLOOR = 1e-3
+# The least width of a network's widest layer, its inputs counted with the biases as one more, from which the
+# device inverts the factors too: below it the host's double-precision inverses take less time than the device's
+# solver takes to be asked.
+DEVICE_INVERSE_WIDTH = 256
 
 
 def _layer_matrices(shapes, values):
@@ -123,6 +128,9 @@ class Preconditioner:
         for network, step in enumerate(self.steps(self._held)):
             gpu.set_gradient(step, network)
 
+    def refresh(self, gpu):
+        """Bring the curvatures' factors up to date; the host's always are."""
+
     def steps(self, gradients):
         """Each network's step for every parameter, in the order its gradient lists them."""
         numpy, curvature = self.curvatures[0]._numpy, self.curvatures[0]
@@ -164,17 +172,23 @@ class DevicePreconditioner(Preconditioner):
 
     The device keeps each network's matrices a stride apart: every layer's
     two factors, then their damped inverses in the same order, then what
-    the step works in. It folds the probes into the factors itself. The
-    host reads the factors and writes the inverses only when a probe or a
-    change of damping changed one network's curvature; between those the
-    curvatures' factors are the device's as of the last inversion.
+    the step and the device's solver work in. It folds the probes into the
+    factors itself. After a probe or a change of damping changed one
+    network's curvature the inverses are taken anew: by the device's
+    solver where `inverts` says so, else by the host, which reads the
+    factors and writes the inverses. The curvatures' factors are the
+    device's as of the last `refresh`.
     """
 
-    def __init__(self, curvatures):
+    def __init__(self, curvatures, inverts=False):
         super().__init__(curvatures)
         shapes = curvatures[0].shapes
+        self._inverts = inverts
         self._factors = sum(outputs * outputs + (inputs + 1) * (inputs + 1) for outputs, inputs in shapes)
-        self._stride = 2 * self._factors + sum(3 * (inputs + 1) * outputs + 1 for outputs, inputs in shapes)
+        # A layer's three working matrices, its step's summed squares and a trace, and the solver's four reports.
+        self._stride = 2 * self._factors + sum(3 * (inputs + 1) * outputs + 6 for outputs, inputs in shapes)
+        # The curvatures' versions when their factors were last read from the device.
+        self._read = None
 
     def hold(self, gpu):
         gpu.newton(_HOLD)
@@ -188,10 +202,26 @@ class DevicePreconditioner(Preconditioner):
     def step(self, gpu):
         versions = [each.version for each in self.curvatures]
         if versions != self._versions:
-            self._read_factors(gpu)
+            self._invert(gpu)
             self._versions = versions
-            self._write_inverses(gpu, self._inverted())
         gpu.newton(_STEP, self.curvatures[0].step_bound or 0.0)
+
+    def refresh(self, gpu):
+        """Take each network's factors from the device where they changed since they were last taken."""
+        versions = [each.version for each in self.curvatures]
+        if versions != self._read:
+            self._read_factors(gpu)
+            self._read = versions
+
+    def _invert(self, gpu):
+        """Leave every network's inverted factors on the device: the device's solver takes them where it is
+        asked to; the host takes them otherwise, and for a network whose damped factors the solver finds not
+        positive definite in single precision."""
+        for_host = [network for network, each in enumerate(self.curvatures)
+                    if not (self._inverts and gpu.invert_curvature(network, each.damping, 1 - each.decay ** each.probes))]
+        if for_host:
+            self.refresh(gpu)
+            self._write_inverses(gpu, self._inverted(), for_host)
 
     def _read_factors(self, gpu):
         """Take each network's factors from the device."""
@@ -204,10 +234,22 @@ class DevicePreconditioner(Preconditioner):
                     factors[layer] = values[first:first + size * size].reshape(size, size).astype(numpy.float64)
                     first += size * size
 
-    def _write_inverses(self, gpu, inverses):
-        """Give the device each network's inverted factors, the scale within the one over a layer's neurons."""
+    def _write_inverses(self, gpu, inverses, networks):
+        """Give the device the inverted factors of each of `networks`, the scale within the one over a layer's
+        neurons."""
         numpy = self.curvatures[0]._numpy
-        for network in range(len(self.curvatures)):
+        for network in networks:
             pieces = [piece.ravel() for scale, left, right in inverses
                       for piece in (scale[network] * left[network], right[network])]
             gpu.write_curvature(numpy.concatenate(pieces).astype(numpy.float32), network * self._stride + self._factors)
+
+
+def preconditioner_for(curvatures, gpu, on_device=True):
+    """The steps of networks on `gpu`: on the device where `on_device` allows it, the backend keeps the matrices
+    there and the damping never falls under the least the device's precision covers; with the device's solver
+    inverting where the backend has one and the layers are wide enough for it to pay."""
+    curvature = curvatures[0]
+    if not (on_device and gpu.keeps_curvature and curvature.damping_floor >= DEVICE_DAMPING_FLOOR):
+        return Preconditioner(curvatures)
+    widest = max(max(outputs, inputs + 1) for outputs, inputs in curvature.shapes)
+    return DevicePreconditioner(curvatures, inverts=widest >= DEVICE_INVERSE_WIDTH)

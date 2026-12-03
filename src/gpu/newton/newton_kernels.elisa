@@ -46,6 +46,18 @@ module NewtonSeats:
         def before(layers: BlockLayer&, call: NewtonLayout::Call, network: u32, layer: u32) -> u32:
             NewtonLayout::factors_in(layers, NewtonLayout::place(call, network, 0), NewtonLayout::place(call, network, layer))
 
+module NewtonSums:
+    public:
+        # How many of `count` values thread `thread` of a block of threads takes when each takes every one a block of threads apart.
+        def share(count: u32, thread: u32) -> u32:
+            (count + Gpu::threads_per_block() - 1 - thread) / Gpu::threads_per_block() if thread < count else 0
+
+        def gathered(count: u32) -> f32 can[Global.Read]:
+            can Global.Read:
+                total: f32 = for place in 0..<count |sum: f32 = 0.0| -> sum:
+                    sum <- sum + BlockScratch::read(place)
+                return total
+
 module NewtonGradient:
     public:
         # Copies parameter `index` of network `network`'s gradient from the block buffer to its layer's matrix, the held one or the worked one as the call says.
@@ -68,7 +80,7 @@ module NewtonGradient:
                 BlockScratch::write(Gpu::thread_in_block(), squares(curvature, parts.worked, Gpu::thread_in_block(), values_in(layers[NewtonLayout::place(call, group / call.layer_count, group % call.layer_count)])))
             Gpu::block_barrier()
             if Gpu::thread_in_block() == 0:
-                curvature[parts.measure] <- (gathered(Gpu::threads_per_block()) can Global.Read)
+                curvature[parts.measure] <- (NewtonSums::gathered(Gpu::threads_per_block()) can Global.Read)
 
         # Writes parameter `index` of network `network`'s step, bounded with its layer's, over its gradient in the block buffer.
         def lower(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&, network: u32, index: u32) -> void:
@@ -83,18 +95,8 @@ module NewtonGradient:
 
         # The squares of this thread's share of the `count` values from `first` on, added in order: the value at the thread's own place and every one a block of threads further on.
         def squares(curvature: mutable f32&, first: u32, thread: u32, count: u32) -> f32:
-            for taken in 0..<share(count, thread) |sum: f32 = 0.0| -> sum:
+            for taken in 0..<NewtonSums::share(count, thread) |sum: f32 = 0.0| -> sum:
                 sum <- sum + curvature[first + thread + taken * Gpu::threads_per_block()] * curvature[first + thread + taken * Gpu::threads_per_block()]
-
-        # How many of `count` values thread `thread` of a block of threads takes when each takes every one a block of threads apart.
-        def share(count: u32, thread: u32) -> u32:
-            (count + Gpu::threads_per_block() - 1 - thread) / Gpu::threads_per_block() if thread < count else 0
-
-        def gathered(count: u32) -> f32 can[Global.Read]:
-            can Global.Read:
-                total: f32 = for place in 0..<count |sum: f32 = 0.0| -> sum:
-                    sum <- sum + BlockScratch::read(place)
-                return total
 
         # What a step of `count` values whose squares sum to `squared` is scaled by: down to a root mean square of `bound` where it is larger and a bound is set.
         def shrink(bound: f32, squared: f32, count: u32) -> f32:

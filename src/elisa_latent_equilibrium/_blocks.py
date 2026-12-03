@@ -9,7 +9,7 @@ neuron that later blocks fit.
 from array import array
 
 from ._arguments import _finite_fp32, _step_parameters, _weight_keep
-from ._curvature import DEVICE_DAMPING_FLOOR, Curvature, DevicePreconditioner, Preconditioner
+from ._curvature import Curvature, preconditioner_for
 from ._descent import _QUIET_ADAM, _descent, _wanted_moments
 from ._gpu import BlockPlan
 
@@ -103,7 +103,10 @@ class BlockLearner:
     @property
     def curvature(self):
         """The first network's curvature, once a Gauss-Newton step has estimated it."""
-        return None if self.curvatures is None else self.curvatures[0]
+        if self.curvatures is None:
+            return None
+        self._preconditioner.refresh(self._model._gpu)
+        return self.curvatures[0]
 
     def train_gauss_newton(self, frames, targets, batch, steps, integration, settings, newton):
         """A damped Gauss-Newton step per block and network, kept only where it lowers that network's block loss.
@@ -116,8 +119,7 @@ class BlockLearner:
         if self.curvatures is None:
             self.curvatures = [Curvature(shapes, newton["damping"], newton["curvature_decay"], newton["damping_floor"],
                                          newton["step_bound"]) for _ in range(gpu.networks)]
-            on_device = _DEVICE_STEP and gpu.keeps_curvature and newton["damping_floor"] >= DEVICE_DAMPING_FLOOR
-            self._preconditioner = (DevicePreconditioner if on_device else Preconditioner)(self.curvatures)
+            self._preconditioner = preconditioner_for(self.curvatures, gpu, _DEVICE_STEP)
         widths = batch * shapes[0][1], batch * shapes[-1][0]
         totals = [0.0] * gpu.networks
         for first in range(0, steps, length):

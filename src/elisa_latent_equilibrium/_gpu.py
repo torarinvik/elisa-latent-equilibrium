@@ -148,6 +148,8 @@ def _declare_blocks(native):
         native.elisa_gpu_newton.argtypes = [c_void_p, c_uint, c_uint, c_uint, c_float, c_void_p]
         for name in ("elisa_gpu_read_curvature", "elisa_gpu_write_curvature"):
             getattr(native, name).argtypes = [c_void_p, c_void_p, c_uint, c_uint, c_void_p]
+        # The layer count and the network count, then the network, its damping and its factors' correction.
+        native.elisa_gpu_invert_curvature.argtypes = [c_void_p, c_uint, c_uint, c_uint, c_float, c_float, c_void_p]
     # Layer count is followed by the network count.
     native.elisa_gpu_run_blocks.argtypes = [
         c_void_p, c_void_p, c_uint, c_uint, c_void_p, c_void_p, c_uint, c_uint,
@@ -235,7 +237,7 @@ class GPUTraining:
         if device == "cuda" and not sys.platform.startswith("linux"):
             raise RuntimeError("CUDA requires Linux with a compatible NVIDIA GPU and CUDA toolkit")
         if device == "rocm" and not sys.platform.startswith("linux"):
-            raise RuntimeError("ROCm requires Linux with a supported AMD GPU and ROCm's HIP and hipBLAS")
+            raise RuntimeError("ROCm requires Linux with a supported AMD GPU and ROCm's HIP, hipBLAS and hipSOLVER")
         self._library, library, compiled = _backend(device)
         native = self._library
         self._forwards_in_blocks = device in self._FORWARDS_IN_BLOCKS
@@ -474,6 +476,21 @@ class GPUTraining:
             if not self._library.elisa_gpu_newton(self._handle, move, self._layer_count, self._networks, amount, error):
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))
+
+    def invert_curvature(self, network, damping, correction):
+        """Invert a network's damped factors on the device, where its Gauss-Newton step reads them: `damping` is
+        relative to the mean curvature, and `correction` the share of their final weight that the factors' running
+        means have reached. Returns whether the device's solver found the damped factors positive definite; where
+        it did not, the inverses it left are unfit for a step."""
+        error = create_string_buffer(1024)
+        with self._lock:
+            self._check_state()
+            outcome = self._library.elisa_gpu_invert_curvature(self._handle, self._layer_count, self._networks, network,
+                                                               damping, correction, error)
+            if not outcome:
+                self._failed = True
+                raise RuntimeError(error.value.decode(errors="replace"))
+        return outcome == 1
 
     def read_curvature(self, values, first):
         """Fill `values` from the device's Gauss-Newton matrices, from value `first` on."""

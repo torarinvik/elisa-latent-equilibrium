@@ -179,6 +179,26 @@ module Session:
             reported(message, moved(trainer, action, Newton::call_for(trainer, network_count, layer_count, NewtonTarget::HELD if action != NewtonMove::FOLD else NewtonTarget::WORKED, amount if action == NewtonMove::STEP else 0.0, amount if action == NewtonMove::FOLD else 0.0)))
 
         """
+        Inverts the damped factors of network `network` of `network_count`
+        networks of `layer_count` layers each on the device, where the
+        Gauss-Newton step reads them: `damping` is relative to the mean
+        curvature, and `correction` the share of their final weight that
+        the factors' running means have reached. Returns one on success,
+        two where the solver found a damped factor not positive definite
+        in single precision, which leaves the inverses unfit for a step,
+        and zero with `message` describing any other failure.
+        """
+        def invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: mutable Trainer& = handle.cast[mutable Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "an inversion needs the factors a probe of these networks left") if not Newton::ready(trainer, network_count, layer_count) or network >= network_count or correction <= 0.0
+            call: NewtonLayout::Call = Newton::inversion_for(trainer, network_count, layer_count, network, damping, correction)
+            return Message::fail(message, "an inversion needs the factors a probe of these networks left") if trainer.workspace.blocks.curvature.count < (call.networks * call.stride).usize()
+            status: i32 =
+                current: i32 = Driver::make_current(trainer.device, trainer.context)
+                Newton::invert(trainer, call) if current == 0 else current
+            inverted(trainer, call, message) if status == 0 else reported(message, status)
+
+        """
         Runs the phases `plan` asks of every block of one chunk of each of
         `network_count` networks. Returns one on success, else zero with
         `message` describing the failure. `losses` receives each network's
@@ -191,6 +211,13 @@ module Session:
             reported(message, BlockRun::run((handle.cast[mutable Trainer&] can Unsafe.PointerCast), layers, chunk, BlockPhases::settled(plan[0], true), inputs, signals, losses, trajectory))
 
     private:
+        # One where the solver reported every inversion of the call's network a success, two where it reported one that was not, zero with a message where its reports could not be read.
+        def inverted(trainer: Trainer&, call: NewtonLayout::Call, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            for layer in 0..<call.layer_count |outcome: i32 = 1| -> outcome:
+                reports: mutable u32[4] = [0, 0, 0, 0]
+                copied: i32 = copied_out(trainer, (&reports[0]).cast[uintptr], Buffer::float_at(&trainer.workspace.blocks.curvature, NewtonLayout::statuses(call, call.network, layer)), NewtonStatuses::A_LAYER)
+                outcome <- reported(message, copied) if copied != 0 else 2 if outcome == 1 and (reports[0] | reports[1] | reports[2] | reports[3]) != 0 else outcome
+
         # Queues one move of the Gauss-Newton step on the trainer's stream.
         def moved(trainer: mutable Trainer&, action: u32, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
@@ -300,6 +327,9 @@ module Session:
             status <- Driver::find_kernel(&blocks.newton.first, blocks.loaded, "newton_first") if status == 0
             status <- Driver::find_kernel(&blocks.newton.second, blocks.loaded, "newton_second") if status == 0
             status <- Driver::find_kernel(&blocks.newton.fold, blocks.loaded, "newton_fold") if status == 0
+            status <- Driver::find_kernel(&blocks.inverse.trace, blocks.loaded, "newton_trace") if status == 0
+            status <- Driver::find_kernel(&blocks.inverse.damp, blocks.loaded, "newton_damp") if status == 0
+            status <- Driver::find_kernel(&blocks.inverse.mirror, blocks.loaded, "newton_mirror") if status == 0
             status <- Driver::find_kernel(&blocks.calibrate, blocks.loaded, "block_calibrate") if status == 0
             status <- Driver::find_kernel(&blocks.whiten, blocks.loaded, "block_whiten") if status == 0
             status <- Driver::find_kernel(&blocks.gradient, blocks.loaded, "block_gradient") if status == 0
@@ -342,6 +372,8 @@ module Session:
                 _ = Driver::synchronize_stream(trainer.stream)
             if trainer.matrices != 0:
                 _ = Driver::destroy_matrices(trainer.matrices)
+            if trainer.solver != 0:
+                _ = Driver::destroy_solver(trainer.solver)
             release_workspace(&trainer.workspace)
             if trainer.start != 0:
                 _ = Driver::destroy_event(trainer.start)
@@ -367,6 +399,7 @@ module Session:
             Pinned::release[f64](&workspace.loss_totals)
             Buffer::release[f32](&workspace.blocks.values)
             Buffer::release[f32](&workspace.blocks.curvature)
+            Buffer::release[f32](&workspace.blocks.solver_work)
             Buffer::release[BlockLayer](&workspace.blocks.table)
             Pinned::release[BlockLayer](&workspace.blocks.staged_table)
             Pinned::release[f32](&workspace.blocks.losses)
@@ -476,6 +509,7 @@ export fn elisa_gpu_read_blocks(handle: uintptr, destination: uintptr, first: u3
 export fn elisa_gpu_write_blocks(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::write_blocks
 export fn elisa_gpu_read_curvature(handle: uintptr, destination: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::read_curvature
 export fn elisa_gpu_write_curvature(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::write_curvature
+export fn elisa_gpu_invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, message: mutable u8&) -> i32 = Session::invert_curvature
 export fn elisa_gpu_newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable u8&) -> i32 = Session::newton
 export fn elisa_gpu_run_blocks(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockPlan&, losses: mutable f32&, trajectory: uintptr, message: mutable u8&) -> i32 = Session::run_blocks
 export fn elisa_gpu_run_networks_kept(handle: uintptr, layers: LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run_kept

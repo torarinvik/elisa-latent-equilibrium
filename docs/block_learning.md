@@ -38,6 +38,7 @@ A population keeps one curvature per network: each network probes with its
 own noise, and the trust region judges each network's step alone.
 
 On CUDA and ROCm the curvature and the step's products stay on the device
-while `damping_floor` is at least 0.001, and the host only inverts the
-factors after a probe or a change of damping; [the backends'
+while `damping_floor` is at least 0.001. After a probe or a change of
+damping the host inverts the factors, or, for layers of 256 neurons or
+inputs and more, the device's solver library does; [the backends'
 notes](backends.md#block-learning) say how.
