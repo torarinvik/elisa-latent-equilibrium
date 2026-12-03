@@ -1,0 +1,78 @@
+"""What a network of dense layers adds for block learning on a GPU: training in blocks of steps, and a forward pass
+in blocks."""
+from ._blocks import run_blocks, train_blocks
+
+
+class BlockMethods:
+    """The block-learning methods of MultilayerGLE."""
+
+    def train_blocks(self, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary="calibrated", forgetting=0.99,
+                     whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
+                     nesterov=False, betas=None, epsilon=None, damping=0.01, curvature_decay=0.95, trust=False,
+                     probe_seed=0, probe_every=4, damping_floor=0.01, step_bound=0.005, matrix_precision="single"):
+        """Train on targets with exact credit over blocks of `block` steps, on a GPU. Returns mean squared error.
+
+        The weights stay still while a block is taped. The exact reverse of
+        its steps gives every neuron its credit at every step, each
+        parameter's gradient is the sum over the block's steps of its
+        batch-mean gradient, and the parameters move once per block, by
+        eta along that sum or as optimizer, momentum, nesterov, betas and
+        epsilon say in run(). A last block may be shorter.
+
+        boundary says what the steps after a block owe its last step:
+        "zero" leaves it out, and "calibrated" takes the error neurons'
+        estimate, scaled per neuron by a gain fitted to what later blocks
+        found, with earlier blocks weighed down by forgetting per block.
+        The gains stay with the network between calls; the first block
+        after reset_state() does not fit them.
+
+        whiten scales each frequency of a neuron's credit by one plus the
+        square of the frequency times whiten times its membrane time
+        constant, over one plus the square of the frequency times
+        whiten_cut, without shifting it in time; whiten_cut defaults to dt.
+        whiten_band then smooths the credit with that time constant.
+
+        optimizer="gauss_newton" divides each layer's gradient by a
+        Kronecker-factored Gauss-Newton matrix, estimated from one probe
+        every probe_every blocks with running means that decay by
+        curvature_decay, and damped by damping, relative to the mean
+        curvature and never below damping_floor. With trust, each block is
+        replayed and its step kept only where it lowers the block's loss;
+        the damping halves after a kept step, down to damping_floor, and
+        quadruples after a refused one. Without trust the damping stays as
+        it starts. Where the root mean square of a layer's step, before
+        eta, exceeds step_bound, the step is scaled down to it, so that eta
+        times step_bound is the most a layer moves per block; None leaves
+        the step unbounded. It needs NumPy. The layers must have no
+        backward weights.
+
+        matrix_precision="half" lets the matrix products of blocks that run
+        as spans on CUDA and ROCm read their operands rounded to half
+        precision and sum their terms in single precision, which a GPU's
+        matrix units take several times faster. The tapes, the scans along
+        time and the step stay in single precision. "single" keeps every
+        product in single precision; the other backends take "half" as
+        "single".
+        """
+        return train_blocks(self, inputs, targets, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta,
+                            boundary=boundary, forgetting=forgetting, whiten=whiten, whiten_cut=whiten_cut,
+                            whiten_band=whiten_band, weight_decay=weight_decay, optimizer=optimizer,
+                            momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon, damping=damping,
+                            curvature_decay=curvature_decay, trust=trust, probe_seed=probe_seed,
+                            probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
+                            matrix_precision=matrix_precision)
+
+    def run_blocks(self, inputs, *, block, dt, tau_m, tau_r, record_layer=-1, matrix_precision="single"):
+        """Advance over inputs in blocks of `block` steps, on a GPU, and return a layer's rates.
+
+        Nothing is taught and no weight moves: each block is the forward
+        pass train_blocks() tapes, so on a backend that takes a block's
+        layers as spans, scoring a long sequence costs a few launches per
+        layer. Returns a read-only FP32 snapshot of the rates of the layer
+        record_layer selects, the last by default, with shape (steps,
+        batch, selected width). The network's state moves on over the
+        sequence as in run(); reset_state() starts the next one afresh.
+        matrix_precision is as in train_blocks().
+        """
+        return run_blocks(self, inputs, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, record_layer=record_layer,
+                          matrix_precision=matrix_precision)
