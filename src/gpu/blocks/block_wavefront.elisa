@@ -58,6 +58,7 @@ module WavefrontSeat:
 
         # Where neuron `neuron`'s value of tick `tick` lies in shared memory, where two ticks' values of every neuron take turns.
         def shared_value(block: BlockCall, tick: u32, neuron: u32) -> u32:
+            requires neuron < block.neurons and block.neurons <= WAVEFRONT_NEURONS
             tick % 2 * block.neurons + neuron
 
         # Where the seat's neuron of the sample lies among a layer's values for the batch.
@@ -68,6 +69,7 @@ module ForwardWavefront:
     public:
         # Advances one sample through the block's steps, every layer on every tick, and tapes every layer's rates.
         def run(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+            requires block.neurons <= WAVEFRONT_NEURONS and block.layer_count > 0
             seat: Seat = WavefrontSeat::seat_of(layers, block, BlockTape::lane(BlockTape::batch_of(block, layers)))
             layer: BlockLayer = layers[seat.position]
             top: BlockLayer = layers[block.first_layer + block.layer_count - 1]
@@ -141,6 +143,7 @@ module ReverseWavefront:
         and each layer below follows a tick behind the layer above it.
         """
         def run(state: mutable f32&, chunk: mutable f32&, block: BlockCall, layers: BlockLayer&, tape: mutable f32&) -> void:
+            requires block.neurons <= WAVEFRONT_NEURONS and block.layer_count > 0
             seat: Seat = WavefrontSeat::seat_of(layers, block, BlockTape::lane(BlockTape::batch_of(block, layers)))
             layer: BlockLayer = layers[seat.position]
             upper: BlockLayer = layers[seat.position + 1 if seat.place + 1 < block.layer_count else seat.position]
@@ -166,6 +169,7 @@ module ReverseWavefront:
 
         # The block's step the seat's layer takes on this tick: the output layer takes the last step first.
         def step_of(moment: Moment) -> u32:
+            requires WavefrontSeat::works(moment.block, moment.block.layer_count - 1 - moment.turn.seat.place, moment.turn.tick)
             moment.block.steps - 1 - (moment.turn.tick - (moment.block.layer_count - 1 - moment.turn.seat.place))
 
         # The seat's neuron of the sample: where it lies in its layer's batch, and where on its layer's tapes at this tick's step.
