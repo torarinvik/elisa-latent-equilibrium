@@ -25,8 +25,8 @@ extend DenseLayer:
         forward weights. An empty view keeps the plain behaviour for its part.
         """
         struct LayerModel:
-            # One of the kinds `Activation::Kind` names, as Python numbers it.
-            activation: usize
+            # The layer's activation. Python gives it as the kind's number, and a number no kind has is refused there.
+            activation: Activation::Kind
             # Membrane and prospective time constants, one per neuron.
             tau_m: view[f32]
             tau_r: view[f32]

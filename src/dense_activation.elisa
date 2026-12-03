@@ -25,15 +25,6 @@ module Activation:
         # The slope of the leaky rectifier below zero.
         const LEAK: f32 = 0.01
 
-        # Whether `number` is the number of a kind.
-        def is_known(number: usize) -> bool:
-            number <= Kind.Softplus.usize()
-
-        # The kind that `number` is the number of.
-        def kind_of(number: usize) -> Kind:
-            requires is_known(number)
-            number.Kind()
-
         # The rate of one neuron. A softmax layer is finished by `normalise`.
         def rate(kind: Kind, potential: f32) -> f32:
             match kind:
