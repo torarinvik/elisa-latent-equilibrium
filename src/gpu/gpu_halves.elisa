@@ -17,17 +17,19 @@ as they do in the reverse span's and the gradient's products.
 
 The half buffer first holds what the products share, since they run one
 after another, each with room for the largest layer: the low halves of a
-layer's inputs; the high halves of its credits over a block, which the
-reverse span narrows as it carries them down and the layer's gradient,
-following the carry at once, reads too; and the high halves of its
-weights, which a product narrows each time, since a step may have moved
-them since. Then it holds, network by network and layer by
-layer, what the gradient reads after the whole forward span: the high
-halves of a layer's inputs over a block (the chunk's frames for the first
-layer, else the rates of the layer below), which the forward span splits.
-The gradient narrows what neither span left it. Every region starts on a
-boundary of `ALIGNMENT` values so that the matrix library may take its
-fastest paths.
+layer's inputs, and the high halves of its credits over a block, which
+the reverse span narrows as it carries them down and the layer's
+gradient, following the carry at once, reads too. Then it holds, network
+by network and layer by layer, what is read after the whole forward span:
+the high halves of a layer's inputs over a block (the chunk's frames for
+the first layer, else the rates of the layer below), which the forward
+span splits and the gradient reads, and the high halves of its weights,
+which the forward span narrows and the reverse span reads again. No step
+comes between the two spans of one call, so where a call has no forward
+span alone does the reverse narrow the weights itself. The gradient
+narrows what neither span left it. Every region starts on a boundary of
+`ALIGNMENT` values so that the matrix library may take its fastest
+paths.
 """
 include "./gpu_host.elisa"
 include "./blocks/block_host.elisa"
@@ -55,10 +57,10 @@ module SpanHalves:
 
         # How many half values every network's narrowed operands take for blocks of `rows` rows of steps and samples.
         def value_count(layers: Layout::LayerLayout&, networks: u32, layer_count: u32, rows: u32) -> u32:
-            shared: Shared = for layer in 0..<layer_count |room: Shared = Shared{inputs: 0, credits: 0, weights: 0}| -> room:
+            shared: Shared = for layer in 0..<layer_count |room: Shared = Shared{inputs: 0, credits: 0}| -> room:
                 room <- with_layer(room, rows, layers[layer].inputs, layers[layer].outputs)
             each: u32 = for layer in 0..<layer_count |total: u32 = 0| -> total:
-                total <- total + aligned(rows * layers[layer].inputs)
+                total <- total + own_values(rows, layers[layer].inputs, layers[layer].outputs)
             shared_values(shared) + networks * each
 
         # How many values the scales buffer takes for `networks` networks of `layer_count` layers.
@@ -73,14 +75,19 @@ module SpanHalves:
         """
         def place_of(table: BlockLayout::Layer&, first: u32, layer_count: u32, network: u32, layer: u32, rows: u32) -> Place:
             requires layer < layer_count
-            shared: Shared = for each in 0..<layer_count |room: Shared = Shared{inputs: 0, credits: 0, weights: 0}| -> room:
+            shared: Shared = for each in 0..<layer_count |room: Shared = Shared{inputs: 0, credits: 0}| -> room:
                 room <- with_layer(room, rows, table[first + each].call.layer.inputs, table[first + each].call.layer.outputs)
             before: u32 =
                 whole: u32 = for each in 0..<layer_count |total: u32 = 0| -> total:
-                    total <- total + aligned(rows * table[first + each].call.layer.inputs)
+                    total <- total + own_values(rows, table[first + each].call.layer.inputs, table[first + each].call.layer.outputs)
                 for each in 0..<layer |total: u32 = shared_values(shared) + network * whole| -> total:
-                    total <- total + aligned(rows * table[first + each].call.layer.inputs)
-            Place{inputs: Operand{high: before, low: 0}, credits: shared.inputs, weights: shared.inputs + shared.credits, slot: HalfLayout::Slots::FIRST_OPERAND + SLOTS_PER_LAYER * (network * layer_count + layer)}
+                    total <- total + own_values(rows, table[first + each].call.layer.inputs, table[first + each].call.layer.outputs)
+            Place{inputs: Operand{high: before, low: 0}, credits: shared.inputs, weights: before + aligned(rows * table[first + layer].call.layer.inputs), slot: HalfLayout::Slots::FIRST_OPERAND + SLOTS_PER_LAYER * (network * layer_count + layer)}
+
+        # A layer's weights in single precision: where they lie, and whether this call's forward span has narrowed them into the layer's place.
+        struct Weights:
+            values: uintptr
+            narrowed: bool
 
         # A layer's inputs in single precision: where they lie, and the power of two that narrows them where it is known before they are, else zero.
         struct Inputs:
@@ -99,11 +106,12 @@ module SpanHalves:
 
         """
         The reverse span's product that carries the credits of the layer
-        `upper` places through its weights to the layer below, into `result`,
-        both narrowed first. `shape` is the upper layer's.
+        `upper` places through its weights to the layer below, into `result`.
+        The credits are narrowed first, and the weights unless the forward
+        span narrowed them. `shape` is the upper layer's.
         """
-        def carry(trainer: Host::Trainer&, upper: Place, shape: Shape, weights: uintptr, credits: uintptr, result: uintptr) -> i32 can[Unsafe.PointerCast]:
-            status: mutable i32 = narrow(trainer, weights, shape.outputs * shape.inputs, upper.slot + WEIGHTS, upper.weights)
+        def carry(trainer: Host::Trainer&, upper: Place, shape: Shape, weights: Weights, credits: uintptr, result: uintptr) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = 0 if weights.narrowed else narrow(trainer, weights.values, shape.outputs * shape.inputs, upper.slot + WEIGHTS, upper.weights)
             status <- narrow(trainer, credits, shape.rows * shape.outputs, upper.slot + CREDITS, upper.credits) if status == 0
             status <- pair(trainer, upper.slot + WEIGHTS, upper.slot + CREDITS) if status == 0
             halves_product(trainer, Form{left: Driver::Operation.Keep, rows: shape.inputs, columns: shape.rows, inner: shape.outputs}, Driver::Operation.Keep, Factors{left: upper.weights, right: upper.credits}, Scales{scale: HalfLayout::Slots::PRODUCT_SCALE, keep: HalfLayout::Slots::ZERO}, result) if status == 0 else status
@@ -170,19 +178,22 @@ module SpanHalves:
         def aligned(count: u32) -> u32:
             (count + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT
 
-        # The room, aligned, that the products share: for the low halves of a layer's inputs, for the high halves of its credits, and for the high halves of its weights.
+        # The room, aligned, that the products share: for the low halves of a layer's inputs and for the high halves of its credits.
         struct Shared:
             inputs: u32
             credits: u32
-            weights: u32
 
         # `shared` grown to fit a layer of `inputs` inputs and `outputs` outputs over `rows` rows.
         def with_layer(shared: Shared, rows: u32, inputs: u32, outputs: u32) -> Shared:
-            Shared{inputs: larger(shared.inputs, aligned(rows * inputs)), credits: larger(shared.credits, aligned(rows * outputs)), weights: larger(shared.weights, aligned(outputs * inputs))}
+            Shared{inputs: larger(shared.inputs, aligned(rows * inputs)), credits: larger(shared.credits, aligned(rows * outputs))}
 
         # The half values the shared room takes.
         def shared_values(shared: Shared) -> u32:
-            shared.inputs + shared.credits + shared.weights
+            shared.inputs + shared.credits
+
+        # The half values one layer of `inputs` inputs and `outputs` outputs keeps of its own over `rows` rows: its inputs' and its weights' high halves.
+        def own_values(rows: u32, inputs: u32, outputs: u32) -> u32:
+            aligned(rows * inputs) + aligned(outputs * inputs)
 
         """
         The product of narrowed weights, at `weights`, and split inputs into

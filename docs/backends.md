@@ -270,14 +270,16 @@ such meaning, so the weights are narrowed to high halves alone, as are
 the operands of the reverse's and the gradient's products, whose credits
 and sums learning tolerates rounding in, at half the cost.
 
-The forward pass splits each layer's inputs, the reverse narrows the
-credits it carries down, and the gradient narrows only what neither left
-it; every product narrows the weights it reads. Only the high halves of
-each layer's inputs are kept from the forward pass to the gradient. The
-low halves of the inputs, the credits and the weights each
-take one region, with room for the largest layer, that every layer and
-network uses in turn, since the products run one after another and the
-gradient reads a layer's credits right after the carry narrows them.
+The forward pass splits each layer's inputs and narrows its weights, the
+reverse narrows the credits it carries down, and the gradient narrows
+only what neither left it. Each layer keeps the high halves of its inputs
+and of its weights from the forward pass on, so the gradient reads the
+one and the reverse the other without narrowing them again; no step comes
+between the passes of one call, so only a reverse without a forward pass
+narrows the weights itself. The low halves of the inputs and the credits
+each take one region, with room for the largest layer, that every layer
+and network uses in turn, since the products run one after another and
+the gradient reads a layer's credits right after the carry narrows them.
 Each copy starts on a boundary of 64 values, as do the tapes, so the
 matrix library takes its fastest paths.
 
