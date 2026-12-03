@@ -23,8 +23,8 @@ threads.
 """
 const module ScanBlocks:
     THREADS: u32 = 512
-    FEWEST_LINES: u32 = 16
-    THREADS_WANTED: u32 = 32768
+    FEWEST_LINES: u32 = 8
+    THREADS_WANTED: u32 = 65536
 
 module BlockStart:
     public:

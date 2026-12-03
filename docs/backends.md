@@ -211,11 +211,11 @@ order as it adds a tile's eight.
 
 A scan's recurrences are linear, so a neuron's steps need not run in one
 go. Where a layer has too few neurons and samples to keep the GPU busy,
-each neuron's steps are shared out among up to 32 threads of one block of
+each neuron's steps are shared out among up to 64 threads of one block of
 threads. Every thread first finds what its segment alone would leave from
 a start of nothing, the threads meet at a barrier, and each then starts
 from what the segments before it left and takes its own steps for good. A
-block of threads takes at least 16 neighbouring neurons, a segment's
+block of threads takes at least 8 neighbouring neurons, a segment's
 threads side by side, so neighbouring threads read neighbouring values of
 each step.
 
