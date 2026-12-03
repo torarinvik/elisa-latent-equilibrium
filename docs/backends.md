@@ -38,7 +38,12 @@ cut into pieces of four steps, and a thread claims the unfinished network
 with the fewest pieces done that no other thread holds, steps it through
 one piece and lets it go. A piece carries on the squared error its network
 has summed so far and draws the noise of its own steps, so the bits match
-stepping each network alone.
+stepping each network alone. A population with more networks than
+sixteen whose chunk fits in half the shared cache takes, by default, a
+thread for every available CPU, up to thirty-two and one per network,
+rather than sixteen: its networks share nothing to wait on, and a core's
+second thread hides the waits of the first. A larger chunk keeps the usual
+default, since two threads on one core would then evict each other's data.
 
 A layer with sixteen outputs or more keeps a copy of its weights with
 inputs as rows, grouped into panels of sixteen outputs whose rows sit side

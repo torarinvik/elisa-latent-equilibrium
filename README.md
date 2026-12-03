@@ -506,7 +506,9 @@ The CPU spreads a chunk over threads, which start once per chunk and meet
 between phases, and the GPU backends run the whole update on the GPU, reusing
 model state and workspace across calls. `threads=` on `run()` and `train()`
 caps how many CPU threads a chunk uses, and defaults to the available cores
-up to sixteen; the result is the same bits on any number of threads.
+up to sixteen, or up to thirty-two for a population of more networks than
+that whose chunk fits in half the shared cache; the result is the same bits
+on any number of threads.
 `CUDA_KERNEL_TARGET` on the build command sets the oldest GPU generation the
 CUDA kernels support, `sm_70` by default, and `ROCM_KERNEL_TARGET` the AMD
 GPU the ROCm kernels are compiled for, the installed one by default.

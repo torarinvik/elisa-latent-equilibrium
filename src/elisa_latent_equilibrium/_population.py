@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _adam_count, _borrowed, _cpu_backend, _layer_checkpoint,
                _model_part, _record, _sequence_buffer)
 from ._arguments import (_alignment, _check_time_constants, _eta_scale, _finite_fp32, _step_parameters,
-                         _thread_count, _weight_keep)
+                         _population_thread_count, _weight_keep)
 from ._descent import _descent, _start_entry_moments, _wanted_moments
 from ._devices import _check_device
 from ._population_fit import PopulationFitting
@@ -146,7 +146,9 @@ class GLEPopulation(PopulationFitting):
         sequences MultilayerGLE.train accepts. Targets match, with the output
         width. Every network takes the same number of steps. On the CPU,
         threads caps how many threads share the networks; the result does
-        not depend on it. eta_backward is the learning rate of the layers'
+        not depend on it. By default it takes up to 16, or, with more
+        networks than that and a chunk that fits in half the shared cache,
+        every available CPU up to 32 and one per network. eta_backward is the learning rate of the layers'
         backward weights, and weight_decay, momentum, nesterov, optimizer,
         betas, epsilon and the pal_ settings work as MultilayerGLE.run() describes;
         each network keeps its own moments. Inputs and targets may instead
@@ -163,7 +165,7 @@ class GLEPopulation(PopulationFitting):
         self._start_moments(_wanted_moments(momentum, adam))
         if self._device == "cpu":
             return self._train_on_cpu(inputs, targets, (*integration, *rates, momentum, nesterov, adam), alignment,
-                                      _thread_count(threads))
+                                      threads)
         for layer in self._layers:
             _check_time_constants(layer, integration[0])
         batch = self._shape[0][0]
@@ -229,8 +231,9 @@ class GLEPopulation(PopulationFitting):
         if models and len(models) != len(records):
             raise ValueError("networks must all be plain or all use the same kind of layers")
         losses = array("d", [0.0]) * self._count
+        thread_count = _population_thread_count(threads, (len(frames) + len(wanted)) * frames.itemsize, self._count)
         valid = _cpu_backend().train_population(records, models, frames, wanted, losses, self._count, batch,
-                                                steps, *integration, alignment, False, threads)
+                                                steps, *integration, alignment, False, thread_count)
         if not valid or any(loss == -1.0 for loss in losses):
             raise ValueError("state and sequence buffers must match layer dimensions")
         self._steps += steps

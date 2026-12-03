@@ -1,9 +1,12 @@
 """CPU threads must change how fast a chunk trains, never what it computes."""
 from array import array
+import os
 from random import Random
+import tempfile
 import unittest
+from unittest import mock
 
-from elisa_latent_equilibrium import DenseGLE, GLEPopulation, MultilayerGLE
+from elisa_latent_equilibrium import DenseGLE, GLEPopulation, MultilayerGLE, _arguments
 
 
 OPTIONS = dict(dt=.25, tau_m=2., tau_r=1., eta=.05)
@@ -242,6 +245,47 @@ class ThreadTests(unittest.TestCase):
         for threads in (0, -1):
             with self.assertRaises(ValueError):
                 model.train(packed(1, (1, 2, 3)), packed(2, (1, 2, 2)), threads=threads, **OPTIONS)
+
+    def test_a_population_whose_chunk_fits_half_the_shared_cache_takes_more_threads(self):
+        """
+        By default a population with more networks than the usual default of
+        up to sixteen threads takes a thread for every available CPU, up to
+        thirty-two and one per network, when its chunk fits in half the shared
+        cache; it keeps the usual default when the chunk does not fit, where
+        the system does not report the cache, and when it has no more networks
+        than that. A count the caller gives always wins, and a population too
+        checks it.
+        """
+        megabyte = 1 << 20
+        for cpus, cache, chunk, networks, wanted in (
+                (40, 10 * megabyte, megabyte, 64, 32), (40, 10 * megabyte, 6 * megabyte, 64, 16),
+                (40, 0, megabyte, 64, 16), (8, 10 * megabyte, megabyte, 64, 8), (20, 10 * megabyte, 5 * megabyte, 64, 20),
+                (40, 10 * megabyte, megabyte, 20, 20), (40, 10 * megabyte, megabyte, 16, 16),
+                (40, 10 * megabyte, megabyte, 4, 16)):
+            with mock.patch.object(_arguments, "_available_cpus", return_value=cpus), \
+                    mock.patch.object(_arguments, "_shared_cache_bytes", return_value=cache):
+                with self.subTest(cpus=cpus, cache=cache, chunk=chunk, networks=networks):
+                    self.assertEqual(_arguments._population_thread_count(None, chunk, networks), wanted)
+                    self.assertEqual(_arguments._population_thread_count(3, chunk, networks), 3)
+        population = GLEPopulation([network(seed, 2, (3, 2)) for seed in range(2)], device="cpu")
+        for threads in (0, -1):
+            with self.assertRaises(ValueError):
+                population.train(packed(1, (2, 1, 2, 3)), packed(2, (2, 1, 2, 2)), threads=threads, **OPTIONS)
+
+    def test_cache_sizes_are_read_as_linux_writes_them(self):
+        """Sizes in kilobytes or megabytes, as Linux writes them for each cache; the largest is the shared one."""
+        with tempfile.TemporaryDirectory() as root:
+            for name, size in (("index0", "32K"), ("index2", "256K"), ("index3", "35840K"), ("index4", "junk")):
+                os.mkdir(os.path.join(root, name))
+                with open(os.path.join(root, name, "size"), "w", encoding="ascii") as handle:
+                    handle.write(size + "\n")
+            self.assertEqual(_arguments._cache_bytes(os.path.join(root, "index3")), 35840 << 10)
+            self.assertEqual(_arguments._cache_bytes(os.path.join(root, "index4")), 0)
+            self.assertEqual(_arguments._cache_bytes(os.path.join(root, "missing")), 0)
+            with mock.patch.object(_arguments, "_CACHE_DIRECTORIES", os.path.join(root, "index*")):
+                self.assertEqual(_arguments._shared_cache_bytes(), 35840 << 10)
+            with mock.patch.object(_arguments, "_CACHE_DIRECTORIES", os.path.join(root, "none*")):
+                self.assertEqual(_arguments._shared_cache_bytes(), 0)
 
     def test_population_is_identical_on_any_number_of_threads(self):
         networks, batch, widths, steps = 9, 4, (3, 17, 5, 2), 6

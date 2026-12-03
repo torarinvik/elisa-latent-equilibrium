@@ -1,12 +1,15 @@
 """Checks that turn the numbers and buffers callers pass into what every backend takes."""
 from array import array
 from collections.abc import Sequence
+from glob import glob
 from math import isfinite
 from operator import index
 import os
 
 # Past this many threads the wide layers gain little, so more must be asked for.
 _DEFAULT_THREAD_LIMIT = 16
+# A population whose chunk fits in half the shared cache gains from up to this many: its networks share nothing.
+_SMALL_POPULATION_THREAD_LIMIT = 32
 # Noise seeds and step counts are 32-bit on every backend.
 _COUNTER_RANGE = 2**32
 
@@ -66,17 +69,63 @@ def _matrix(values, rows, columns, name, *, state=(), borrow=False):
     return result
 
 
+def _available_cpus():
+    """How many CPUs this process may run on."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
+
+
+# Where Linux describes the caches of the first CPU, one directory per cache.
+_CACHE_DIRECTORIES = "/sys/devices/system/cpu/cpu0/cache/index*"
+_SIZE_UNITS = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30}
+
+
+def _cache_bytes(directory):
+    """The size of the cache `directory` describes, or zero where it cannot be read."""
+    try:
+        with open(os.path.join(directory, "size"), encoding="ascii") as handle:
+            size = handle.read().strip()
+    except OSError:
+        return 0
+    scale = _SIZE_UNITS.get(size[-1:], 1)
+    digits = size[:-1] if size[-1:] in _SIZE_UNITS else size
+    return int(digits) * scale if digits.isdigit() else 0
+
+
+def _shared_cache_bytes():
+    """The size of the largest cache the first CPU has, the one its cores share, or zero where the system does not say."""
+    return max((_cache_bytes(directory) for directory in glob(_CACHE_DIRECTORIES)), default=0)
+
+
 def _thread_count(threads):
     """The number of CPU threads to offer the backend: the caller's, or one per available core."""
     if threads is None:
-        try:
-            return min(len(os.sched_getaffinity(0)), _DEFAULT_THREAD_LIMIT)
-        except AttributeError:
-            return min(os.cpu_count() or 1, _DEFAULT_THREAD_LIMIT)
+        return min(_available_cpus(), _DEFAULT_THREAD_LIMIT)
     count = index(threads)
     if count < 1:
         raise ValueError("threads must be at least 1")
     return count
+
+
+def _population_thread_count(threads, chunk_bytes, networks):
+    """
+    The number of CPU threads to offer a population of `networks` networks
+    whose chunk takes `chunk_bytes`: the caller's, or the default. A
+    population with more networks than the default has threads, whose chunk
+    fits in half the shared cache, takes one per available CPU instead, up to
+    a higher limit and one per network: its networks share nothing, and a
+    core's second thread hides the first one's waits. A larger chunk keeps
+    the default, as two threads on one core would then take turns evicting
+    each other's data.
+    """
+    if threads is not None:
+        return _thread_count(threads)
+    default = _thread_count(None)
+    if networks > default and 0 < 2 * chunk_bytes <= _shared_cache_bytes():
+        return min(_available_cpus(), _SMALL_POPULATION_THREAD_LIMIT, networks)
+    return default
 
 
 def _time_constants(values, count, name):
