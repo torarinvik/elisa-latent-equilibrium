@@ -165,28 +165,29 @@ module Session:
 
         """
         One move of the Gauss-Newton step for `network_count` networks of
-        `layer_count` layers each, on the gradients the last block left:
-        NewtonMove::HOLD holds them for the step, NewtonMove::FOLD folds them, as a
-        probe's, into the layers' factors, each of which keeps `amount` of
-        itself, and NewtonMove::STEP replaces them by the held gradients' steps,
-        each layer's bounded to a root mean square of `amount` where that
-        is positive. Returns one on success.
+        `layer_count` layers each, on the gradients the last block left, as
+        `Action` numbers the moves: a hold; a fold, with `amount` what each
+        factor keeps of itself; or a step, with `amount` the root mean
+        square each layer's step is bounded to where that is positive.
+        Returns one on success.
         """
         def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Trainer& = handle.cast[mutable Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "the Gauss-Newton step needs the gradient of a block of these networks") if not Newton::ready(trainer, network_count, layer_count)
-            return Message::fail(message, "unknown move of the Gauss-Newton step") if action > NewtonMove::STEP
-            reported(message, moved(trainer, action, Newton::call_for(trainer, network_count, layer_count, NewtonTarget::HELD if action != NewtonMove::FOLD else NewtonTarget::WORKED, amount if action == NewtonMove::STEP else 0.0, amount if action == NewtonMove::FOLD else 0.0)))
+            match action.Action():
+                Action.Hold: taken(trainer, network_count, layer_count, Newton::Move.Hold, message)
+                Action.Fold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount), message)
+                Action.Step: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount), message)
+                _: Message::fail(message, "unknown move of the Gauss-Newton step")
 
         """
         Inverts the damped factors of network `network` of `network_count`
         networks of `layer_count` layers each on the device, where the
         Gauss-Newton step reads them: `damping` is relative to the mean
         curvature, and `correction` the share of their final weight that
-        the factors' running means have reached. Returns one on success,
-        two where the solver found a damped factor not positive definite
-        in single precision, which leaves the inverses unfit for a step,
-        and zero with `message` describing any other failure.
+        the factors' running means have reached. Returns what the inversion
+        came to as `Inversion` numbers it, with `message` describing a
+        failure.
         """
         def invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Trainer& = handle.cast[mutable Trainer&] can Unsafe.PointerCast
@@ -196,7 +197,7 @@ module Session:
             status: i32 =
                 current: i32 = Driver::make_current(trainer.device, trainer.context)
                 Newton::invert(trainer, call) if current == 0 else current
-            inverted(trainer, call, message) if status == 0 else reported(message, status)
+            inverted(trainer, call, message).i32() if status == 0 else reported(message, status)
 
         """
         Runs the phases `plan` asks of every block of one chunk of each of
@@ -211,21 +212,38 @@ module Session:
             reported(message, BlockRun::run((handle.cast[mutable Trainer&] can Unsafe.PointerCast), layers, chunk, BlockPhases::settled(plan[0], true), inputs, signals, losses, trajectory))
 
     private:
-        # One where the solver reported every inversion of the call's network a success, two where it reported one that was not, zero with a message where its reports could not be read.
-        def inverted(trainer: Trainer&, call: NewtonLayout::Call, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
-            for layer in 0..<call.layer_count |outcome: i32 = 1| -> outcome:
-                reports: mutable u32[4] = [0, 0, 0, 0]
-                copied: i32 = copied_out(trainer, (&reports[0]).cast[uintptr], Buffer::float_at(&trainer.workspace.blocks.curvature, NewtonLayout::statuses(call, call.network, layer)), NewtonStatuses::A_LAYER)
-                outcome <- reported(message, copied) if copied != 0 else 2 if outcome == 1 and (reports[0] | reports[1] | reports[2] | reports[3]) != 0 else outcome
+        # How a caller numbers the moves of the Gauss-Newton step.
+        const enum Action of u32:
+            Hold = 0
+            Fold = 1
+            Step = 2
 
-        # Queues one move of the Gauss-Newton step on the trainer's stream.
-        def moved(trainer: mutable Trainer&, action: u32, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
-            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
-            status <- Newton::reserve(trainer, call) if status == 0
-            status <- Newton::hold(trainer, call) if status == 0 and action == NewtonMove::HOLD
-            status <- Newton::fold(trainer, call) if status == 0 and action == NewtonMove::FOLD
-            status <- Newton::step(trainer, call) if status == 0 and action == NewtonMove::STEP
-            status
+        # What an inversion on the device came to, as a caller reads it: a failure with a message; inverses fit for a step; or a damped factor the solver found not positive definite in single precision, which leaves the inverses unfit.
+        const enum Inversion of i32:
+            Failed = 0
+            Inverted = 1
+            Refused = 2
+
+        # What the inversion of the call's network came to, by the solver's reports: the first layer whose reports are not all of success decides.
+        def inverted(trainer: Trainer&, call: NewtonLayout::Call, message: mutable u8&) -> Inversion can[Unsafe.PointerCast]:
+            for layer in 0..<call.layer_count |outcome: Inversion = Inversion.Inverted| -> outcome:
+                outcome <- layer_inverted(trainer, call, layer, message) if outcome == Inversion.Inverted
+
+        # What the solver's reports say of the inversions of layer `layer` of the call's network.
+        def layer_inverted(trainer: Trainer&, call: NewtonLayout::Call, layer: u32, message: mutable u8&) -> Inversion can[Unsafe.PointerCast]:
+            reports: mutable u32[4] = [0, 0, 0, 0]
+            copied: i32 = copied_out(trainer, (&reports[0]).cast[uintptr], Buffer::float_at(&trainer.workspace.blocks.curvature, NewtonLayout::statuses(call, call.network, layer)), NewtonStatuses::A_LAYER)
+            judged(message, copied, (reports[0] | reports[1] | reports[2] | reports[3]) != 0)
+
+        # A failure, with `message` describing it, where reading the solver's reports gave `status`; else what the reports say: whether one was not of success.
+        def judged(message: mutable u8&, status: i32, refused: bool) -> Inversion can[Unsafe.PointerCast]:
+            Message::describe(message, status) if status != 0
+            Inversion.Failed if status != 0 else Inversion.Refused if refused else Inversion.Inverted
+
+        # One where move `action` of the Gauss-Newton step was queued on the trainer's stream, else zero with `message` describing the failure.
+        def taken(trainer: mutable Trainer&, network_count: u32, layer_count: u32, action: Newton::Move, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            current: i32 = Driver::make_current(trainer.device, trainer.context)
+            reported(message, Newton::take(trainer, network_count, layer_count, action) if current == 0 else current)
 
         # Zero once the trainer holds the block kernels, loaded before or now; else the failing call's status, with no module left half loaded.
         def holding_blocks(trainer: mutable Trainer&, compiled: uintptr) -> i32:

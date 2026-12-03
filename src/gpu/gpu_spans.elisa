@@ -98,7 +98,7 @@ module SpanLaunch:
         """
         def forward(trainer: Trainer&, sizes: BlockSizes, call: BlockCall) -> i32 can[Unsafe.PointerCast]:
             spanned: i32 = for place in 0..<call.layer_count |status: i32 = 0| -> status:
-                status <- multiplied(trainer, sizes, spanned_call(trainer, sizes, call, place), Multiply::DRIVES) if status == 0
+                status <- multiplied(trainer, sizes, spanned_call(trainer, sizes, call, place), Multiply.Drives) if status == 0
                 status <- scan(trainer, trainer.kernels.blocks.spans.forward, sizes, sizes.batch * width(trainer, call, place), spanned_call(trainer, sizes, call, place)) if status == 0
             scan(trainer, trainer.kernels.blocks.spans.loss, sizes, sizes.batch, with_segments(call, call.layer_count - 1, sizes.networks * sizes.batch)) if spanned == 0 else spanned
 
@@ -111,21 +111,21 @@ module SpanLaunch:
         """
         def reverse(trainer: Trainer&, sizes: BlockSizes, call: BlockCall) -> i32 can[Unsafe.PointerCast]:
             for below_last in 0..<call.layer_count |status: i32 = 0| -> status:
-                status <- multiplied(trainer, sizes, spanned_call(trainer, sizes, call, call.layer_count - 1 - below_last), Multiply::CARRIES) if status == 0 and below_last > 0
+                status <- multiplied(trainer, sizes, spanned_call(trainer, sizes, call, call.layer_count - 1 - below_last), Multiply.Carries) if status == 0 and below_last > 0
                 status <- scan(trainer, trainer.kernels.blocks.spans.reverse, sizes, sizes.batch * width(trainer, call, call.layer_count - 1 - below_last), spanned_call(trainer, sizes, call, call.layer_count - 1 - below_last)) if status == 0
 
         # Every layer's partial gradients for every network: a batched multiply per layer for the weights, then a thread per part and neuron for the biases.
         def gradient(trainer: Trainer&, sizes: BlockSizes, call: BlockCall) -> i32 can[Unsafe.PointerCast]:
             summed: i32 = for place in 0..<call.layer_count |status: i32 = 0| -> status:
-                status <- multiplied(trainer, sizes, BlockCall{..call, span: ScanGroups::Span{layer: place, segments: 1}}, Multiply::GRADIENTS) if status == 0
+                status <- multiplied(trainer, sizes, BlockCall{..call, span: ScanGroups::Span{layer: place, segments: 1}}, Multiply.Gradients) if status == 0
             BlockStart::spread(trainer, trainer.kernels.blocks.spans.bias, sizes.networks * call.split.parts * sizes.neurons, call) if summed == 0 else summed
 
     private:
         # The multiplies a span asks of the matrix library for one layer.
-        const module Multiply:
-            DRIVES: u32 = 0
-            CARRIES: u32 = 1
-            GRADIENTS: u32 = 2
+        enum Multiply:
+            Drives
+            Carries
+            Gradients
 
         # The entry at `entry` of the host's copy of the table of every block's layers.
         def entry_of(trainer: Trainer&, entry: u32) -> BlockLayer can[Unsafe.PointerCast]:
@@ -153,12 +153,13 @@ module SpanLaunch:
             BlockStart::launch(trainer, kernel, sizes.networks * ScanGroups::count(lines, ScanBlocks::THREADS, call.span.segments), ScanBlocks::THREADS, call)
 
         # One multiply of kind `kind` for the spanned layer of each network.
-        def multiplied(trainer: Trainer&, sizes: BlockSizes, call: BlockCall, kind: u32) -> i32 can[Unsafe.PointerCast]:
+        def multiplied(trainer: Trainer&, sizes: BlockSizes, call: BlockCall, kind: Multiply) -> i32 can[Unsafe.PointerCast]:
             for network in 0..<sizes.networks |status: i32 = 0| -> status:
                 status <- multiply(trainer, sizes, call, call.first_layer + network * call.layer_count + call.span.layer, kind) if status == 0
 
         # The multiply of kind `kind` for the layer at `entry` of the table, whose neighbours lie beside it.
-        def multiply(trainer: Trainer&, sizes: BlockSizes, call: BlockCall, entry: u32, kind: u32) -> i32 can[Unsafe.PointerCast]:
-            return SpanMatrices::carry(trainer, entry_of(trainer, entry), entry_of(trainer, entry + 1), call.steps * sizes.batch) if kind == Multiply::CARRIES
-            return SpanMatrices::drive(trainer, entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), call.steps * sizes.batch) if kind == Multiply::DRIVES
-            SpanMatrices::partial_gradients(trainer, entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), call.split, call.parameters, call.steps * sizes.batch)
+        def multiply(trainer: Trainer&, sizes: BlockSizes, call: BlockCall, entry: u32, kind: Multiply) -> i32 can[Unsafe.PointerCast]:
+            match kind:
+                Multiply.Drives: SpanMatrices::drive(trainer, entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), call.steps * sizes.batch)
+                Multiply.Carries: SpanMatrices::carry(trainer, entry_of(trainer, entry), entry_of(trainer, entry + 1), call.steps * sizes.batch)
+                Multiply.Gradients: SpanMatrices::partial_gradients(trainer, entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), call.split, call.parameters, call.steps * sizes.batch)

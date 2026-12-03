@@ -24,11 +24,11 @@ const GRADIENT_PHASE: u32 = 16
 const STEP_PHASE: u32 = 32
 
 # How a plan's passes run: as the host finds fastest, always a layer at a time, as spans where the host has them, or as wavefronts where the network fits them and else a layer at a time.
-const module BlockPasses:
-    FASTEST: u32 = 0
-    LAYERS: u32 = 1
-    SPANS: u32 = 2
-    WAVEFRONTS: u32 = 3
+const enum BlockPasses of u32:
+    Fastest = 0
+    Layers = 1
+    Spans = 2
+    Wavefronts = 3
 
 # The tapes in the order the block buffer holds them: the rates, the credits, and the smoothed credits.
 const RATES_TAPE: u32 = 0
@@ -55,7 +55,7 @@ struct BlockPlan:
     feeds_back: u32
     supervised: u32
     record_layer: u32
-    passes: u32
+    passes: BlockPasses
     forgetting: f32
     whitening: Whitening
 
@@ -91,14 +91,21 @@ module BlockPhases:
         time where it asks for that, and else wavefronts.
         """
         def settled(plan: BlockPlan, has_spans: bool) -> BlockPlan:
-            spanning: bool = has_spans and plan.feeds_back == 0 and (plan.passes == BlockPasses::SPANS or (plan.passes == BlockPasses::FASTEST and plan.length >= FastestSpan::STEPS))
-            BlockPlan{..plan, passes: BlockPasses::SPANS if spanning else BlockPasses::LAYERS if plan.passes == BlockPasses::LAYERS else BlockPasses::WAVEFRONTS}
+            BlockPlan{..plan, passes: settled_passes(plan, has_spans and plan.feeds_back == 0)}
 
         # Whether a settled plan's blocks run as spans.
         def spans(plan: BlockPlan) -> bool:
-            plan.passes == BlockPasses::SPANS
+            plan.passes == BlockPasses.Spans
 
     private:
+        # How `plan`'s passes run on a host where its blocks may, or may not, run as spans.
+        def settled_passes(plan: BlockPlan, may_span: bool) -> BlockPasses:
+            match plan.passes:
+                BlockPasses.Layers: BlockPasses.Layers
+                BlockPasses.Spans: BlockPasses.Spans if may_span else BlockPasses.Wavefronts
+                BlockPasses.Fastest: BlockPasses.Spans if may_span and plan.length >= FastestSpan::STEPS else BlockPasses.Wavefronts
+                _: BlockPasses.Wavefronts
+
         # The fewest steps of a block that the fastest passes take as a span: a span's launches cost the same whatever the block's length, a wavefront's work grows with it.
         const module FastestSpan:
             STEPS: u32 = 64
