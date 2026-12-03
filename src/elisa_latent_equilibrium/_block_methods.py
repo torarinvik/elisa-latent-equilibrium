@@ -1,6 +1,7 @@
 """What a network of dense layers adds for block learning on a GPU: training in blocks of steps, a forward pass in
 blocks, and training on many independent sequences in one call."""
 from ._blocks import run_blocks, train_blocks
+from ._examples import keep_examples, train_examples
 from ._sequences import train_sequences
 
 
@@ -106,3 +107,37 @@ class BlockMethods:
                                damping=damping, curvature_decay=curvature_decay, probe_seed=probe_seed,
                                probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
                                matrix_precision=matrix_precision)
+
+    def keep_examples(self, inputs, targets):
+        """Examples copied to the GPU once, as DeviceExamples for train_examples().
+
+        An example is one sample's sequence. inputs and targets have shapes
+        (examples, steps, inputs) and (examples, steps, outputs): every
+        example's frames and targets at every step, such as a dataset's
+        training set. On CUDA and ROCm they cross to the device here and
+        never again; any network of this one's widths on the same device
+        trains on them.
+        """
+        return keep_examples(self, inputs, targets)
+
+    def train_examples(self, examples, batches, *, dt, tau_m, tau_r, eta, whiten=0.0, whiten_cut=None,
+                       whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0, nesterov=False, betas=None,
+                       epsilon=None, damping=0.01, curvature_decay=0.95, probe_seed=0, probe_every=4,
+                       damping_floor=0.01, step_bound=0.005, matrix_precision="single"):
+        """Train on sequences of kept examples in one call, as train_sequences() does. Returns each sequence's mean
+        squared error.
+
+        examples are the DeviceExamples keep_examples() returns. batches has
+        shape (sequences, batch) and lists, sequence by sequence, the
+        number of the example each sample of the sequence's batch is. The
+        call is train_sequences() on those sequences, step for step and
+        value for value, but on CUDA and ROCm the device gathers them from
+        the kept examples, so the host sends it only the numbers. The other
+        settings are those of train_sequences().
+        """
+        return train_examples(self, examples, batches, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta, whiten=whiten,
+                              whiten_cut=whiten_cut, whiten_band=whiten_band, weight_decay=weight_decay,
+                              optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
+                              damping=damping, curvature_decay=curvature_decay, probe_seed=probe_seed,
+                              probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
+                              matrix_precision=matrix_precision)

@@ -1,0 +1,49 @@
+"""
+Gathers a call's sequences from examples kept on the device. An example
+is one sample's sequence: its frames and its targets at every step. Each
+sequence of the call is a batch of examples, which the host names by
+number, and every value of every example takes its place in the chunk
+buffer, step by step and sample by sample, as the host lays out a chunk
+it copies there itself.
+"""
+
+module ExampleGather:
+    public:
+        """
+        The shape of a gather: the steps of an example, which are the steps
+        of a sequence; the samples of a batch; the widths of a frame and of
+        a target; how many values of frames and of targets the chunk holds;
+        and where in the chunk buffer its targets start.
+        """
+        struct Gather:
+            steps: u32
+            batch: u32
+            inputs: u32
+            outputs: u32
+            frame_count: u32
+            target_count: u32
+            signal_offset: u32
+
+        """
+        Places one value of the chunk. Element `element` counts through the
+        chunk's frames, then through its targets; `batches` lists, sequence
+        by sequence, the number of each sample's example.
+        """
+        def run(examples: f32&, targets: f32&, batches: u32&, chunk: mutable f32&, gather: Gather, element: u32) -> void:
+            requires gather.steps > 0 and gather.batch > 0 and gather.inputs > 0 and gather.outputs > 0
+            if element < gather.frame_count:
+                chunk[element] <- examples[source(batches, gather, element, gather.inputs)]
+            if element >= gather.frame_count and element < gather.frame_count + gather.target_count:
+                chunk[gather.signal_offset + element - gather.frame_count] <- targets[source(batches, gather, element - gather.frame_count, gather.outputs)]
+
+    private:
+        """
+        Where value `place` of a chunk laid out step by step and sample by
+        sample, `width` values to a sample, lies among the kept examples,
+        which lie example by example and step by step.
+        """
+        def source(batches: u32&, gather: Gather, place: u32, width: u32) -> u32:
+            requires width > 0
+            step_of_chunk: u32 = place / width / gather.batch
+            example: u32 = batches[step_of_chunk / gather.steps * gather.batch + place / width % gather.batch]
+            (example * gather.steps + step_of_chunk % gather.steps) * width + place % width

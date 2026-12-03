@@ -181,6 +181,17 @@ class MultilayerGLE:
                         probe_seed: SupportsIndex = 0, probe_every: int = 4, damping_floor: float = 0.01,
                         step_bound: float | None = 0.005,
                         matrix_precision: Literal["single", "half"] = "single") -> tuple[float, ...]: ...
+    def keep_examples(self, inputs: Iterable[Iterable[Iterable[float]]] | Buffer,
+                      targets: Iterable[Iterable[Iterable[float]]] | Buffer) -> DeviceExamples: ...
+    def train_examples(self, examples: DeviceExamples, batches: Iterable[Iterable[SupportsIndex]] | Buffer, *,
+                       dt: float, tau_m: float, tau_r: float, eta: float | Iterable[float],
+                       whiten: float = 0.0, whiten_cut: float | None = None, whiten_band: float = 0.0,
+                       weight_decay: float = 0.0, optimizer: Literal["sgd", "adam", "gauss_newton"] = "sgd",
+                       momentum: float = 0.0, nesterov: bool = False, betas: tuple[float, float] | None = None,
+                       epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
+                       probe_seed: SupportsIndex = 0, probe_every: int = 4, damping_floor: float = 0.01,
+                       step_bound: float | None = 0.005,
+                       matrix_precision: Literal["single", "half"] = "single") -> tuple[float, ...]: ...
     def state_dict(self) -> _Checkpoint: ...
     @classmethod
     def from_state_dict(cls, checkpoint: _Checkpoint, *, device: _Device = "cpu") -> MultilayerGLE: ...
@@ -222,6 +233,11 @@ class _PopulationMetrics(TypedDict):
     allocated_bytes: int
 
 class DeviceChunk:
+    device: _Device
+    shape: tuple[int, int, int, int]
+    def __len__(self) -> int: ...
+
+class DeviceExamples:
     device: _Device
     shape: tuple[int, int, int, int]
     def __len__(self) -> int: ...

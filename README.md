@@ -390,6 +390,22 @@ losses = model.train_sequences(inputs, targets, dt=0.05, tau_m=0.05, tau_r=0.05,
 It returns one loss per sequence. `eta` may also be one learning rate per
 sequence, such as a schedule.
 
+A dataset trained on epoch after epoch can stay on the GPU.
+`keep_examples()` copies its examples there once, each one sample's
+frames and targets at every step. `train_examples()` then takes, for each
+sequence, the numbers of the examples that make up its batch, and the GPU
+gathers them itself:
+
+```python
+# inputs: (examples, steps, inputs); targets: (examples, steps, outputs)
+examples = model.keep_examples(inputs, targets)
+# batches: (sequences, batch) example numbers, such as a shuffled epoch
+losses = model.train_examples(examples, batches, dt=0.05, tau_m=0.05, tau_r=0.05, eta=0.002, optimizer="adam")
+```
+
+It trains exactly as `train_sequences()` would on the sequences the
+numbers name.
+
 ## Activations, time constants and learned feedback
 
 A layer is linear by default, takes its time constants from each call, and
@@ -530,8 +546,9 @@ slower core holds a network for a few steps rather than a whole chunk.
 | Name | What it does |
 | --- | --- |
 | `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
-| `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `train_blocks`, `train_sequences`, `run_blocks`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
+| `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `train_blocks`, `train_sequences`, `keep_examples`, `train_examples`, `run_blocks`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
 | `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `train_blocks`, `train_sequences`, `to_device`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts`, `load_state_dicts` |
+| `DeviceExamples` | Examples `keep_examples` copied to a GPU once, which `train_examples` gathers sequences from |
 | `FitHistory` | What `fit` returns: each pass's loss, with `validation`, `scores`, `best_epoch` and `seconds` |
 | `TwoLayerGLE` | A hidden and an output layer stepped together on the CPU with fixed inputs and error signals |
 | `available_devices()` | The devices that can train here, `"cpu"` first |

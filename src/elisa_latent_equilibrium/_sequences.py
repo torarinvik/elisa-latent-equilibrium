@@ -7,7 +7,8 @@ device takes every sequence in one call: it zeroes the neurons' dynamics
 before each, scales each sequence's learning rate by its share, counts
 Adam's steps, and runs the Gauss-Newton moves between a block's phases, so
 the host's share of the work does not grow with the sequences. Elsewhere
-each sequence is a call of its own, which ends the same way.
+each sequence is a call of its own, which ends the same way. The sequences
+come from the host, or the device gathers them from examples it keeps.
 """
 from array import array
 from ctypes import Structure, addressof, byref, c_char_p, c_float, c_uint, c_void_p, cast, create_string_buffer
@@ -26,10 +27,36 @@ class _Time(Structure):
     _fields_ = [("dt", c_float), ("tau_m", c_float), ("tau_r", c_float), ("eta", c_float), ("weight_keep", c_float)]
 
 
+class _Kept(Structure):
+    """The kept examples a call gathers its sequences from, as the backend's `Sequences::Kept` lays them out: none
+    where `inputs` is zero."""
+    _fields_ = [("inputs", c_void_p), ("targets", c_void_p), ("batches", c_void_p)]
+
+
 class _Given(Structure):
     """Where the host keeps what a call reads, as the backend's `Sequences::Given` lays it out."""
     _fields_ = [("inputs", c_void_p), ("signals", c_void_p), ("shares", c_void_p), ("ranges", c_void_p),
-                ("range_count", c_uint), ("dampings", c_void_p)]
+                ("range_count", c_uint), ("dampings", c_void_p), ("kept", _Kept)]
+
+
+class Packed:
+    """Every network's sequences, packed on the host network by network, which a call copies to the device."""
+
+    def __init__(self, frames, wanted, networks, count):
+        self.frames, self.wanted, self.networks, self.count = frames, wanted, networks, count
+
+    def given(self):
+        """The host's frames and targets, and no kept examples."""
+        return (self.frames, self.wanted), None
+
+    def rest(self, first):
+        """The sequences from sequence `first` on."""
+        return Packed(_from(self.frames, first, self.count, self.networks),
+                      _from(self.wanted, first, self.count, self.networks), self.networks, self.count - first)
+
+    def packed(self):
+        """The sequences packed on the host: these."""
+        return self
 
 
 class _Schedule(Structure):
@@ -56,6 +83,19 @@ def train_sequences(model, inputs, targets, *, dt, tau_m, tau_r, eta, whiten, wh
                                                                  "targets")
     if (wanted_sequences, wanted_steps) != (sequences, steps):
         raise ValueError("inputs and targets must hold the same sequences of the same steps")
+    return train_source(model, Packed(frames, wanted, gpu.networks, sequences), steps, dt=dt, tau_m=tau_m,
+                        tau_r=tau_r, eta=eta, whiten=whiten, whiten_cut=whiten_cut, whiten_band=whiten_band,
+                        weight_decay=weight_decay, optimizer=optimizer, momentum=momentum, nesterov=nesterov,
+                        betas=betas, epsilon=epsilon, damping=damping, curvature_decay=curvature_decay,
+                        probe_seed=probe_seed, probe_every=probe_every, damping_floor=damping_floor,
+                        step_bound=step_bound, matrix_precision=matrix_precision)
+
+
+def train_source(model, source, steps, *, dt, tau_m, tau_r, eta, whiten, whiten_cut, whiten_band, weight_decay,
+                 optimizer, momentum, nesterov, betas, epsilon, damping, curvature_decay, probe_seed, probe_every,
+                 damping_floor, step_bound, matrix_precision):
+    """Trains on the sequences `source` holds, of `steps` steps each, as `train_sequences` does."""
+    gpu, first, sequences = model._gpu, model._layers[0], source.count
     base, shares = _rates(eta, sequences)
     options = dict(dt=dt, tau_m=tau_m, tau_r=tau_r, whiten=whiten, whiten_cut=whiten_cut, whiten_band=whiten_band,
                    weight_decay=weight_decay, optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas,
@@ -63,14 +103,14 @@ def train_sequences(model, inputs, targets, *, dt, tau_m, tau_r, eta, whiten, wh
                    probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
                    matrix_precision=matrix_precision)
     if not _in_one_call(model, optimizer, options):
-        return _one_by_one(model, (frames, wanted), (first.batch, steps), base, shares, options)
+        return _one_by_one(model, source.packed(), (first.batch, steps), base, shares, options)
     if gpu.has_backward_weights:
         raise ValueError("block learning carries credit through the forward weights; the layers must have no "
                          "backward weights")
     _, *integration = _step_parameters(1, dt, tau_m, tau_r, base)
     time = _Time(*integration[:4], _weight_keep(integration[3], weight_decay))
     settings = _settings(steps, "zero", 1.0, whiten, whiten_cut, whiten_band, integration[0], matrix_precision)
-    chunk = (frames, wanted, first.batch, steps * sequences, time)
+    chunk = (source, first.batch, steps * sequences, time)
     if optimizer == "gauss_newton":
         losses = _newton(model, chunk, settings, shares, options)
     else:
@@ -171,7 +211,7 @@ def _newton_settings(model, options):
             **_bounds(options["damping_floor"], options["step_bound"])}
 
 
-def _one_by_one(model, chunks, shape, base, shares, options):
+def _one_by_one(model, packed, shape, base, shares, options):
     """Every sequence a call of its own, from a fresh state: the path of backends without the entry, and of
     Gauss-Newton steps whose products the host takes."""
     batch, steps = shape
@@ -180,7 +220,7 @@ def _one_by_one(model, chunks, shape, base, shares, options):
     for sequence, share in enumerate(shares):
         model.reset_state()
         frames, wanted = (_sequence_at(values, sequence, len(shares), networks, (steps, batch, width))
-                          for values, width in zip(chunks, widths))
+                          for values, width in zip((packed.frames, packed.wanted), widths))
         losses.append(model.train_blocks(frames, wanted, block=steps, boundary="zero", forgetting=1.0, trust=False,
                                          **{**options, "eta": base * share}))
     return tuple(losses)
@@ -205,7 +245,7 @@ def _newton(model, chunk, settings, shares, options):
     network's factors and the device goes on from the step it stopped before."""
     gpu, learner = model._gpu, model._block_learner
     preconditioner = learner.preconditioner(_newton_settings(model, options))
-    frames, wanted, batch, steps, time = chunk
+    source, batch, steps, time = chunk
     length, sequences = settings["length"], steps // settings["length"]
     plan = _plan(settings, _credit_phases(settings), False)
     losses, first, resumes = [], 0, 0
@@ -217,8 +257,7 @@ def _newton(model, chunk, settings, shares, options):
                              decay=options["curvature_decay"], bound=options["step_bound"] or 0.0,
                              stale=int(preconditioner.stale), resumes=resumes)
         dampings = array("f", (each.damping for each in preconditioner.curvatures))
-        rest = (_from(frames, first, sequences, gpu.networks), _from(wanted, first, sequences, gpu.networks), batch,
-                (sequences - first) * length, time)
+        rest = (source.rest(first), batch, (sequences - first) * length, time)
         found, outcome = _device_call(gpu, rest, plan, (shares[first:], schedule, dampings), (0.0, False, _QUIET_ADAM))
         taped = outcome.blocks + outcome.refused
         losses += found[resumes * gpu.networks:taped * gpu.networks]
@@ -251,11 +290,12 @@ def _from(values, first, sequences, networks):
 def _device_call(gpu, chunk, plan, newton, descent):
     """One call of the device's sequence entry. Returns every block's losses, network by network within a block,
     and what the call came to."""
-    frames, wanted, batch, steps, time = chunk
+    source, batch, steps, time = chunk
     shares, schedule, dampings = newton
-    owners = [_pointer(values) for values in (frames, wanted, shares, dampings)]
+    (frames, wanted), kept = source.given()
+    owners = [None if values is None else _pointer(values) for values in (frames, wanted, shares, dampings)]
     given = _Given(*(_address(owner) for owner in owners[:3]), addressof(gpu._dynamic), len(gpu._dynamic) // 2,
-                   _address(owners[3]))
+                   _address(owners[3]), _Kept() if kept is None else _Kept(kept[0], kept[1], _address(kept[2])))
     losses = (c_float * (steps // plan.length * gpu.networks))()
     outcome, error = _Outcome(), create_string_buffer(1024)
     with gpu._lock:

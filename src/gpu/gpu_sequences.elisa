@@ -20,15 +20,27 @@ network's factors on the host and goes on from the step.
 """
 include "./gpu_blocks.elisa"
 include "./newton/newton_host.elisa"
+include "./blocks/block_examples.elisa"
 
 module Sequences:
     public:
         """
+        Examples kept on the device that a call gathers its sequences from,
+        where `inputs` is not zero: their frames, their targets, and where
+        the host lists, sequence by sequence, the number of each sample's
+        example. An example's steps are a sequence's.
+        """
+        struct Kept:
+            inputs: uintptr
+            targets: uintptr
+            batches: uintptr
+
+        """
         Where the host keeps what a call reads besides the layers: the
-        chunk's frames and signals, each block's share of the learning
-        rate, the ranges of the model state a fresh state zeroes as pairs
-        of first value and count, and each network's damping relative to
-        its mean curvature.
+        chunk's frames and signals, unless the call gathers them from `kept`
+        examples; each block's share of the learning rate; the ranges of the
+        model state a fresh state zeroes, as pairs of first value and count;
+        and each network's damping relative to its mean curvature.
         """
         struct Given:
             inputs: uintptr
@@ -37,6 +49,7 @@ module Sequences:
             ranges: uintptr
             range_count: u32
             dampings: uintptr
+            kept: Kept
 
         """
         What a call's Gauss-Newton steps follow; a `probe_every` of zero
@@ -216,17 +229,38 @@ module SequenceRun:
             drained(trainer, read_losses(trainer, chunk, plan, losses) if taken.status == 0 else taken.status)
 
     private:
-        # The block buffer reserved, the chunk and the table staged, and room for every block's losses, the losses starting at zero.
+        # The block buffer reserved, the chunk staged or gathered and the table staged, and room for every block's losses, the losses starting at zero.
         def prepared(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, given: Sequences::Given) -> i32 can[Unsafe.PointerCast]:
             sizes: BlockHost::Sizes = BlockBuffer::sizes(layers, chunk, plan)
             status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
             status <- BlockStore::reserve(&trainer.workspace.blocks.values, trainer.stream, BlockBuffer::value_count(sizes).usize(), BlockBuffer::tapes_start(sizes).usize()) if status == 0
-            status <- BlockStore::stage_chunk(trainer, chunk, given.inputs, given.signals) if status == 0
+            status <- (gathered(trainer, chunk, plan, given.kept) if given.kept.inputs != 0 else BlockStore::stage_chunk(trainer, chunk, given.inputs, given.signals)) if status == 0
             status <- stage_table(trainer, layers, chunk, plan, given.shares) if status == 0
             status <- Pinned::reserve[f32](&trainer.workspace.blocks.losses, (chunk.steps / plan.length * sizes.networks * sizes.batch).usize()) if status == 0
             for network in 0..<sizes.networks |status|:
                 status <- Driver::zero_async(Buffer::float_at(&trainer.workspace.blocks.values, BlockBuffer::losses(sizes, network)), sizes.batch.usize() * size_of(f32), trainer.stream) if status == 0
             status
+
+        # Room for one network's chunk, the numbers of its sequences' examples copied to the device, and the chunk gathered there from the kept examples.
+        def gathered(trainer: mutable Host::Trainer&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, kept: Sequences::Kept) -> i32 can[Unsafe.PointerCast]:
+            requires chunk.network_count == 1 and plan.length > 0
+            status: mutable i32 = BlockStore::reserve_chunk(trainer, chunk)
+            status <- Buffer::reserve[u32](&trainer.workspace.blocks.batches, sample_count(chunk, plan).usize()) if status == 0
+            status <- Driver::copy_to_device_async(trainer.workspace.blocks.batches.address, kept.batches, sample_count(chunk, plan).usize() * size_of(u32), trainer.stream) if status == 0
+            status <- launched_gather(trainer, kept, ExampleGather::Gather{steps: plan.length, batch: chunk.batch, inputs: chunk.input_stride / chunk.batch, outputs: chunk.signal_stride / chunk.batch, frame_count: Plan::frame_count(chunk).u32(), target_count: Plan::signal_count(chunk).u32(), signal_offset: chunk.signal_offset}) if status == 0
+            status
+
+        # How many samples the chunk's sequences take together.
+        def sample_count(chunk: Layout::ChunkPlan, plan: BlockHost::Plan) -> u32:
+            requires plan.length > 0
+            chunk.steps / plan.length * chunk.batch
+
+        # Launches a thread for each value of the chunk's frames and targets, which takes it from its example.
+        def launched_gather(trainer: Host::Trainer&, kept: Sequences::Kept, gather: ExampleGather::Gather) -> i32 can[Unsafe.PointerCast]:
+            examples: mutable uintptr = kept.inputs
+            targets: mutable uintptr = kept.targets
+            shape: mutable ExampleGather::Gather = gather
+            Launch::start(trainer, trainer.kernels.blocks.examples, Launch::groups(gather.frame_count + gather.target_count), KernelThreads::GROUP, (&examples).cast[uintptr], (&targets).cast[uintptr], (&trainer.workspace.blocks.batches.address).cast[uintptr], (&trainer.workspace.chunk.address).cast[uintptr], (&shape).cast[uintptr])
 
         # Writes every block's layers to the host's copy of the table, each block's learning rate and weight decay scaled by its share, and queues the copy to the device.
         def stage_table(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, shares: uintptr) -> i32 can[Unsafe.PointerCast]:

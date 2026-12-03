@@ -23,6 +23,7 @@ include "./block_tape.elisa"
 include "./block_credit.elisa"
 include "./block_wavefront.elisa"
 include "./block_span.elisa"
+include "./block_examples.elisa"
 include "../newton/newton_kernels.elisa"
 include "../newton/newton_inverse.elisa"
 
@@ -368,6 +369,11 @@ def block_span_bias_entry(state: mutable f32&, chunk: mutable f32&, block: Block
     if member.network < block.population.networks:
         SpanBias::run(BlockTape::for_network(block, member.network), layers, tape, member.index)
 
+# Gathers one value of a call's sequences from the kept examples; it takes the examples, their targets, the batches and the chunk in place of the block kernels' arguments.
+@callconv(gpu_kernel)
+def block_gather_examples_entry(examples: f32&, targets: f32&, batches: u32&, chunk: mutable f32&, gather: ExampleGather::Gather) -> void:
+    ExampleGather::run(examples, targets, batches, chunk, gather, Gpu::thread_in_grid())
+
 @callconv(gpu_kernel)
 def block_calibrate_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
     member: BlockTape::Member = BlockTape::member(Gpu::thread_in_grid(), block.neurons)
@@ -414,6 +420,7 @@ export fn block_span_finish(state: mutable f32&, chunk: mutable f32&, block: Blo
 export fn block_span_loss(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_span_loss_entry
 export fn block_span_reverse(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_span_reverse_entry
 export fn block_span_bias(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_span_bias_entry
+export fn block_gather_examples(examples: f32&, targets: f32&, batches: u32&, chunk: mutable f32&, gather: ExampleGather::Gather) -> void = block_gather_examples_entry
 export fn block_calibrate(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_calibrate_entry
 export fn block_whiten(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_whiten_entry
 export fn block_gradient(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_gradient_entry

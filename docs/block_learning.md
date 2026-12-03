@@ -69,6 +69,24 @@ settings are those of `train_blocks()`, the trust region aside. The
 inputs and targets may be NumPy arrays of FP32, which the call reads where
 they lie, or lists of sequences.
 
+A network trained on the same examples epoch after epoch can keep them on
+the GPU and send it only which examples make up each sequence:
+
+```python
+# inputs: (examples, steps, inputs); targets: (examples, steps, outputs)
+examples = model.keep_examples(inputs, targets)
+# batches: (sequences, batch), each sample's example number
+losses = model.train_examples(examples, batches, dt=0.05, tau_m=0.05, tau_r=0.05, eta=0.002, optimizer="adam")
+```
+
+An example is one sample's sequence: its frames and its targets at every
+step. `keep_examples()` copies them to the device once and returns them as
+`DeviceExamples`. `train_examples()` is `train_sequences()` on the
+sequences the numbers name, value for value, with the same settings, but
+the device gathers each sequence's frames and targets from the kept
+examples, so the host builds and copies no sequences at all. Any network
+of the same widths on the same device trains on the same kept examples.
+
 A `GLEPopulation` takes each network's own sequences, with shapes
 `(networks, sequences, steps, batch, inputs)` and `(networks, sequences,
 steps, batch, outputs)`, or one network's sequences for each network, and

@@ -47,10 +47,14 @@ module BlockStore:
 
         # Queues the copy of every network's frames and signals to the chunk buffer, which has room for the squared failures after them.
         def stage_chunk(trainer: mutable Host::Trainer&, chunk: Layout::ChunkPlan, inputs: uintptr, signals: uintptr) -> i32:
-            status: mutable i32 = Buffer::reserve[f32](&trainer.workspace.chunk, squares_offset(chunk).usize() + (chunk.network_count * chunk.signal_stride).usize())
+            status: mutable i32 = reserve_chunk(trainer, chunk)
             status <- Driver::copy_to_device_async(trainer.workspace.chunk.address, inputs, Plan::frame_count(chunk) * size_of(f32), trainer.stream) if status == 0
             status <- Driver::copy_to_device_async(Buffer::float_at(&trainer.workspace.chunk, chunk.signal_offset), signals, Plan::signal_count(chunk) * size_of(f32), trainer.stream) if status == 0
             status
+
+        # Makes room in the chunk buffer for the chunk's frames, its signals and its squared failures.
+        def reserve_chunk(trainer: mutable Host::Trainer&, chunk: Layout::ChunkPlan) -> i32:
+            Buffer::reserve[f32](&trainer.workspace.chunk, squares_offset(chunk).usize() + (chunk.network_count * chunk.signal_stride).usize())
 
         # Writes every block's layers to the host's copy of the table and queues its copy to the device.
         def stage_table(workspace: mutable Host::BlockWorkspace&, stream: uintptr, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan) -> i32 can[Unsafe.PointerCast]:

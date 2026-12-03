@@ -82,6 +82,8 @@ module KernelSets:
             gradient: mutable uintptr
             gather: mutable uintptr
             step: mutable uintptr
+            # Gathers a call's sequences from examples kept on the device.
+            examples: mutable uintptr
             forward_wavefront_limit: mutable u32
             reverse_wavefront_limit: mutable u32
 
@@ -103,8 +105,9 @@ module Host:
         the networks keep from call to call, then each call's share and the tapes;
         the curvature buffer, which holds the matrices of the Gauss-Newton step;
         what the solver works in while it inverts one of them; the table of every
-        block's layers; and the host's page-locked copies of the table, which the
-        host fills, of the samples' losses, and of what the inversions reported.
+        block's layers; the host's page-locked copies of the table, which the
+        host fills, of the samples' losses, and of what the inversions reported;
+        and the numbers of the kept examples a call's sequences are gathered from.
         """
         struct BlockWorkspace:
             values: mutable Buffers::Device[f32]
@@ -114,6 +117,7 @@ module Host:
             staged_table: mutable Buffers::Pinned[BlockLayout::Layer]
             losses: mutable Buffers::Pinned[f32]
             reports: mutable Buffers::Pinned[u32]
+            batches: mutable Buffers::Device[u32]
 
         # What a trainer keeps on the device and in page-locked host memory from chunk to chunk.
         struct Workspace:

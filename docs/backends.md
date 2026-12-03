@@ -253,6 +253,15 @@ factor reported, and where one was not positive definite it stops before
 that block's step and says so, for Python to invert that network's
 factors and call again from the step.
 
+With kept examples (`train_examples()`) the call's chunk is not copied
+from the host. The host copies only the example numbers of each
+sequence's batch, and one kernel
+([`src/gpu/blocks/block_examples.elisa`](../src/gpu/blocks/block_examples.elisa))
+writes every value of the chunk from its example. The kept examples lie
+example by example and step by step, and the chunk is laid out as the host
+would lay it out, sequence by sequence, step by step and sample by sample,
+so the rest of the call reads it as it reads any chunk.
+
 On Metal, a chunk that leaves the weights still, as `predict`, `evaluate`
 and any call with `eta=0` and no momentum, Adam or alignment do, runs only
 the forward pass, in blocks of 64 steps, with every layer's error neurons

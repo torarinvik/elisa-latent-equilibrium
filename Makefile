@@ -20,7 +20,7 @@ metal: src/elisa_latent_equilibrium/_metal.dylib
 
 METAL_HOST_SOURCES := src/gpu/metal.elisa src/gpu/metal_host.elisa src/gpu/metal_schedule.elisa src/gpu/metal_blocks.elisa src/gpu/blocks/block_host.elisa src/gpu/blocks/block_layout.elisa src/gpu/objc_runtime.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 # The kernels of block learning, which every GPU backend compiles from the same source.
-BLOCK_KERNEL_SOURCES := src/gpu/blocks/block_kernels.elisa src/gpu/blocks/block_tape.elisa src/gpu/blocks/block_wavefront.elisa src/gpu/blocks/block_span.elisa src/gpu/newton/newton_kernels.elisa src/gpu/newton/newton_inverse.elisa src/gpu/newton/newton_layout.elisa src/gpu/blocks/block_credit.elisa src/gpu/blocks/block_activity.elisa src/gpu/blocks/block_gradient.elisa src/gpu/blocks/block_scratch.elisa src/gpu/blocks/block_layout.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+BLOCK_KERNEL_SOURCES := src/gpu/blocks/block_kernels.elisa src/gpu/blocks/block_examples.elisa src/gpu/blocks/block_tape.elisa src/gpu/blocks/block_wavefront.elisa src/gpu/blocks/block_span.elisa src/gpu/newton/newton_kernels.elisa src/gpu/newton/newton_inverse.elisa src/gpu/newton/newton_layout.elisa src/gpu/blocks/block_credit.elisa src/gpu/blocks/block_activity.elisa src/gpu/blocks/block_gradient.elisa src/gpu/blocks/block_scratch.elisa src/gpu/blocks/block_layout.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 
 build/metal_host.o: $(METAL_HOST_SOURCES)
 	mkdir -p build
@@ -39,7 +39,7 @@ build/block_kernels.metal: $(BLOCK_KERNEL_SOURCES)
 
 # The GPU host and kernels the CUDA and ROCm backends share. The block kernels are compiled apart, and a trainer
 # loads them the first time it learns in blocks.
-GPU_HOST_SOURCES := src/gpu/gpu_session.elisa src/gpu/gpu_sequences.elisa src/gpu/gpu_host.elisa src/gpu/gpu_blocks.elisa src/gpu/gpu_spans.elisa src/gpu/newton/newton_host.elisa src/gpu/newton/newton_layout.elisa src/gpu/blocks/block_host.elisa src/gpu/blocks/block_layout.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+GPU_HOST_SOURCES := src/gpu/gpu_session.elisa src/gpu/gpu_sequences.elisa src/gpu/blocks/block_examples.elisa src/gpu/gpu_host.elisa src/gpu/gpu_blocks.elisa src/gpu/gpu_spans.elisa src/gpu/newton/newton_host.elisa src/gpu/newton/newton_layout.elisa src/gpu/blocks/block_host.elisa src/gpu/blocks/block_layout.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 GPU_KERNEL_SOURCES := src/gpu/gpu_kernels.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 
 # Where the CUDA toolkit keeps cuBLAS.

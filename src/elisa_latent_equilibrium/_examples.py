@@ -1,0 +1,162 @@
+"""Training on sequences gathered from examples kept on a GPU.
+
+An example is one sample's sequence: its frames and its targets at every
+step. `keep_examples` copies a set of examples to the device once. Each
+`train_examples` call then names, sequence by sequence, the examples that
+make up each sequence's batch, and the device gathers their frames and
+targets itself, so a call sends the device only those numbers. Where the
+device takes no part in a call, the host gathers the same sequences from
+its own copy.
+"""
+from array import array
+from ctypes import c_uint
+
+from ._sequences import Packed, train_source
+
+# The buffer formats of integers, which a batch of example numbers may take.
+_INTEGER_FORMATS = frozenset("bBhHiIlLqQnN")
+# The most values the device indexes with its 32-bit counters.
+_UINT_MAX = 2**32 - 1
+
+
+class DeviceExamples:
+    """Examples kept for `train_examples()`: each one sample's frames and targets at every step.
+
+    `MultilayerGLE.keep_examples()` makes them. On CUDA and ROCm they cross
+    to the device once; the host keeps a copy as well, which it gathers
+    sequences from where the device takes no part in a call. `shape` is
+    (examples, steps, inputs, outputs) and `device` the device of the
+    network that kept them. Any network of the same widths on that device
+    trains on them.
+    """
+
+    def __init__(self, host, kept, device, shape):
+        self._host, self._kept, self.device, self.shape = host, kept, device, shape
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __repr__(self):
+        return f"DeviceExamples(shape={self.shape}, device={self.device!r})"
+
+
+class _Gathered:
+    """Sequences gathered from kept examples: `numbers` lists, sequence by sequence, each sample's example."""
+
+    def __init__(self, examples, numbers, batch):
+        self.examples, self.numbers, self.batch = examples, numbers, batch
+        self.count = len(numbers) // batch
+
+    def given(self):
+        """No host frames or targets, and the kept examples with the numbers of each sequence's: the device
+        gathers the sequences. Without examples on the device the host gathers them."""
+        if self.examples._kept is None:
+            return self.packed().given()
+        frames, targets = self.examples._kept
+        return (None, None), (frames.address, targets.address, (c_uint * len(self.numbers)).from_buffer(self.numbers))
+
+    def rest(self, first):
+        """The sequences from sequence `first` on."""
+        return _Gathered(self.examples, self.numbers[first * self.batch:], self.batch)
+
+    def packed(self):
+        """The sequences gathered on the host and packed as a call copies them to the device."""
+        steps, inputs, outputs = self.examples.shape[1:]
+        frames, targets = self.examples._host
+        return Packed(_host_gathered(frames, self.numbers, (steps, self.batch, inputs)),
+                      _host_gathered(targets, self.numbers, (steps, self.batch, outputs)), 1, self.count)
+
+
+def keep_examples(model, inputs, targets):
+    """What `MultilayerGLE.keep_examples` does, for the network it is called on."""
+    gpu, first, last = model._gpu, model._layers[0], model._layers[-1]
+    if gpu is None or not gpu.learns_blocks:
+        raise RuntimeError("examples are kept for train_examples(), which runs on a GPU backend that has the block "
+                           "kernels")
+    frames, (count, steps) = _examples_of(inputs, first.inputs, "inputs")
+    wanted, wanted_shape = _examples_of(targets, last.outputs, "targets")
+    if wanted_shape != (count, steps):
+        raise ValueError("inputs and targets must hold the same examples of the same steps")
+    if max(len(frames), len(wanted)) > _UINT_MAX:
+        raise ValueError("examples exceed the GPU backend's 32-bit indexing limit")
+    kept = (gpu.keep_frames(frames), gpu.keep_frames(wanted)) if gpu.keeps_frames() else None
+    return DeviceExamples((frames, wanted), kept, model.device, (count, steps, first.inputs, last.outputs))
+
+
+def train_examples(model, examples, batches, **options):
+    """What `MultilayerGLE.train_examples` does, for the network it is called on."""
+    gpu, first, last = model._gpu, model._layers[0], model._layers[-1]
+    if gpu is None or not gpu.learns_blocks:
+        raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
+    if not isinstance(examples, DeviceExamples):
+        raise TypeError("examples must be the DeviceExamples that keep_examples() returns")
+    if examples.device != model.device:
+        raise ValueError(f"examples are kept on {examples.device!r}, the network trains on {model.device!r}")
+    if examples.shape[2:] != (first.inputs, last.outputs):
+        raise ValueError(f"examples have {examples.shape[2]} inputs and {examples.shape[3]} outputs, the network "
+                         f"{first.inputs} and {last.outputs}")
+    numbers = _numbers(batches, len(examples), first.batch)
+    return train_source(model, _Gathered(examples, numbers, first.batch), examples.shape[1], **options)
+
+
+def _examples_of(values, width, name):
+    """A native FP32 copy of `values`, of shape (examples, steps, width), with how many examples and steps it
+    holds."""
+    try:
+        view = memoryview(values)
+    except TypeError:
+        view = None
+    if view is None:
+        nested = [[list(frame) for frame in example] for example in values]
+        shape = (len(nested), len(nested[0]) if nested else 0)
+        if any(len(example) != shape[1] or any(len(frame) != width for frame in example) for example in nested):
+            raise ValueError(f"{name} expects shape (examples, steps, {width})")
+        copied = array("f", (value for example in nested for frame in example for value in frame))
+    else:
+        if view.ndim != 3 or view.shape[2] != width:
+            raise ValueError(f"{name} expects shape (examples, steps, {width}), received {view.shape}")
+        if view.format != "f":
+            raise TypeError(f"{name} expects native FP32, received format {view.format!r}; convert to float32")
+        shape, copied = view.shape[:2], array("f", view.tobytes())
+    if not copied:
+        raise ValueError(f"{name} must hold at least one example of one step")
+    return copied, tuple(shape)
+
+
+def _numbers(batches, examples, batch):
+    """The example numbers `batches` lists, of shape (sequences, batch), as native 32-bit unsigned integers, each
+    checked to name one of `examples` examples."""
+    try:
+        view = memoryview(batches)
+    except TypeError:
+        view = None
+    if view is None:
+        rows = [list(row) for row in batches]
+        if any(len(row) != batch for row in rows):
+            raise ValueError(f"batches expects shape (sequences, {batch})")
+        flat = [number for row in rows for number in row]
+    else:
+        if view.ndim != 2 or view.shape[1] != batch:
+            raise ValueError(f"batches expects shape (sequences, {batch}), received {view.shape}")
+        if view.format not in _INTEGER_FORMATS:
+            raise TypeError(f"batches expects integers, received format {view.format!r}")
+        flat = view.cast("B").cast(view.format) if view.c_contiguous else [n for row in view.tolist() for n in row]
+    if not len(flat):
+        raise ValueError("batches must name the examples of at least one sequence")
+    if min(flat) < 0 or max(flat) >= examples:
+        raise ValueError(f"batches must name examples from 0 to {examples - 1}")
+    return array("I", flat)
+
+
+def _host_gathered(values, numbers, shape):
+    """The sequences `numbers` names, gathered on the host from examples laid out example by example and step by
+    step, as a call lays out sequences: sequence by sequence, step by step, and sample by sample in a step."""
+    steps, batch, width = shape
+    source, gathered = memoryview(values), array("f", bytes(4 * len(numbers) * steps * width))
+    target = memoryview(gathered)
+    for place, example in enumerate(numbers):
+        sequence, sample = divmod(place, batch)
+        for step in range(steps):
+            at, start = ((sequence * steps + step) * batch + sample) * width, (example * steps + step) * width
+            target[at:at + width] = source[start:start + width]
+    return gathered

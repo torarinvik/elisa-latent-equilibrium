@@ -369,6 +369,7 @@ module Session:
             status <- Driver::find_kernel(&blocks.gradient, blocks.loaded, "block_gradient") if status == 0
             status <- Driver::find_kernel(&blocks.gather, blocks.loaded, "block_gather") if status == 0
             status <- Driver::find_kernel(&blocks.step, blocks.loaded, "block_step") if status == 0
+            status <- Driver::find_kernel(&blocks.examples, blocks.loaded, "block_gather_examples") if status == 0
             status <- thread_limit(&blocks.forward_wavefront_limit, blocks.forward_wavefront) if status == 0
             status <- thread_limit(&blocks.reverse_wavefront_limit, blocks.reverse_wavefront) if status == 0
             status <- scan_residency(&blocks.spans.resident, blocks.spans.forward, blocks.spans.reverse) if status == 0
@@ -450,6 +451,7 @@ module Session:
             Pinned::release[BlockLayout::Layer](&workspace.blocks.staged_table)
             Pinned::release[f32](&workspace.blocks.losses)
             Pinned::release[u32](&workspace.blocks.reports)
+            Buffer::release[u32](&workspace.blocks.batches)
 
         def workspace_bytes(workspace: Host::Workspace&) -> usize:
             Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[f32](&workspace.gradients) + Buffer::bytes[Layout::LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.element_sums) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals) + Buffer::bytes[f32](&workspace.blocks.values) + Buffer::bytes[f32](&workspace.blocks.curvature) + Buffer::bytes[BlockLayout::Layer](&workspace.blocks.table)
