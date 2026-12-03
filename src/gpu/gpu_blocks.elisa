@@ -143,7 +143,7 @@ module BlockRun:
                 status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
                 # A larger buffer keeps the tapes as well, so that a call asking for more tapes than the one before, as a reverse after a call that only tapes does, reads what that call taped.
                 status <- BlockStore::reserve(&trainer.workspace.blocks.values, trainer.stream, BlockBuffer::value_count(sizes).usize(), BlockBuffer::value_count(sizes).usize()) if status == 0
-                status <- BlockStore::reserve_halves(trainer, layers, chunk, sizes) if status == 0 and plan.products == BlockHost::Products.Half and BlockPhases::spans(plan)
+                status <- BlockStore::reserve_halves(trainer, layers, chunk, sizes) if status == 0 and BlockHost::in_half_precision(plan.products) and BlockPhases::spans(plan)
                 status <- BlockStore::stage_chunk(trainer, chunk, inputs, signals) if status == 0
                 status <- BlockStore::stage_table(&trainer.workspace.blocks, trainer.stream, layers, chunk, plan) if status == 0
                 status <- zero_losses(trainer, sizes) if status == 0 and BlockPhases::asks(plan, BlockPhases::TAPES)

@@ -18,7 +18,7 @@ from ._gpu import BlockPlan
 _TAPE, _REVERSE, _CALIBRATE, _WHITEN, _GRADIENT, _STEP = 1, 2, 4, 8, 16, 32
 _BOUNDARIES = {"zero": 0, "calibrated": 1}
 # How a span's matrix products take their terms, as the backend numbers the choices.
-_MATRIX_PRECISIONS = {"single": 0, "half": 1}
+_MATRIX_PRECISIONS = {"single": 0, "half": 1, "plain_half": 2}
 _COUNTER_RANGE = 2**32
 # A recorded layer past every network's last: the block kernels record nothing.
 _NOTHING_RECORDED = 2**32 - 1
@@ -31,7 +31,7 @@ def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt, 
     if boundary not in _BOUNDARIES:
         raise ValueError(f"unknown boundary {boundary!r}; choose zero or calibrated")
     if matrix_precision not in _MATRIX_PRECISIONS:
-        raise ValueError(f"unknown matrix_precision {matrix_precision!r}; choose single or half")
+        raise ValueError(f"unknown matrix_precision {matrix_precision!r}; choose single, half or plain_half")
     numbers = {"forgetting": forgetting, "whiten": whiten, "whiten_band": whiten_band,
                "whiten_cut": dt if whiten_cut is None else whiten_cut}
     numbers = {name: _finite_fp32(value, name) for name, value in numbers.items()}

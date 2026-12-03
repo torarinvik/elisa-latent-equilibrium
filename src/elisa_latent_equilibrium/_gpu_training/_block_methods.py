@@ -54,9 +54,15 @@ class BlockMethods:
         matrix library may take them on a GPU's half-precision matrix units.
         Each operand is first scaled by a power of two that brings its
         largest value near the top of half precision's range, so small
-        credits keep their digits. The tapes, the scans along time and the
-        step stay in single precision. "single" keeps every product in
-        single precision; the other backends take "half" as "single".
+        credits keep their digits. The forward pass's products also add
+        back what rounding each layer's inputs left out, so the inputs reach
+        every layer as closely as single precision keeps them.
+        matrix_precision="plain_half" leaves that out and reads every
+        operand rounded alone, as PyTorch's automatic mixed precision does,
+        so its forward products take half as long. The tapes, the scans
+        along time and the step stay in single precision. "single" keeps
+        every product in single precision; the other backends take "half"
+        and "plain_half" as "single".
         """
         return train_blocks(self, inputs, targets, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta,
                             boundary=boundary, forgetting=forgetting, whiten=whiten, whiten_cut=whiten_cut,

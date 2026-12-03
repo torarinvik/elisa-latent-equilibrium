@@ -111,7 +111,7 @@ module Newton:
         # Whether `action` is a step whose wide layers' products take half-precision operands.
         def stepped_in_halves(action: Move) -> bool:
             match action:
-                Move.Step(bound, products): products == BlockHost::Products.Half
+                Move.Step(bound, products): BlockHost::in_half_precision(products)
                 _: false
 
         # How many half values the narrowed inverses of one network's wide layers before layer `layer` take.
@@ -146,7 +146,7 @@ module Newton:
 
         # Whether a layer of `shape` takes its fold's and step's products with half-precision operands where they are `products`: where it is wide enough that the products save more than narrowing their operands takes.
         def halved(shape: Shape, products: BlockHost::Products) -> bool:
-            products == BlockHost::Products.Half and shape.outputs >= HalfMoves::NARROWEST and shape.inputs >= HalfMoves::NARROWEST
+            BlockHost::in_half_precision(products) and shape.outputs >= HalfMoves::NARROWEST and shape.inputs >= HalfMoves::NARROWEST
 
         # The fewest neurons, and inputs with the biases as one more, of a layer whose fold's and step's products take half-precision operands where the call asks for them.
         const module HalfMoves:

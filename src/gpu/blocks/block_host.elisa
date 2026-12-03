@@ -28,14 +28,21 @@ module BlockHost:
         How a span's matrix products take their terms: in single precision, or
         with each operand scaled by a power of two and rounded to half
         precision and the terms summed in single precision, which a GPU's
-        matrix units take several times faster. With half precision the
-        forward products also add what each operand's rounding left out, so
-        that the rates come close to those of single precision. The Metal host
-        takes both in single precision.
+        matrix units take several times faster. With `Half` the forward
+        products also add what rounding each layer's inputs left out, so
+        that the rates come close to those of single precision; with
+        `PlainHalf` they read the rounded inputs alone, as every other
+        product does, in one product half as long. The Metal host takes all
+        three in single precision.
         """
         const enum Products of u32:
             Single = 0
             Half = 1
+            PlainHalf = 2
+
+        # Whether a span's products read half-precision operands.
+        def in_half_precision(products: Products) -> bool:
+            products != Products.Single
 
         """
         What a caller asks of a chunk's blocks: how many steps a block has, which

@@ -177,7 +177,7 @@ def main():
     parser.add_argument("--sequences", type=int, default=32, help="the library's updates in one call")
     parser.add_argument("--rate", type=float, default=3e-3, help="Adam's learning rate at the start of the cosine")
     parser.add_argument("--half", action="store_true", help="PyTorch's products in half precision")
-    parser.add_argument("--matrix-precision", default="single", choices=("single", "half"),
+    parser.add_argument("--matrix-precision", default="single", choices=("single", "half", "plain_half"),
                         help="the library's span products")
     parser.add_argument("--evaluations", type=int, default=4)
     parser.add_argument("--seconds", type=float, default=280.0, help="training seconds after which a seed stops")

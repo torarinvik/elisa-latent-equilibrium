@@ -19,7 +19,11 @@ go in one product over rows twice as long, of joined halves
 its low halves, and each row of the weights' high halves followed by
 themselves lowered by `HalfLayout::Split::LOWER`, which the low halves'
 raise calls for. One product reads and writes its result once, where two
-would add the second to what the first left.
+would add the second to what the first left. Where the plan asks for plain
+half precision (`BlockHost::Products.PlainHalf`), the forward span leaves
+the low halves out: it narrows the inputs' high halves alone and multiplies
+them by the weights' high halves in a product half as long, as the other
+products read their operands.
 
 The half buffer first holds what the products share, since they run one
 after another, each with room for the largest layer: a layer's inputs'
@@ -232,6 +236,18 @@ module SpanHalves:
             halves_product(trainer, Form{left: Driver::Operation.Transpose, rows: shape.outputs, columns: shape.rows, inner: joined_inputs}, Driver::Operation.Keep, Factors{left: Matrix{address: half_at(trainer, place.weights), stride: joined_inputs}, right: Matrix{address: half_at(trainer, place.inputs.joined), stride: joined_inputs}}, result) if status == 0 else status
 
         """
+        The forward span's product for one layer in plain half precision: its
+        weights' high halves, narrowed from `weights`, times its inputs' high
+        halves alone, into `result`. The inputs' high halves are those the
+        gradient reads, as after `drive`.
+        """
+        def drive_plain(trainer: Host::Trainer&, place: Place, shape: Shape, weights: uintptr, inputs: Inputs, result: uintptr) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = join(trainer, weights, shape, place.slot + WEIGHTS, place.weights)
+            status <- narrow_inputs(trainer, inputs, shape, place) if status == 0
+            status <- pair(trainer, replacing(place.slot + WEIGHTS, place.slot + INPUTS)) if status == 0
+            halves_product(trainer, Form{left: Driver::Operation.Transpose, rows: shape.outputs, columns: shape.rows, inner: shape.inputs}, Driver::Operation.Keep, Factors{left: Matrix{address: half_at(trainer, place.weights), stride: 2 * shape.inputs}, right: Matrix{address: half_at(trainer, place.inputs.high), stride: shape.inputs}}, result) if status == 0 else status
+
+        """
         The reverse span's product that carries the credits of the layer
         `upper` places through its weights to the layer below, into `result`.
         The credits are narrowed first, and the weights unless the forward
@@ -255,7 +271,7 @@ module SpanHalves:
             full: u32 = shape.rows / split.rows
             inputs: u32 = place.inputs.high
             credits: u32 = place.credits
-            status: mutable i32 = narrowed(trainer, trainer.kernels.blocks.halves.narrow, sources.inputs, Rows{count: shape.rows * shape.inputs, run: 0, each: HalfLayout::LOADS, padding: unpadded()}, place.slot + INPUTS, Operand{high: inputs, joined: inputs}, nothing_found()) if missing.inputs else 0
+            status: mutable i32 = narrow_inputs(trainer, sources.inputs, shape, place) if missing.inputs else 0
             status <- narrow(trainer, sources.credits.values, shape.rows * shape.outputs, place.slot + CREDITS, credits, sources.credits.found) if status == 0 and missing.credits
             status <- pair(trainer, replacing(place.slot + INPUTS, place.slot + CREDITS)) if status == 0
             status <- Driver::multiply_half_parts(trainer.matrices, Driver::PartShape{rows: shape.inputs.i32(), columns: shape.outputs.i32(), inner: split.rows.i32(), count: full.i32()}, slot_at(trainer, HalfLayout::Slots::PRODUCT_SCALE), half_at(trainer, inputs), half_at(trainer, credits), slot_at(trainer, HalfLayout::Slots::ZERO), result, Driver::PartStrides{left: (split.rows * shape.inputs).i64(), right: (split.rows * shape.outputs).i64(), result: parameters.i64()}) if status == 0 and full > 0
@@ -419,6 +435,10 @@ module SpanHalves:
         # Narrows a layer's weights of shape `shape` into joined halves at `destination`: each output's weights' high halves, then those lowered.
         def join(trainer: Host::Trainer&, weights: uintptr, shape: Shape, slot: u32, destination: u32) -> i32 can[Unsafe.PointerCast]:
             narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: weights, power: 0.0}, Rows{count: shape.outputs * shape.inputs, run: shape.inputs, each: HalfLayout::LOADS, padding: unpadded()}, slot, Operand{high: destination, joined: destination}, nothing_found())
+
+        # Narrows a layer's inputs over `shape.rows` rows into the high halves of its place, by their power where it is known.
+        def narrow_inputs(trainer: Host::Trainer&, inputs: Inputs, shape: Shape, place: Place) -> i32 can[Unsafe.PointerCast]:
+            narrowed(trainer, trainer.kernels.blocks.halves.narrow, inputs, Rows{count: shape.rows * shape.inputs, run: 0, each: HalfLayout::LOADS, padding: unpadded()}, place.slot + INPUTS, Operand{high: place.inputs.high, joined: place.inputs.high}, nothing_found())
 
         # Splits a layer's inputs over `shape.rows` rows into the high halves and the joined halves of `destination`, by their power where it is known.
         def split(trainer: Host::Trainer&, inputs: Inputs, shape: Shape, slot: u32, destination: Operand) -> i32 can[Unsafe.PointerCast]:

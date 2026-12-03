@@ -21,8 +21,8 @@ _LEAST_DAMPING, _MOST_DAMPING = 1e-8, 1e4
 # wide layers' products with half-precision operands.
 _HOLD, _FOLD, _STEP, _HALF_STEP, _HALF_FOLD = 0, 1, 2, 3, 4
 # The fold and the step to take for each matrix precision of a span's products, as the block settings number them.
-_FOLD_OF_PRECISION = {0: _FOLD, 1: _HALF_FOLD}
-_STEP_OF_PRECISION = {0: _STEP, 1: _HALF_STEP}
+_FOLD_OF_PRECISION = {0: _FOLD, 1: _HALF_FOLD, 2: _HALF_FOLD}
+_STEP_OF_PRECISION = {0: _STEP, 1: _HALF_STEP, 2: _HALF_STEP}
 # The least damping floor under which the device takes the products: its factors are single precision, and a
 # smaller damping would not cover their rounding.
 DEVICE_DAMPING_FLOOR = 1e-3

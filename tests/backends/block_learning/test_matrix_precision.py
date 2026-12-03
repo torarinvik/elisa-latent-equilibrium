@@ -1,5 +1,6 @@
 """Half-precision matrix products in block learning: they learn as single-precision ones do, to half precision, and
-the forward pass's products, which split each layer's inputs in two halves, keep the inputs to single precision."""
+the forward pass's products, which split each layer's inputs in two halves, keep the inputs to single precision; in
+plain half precision they read the inputs rounded alone."""
 from math import frexp, ldexp, sin
 import unittest
 
@@ -16,6 +17,8 @@ RELATIVE = 5e-3
 SPLIT_RELATIVE = 2e-6
 # The significant bits of a half.
 HALF_BITS = 11
+# Whether the device takes half-precision products; Metal takes every precision as single.
+HALF_PRODUCTS = BLOCK_DEVICE in ("cuda", "rocm")
 
 
 # Operands this small are subnormal in half precision, where only a few bits remain, unless scaled up first.
@@ -68,10 +71,12 @@ class MatrixPrecision(unittest.TestCase):
             self.assertLessEqual(abs(left - right), relative * max(abs(left), abs(right), largest), msg=message)
 
     def test_half_products_learn_as_single_products(self):
-        """Plain descent and Adam, whose steps follow the gradient's size and its direction."""
-        for choice in (dict(optimizer="sgd", eta=.02), dict(optimizer="adam", eta=.01)):
-            with self.subTest(**choice):
-                losses, weights = trained("half", **choice)
+        """Plain descent and Adam, whose steps follow the gradient's size and its direction, in half precision and in
+        plain half precision."""
+        for precision, choice in [(precision, choice) for precision in ("half", "plain_half")
+                                  for choice in (dict(optimizer="sgd", eta=.02), dict(optimizer="adam", eta=.01))]:
+            with self.subTest(precision=precision, **choice):
+                losses, weights = trained(precision, **choice)
                 expected_losses, expected_weights = trained("single", **choice)
                 self.assert_close(losses, expected_losses, "losses")
                 self.assert_close(weights, expected_weights, "parameters")
@@ -99,6 +104,21 @@ class MatrixPrecision(unittest.TestCase):
                 recorded.append([value for step in rates.tolist() for sample in step for value in sample])
             with self.subTest(size=size, layer=layer):
                 self.assert_close(*recorded, "rates", SPLIT_RELATIVE)
+
+    @unittest.skipUnless(HALF_PRODUCTS, "only CUDA and ROCm take half-precision products")
+    def test_a_forward_pass_in_plain_half_precision_records_rates_rounded_to_half_precision(self):
+        """Plain half precision reads each layer's inputs rounded to one half, so the rates agree with single
+        precision's to half precision, but not to the split inputs' twenty-two bits."""
+        checkpoint = held_by_halves(MultilayerGLE.from_widths(BATCH, WIDTHS, seed=1).state_dict())
+        recorded = []
+        for matrix_precision in ("plain_half", "single"):
+            model = MultilayerGLE.from_state_dict(checkpoint, device=BLOCK_DEVICE)
+            rates = model.run_blocks(inputs_of(), block=STEPS, record_layer=2, matrix_precision=matrix_precision,
+                                     **INTEGRATION)
+            recorded.append([value for step in rates.tolist() for sample in step for value in sample])
+        self.assert_close(*recorded, "rates")
+        largest = max(abs(value) for value in recorded[0] + recorded[1])
+        self.assertGreater(max(abs(left - right) for left, right in zip(*recorded)), SPLIT_RELATIVE * largest)
 
     def test_each_network_of_a_population_takes_the_precision_it_is_given(self):
         results = []

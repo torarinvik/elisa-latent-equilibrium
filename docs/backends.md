@@ -295,6 +295,13 @@ high halves alone, as are the operands of the reverse's and the
 gradient's products, whose credits and sums learning tolerates rounding
 in.
 
+`matrix_precision="plain_half"` leaves the low halves out, as PyTorch's
+automatic mixed precision does: the forward pass narrows each layer's
+inputs to their high halves alone and multiplies them by the weights' high
+halves in a product half as long, so its products take about half the time
+and the inputs reach the next layer with a half's eleven bits. Everything
+else runs as with `"half"`.
+
 The forward pass splits each layer's inputs and narrows its weights, the
 reverse narrows the credits it carries down, and the gradient narrows
 only what neither left it. Each layer keeps the high halves of its inputs
@@ -411,7 +418,7 @@ and takes a layer's step in two more; where no layer has more than 128
 neurons or inputs, kernels take them instead, a thread per value and one
 launch for every layer and network, since the matrix library takes longer
 to be asked for so small a product than the product takes. With
-`matrix_precision="half"`, a layer with 256 neurons and 256 inputs or more
+`matrix_precision="half"` or `"plain_half"`, a layer with 256 neurons and 256 inputs or more
 takes its fold's two products and its step's two with half-precision
 operands: each operand is narrowed by a power of two of its own, as a
 span's are, into regions at the start of the half buffer that the
