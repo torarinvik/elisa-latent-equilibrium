@@ -1,200 +1,15 @@
 """
-Block learning on Metal: lays out the block buffer, writes the table of
-layers the block kernels read, and encodes each block's phases, one dispatch
-per phase.
-
-The block buffer starts with what each network keeps from call to call,
-network by network: every parameter's gradient, then every neuron's sum of
-products, sum of squares and gain. What depends on the batch follows,
-network by network: each sample's features, earlier features and adjoints,
-and its loss. The tapes come last, tape by tape and network by network
-within each tape, so that nothing a later call reads moves when a call
-holds fewer tapes.
+Block learning on Metal: stages the block buffer and the table of layers
+the block kernels read, and encodes each block's phases, one dispatch per
+phase. The block buffer's layout and the table are those of
+`blocks/block_host.elisa`, which the CUDA and ROCm host shares.
 """
 include "./metal_host.elisa"
-include "./blocks/block_layout.elisa"
-
-# The phases a call may ask of every block, one bit each, in the order a block runs them.
-const TAPES_PHASE: u32 = 1
-const REVERSE_PHASE: u32 = 2
-const CALIBRATE_PHASE: u32 = 4
-const WHITEN_PHASE: u32 = 8
-const GRADIENT_PHASE: u32 = 16
-const STEP_PHASE: u32 = 32
-
-# The tapes in the order the block buffer holds them: the rates, the credits, and the smoothed credits.
-const RATES_TAPE: u32 = 0
-const CREDITS_TAPE: u32 = 1
-const SMOOTH_TAPE: u32 = 2
-
-"""
-What a caller asks of a chunk's blocks: how many steps a block has, which
-phases every block runs, what the reverse starts from, whether it runs a
-probe on noise seeded with `seed`, whether the chunk's first block follows
-the block before it in time, whether the hidden layers' error neurons hear
-from the layers above, whether the signals are targets, which layer's rates
-are recorded (none past the last), whether the forward pass and the reverse
-take the layers one at a time even where the network fits a wavefront,
-how the gains forget, and how credits are whitened. Python fills it through the C interface, so every field is
-32 bits wide.
-"""
-struct BlockPlan:
-    length: u32
-    phases: u32
-    boundary: u32
-    probing: u32
-    seed: u32
-    continues: u32
-    feeds_back: u32
-    supervised: u32
-    record_layer: u32
-    layer_by_layer: u32
-    forgetting: f32
-    whitening: Whitening
-
-"""
-How many networks train side by side, how many neurons and parameters one
-network has, its batch, the steps of a full block, the tiles of its
-gradient, and how many tapes a call needs: the rates; the credits where it
-reverses, whitens or sums a gradient; and the smoothed credits where
-whitening lifts the credits above them.
-"""
-struct BlockSizes:
-    networks: u32
-    neurons: u32
-    parameters: u32
-    batch: u32
-    steps: u32
-    tiles: u32
-    tapes: u32
-
-module BlockBuffer:
-    public:
-        def sizes(layers: LayerLayout&, shape: ChunkShape, plan: BlockPlan) -> BlockSizes:
-            BlockSizes{networks: shape.network_count, neurons: neurons_below(layers, shape.layer_count), parameters: parameters_below(layers, shape.layer_count), batch: shape.batch, steps: plan.length, tiles: tiles_below(layers, shape.layer_count), tapes: tapes_needed(plan, shape.rule.dt)}
-
-        # How many values one network keeps from call to call. Every network's lie first.
-        def kept_count(sizes: BlockSizes) -> u32:
-            sizes.parameters + 3 * sizes.neurons
-
-        # How many values of one network's share belong to one call, its tapes left out: those that depend on the batch, its weights transposed, and its partial gradients.
-        def call_count(sizes: BlockSizes) -> u32:
-            3 * sizes.batch * sizes.neurons + sizes.batch + weight_count(sizes) + GRADIENT_PARTS * sizes.parameters
-
-        # How many weights one network has: its parameters but the biases, one per neuron.
-        def weight_count(sizes: BlockSizes) -> u32:
-            sizes.parameters - sizes.neurons
-
-        # How many values one tape of one network holds: one per step, sample and neuron.
-        def tape_length(sizes: BlockSizes) -> u32:
-            sizes.steps * sizes.batch * sizes.neurons
-
-        # Where the tapes start: after what every network keeps and every network's share of the call.
-        def tapes_start(sizes: BlockSizes) -> u32:
-            sizes.networks * (kept_count(sizes) + call_count(sizes))
-
-        # How many values the whole buffer holds.
-        def value_count(sizes: BlockSizes) -> u32:
-            tapes_start(sizes) + sizes.tapes * sizes.networks * tape_length(sizes)
-
-        # Where each sample's loss lies for network `network`.
-        def losses(sizes: BlockSizes, network: u32) -> u32:
-            called(sizes, network) + 3 * sizes.batch * sizes.neurons
-
-        # The parts of layer `index` of network `network`.
-        def parts_of(layers: LayerLayout&, sizes: BlockSizes, index: u32, network: u32) -> BlockParts:
-            below: u32 = neurons_below(layers, index)
-            kept: u32 = network * kept_count(sizes)
-            BlockParts{
-                rates: tape(sizes, RATES_TAPE, network) + sizes.steps * sizes.batch * below,
-                credits: tape(sizes, CREDITS_TAPE, network) + sizes.steps * sizes.batch * below,
-                smooth: tape(sizes, SMOOTH_TAPE, network) + sizes.steps * sizes.batch * below,
-                adjoint: called(sizes, network) + sizes.batch * (2 * sizes.neurons + below),
-                feature: called(sizes, network) + sizes.batch * below,
-                earlier_feature: called(sizes, network) + sizes.batch * (sizes.neurons + below),
-                products: kept + sizes.parameters + below,
-                squares: kept + sizes.parameters + sizes.neurons + below,
-                gains: kept + sizes.parameters + 2 * sizes.neurons + below,
-                gradient: kept + parameters_below(layers, index),
-                partials: losses(sizes, network) + sizes.batch + weight_count(sizes) + parameters_below(layers, index),
-                transposed: losses(sizes, network) + sizes.batch + parameters_below(layers, index) - below
-            }
-
-        # How many neurons the layers below layer `index` have.
-        def neurons_below(layers: LayerLayout&, index: u32) -> u32:
-            for layer in 0..<index |total: u32 = 0| -> total:
-                total <- total + layers[layer].outputs
-
-        # How many tiles the gradients of the layers below layer `index` have.
-        def tiles_below(layers: LayerLayout&, index: u32) -> u32:
-            for layer in 0..<index |total: u32 = 0| -> total:
-                total <- total + GradientTiles::count(layers[layer].outputs, layers[layer].inputs)
-
-        # How many weights and biases the layers below layer `index` have.
-        def parameters_below(layers: LayerLayout&, index: u32) -> u32:
-            for layer in 0..<index |total: u32 = 0| -> total:
-                total <- total + layers[layer].outputs * (layers[layer].inputs + 1)
-
-    private:
-        def tapes_needed(plan: BlockPlan, dt: f32) -> u32:
-            credits: bool = (plan.phases & (REVERSE_PHASE | WHITEN_PHASE | GRADIENT_PHASE)) != 0
-            lifted: bool = (plan.phases & WHITEN_PHASE) != 0 and plan.whitening.strength != 0.0 and plan.whitening.cut > dt
-            3 if lifted else 2 if credits else 1
-
-        # Where network `network`'s share of what depends on the call starts: after what every network keeps.
-        def called(sizes: BlockSizes, network: u32) -> u32:
-            sizes.networks * kept_count(sizes) + network * call_count(sizes)
-
-        # Where tape `kind` of network `network` starts.
-        def tape(sizes: BlockSizes, kind: u32, network: u32) -> u32:
-            tapes_start(sizes) + (kind * sizes.networks + network) * tape_length(sizes)
+include "./blocks/block_host.elisa"
 
 module Blocks:
     public:
-        # How many blocks a chunk's steps make, the last perhaps short.
-        def count(shape: ChunkShape, plan: BlockPlan) -> u32:
-            (shape.steps + plan.length - 1) / plan.length
-
-        # The length of the table of layers, in bytes.
-        def table_bytes(shape: ChunkShape, plan: BlockPlan) -> usize:
-            (count(shape, plan) * shape.network_count * shape.layer_count).usize() * size_of(BlockLayer)
-
-        # Writes every block's layers to `table`, block by block, and within a block network by network.
-        def fill_table(table: mutable BlockLayer&, layers: LayerLayout&, shape: ChunkShape, plan: BlockPlan) -> void:
-            sizes: BlockSizes = BlockBuffer::sizes(layers, shape, plan)
-            per_block: u32 = shape.network_count * shape.layer_count
-            for entry in 0..<count(shape, plan) * per_block |table|:
-                table[entry] <- layer_in(layers, shape, plan, sizes, TableEntry{block: entry / per_block, network: entry % per_block / shape.layer_count, index: entry % shape.layer_count})
-
-        # Encodes the phases `plan` asks of every block of the chunk, in order.
-        def encode(trainer: Trainer&, encoder: uintptr, layers: LayerLayout&, shape: ChunkShape, plan: BlockPlan) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            sizes: BlockSizes = BlockBuffer::sizes(layers, shape, plan)
-            for block in 0..<count(shape, plan):
-                encode_block(trainer, encoder, plan, sizes, call_for(shape, plan, sizes, block))
-
-    private:
-        # A table entry's block, network, and layer of that network.
-        struct TableEntry:
-            block: u32
-            network: u32
-            index: u32
-
-        # One layer of one network in one block: its work on the block's first step, the block's Adam step, and its parts.
-        def layer_in(layers: LayerLayout&, shape: ChunkShape, plan: BlockPlan, sizes: BlockSizes, entry: TableEntry) -> BlockLayer:
-            BlockLayer{
-                call: for_network(shape, Shape::dispatch_for(layers, shape, entry.index, entry.block * plan.length).call, entry.network),
-                adam: Layout::adam_for(layers[entry.index].descent, entry.block),
-                parts: BlockBuffer::parts_of(layers, sizes, entry.index, entry.network),
-                first_neuron: BlockBuffer::neurons_below(layers, entry.index),
-                first_parameter: BlockBuffer::parameters_below(layers, entry.index)
-            }
-
-        # `call`, which describes the first network, moved to network `network`, with its squared failures.
-        def for_network(shape: ChunkShape, call: Dispatch, network: u32) -> Dispatch:
-            moved: Dispatch = Layout::for_network(call, plan_of(shape), network)
-            Dispatch{..moved, squares: call.squares + network * shape.signal_stride}
-
-        # What `Layout::for_network` reads of a chunk, from its shape.
+        # What the shared block host reads of a chunk, from its shape.
         def plan_of(shape: ChunkShape) -> ChunkPlan:
             ChunkPlan{
                 network_count: shape.network_count,
@@ -218,38 +33,18 @@ module Blocks:
                 alignment: shape.rule.alignment
             }
 
-        # What the kernels are told of block `block`.
-        def call_for(shape: ChunkShape, plan: BlockPlan, sizes: BlockSizes, block: u32) -> BlockCall:
-            BlockCall{
-                first_layer: block * shape.network_count * shape.layer_count,
-                layer_count: shape.layer_count,
-                steps: steps_in(shape, plan, block),
-                input_stride: shape.input_stride,
-                signal_stride: shape.signal_stride,
-                neurons: sizes.neurons,
-                parameters: sizes.parameters,
-                losses: BlockBuffer::losses(sizes, 0),
-                boundary: plan.boundary,
-                feeds_back: plan.feeds_back,
-                capture_stride: shape.capture_stride,
-                probing: plan.probing,
-                key: Noise::key(plan.seed, block, shape.layer_count),
-                learns_gains: flag(block > 0 or plan.continues != 0),
-                forgetting: plan.forgetting,
-                whitening: plan.whitening,
-                population: BlockPopulation{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes), rates_tape: BlockBuffer::tapes_start(sizes), tape_stride: BlockBuffer::tape_length(sizes), network: 0}
-            }
+        # The length of the table of layers, in bytes.
+        def table_bytes(shape: ChunkShape, plan: BlockPlan) -> usize:
+            BlockTable::entry_count(plan_of(shape), plan).usize() * size_of(BlockLayer)
 
-        # The steps of block `block`: a full block, or what the chunk has left.
-        def steps_in(shape: ChunkShape, plan: BlockPlan, block: u32) -> u32:
-            plan.length if (block + 1) * plan.length <= shape.steps else shape.steps - block * plan.length
+        # Encodes the phases `plan` asks of every block of the chunk, in order.
+        def encode(trainer: Trainer&, encoder: uintptr, layers: LayerLayout&, shape: ChunkShape, plan: BlockPlan) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            chunk: ChunkPlan = plan_of(shape)
+            sizes: BlockSizes = BlockBuffer::sizes(layers, chunk, plan)
+            for block in 0..<BlockTable::count(chunk, plan):
+                encode_block(trainer, encoder, plan, sizes, BlockTable::call_for(chunk, plan, sizes, block))
 
-        def flag(condition: bool) -> u32:
-            1 if condition else 0
-
-        def asks(plan: BlockPlan, phase: u32) -> bool:
-            (plan.phases & phase) != 0
-
+    private:
         """
         Encodes one block's phases for every network. The forward pass,
         after a thread per weight has copied the weights transposed, and
@@ -260,19 +55,19 @@ module Blocks:
         """
         def encode_block(trainer: Trainer&, encoder: uintptr, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: BlockPipelines = trainer.pipelines.blocks
-            if asks(plan, TAPES_PHASE):
+            if BlockPhases::asks(plan, TAPES_PHASE):
                 dispatch(trainer, encoder, kernels.transpose, &call, sizes.networks * BlockBuffer::weight_count(sizes))
                 forward_pass(trainer, encoder, plan, sizes, call)
-            if asks(plan, REVERSE_PHASE):
+            if BlockPhases::asks(plan, REVERSE_PHASE):
                 reverse_pass(trainer, encoder, plan, sizes, call)
-            if asks(plan, CALIBRATE_PHASE):
+            if BlockPhases::asks(plan, CALIBRATE_PHASE):
                 dispatch(trainer, encoder, kernels.calibrate, &call, sizes.networks * sizes.neurons)
-            if asks(plan, WHITEN_PHASE):
+            if BlockPhases::asks(plan, WHITEN_PHASE):
                 dispatch(trainer, encoder, kernels.whiten, &call, sizes.networks * sizes.batch * sizes.neurons)
-            if asks(plan, GRADIENT_PHASE):
+            if BlockPhases::asks(plan, GRADIENT_PHASE):
                 dispatch(trainer, encoder, kernels.gradient, &call, sizes.networks * sizes.tiles * GRADIENT_PARTS * kernels.gradient.width)
                 dispatch(trainer, encoder, kernels.gather, &call, sizes.networks * sizes.parameters)
-            if asks(plan, STEP_PHASE):
+            if BlockPhases::asks(plan, STEP_PHASE):
                 dispatch(trainer, encoder, kernels.step, &call, sizes.networks * sizes.parameters)
 
         # The forward pass: as a wavefront where no error neuron hears from the layer above and the network fits one, else a layer at a time.
@@ -325,7 +120,7 @@ module BlockRun:
         def run(trainer: mutable Trainer&, layers: LayerLayout&, shape: ChunkShape, plan: BlockPlan, inputs: uintptr, signals: uintptr, losses: mutable f32&, trajectory: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             return Message::fail(message, "block learning needs the block kernels, which were not compiled") if trainer.pipelines.blocks.forward.state == 0
             return Message::fail(message, "a block needs at least one step") if plan.length == 0 or shape.steps == 0
-            return Message::fail(message, "unable to allocate Metal block workspace") if not reserve(trainer, shape, plan, BlockBuffer::sizes(layers, shape, plan))
+            return Message::fail(message, "unable to allocate Metal block workspace") if not reserve(trainer, shape, plan, BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan))
             stage(trainer, layers, shape, plan, inputs, signals)
             command_buffer: uintptr = Objc::call(trainer.queue, "commandBuffer")
             encoded: bool =
@@ -333,7 +128,7 @@ module BlockRun:
                 Blocks::encode(trainer, encoder, layers, shape, plan)
                 Encoder::finish(encoder, command_buffer)
             _ = Objc::call(command_buffer, "waitUntilCompleted")
-            finish(trainer, shape, BlockBuffer::sizes(layers, shape, plan), command_buffer, encoded, losses, trajectory, message)
+            finish(trainer, shape, BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan), command_buffer, encoded, losses, trajectory, message)
 
     private:
         # Makes the chunk buffer, the table and the block buffer at least as long as the chunk needs. False if the device has no room.
@@ -361,9 +156,9 @@ module BlockRun:
         def stage(trainer: Trainer&, layers: LayerLayout&, shape: ChunkShape, plan: BlockPlan, inputs: uintptr, signals: uintptr) -> void can[Unsafe.PointerCast]:
             _ = memcpy(Objc::call(trainer.chunk, "contents"), inputs, shape.signal_offset.usize() * size_of(f32))
             _ = memcpy(Objc::call(trainer.chunk, "contents") + shape.signal_offset.usize() * size_of(f32), signals, Shape::signal_count(shape).usize() * size_of(f32))
-            Blocks::fill_table((Objc::call(trainer.schedule, "contents").cast[mutable BlockLayer&] can Unsafe.PointerCast), layers, shape, plan)
-            if (plan.phases & TAPES_PHASE) != 0:
-                sizes: BlockSizes = BlockBuffer::sizes(layers, shape, plan)
+            BlockTable::fill((Objc::call(trainer.schedule, "contents").cast[mutable BlockLayer&] can Unsafe.PointerCast), layers, Blocks::plan_of(shape), plan, shape.square_offset)
+            if BlockPhases::asks(plan, TAPES_PHASE):
+                sizes: BlockSizes = BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan)
                 for network in 0..<sizes.networks:
                     _ = memset(Objc::call(trainer.blocks, "contents") + BlockBuffer::losses(sizes, network).usize() * size_of(f32), 0, shape.batch.usize() * size_of(f32))
 

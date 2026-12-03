@@ -18,7 +18,7 @@ test: $(CPU_MODULE)
 .PHONY: metal
 metal: src/elisa_latent_equilibrium/_metal.dylib
 
-METAL_HOST_SOURCES := src/gpu/metal.elisa src/gpu/metal_host.elisa src/gpu/metal_schedule.elisa src/gpu/metal_blocks.elisa src/gpu/blocks/block_layout.elisa src/gpu/objc_runtime.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
+METAL_HOST_SOURCES := src/gpu/metal.elisa src/gpu/metal_host.elisa src/gpu/metal_schedule.elisa src/gpu/metal_blocks.elisa src/gpu/blocks/block_host.elisa src/gpu/blocks/block_layout.elisa src/gpu/objc_runtime.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 # The kernels of block learning, which every GPU backend compiles from the same source.
 BLOCK_KERNEL_SOURCES := src/gpu/blocks/block_kernels.elisa src/gpu/blocks/block_tape.elisa src/gpu/blocks/block_wavefront.elisa src/gpu/blocks/block_credit.elisa src/gpu/blocks/block_activity.elisa src/gpu/blocks/block_gradient.elisa src/gpu/blocks/block_scratch.elisa src/gpu/blocks/block_layout.elisa src/gpu/training.elisa src/gpu/layout.elisa src/noise.elisa src/adam.elisa
 
