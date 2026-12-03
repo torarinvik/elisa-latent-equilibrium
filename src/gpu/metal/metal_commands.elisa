@@ -138,7 +138,7 @@ module Commands:
         struct Settings:
             address: uintptr
             bytes: usize
-            index: usize
+            index: u32
 
         """
         Records a run of `pipeline` over `count` threads of a kernel whose
@@ -149,11 +149,12 @@ module Commands:
         kernel finds them.
         """
         def launch(trainer: Host::Trainer&, buffer: Buffer[Recording]&, pipeline: Host::Pipeline, places: Place[ARGUMENTS], settings: Settings, count: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires settings.index < ARGUMENTS and places[settings.index].buffer == 0
             _ = Objc::send_one(buffer.encoder, trainer.selectors.set_pipeline, pipeline.state)
             for index in 0..<ARGUMENTS:
                 if places[index].buffer != 0:
                     _ = Objc::send_three(buffer.encoder, trainer.selectors.set_buffer, places[index].buffer, places[index].offset, index.usize())
-            _ = Objc::send_three(buffer.encoder, trainer.selectors.set_bytes, settings.address, settings.bytes, settings.index)
+            _ = Objc::send_three(buffer.encoder, trainer.selectors.set_bytes, settings.address, settings.bytes, settings.index.usize())
             ran(trainer.selectors, buffer.encoder, pipeline, count)
             _ = bound(trainer, buffer.encoder)
 

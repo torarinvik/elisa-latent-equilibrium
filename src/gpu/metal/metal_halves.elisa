@@ -45,6 +45,7 @@ module HalfProducts:
         """
         def drive(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], place: HalfPlaces::Place, layer: BlockLayout::Layer, below: BlockLayout::Layer, rows: u32, products: BlockHost::Products) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires BlockHost::in_half_precision(products)
+            requires place.stride >= layer.call.layer.inputs
             multiplied: Commands::Buffer[Recording] =
                 plain: bool = products == BlockHost::Products.PlainHalf
                 join(trainer, &recording, layer, place)
@@ -103,8 +104,8 @@ module HalfProducts:
     private:
         # Where each half kernel finds its settings: a narrowing's, and an unscaling's.
         const module SettingsAt:
-            NARROWING: usize = 2
-            UNSCALING: usize = 1
+            NARROWING: u32 = 2
+            UNSCALING: u32 = 1
 
         # Narrows a layer's weights into joined halves at its place, in rows of the place's stride: each output's weights' high halves, then those lowered.
         def join(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, layer: BlockLayout::Layer, place: HalfPlaces::Place) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -149,6 +150,7 @@ module HalfProducts:
 
         # Multiplies the result `unscaling` describes, from value `first` of the block buffer on, by its operands' inverses.
         def unscaled(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], unscaling: HalfLayout::Unscaling, first: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires unscaling.count > 0 and unscaling.run > 0 and unscaling.stride >= unscaling.run
             lent: mutable HalfLayout::Unscaling = unscaling
             places: Commands::Place[Commands::ARGUMENTS] = [Commands::Place{buffer: trainer.spans.scales, offset: 0}, Commands::Place{buffer: 0, offset: 0}, Commands::Place{buffer: trainer.blocks, offset: bytes_of(first)}, Commands::Place{buffer: 0, offset: 0}, Commands::Place{buffer: 0, offset: 0}]
             Commands::launch(trainer, &recording, trainer.pipelines.blocks.spans.halves.unscale, places, Commands::Settings{address: (&lent).cast[uintptr], bytes: size_of(HalfLayout::Unscaling), index: SettingsAt::UNSCALING}, HalfNarrowings::groups(unscaling.count) * HalfLayout::THREADS)
