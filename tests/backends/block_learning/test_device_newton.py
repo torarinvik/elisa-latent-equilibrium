@@ -25,6 +25,8 @@ HALVED_FROM = {"cuda": 256, "rocm": 1024}.get(BLOCK_DEVICE, 256)
 HALVED_WIDTHS = (2, HALVED_FROM + 4, HALVED_FROM + 4, HALVED_FROM + 4, 3)
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 NEWTON = dict(optimizer="gauss_newton", eta=1.0, probe_every=2, boundary="zero")
+# The damping floor train_blocks takes unless told otherwise.
+DAMPING_FLOOR = .01
 # A half-precision operand keeps eleven significant bits, and a step's two products read four narrowed operands, so
 # one step's moves agree with the host's double-precision ones to a few parts in a thousand of the largest move. The
 # check allows one part in a hundred; a misplaced operand or scale would miss by far more.
@@ -36,8 +38,8 @@ COVER_SHARE = 2.0 ** -21
 # sizes for which factors of ones and their raised diagonals are exact in single precision.
 COVERED_WIDTHS = (4, 256, 8)
 # How far a covered factor's inverse may lie from double precision's, relative to its largest value. The cover leaves
-# each of these factors a condition number of about 2^21, so a single-precision inversion is bound only to within
-# that times the unit rounding, 2^-24: an eighth. The CUDA and ROCm solvers keep far closer on these factors of powers
+# a factor of ones a condition number of about 2^21, so a single-precision inversion is bound only to within that
+# times the unit rounding, 2^-24: an eighth. The CUDA and ROCm solvers keep far closer on these factors of powers
 # of two, and are held to a hundredth; Metal Performance Shaders' decomposition rounds more, within the bound.
 COVERED_RELATIVE = 2.0 ** -3 if BLOCK_DEVICE == "metal" else 1e-2
 
@@ -59,13 +61,19 @@ def parameters(checkpoint):
 
 def trained(on_device, block, widths=WIDTHS, calls=3, **options):
     """A network's losses, parameters and curvature after `calls` calls on the same sequence, its Gauss-Newton
-    products taken on the device or by the host."""
+    products taken on the device or by the host. Fails unless the device took them where `on_device` and the damping
+    floor allow it and the host took them otherwise, so that no comparison here can pass on two runs of the host's
+    products, as it would on a backend that kept no curvature."""
     with mock.patch.object(_blocks, "_DEVICE_STEP", on_device):
         model, losses = MultilayerGLE.from_widths(BATCH, widths, seed=0, device=BLOCK_DEVICE), []
         for _ in range(calls):
             model.reset_state()
             losses.append(model.train_blocks(inputs_of(), targets_of(), block=block, **{**NEWTON, **options},
                                              **INTEGRATION))
+    kept = isinstance(model._block_learner._preconditioner, _curvature.DevicePreconditioner)
+    allowed = on_device and options.get("damping_floor", DAMPING_FLOOR) >= _curvature.DEVICE_DAMPING_FLOOR
+    if kept != allowed:
+        raise AssertionError(f"the {BLOCK_DEVICE} device {'took' if kept else 'left'} the Gauss-Newton products")
     return losses, parameters(model.state_dict()), model._block_learner.curvature
 
 
@@ -204,21 +212,36 @@ class DeviceNewton(unittest.TestCase):
     def test_the_device_inverts_anew_with_raised_diagonals_the_factors_it_refused(self):
         """A factor of ones is singular, so the first decomposition meets a zero pivot and refuses the network's
         factors. Taken anew, every diagonal value of a damped factor of n rows is multiplied by one plus n times the
-        cover's share, and the device inverts that itself instead of leaving it to the host. Without damping, a
-        factor over a layer's neurons is divided by its trace and one over its inputs is taken as it is."""
+        cover's share, and the device inverts that itself instead of leaving it to the host."""
+        import numpy
+        self.assert_inverted_anew(lambda size: numpy.full((size, size), 1 / 256))
+
+    def test_a_wide_factor_the_solver_alone_refuses_is_inverted_anew_with_raised_diagonals(self):
+        """The narrow factors are positive definite here, so only the solver's decomposition of the wide singular
+        ones refuses the network's factors: the device must read the solver's report to take them anew."""
+        import numpy
+        self.assert_inverted_anew(lambda size: numpy.full((size, size), 1 / 256) if size >= 256
+                                  else numpy.eye(size) / 256)
+
+    def assert_inverted_anew(self, factor_of):
+        """Writes the factor `factor_of` gives for each factor's size over a network's factors, inverts them on the
+        device without damping, and checks that the device took them anew with raised diagonals itself: each
+        inverse is that of its damped factor, raised by the cover. Without damping, a factor over a layer's neurons
+        is divided by its trace and one over its inputs is taken as it is."""
         import numpy
         model = MultilayerGLE.from_widths(BATCH, COVERED_WIDTHS, seed=0, device=BLOCK_DEVICE)
         model.train_blocks(inputs_of(widths=COVERED_WIDTHS), targets_of(widths=COVERED_WIDTHS), block=STEPS,
                            **NEWTON, **INTEGRATION)
         shapes = list(zip(COVERED_WIDTHS[1:], COVERED_WIDTHS[:-1]))
-        sizes = [size for outputs, inputs in shapes for size in (outputs, inputs + 1)]
-        factors = numpy.concatenate([numpy.full(size * size, 1 / 256, dtype=numpy.float32) for size in sizes])
+        matrices = [factor_of(size) for outputs, inputs in shapes for size in (outputs, inputs + 1)]
+        factors = numpy.concatenate([matrix.ravel() for matrix in matrices]).astype(numpy.float32)
         model._gpu.write_curvature(factors, 0)
         self.assertTrue(model._gpu.invert_curvature(0, 0.0, 1.0))
         inverses, first = numpy.empty_like(factors), 0
         model._gpu.read_curvature(inverses, len(factors))
-        for place, size in enumerate(sizes):
-            damped = numpy.full((size, size), 1 / size if place % 2 == 0 else 1 / 256)
+        for place, matrix in enumerate(matrices):
+            size = len(matrix)
+            damped = matrix / numpy.trace(matrix) if place % 2 == 0 else matrix
             raised = damped + numpy.diag(numpy.diag(damped)) * COVER_SHARE * size
             expected = numpy.linalg.inv(raised)
             inverse = inverses[first:first + size * size].reshape(size, size)
