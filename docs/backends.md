@@ -382,7 +382,9 @@ step's squared failures on the output layer's credits; and the smoothed
 credits where whitening lifts the credits above them. Since the tapes come
 last in that order, what a call leaves for the next one stays where the
 next one reads it, whichever tapes either holds. A call that needs a longer buffer than the last one gets a
-new buffer of zeroes, which takes over everything before the tapes.
+new buffer of zeroes, which takes over everything the last one held, its tapes too, so that a call that
+asks for more tapes than the call before, as a reverse after a call that only taped does, reads what
+that call taped.
 
 For Gauss-Newton a probe reruns the reverse on random output errors over
 the tape already there, drawn by each value's place on its own network's
