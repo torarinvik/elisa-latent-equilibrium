@@ -17,12 +17,12 @@ module Newton:
         left: holding them for the step; folding them, as a probe's, into
         the layers' factors, each of which keeps `decay` of itself; or
         replacing them by the held gradients' steps, each layer's bounded
-        to a root mean square of `bound` where that is positive, a wide
-        layer's products taking operands of the precision `products` names.
+        to a root mean square of `bound` where that is positive. A wide
+        layer's products take operands of the precision `products` names.
         """
         enum Move:
             Hold
-            Fold(decay: f32)
+            Fold(decay: f32, products: BlockHost::Products)
             Step(bound: f32, products: BlockHost::Products)
 
         # Whether the device holds the table of `networks` networks of `layer_count` layers that a block left, and with it their gradients.
@@ -78,39 +78,45 @@ module Newton:
         """
         Makes the curvature buffer hold every network's matrices; a new
         buffer starts as zeroes and takes over what the one before held. For
-        a step whose wide layers' products take half-precision operands, it
-        also makes the half buffer hold the step's two regions and the scales
-        buffer its slots.
+        a fold or a step whose wide layers' products take half-precision
+        operands, it also makes the half buffer hold the moves' two regions
+        and the scales buffer their slots.
         """
         def reserve(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, action: Move) -> i32 can[Unsafe.PointerCast]:
             reserved: i32 = BlockStore::reserve(&trainer.workspace.blocks.curvature, trainer.stream, (call.networks * call.stride).usize(), trainer.workspace.blocks.curvature.count)
             reserved if reserved != 0 or halved_width(trainer, call, action) == 0 else reserve_halves(trainer, call, halved_width(trainer, call, action))
 
-        # Makes the half buffer hold the step's two regions for matrices of up to `widest` rows and columns, and the scales buffer the step's slots, which start as zeroes.
+        # Makes the half buffer hold the moves' two regions for matrices of up to `widest` rows and columns, and the scales buffer the moves' slots, which start as zeroes.
         def reserve_halves(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, widest: u32) -> i32:
-            status: i32 = Buffer::reserve[u16](&trainer.workspace.blocks.halves, SpanHalves::step_values(widest).usize())
+            status: i32 = Buffer::reserve[u16](&trainer.workspace.blocks.halves, SpanHalves::newton_values(widest).usize())
             BlockStore::reserve(&trainer.workspace.blocks.scales, trainer.stream, SpanHalves::scale_count(call.networks, call.layer_count).usize(), 0) if status == 0 else status
 
-        # The most rows or columns of a matrix of a layer whose step's products take half-precision operands for `action`, or zero where none does.
+        # The most rows or columns of a matrix of a layer whose products take half-precision operands for `action`, or zero where none does.
         def halved_width(trainer: Host::Trainer&, call: NewtonLayout::Call, action: Move) -> u32 can[Unsafe.PointerCast]:
+            products: BlockHost::Products = products_of(action)
+            for layer in 0..<call.layer_count |widest: u32 = 0| -> widest:
+                widest <- larger(widest, larger(shape_of(trainer, call, 0, layer).outputs.u32(), shape_of(trainer, call, 0, layer).inputs.u32())) if halved(shape_of(trainer, call, 0, layer), products)
+
+        # The precision of the operands a move's wide layers' products take; a hold takes no products.
+        def products_of(action: Move) -> BlockHost::Products:
             match action:
-                Move.Step(bound, products): for layer in 0..<call.layer_count |widest: u32 = 0| -> widest:
-                    widest <- larger(widest, larger(shape_of(trainer, call, 0, layer).outputs.u32(), shape_of(trainer, call, 0, layer).inputs.u32())) if halved(shape_of(trainer, call, 0, layer), products)
-                _: 0
+                Move.Fold(decay, products): products
+                Move.Step(bound, products): products
+                _: BlockHost::Products.Single
 
-        # Whether a layer of `shape` takes its step's products with half-precision operands where they are `products`: where it is wide enough that the products save more than narrowing their operands takes.
+        # Whether a layer of `shape` takes its fold's and step's products with half-precision operands where they are `products`: where it is wide enough that the products save more than narrowing their operands takes.
         def halved(shape: Shape, products: BlockHost::Products) -> bool:
-            products == BlockHost::Products.Half and shape.outputs >= HalfStep::NARROWEST and shape.inputs >= HalfStep::NARROWEST
+            products == BlockHost::Products.Half and shape.outputs >= HalfMoves::NARROWEST and shape.inputs >= HalfMoves::NARROWEST
 
-        # The fewest neurons, and inputs with the biases as one more, of a layer whose step's products take half-precision operands where the call asks for them.
-        const module HalfStep:
+        # The fewest neurons, and inputs with the biases as one more, of a layer whose fold's and step's products take half-precision operands where the call asks for them.
+        const module HalfMoves:
             NARROWEST: i32 = 256
 
         # The move `action` on the gradients of the networks `shared` describes.
         def taken(trainer: Host::Trainer&, shared: NewtonLayout::Call, action: Move) -> i32 can[Unsafe.PointerCast]:
             match action:
                 Move.Hold: lift(trainer, shared)
-                Move.Fold(decay): fold(trainer, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Worked, decay: decay})
+                Move.Fold(decay, products): fold(trainer, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Worked, decay: decay}, products)
                 Move.Step(bound, products): step(trainer, NewtonLayout::Call{..shared, bound: bound}, products)
 
         """
@@ -118,14 +124,15 @@ module Newton:
         layers' factors: each factor keeps the call's decay of itself and
         takes the rest from the gradient's products with itself. One launch
         takes the products where every layer is narrow, else the matrix
-        library takes them a layer at a time.
+        library takes them a layer at a time, a wide layer's with operands
+        of the precision `products` names.
         """
-        def fold(trainer: Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
+        def fold(trainer: Host::Trainer&, call: NewtonLayout::Call, products: BlockHost::Products) -> i32 can[Unsafe.PointerCast]:
             requires call.target == NewtonLayout::Target.Worked
             lifted: i32 = lift(trainer, call)
             return launch(trainer, trainer.kernels.blocks.newton.fold, Launch::groups(call.networks * call.factors), KernelThreads::GROUP, call) if lifted == 0 and narrow(trainer, call)
             for member in 0..<call.networks * call.layer_count |status: i32 = lifted| -> status:
-                status <- fold_layer(trainer, call, member / call.layer_count, member % call.layer_count) if status == 0
+                status <- fold_layer(trainer, call, member / call.layer_count, member % call.layer_count, products) if status == 0
 
         """
         Replaces every network's gradient in the block buffer by its
@@ -195,9 +202,10 @@ module Newton:
         def status_of(status: i32) -> i32:
             0 if status == 0 else Message::MATRIX_FAILURE
 
-        # The factor over a layer's neurons takes the worked gradient's product with itself over its inputs, the factor over its inputs the product over its neurons.
-        def fold_layer(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
+        # The factor over a layer's neurons takes the worked gradient's product with itself over its inputs, the factor over its inputs the product over its neurons; a wide layer's take half-precision operands where `products` asks for them.
+        def fold_layer(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32, products: BlockHost::Products) -> i32 can[Unsafe.PointerCast]:
             shape: Shape = shape_of(trainer, call, network, layer)
+            return SpanHalves::fold_products(trainer, SpanHalves::FoldMatrices{worked: at(trainer, shape.parts.worked), left: at(trainer, shape.parts.left), right: at(trainer, shape.parts.right)}, shape.inputs.u32(), shape.outputs.u32(), call.decay, SpanHalves::newton_slots(call.networks, call.layer_count)) if halved(shape, products)
             kept: mutable f32 = call.decay
             taken: mutable f32 = 1.0 - call.decay
             status: i32 = status_of(Driver::multiply(trainer.matrices, Driver::Operation.Transpose, Driver::Operation.Keep, shape.outputs, shape.outputs, shape.inputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs, at(trainer, shape.parts.worked), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.left), shape.outputs))
@@ -336,7 +344,7 @@ module Newton:
         # As `step_layer`, each operand narrowed to half precision by a power of two of its own and each product summed in single precision.
         def step_layer_halves(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
             shape: Shape = shape_of(trainer, call, network, layer)
-            SpanHalves::step_products(trainer, SpanHalves::StepMatrices{right_inverse: at(trainer, shape.parts.right_inverse), held: at(trainer, shape.parts.held), product: at(trainer, shape.parts.product), left_inverse: at(trainer, shape.parts.left_inverse), worked: at(trainer, shape.parts.worked)}, shape.inputs.u32(), shape.outputs.u32(), SpanHalves::step_slots(call.networks, call.layer_count))
+            SpanHalves::step_products(trainer, SpanHalves::StepMatrices{right_inverse: at(trainer, shape.parts.right_inverse), held: at(trainer, shape.parts.held), product: at(trainer, shape.parts.product), left_inverse: at(trainer, shape.parts.left_inverse), worked: at(trainer, shape.parts.worked)}, shape.inputs.u32(), shape.outputs.u32(), SpanHalves::newton_slots(call.networks, call.layer_count))
 
         # A layer's step: the inverted factor over its inputs times its held gradient, times the inverted factor over its neurons, left as the worked gradient.
         def step_layer(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:

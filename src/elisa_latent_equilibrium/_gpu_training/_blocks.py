@@ -179,7 +179,7 @@ class BlockLearner:
         """Rerun the block's reverse on random output errors, and take each network's gradient into its curvature."""
         self._probes += 1
         gpu.run_blocks(*chunk, _plan(settings, _REVERSE | _GRADIENT, True, probing=1, seed=seed + self._probes))
-        self._preconditioner.probe(gpu)
+        self._preconditioner.probe(gpu, settings["products"])
 
     def _judged(self, moved, kept, before, after):
         """The state each network keeps: moved where its step lowered its block's loss, else as it was."""

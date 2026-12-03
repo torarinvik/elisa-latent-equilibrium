@@ -173,7 +173,7 @@ module NewtonTurns:
             status: mutable i32 =
                 probe: BlockHost::Plan = BlockHost::Plan{..turn.plan, phases: BlockPhases::REVERSE | BlockPhases::GRADIENT, probing: 1, seed: ((schedule.seed.u64() + drawn.u64()) % SEEDS).u32()}
                 BlockLaunch::block(trainer, probe, turn.sizes, SequenceBlocks::call_of(turn, probe))
-            status <- Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Fold(decay: schedule.decay)) if status == 0
+            status <- Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Fold(decay: schedule.decay, products: turn.plan.products)) if status == 0
             status
 
         # Inverts every network's damped factors, under its own damping, their running means at `correction` of their final weight.

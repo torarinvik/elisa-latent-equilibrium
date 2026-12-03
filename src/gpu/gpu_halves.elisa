@@ -37,10 +37,11 @@ reverse narrow the weights itself. The gradient narrows what neither span
 left it. Every region starts on a boundary of `ALIGNMENT` values so that
 the matrix library may take its fastest paths.
 
-The Gauss-Newton step's products, which come between calls, narrow their
-operands the same way, into two regions at the start of the half buffer
-that the step's operands take in turn: what a call leaves in the half
-buffer is read in that call only. Their scale slots follow every layer's.
+The Gauss-Newton fold's and step's products, which come between calls,
+narrow their operands the same way, into two regions at the start of the
+half buffer that their operands take in turn: what a call leaves in the
+half buffer is read in that call only. Their scale slots follow every
+layer's.
 """
 include "./gpu_host.elisa"
 include "./blocks/block_host.elisa"
@@ -74,17 +75,41 @@ module SpanHalves:
                 total <- total + own_values(rows, layers[layer].inputs, layers[layer].outputs)
             shared_values(shared) + networks * each
 
-        # How many values the scales buffer takes for `networks` networks of `layer_count` layers, the Gauss-Newton step's slots last.
+        # How many values the scales buffer takes for `networks` networks of `layer_count` layers, the Gauss-Newton moves' slots last.
         def scale_count(networks: u32, layer_count: u32) -> u32:
-            step_slots(networks, layer_count) + STEP_SLOTS
+            newton_slots(networks, layer_count) + NEWTON_SLOTS
 
-        # The first of the Gauss-Newton step's slots, after every layer's of `networks` networks of `layer_count` layers.
-        def step_slots(networks: u32, layer_count: u32) -> u32:
+        # The first of the Gauss-Newton moves' slots, after every layer's of `networks` networks of `layer_count` layers.
+        def newton_slots(networks: u32, layer_count: u32) -> u32:
             HalfLayout::Slots::FIRST_OPERAND + SLOTS_PER_LAYER * networks * layer_count
 
-        # How many half values the Gauss-Newton step's two regions take for a layer whose matrices have at most `widest` rows and columns.
-        def step_values(widest: u32) -> u32:
+        # How many half values the Gauss-Newton moves' two regions take for a layer whose matrices have at most `widest` rows and columns.
+        def newton_values(widest: u32) -> u32:
             2 * aligned(widest * widest)
+
+        # Where one layer's Gauss-Newton fold finds its single-precision matrices: the gradient being worked on, and the factors over its neurons and over its inputs.
+        struct FoldMatrices:
+            worked: uintptr
+            left: uintptr
+            right: uintptr
+
+        """
+        One layer's fold of its worked gradient into its two factors with
+        half-precision operands. The gradient, of `inputs` rows, the biases'
+        among them, and `outputs` columns, is narrowed by a power of two of
+        its own into the first region, its power into the slot of the moves'
+        slots from `first_slot` on that is the worked gradient's. Each factor
+        keeps `decay` of itself and takes the rest from the gradient's
+        product with itself, summed in single precision: over the inputs for
+        the factor over the neurons, over the neurons for the factor over the
+        inputs.
+        """
+        def fold_products(trainer: Host::Trainer&, matrices: FoldMatrices, inputs: u32, outputs: u32, decay: f32, first_slot: u32) -> i32 can[Unsafe.PointerCast]:
+            requires decay >= 0.0 and decay <= 1.0
+            status: mutable i32 = narrow(trainer, matrices.worked, inputs * outputs, first_slot + WORKED, 0, nothing_found())
+            status <- pair(trainer, HalfLayout::Pairing{first: first_slot + WORKED, second: first_slot + WORKED, taken: 1.0 - decay, kept: decay}) if status == 0
+            status <- halves_into(trainer, Form{left: Driver::Operation.Transpose, rows: outputs, columns: outputs, inner: inputs}, Driver::Operation.Keep, Factors{left: Matrix{at: 0, stride: inputs}, right: Matrix{at: 0, stride: inputs}}, matrices.left, HalfLayout::Slots::KEPT) if status == 0
+            halves_into(trainer, Form{left: Driver::Operation.Keep, rows: inputs, columns: inputs, inner: outputs}, Driver::Operation.Transpose, Factors{left: Matrix{at: 0, stride: inputs}, right: Matrix{at: 0, stride: inputs}}, matrices.right, HalfLayout::Slots::KEPT) if status == 0 else status
 
         """
         Where one layer's Gauss-Newton step finds its single-precision
@@ -104,18 +129,18 @@ module SpanHalves:
         inverted factor over its `inputs` rows, the biases' among them, times
         its held gradient, then that product times the inverted factor over
         its `outputs` neurons. Each operand is narrowed by a power of two of
-        its own into one of the step's two regions, its power into the step's
+        its own into one of the moves' two regions, its power into the moves'
         slots from `first_slot` on, and each product sums in single precision.
         """
         def step_products(trainer: Host::Trainer&, matrices: StepMatrices, inputs: u32, outputs: u32, first_slot: u32) -> i32 can[Unsafe.PointerCast]:
-            second: u32 = step_values(larger(inputs, outputs)) / 2
+            second: u32 = newton_values(larger(inputs, outputs)) / 2
             status: mutable i32 = narrow(trainer, matrices.right_inverse, inputs * inputs, first_slot + RIGHT_INVERSE, 0, nothing_found())
             status <- narrow(trainer, matrices.held, inputs * outputs, first_slot + HELD, second, nothing_found()) if status == 0
-            status <- pair(trainer, first_slot + RIGHT_INVERSE, first_slot + HELD) if status == 0
+            status <- pair(trainer, replacing(first_slot + RIGHT_INVERSE, first_slot + HELD)) if status == 0
             status <- halves_product(trainer, Form{left: Driver::Operation.Keep, rows: inputs, columns: outputs, inner: inputs}, Driver::Operation.Keep, Factors{left: Matrix{at: 0, stride: inputs}, right: Matrix{at: second, stride: inputs}}, matrices.product) if status == 0
             status <- narrow(trainer, matrices.product, inputs * outputs, first_slot + PRODUCT, second, nothing_found()) if status == 0
             status <- narrow(trainer, matrices.left_inverse, outputs * outputs, first_slot + LEFT_INVERSE, 0, nothing_found()) if status == 0
-            status <- pair(trainer, first_slot + PRODUCT, first_slot + LEFT_INVERSE) if status == 0
+            status <- pair(trainer, replacing(first_slot + PRODUCT, first_slot + LEFT_INVERSE)) if status == 0
             halves_product(trainer, Form{left: Driver::Operation.Keep, rows: inputs, columns: outputs, inner: outputs}, Driver::Operation.Keep, Factors{left: Matrix{at: second, stride: inputs}, right: Matrix{at: 0, stride: outputs}}, matrices.worked) if status == 0 else status
 
         """
@@ -164,7 +189,7 @@ module SpanHalves:
             joined_inputs: u32 = 2 * shape.inputs
             status: mutable i32 = join(trainer, weights, shape, place.slot + WEIGHTS, place.weights)
             status <- split(trainer, inputs, shape, place.slot + INPUTS, place.inputs) if status == 0
-            status <- pair(trainer, place.slot + WEIGHTS, place.slot + INPUTS) if status == 0
+            status <- pair(trainer, replacing(place.slot + WEIGHTS, place.slot + INPUTS)) if status == 0
             halves_product(trainer, Form{left: Driver::Operation.Transpose, rows: shape.outputs, columns: shape.rows, inner: joined_inputs}, Driver::Operation.Keep, Factors{left: Matrix{at: place.weights, stride: joined_inputs}, right: Matrix{at: place.inputs.joined, stride: joined_inputs}}, result) if status == 0 else status
 
         """
@@ -176,7 +201,7 @@ module SpanHalves:
         def carry(trainer: Host::Trainer&, upper: Place, shape: Shape, weights: Weights, credits: Credits, result: uintptr) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = 0 if weights.narrowed else join(trainer, weights.values, shape, upper.slot + WEIGHTS, upper.weights)
             status <- narrow(trainer, credits.values, shape.rows * shape.outputs, upper.slot + CREDITS, upper.credits, credits.found) if status == 0
-            status <- pair(trainer, upper.slot + WEIGHTS, upper.slot + CREDITS) if status == 0
+            status <- pair(trainer, replacing(upper.slot + WEIGHTS, upper.slot + CREDITS)) if status == 0
             halves_product(trainer, Form{left: Driver::Operation.Keep, rows: shape.inputs, columns: shape.rows, inner: shape.outputs}, Driver::Operation.Keep, Factors{left: Matrix{at: upper.weights, stride: 2 * shape.inputs}, right: Matrix{at: upper.credits, stride: shape.outputs}}, result) if status == 0 else status
 
         """
@@ -193,7 +218,7 @@ module SpanHalves:
             credits: u32 = place.credits
             status: mutable i32 = narrowed(trainer, trainer.kernels.blocks.halves.narrow, sources.inputs, Rows{count: shape.rows * shape.inputs, run: 0, each: HalfLayout::LOADS}, place.slot + INPUTS, Operand{high: inputs, joined: inputs}, nothing_found()) if missing.inputs else 0
             status <- narrow(trainer, sources.credits.values, shape.rows * shape.outputs, place.slot + CREDITS, credits, sources.credits.found) if status == 0 and missing.credits
-            status <- pair(trainer, place.slot + INPUTS, place.slot + CREDITS) if status == 0
+            status <- pair(trainer, replacing(place.slot + INPUTS, place.slot + CREDITS)) if status == 0
             status <- Driver::multiply_half_parts(trainer.matrices, Driver::PartShape{rows: shape.inputs.i32(), columns: shape.outputs.i32(), inner: split.rows.i32(), count: full.i32()}, slot_at(trainer, HalfLayout::Slots::PRODUCT_SCALE), half_at(trainer, inputs), half_at(trainer, credits), slot_at(trainer, HalfLayout::Slots::ZERO), result, Driver::PartStrides{left: (split.rows * shape.inputs).i64(), right: (split.rows * shape.outputs).i64(), result: parameters.i64()}) if status == 0 and full > 0
             status if status != 0 or full * split.rows == shape.rows else halves_product(trainer, Form{left: Driver::Operation.Keep, rows: shape.inputs, columns: shape.outputs, inner: shape.rows - full * split.rows}, Driver::Operation.Transpose, Factors{left: Matrix{at: inputs + full * split.rows * shape.inputs, stride: shape.inputs}, right: Matrix{at: credits + full * split.rows * shape.outputs, stride: shape.outputs}}, result + (full * parameters).usize() * size_of(f32))
 
@@ -221,12 +246,13 @@ module SpanHalves:
         const WEIGHTS: u32 = 4
         const SLOTS_PER_LAYER: u32 = 6
 
-        # The Gauss-Newton step's four slots: the inverted factor over the inputs', the held gradient's, the first product's and the inverted factor over the neurons'.
+        # The Gauss-Newton moves' five slots: the step's inverted factor over the inputs', held gradient's, first product's and inverted factor over the neurons', and the fold's worked gradient's.
         const RIGHT_INVERSE: u32 = 0
         const HELD: u32 = 2
         const PRODUCT: u32 = 4
         const LEFT_INVERSE: u32 = 6
-        const STEP_SLOTS: u32 = 8
+        const WORKED: u32 = 8
+        const NEWTON_SLOTS: u32 = 10
 
         """
         A product as the matrix library takes it: a left operand of `rows` by
@@ -277,7 +303,11 @@ module SpanHalves:
 
         # One product of the halves `factors` names, at the product's scale, its right operand kept or transposed as `right` says, into `result`, which it replaces.
         def halves_product(trainer: Host::Trainer&, form: Form, right: Driver::Operation, factors: Factors, result: uintptr) -> i32:
-            Driver::multiply_halves(trainer.matrices, form.left, right, form.rows.i32(), form.columns.i32(), form.inner.i32(), slot_at(trainer, HalfLayout::Slots::PRODUCT_SCALE), half_at(trainer, factors.left.at), factors.left.stride.i32(), half_at(trainer, factors.right.at), factors.right.stride.i32(), slot_at(trainer, HalfLayout::Slots::ZERO), result, form.rows.i32())
+            halves_into(trainer, form, right, factors, result, HalfLayout::Slots::ZERO)
+
+        # As `halves_product`, the product added to `result` times the share of itself that slot `kept` holds.
+        def halves_into(trainer: Host::Trainer&, form: Form, right: Driver::Operation, factors: Factors, result: uintptr, kept: u32) -> i32:
+            Driver::multiply_halves(trainer.matrices, form.left, right, form.rows.i32(), form.columns.i32(), form.inner.i32(), slot_at(trainer, HalfLayout::Slots::PRODUCT_SCALE), half_at(trainer, factors.left.at), factors.left.stride.i32(), half_at(trainer, factors.right.at), factors.right.stride.i32(), slot_at(trainer, kept), result, form.rows.i32())
 
         # Narrows `count` single-precision values at `source` into high halves from value `destination` of the half buffer on, with the largest magnitudes a scan left as `found` says.
         def narrow(trainer: Host::Trainer&, source: uintptr, count: u32, slot: u32, destination: u32, found: Found) -> i32 can[Unsafe.PointerCast]:
@@ -324,10 +354,14 @@ module SpanHalves:
             lent: mutable Addresses = addresses
             Launch::start(trainer, kernel, blocks, HalfLayout::THREADS, (&lent.source).cast[uintptr], (&trainer.workspace.blocks.scales.address).cast[uintptr], (&lent_narrowing).cast[uintptr], (&lent.high).cast[uintptr], (&lent.joined).cast[uintptr])
 
-        # Sets the scales a product reads from the inverses of the powers in slots `first` and `second`.
-        def pair(trainer: Host::Trainer&, first: u32, second: u32) -> i32 can[Unsafe.PointerCast]:
-            pairing: mutable HalfLayout::Pairing = HalfLayout::Pairing{first: first, second: second}
-            Launch::start(trainer, trainer.kernels.blocks.halves.alpha, 1, 1, (&trainer.workspace.blocks.scales.address).cast[uintptr], (&pairing).cast[uintptr], 0, 0, 0)
+        # Sets the scales a product reads from the inverses of the powers in the pairing's slots and its shares.
+        def pair(trainer: Host::Trainer&, pairing: HalfLayout::Pairing) -> i32 can[Unsafe.PointerCast]:
+            lent: mutable HalfLayout::Pairing = pairing
+            Launch::start(trainer, trainer.kernels.blocks.halves.alpha, 1, 1, (&trainer.workspace.blocks.scales.address).cast[uintptr], (&lent).cast[uintptr], 0, 0, 0)
+
+        # A pairing of the operands in slots `first` and `second` for a product that replaces its result.
+        def replacing(first: u32, second: u32) -> HalfLayout::Pairing:
+            HalfLayout::Pairing{first: first, second: second, taken: 1.0, kept: 0.0}
 
         # The device address of half value `index` of the half buffer.
         def half_at(trainer: Host::Trainer&, index: u32) -> uintptr:

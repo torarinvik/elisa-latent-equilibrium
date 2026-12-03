@@ -23,8 +23,10 @@ operand's power of two and its inverse, kept in the operand's slot, and
 just taped skip `largest`: the scan left its blocks' largest magnitudes. A narrowing whose power is
 known before its values are, as for values within one in magnitude, takes
 `narrow` or `split` alone, whose first thread keeps that power and its
-inverse in the slot. `alpha` multiplies two operands' inverses into the
-scales a product reads.
+inverse in the slot. `alpha` multiplies two operands' inverses, and the
+share of their product a result takes, into the scale a product reads, and
+leaves the share of itself a result keeps where a product that adds to it
+reads it.
 """
 include "std:gpu.elisa"
 include "./block_scratch.elisa"
@@ -126,9 +128,10 @@ module HalfKernels:
                 scales[narrowing.slot] <- narrowing.power
                 scales[narrowing.slot + 1] <- 1.0 / narrowing.power
 
-        # The scale a product of two operands reads: their inverses' product.
+        # The scales a product of two operands reads: their inverses' product times the share of the product its result takes, and the share of itself a result that the product adds to keeps.
         def alpha(scales: mutable f32&, pairing: HalfLayout::Pairing) -> void can[Global.Read, Global.Write]:
-            scales[HalfLayout::Slots::PRODUCT_SCALE] <- scales[pairing.first + 1] * scales[pairing.second + 1]
+            scales[HalfLayout::Slots::PRODUCT_SCALE] <- scales[pairing.first + 1] * scales[pairing.second + 1] * pairing.taken
+            scales[HalfLayout::Slots::KEPT] <- pairing.kept
 
     private:
         # The power of two the narrowing narrows by: the one known before its values, else the one `scale` kept in its slot.

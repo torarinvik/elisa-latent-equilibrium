@@ -23,18 +23,27 @@ module HalfLayout:
             power: f32
             run: u32
 
-        # Two operands' slots, whose inverses' product a product's scales are made from.
+        """
+        Two operands' slots, whose inverses' product a product's scale is
+        made from, with `taken` the share of the product its result takes
+        and `kept` the share of itself a result that the product adds to
+        keeps.
+        """
         struct Pairing:
             first: u32
             second: u32
+            taken: f32
+            kept: f32
 
         """
         The scales buffer: from `LARGEST` on, each block of threads' largest
         magnitude as a narrowing finds them; from `SCANNED` on, each block of
         threads' largest magnitude among the credits a reverse scan tapes,
         network by network; each region holds `LARGEST_BLOCKS` of them. Then
-        the product's scale and a zero, which a product multiplies what it
-        keeps of its result by; then two values for each operand's slot.
+        the product's scale; a zero, which a product that replaces its
+        result multiplies what it keeps of it by; the share of itself a
+        result that a product adds to keeps; then two values for each
+        operand's slot.
         """
         const module Slots:
             LARGEST: u32 = 0
@@ -42,7 +51,8 @@ module HalfLayout:
             SCANNED: u32 = 1024
             PRODUCT_SCALE: u32 = 2048
             ZERO: u32 = 2049
-            FIRST_OPERAND: u32 = 2050
+            KEPT: u32 = 2050
+            FIRST_OPERAND: u32 = 2051
 
         """
         A split operand's low half holds what its high half misses, raised by
