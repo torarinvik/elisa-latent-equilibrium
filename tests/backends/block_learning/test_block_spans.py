@@ -25,16 +25,22 @@ if importlib.util.find_spec("numpy") is not None:
 # and its partial gradients at most PART_VALUES values; a tile's come in TILE_PARTS parts. Every tape starts on a
 # multiple of TAPE_ALIGNMENT values.
 PART_ROWS, PART_VALUES, TILE_PARTS, TAPE_ALIGNMENT = 128, 4194304, 8, 64
+# A block of 43 steps of BATCH samples has 129 rows of steps and samples, so a span sums its gradient in two parts of
+# 65 rows and 64.
+PARTED_STEPS = 43
+# Sums in single precision agree to a few parts in ten million of their largest value; this leaves room for longer
+# sums.
+RELATIVE = 1e-5
 
 
-def inputs_of(network=0):
+def inputs_of(network=0, steps=STEPS):
     return [[[sin(.7 * step + sample + feature + network) for feature in range(WIDTHS[0])] for sample in range(BATCH)]
-            for step in range(STEPS)]
+            for step in range(steps)]
 
 
-def targets_of(network=0):
+def targets_of(network=0, steps=STEPS):
     return [[[.5 * sin(.3 * step + 2 * sample + output - network) for output in range(WIDTHS[-1])]
-             for sample in range(BATCH)] for step in range(STEPS)]
+             for sample in range(BATCH)] for step in range(steps)]
 
 
 def parameters(checkpoint):
@@ -84,6 +90,22 @@ def reversed_credits(passes, block):
     return credit_tapes(population._gpu, block, passes == _blocks._SPAN_PASSES)
 
 
+def summed_gradients(passes, whiten):
+    """Each network's gradient over one block of PARTED_STEPS steps, after a call that tapes, reverses, whitens where
+    `whiten` is set, and sums, with the passes run as `passes`. Without whitening a span takes each layer's gradient
+    inside the reverse; with it, after."""
+    with mock.patch.object(_blocks, "_PASSES", passes):
+        population = GLEPopulation.from_widths(NETWORKS, BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
+        settings = _blocks._settings(PARTED_STEPS, "zero", 1.0, 1.0 if whiten else 0.0, .2, .2 if whiten else 0.0,
+                                     INTEGRATION["dt"], "single")
+        population._gpu.run_blocks(
+            population._packed([inputs_of(n, PARTED_STEPS) for n in range(NETWORKS)], WIDTHS[0], "inputs"),
+            population._packed([targets_of(n, PARTED_STEPS) for n in range(NETWORKS)], WIDTHS[-1], "targets"),
+            BATCH, PARTED_STEPS, (*INTEGRATION.values(), 0.0, 1.0),
+            _blocks._plan(settings, _blocks._credit_phases(settings), False))
+        return [value for network in range(NETWORKS) for value in population._gpu.gradient(network)]
+
+
 def trained(passes, block, choice, **options):
     """A network's losses and parameters after three calls on the same sequence with its block passes run as `passes`."""
     with mock.patch.object(_blocks, "_PASSES", passes):
@@ -101,6 +123,13 @@ class BlockSpans(unittest.TestCase):
         self.assertEqual(len(one), len(other), msg=message)
         for left, right in zip(one, other):
             self.assertAlmostEqual(left, right, places=places, msg=message)
+
+    def assert_relatively_close(self, one, other, message):
+        """Each pair of values within RELATIVE of the largest value of either, which holds at any scale."""
+        self.assertEqual(len(one), len(other), msg=message)
+        largest = max(abs(value) for value in one + other)
+        for left, right in zip(one, other):
+            self.assertLessEqual(abs(left - right), RELATIVE * largest, msg=message)
 
     @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
     def test_a_forward_span_runs_as_the_pass_a_layer_at_a_time(self):
@@ -122,6 +151,17 @@ class BlockSpans(unittest.TestCase):
                 credits = reversed_credits(_blocks._SPAN_PASSES, block)
                 self.assertTrue(any(credits), "the reverse leaves credits")
                 self.assert_close(credits, reversed_credits(_blocks._LAYER_PASSES, block), 6, "credits")
+
+    @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
+    def test_a_gradient_summed_in_parts_is_the_gradient_a_layer_at_a_time(self):
+        """Every network's gradient over a block whose rows a span sums in two parts, the last one short, with the
+        gradient taken inside the reverse and after it."""
+        self.assertEqual(-(-PARTED_STEPS * BATCH // PART_ROWS), 2, "the block's rows fill two parts")
+        for whiten in (False, True):
+            with self.subTest(whiten=whiten):
+                gradients = summed_gradients(_blocks._SPAN_PASSES, whiten)
+                self.assertTrue(any(gradients), "the call leaves a gradient")
+                self.assert_relatively_close(gradients, summed_gradients(_blocks._LAYER_PASSES, whiten), "gradients")
 
     @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
     def test_spans_learn_as_the_passes_a_layer_at_a_time(self):
