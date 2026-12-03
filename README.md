@@ -620,7 +620,10 @@ property.
 
 Run `make test` for the CPU suite. Build the GPU backend first, then set
 `ELISA_TEST_DEVICE` to `metal`, `cuda` or `rocm` on the test command to
-check GPU training and checkpoint moves. Set `ELISA_MNIST1D_DATA` to the
+check GPU training and checkpoint moves. On CUDA, `make sanitize-cuda`
+runs the GPU tests under NVIDIA's compute-sanitizer, which fails them
+where any kernel or copy touches device memory outside what was allocated
+or reads device memory that nothing wrote. Set `ELISA_MNIST1D_DATA` to the
 MNIST-1D pickle to also train the sequence example on it and compare the
 selected device with the CPU. Where PyTorch is installed, the tests also
 check `benchmarks/torch_reference.py`, the same training step written in

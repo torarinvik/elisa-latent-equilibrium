@@ -15,6 +15,17 @@ $(CPU_MODULE): $(CPU_SOURCES)
 test: $(CPU_MODULE)
 	PYTHONPATH="src$${PYTHONPATH:+:$$PYTHONPATH}" $(PYTHON) -m unittest discover -s tests -v
 
+# The GPU tests under NVIDIA's compute-sanitizer: a run fails where any kernel or copy reaches device memory outside
+# an allocation (memcheck) or reads device memory that nothing wrote (initcheck).
+COMPUTE_SANITIZER ?= compute-sanitizer
+
+.PHONY: sanitize-cuda
+sanitize-cuda: cuda
+	for tool in memcheck initcheck; do \
+		PYTHONPATH="src:tests$${PYTHONPATH:+:$$PYTHONPATH}" ELISA_TEST_DEVICE=cuda "$(COMPUTE_SANITIZER)" --tool $$tool \
+			--error-exitcode 1 --print-limit 20 $(PYTHON) -m unittest discover -s tests/backends -t tests || exit 1; \
+	done
+
 .PHONY: metal
 metal: src/elisa_latent_equilibrium/_metal.dylib
 
