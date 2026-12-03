@@ -78,8 +78,7 @@ module SpanProducts:
 
         # A layer's inputs over `rows` rows from row `row` of the block on: the chunk's frames in the first layer, else the taped rates of the layer below.
         def inputs_of(trainer: Host::Trainer&, layer: BlockLayout::Layer, below: BlockLayout::Layer, row: u32, rows: u32) -> Matrices::Matrix:
-            return Matrices::Matrix{buffer: trainer.chunk, first: layer.call.input + row * layer.call.layer.inputs, rows: rows, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs} if layer.call.external_input != 0
-            on_tape(trainer, below.parts.rates + row * layer.call.layer.inputs, rows, layer.call.layer.inputs)
+            Matrices::Matrix{buffer: trainer.chunk, first: layer.call.input + row * layer.call.layer.inputs, rows: rows, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs} if layer.call.external_input != 0 else on_tape(trainer, below.parts.rates + row * layer.call.layer.inputs, rows, layer.call.layer.inputs)
 
         # `rows` rows of `columns` values each on the block buffer's tapes, from value `first` on.
         def on_tape(trainer: Host::Trainer&, first: u32, rows: u32, columns: u32) -> Matrices::Matrix:
