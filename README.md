@@ -1,10 +1,9 @@
 # Elisa Latent Equilibrium
 
-Train dense latent-equilibrium networks from Python on a CPU, an
-Apple Silicon GPU with Metal, an NVIDIA GPU with CUDA, or an AMD GPU with
-ROCm. Train against
-targets or supply your own error signals. You can record layer rates and
-resume training from a checkpoint on any supported device.
+Train dense latent-equilibrium networks from Python on a CPU, an Apple
+Silicon GPU with Metal, an NVIDIA GPU with CUDA, or an AMD GPU with ROCm.
+Train against targets or supply your own error signals. You can record
+layer rates and resume training from a checkpoint on any supported device.
 
 ## Get started
 
@@ -27,12 +26,14 @@ compiler's Windows guide describes; it builds the extension as `_cpu.pyd`,
 the name Python loads there, and `PYTHON` should name a Windows CPython
 such as `PYTHON=C:/Python313/python.exe`.
 
-Set `ELISAC=/path/to/elisac-stage1` on the build command if the compiler
-is outside your `PATH`, and `CUDA_LIBRARIES=/path/to/cuda/lib64` if cuBLAS and
-cuSOLVER are not under `/usr/local/cuda/lib64`. Set `ROCM_PATH=/path/to/rocm` if ROCm
-is not under `/opt/rocm`. Use the same interpreter
-to build and import the CPU extension. For example, use
-`make -B PYTHON=python3.14` when switching to Python 3.14.
+Set `ELISAC=/path/to/elisac-stage1` on the build command if the compiler is
+outside your `PATH`, `CUDA_LIBRARIES=/path/to/cuda/lib64` if cuBLAS and
+cuSOLVER are not under `/usr/local/cuda/lib64`, and `ROCM_PATH=/path/to/rocm`
+if ROCm is not under `/opt/rocm`. Use the same interpreter to build and
+import the CPU extension, for example `make -B PYTHON=python3.14` when
+switching to Python 3.14. `make cross` builds the CUDA and ROCm backends for
+Linux on x86-64 and ARM64 on any machine with zig, to check that they
+compile where they cannot run.
 
 The regression example trains a two-layer network, saves and reloads a
 checkpoint, and reports held-out loss alongside a frozen-weight control.
@@ -339,8 +340,7 @@ are settings of the same layers:
 
 On its own, the VLE rule for backward weights reads the forward weights,
 so it is not local in space. With PAL it is, as the VLE paper proposes.
-Without `eta_backward`, backward weights stay fixed, which is feedback
-alignment.
+Without `eta_backward`, backward weights stay fixed, which is feedback alignment.
 
 Enhanced Variational Latent Equilibrium (EVLE) trains the same layers
 from exact credit over blocks of steps. It keeps a block's activity and

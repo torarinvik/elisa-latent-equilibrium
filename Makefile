@@ -99,3 +99,43 @@ src/elisa_latent_equilibrium/_rocm_kernels.hsaco: $(GPU_KERNEL_SOURCES)
 
 src/elisa_latent_equilibrium/_rocm_block_kernels.hsaco: $(BLOCK_KERNEL_SOURCES)
 	ELISA_LD_LLD="$(ROCM_LINKER)" "$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(ROCM_KERNEL_TARGET) -emit hsaco -o "$@" "$<"
+
+# Builds the CUDA and ROCm backends for Linux on x86-64 and ARM64 on any machine, to check that they compile where
+# they cannot run: the kernels, and each host library linked by zig without the vendor libraries it loads.
+ZIG ?= zig
+CROSS_TRIPLES := x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+zig_target = $(subst -unknown-,-,$(1))
+
+.PHONY: cross
+cross: build/cross/cuda_kernels.ptx build/cross/cuda_block_kernels.ptx build/cross/rocm_kernels.hsaco build/cross/rocm_block_kernels.hsaco \
+	$(foreach triple,$(CROSS_TRIPLES),build/cross/$(triple)/_cuda.so build/cross/$(triple)/_rocm.so)
+
+build/cross/cuda_kernels.ptx: $(GPU_KERNEL_SOURCES)
+	mkdir -p "$(@D)"
+	"$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(CUDA_KERNEL_TARGET) -emit ptx -o "$@" "$<"
+
+build/cross/cuda_block_kernels.ptx: $(BLOCK_KERNEL_SOURCES)
+	mkdir -p "$(@D)"
+	"$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(CUDA_KERNEL_TARGET) -emit ptx -o "$@" "$<"
+
+build/cross/rocm_kernels.hsaco: $(GPU_KERNEL_SOURCES)
+	mkdir -p "$(@D)"
+	ELISA_LD_LLD="$(ROCM_LINKER)" "$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(ROCM_KERNEL_TARGET) -emit hsaco -o "$@" "$<"
+
+build/cross/rocm_block_kernels.hsaco: $(BLOCK_KERNEL_SOURCES)
+	mkdir -p "$(@D)"
+	ELISA_LD_LLD="$(ROCM_LINKER)" "$(ELISAC)" -Wnever-leak=strict -O2 -foverflow=wrap -mcpu=$(ROCM_KERNEL_TARGET) -emit hsaco -o "$@" "$<"
+
+build/cross/%/cuda_host.o: src/gpu/cuda.elisa src/gpu/cuda_driver.elisa $(GPU_HOST_SOURCES)
+	mkdir -p "$(@D)"
+	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -target-triple $* -emit obj -o "$@" "$<"
+
+build/cross/%/rocm_host.o: src/gpu/rocm.elisa src/gpu/hip_driver.elisa $(GPU_HOST_SOURCES)
+	mkdir -p "$(@D)"
+	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -target-triple $* -emit obj -o "$@" "$<"
+
+build/cross/%/_cuda.so: build/cross/%/cuda_host.o
+	$(ZIG) cc -target $(call zig_target,$*) -shared -o "$@" "$<"
+
+build/cross/%/_rocm.so: build/cross/%/rocm_host.o
+	$(ZIG) cc -target $(call zig_target,$*) -shared -o "$@" "$<"
