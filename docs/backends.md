@@ -161,7 +161,9 @@ credits above them. Since the tapes come last in that order, what a call
 leaves for the next one stays where the next one reads it, whichever tapes
 either holds. The host reads each network's gradient out and writes its
 step back for Gauss-Newton, whose matrices it keeps in NumPy, one pair of
-factors per network; a probe reruns the reverse on random output errors
+factors per network, and takes every network's step for a layer in one
+batched product, with the inverted factors kept until a probe or a change
+of damping; a probe reruns the reverse on random output errors
 over the tape already there, drawn by each value's place on its own
 network's tape of rates, so a network probes in a population as it would
 alone and the same way whatever else the buffer holds.

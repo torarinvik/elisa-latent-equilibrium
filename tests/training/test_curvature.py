@@ -6,7 +6,7 @@ try:
 except ImportError:
     numpy = None
 
-from elisa_latent_equilibrium._blocks import Curvature
+from elisa_latent_equilibrium._curvature import Curvature, Preconditioner
 
 # Two layers, as (outputs, inputs): each gradient holds a layer's weights, then its biases.
 SHAPES = [(3, 2), (2, 3)]
@@ -62,6 +62,16 @@ class CurvatureTests(unittest.TestCase):
         fresh.probe(gradient(5))
         fresh.damping = used.damping
         self.assertEqual(list(used.precondition(gradient(8))), list(fresh.precondition(gradient(8))))
+
+    def test_networks_stepped_together_step_as_each_would_alone(self):
+        """Each network's step from the products taken for all networks is the step its own curvature gives."""
+        curvatures = [probed(step_bound=.3) for _ in range(3)]
+        curvatures[1].probe(gradient(4))
+        curvatures[2].kept()
+        together = Preconditioner(curvatures).steps([gradient(seed) for seed in (7, 8, 9)])
+        for curvature, seed, step in zip(curvatures, (7, 8, 9), together):
+            alone = numpy.asarray(curvature.precondition(gradient(seed)))
+            self.assertLess(numpy.abs(numpy.asarray(step) - alone).max(), 1e-6 * numpy.abs(alone).max())
 
     def test_a_layer_step_above_the_bound_is_scaled_down_to_it(self):
         free = list(layer_steps(probed().precondition(gradient(7))))

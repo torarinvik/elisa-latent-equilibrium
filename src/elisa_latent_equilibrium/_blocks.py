@@ -9,6 +9,7 @@ neuron that later blocks fit.
 from array import array
 
 from ._arguments import _finite_fp32, _step_parameters, _weight_keep
+from ._curvature import Curvature, Preconditioner
 from ._descent import _QUIET_ADAM, _descent, _wanted_moments
 from ._gpu import BlockPlan
 
@@ -69,92 +70,6 @@ def _credit_phases(settings):
     return _TAPE | _REVERSE | calibrate | whiten | _GRADIENT
 
 
-# The damping's range under the trust region.
-_LEAST_DAMPING, _MOST_DAMPING = 1e-8, 1e4
-
-
-class Curvature:
-    """A Kronecker-factored Gauss-Newton matrix for each layer, estimated from probes.
-
-    A probe is a block's exact reverse run on random unit output errors in
-    place of the real ones. Its gradient G for a layer, with the biases as
-    one more input, satisfies E[vec(G) vec(G)^T] = J^T J, the Gauss-Newton
-    matrix of the block's outputs in that layer's parameters. The factors
-    are running means of G G^T and G^T G.
-
-    The damping, relative to the mean curvature, never falls below
-    `damping_floor`, and a layer's step whose root mean square exceeds
-    `step_bound` is scaled down to it.
-    """
-
-    def __init__(self, shapes, damping, decay, damping_floor=0.0, step_bound=None):
-        import numpy
-        self._numpy = numpy
-        self.shapes = shapes
-        self.damping_floor, self.step_bound = damping_floor, step_bound
-        self.damping, self.decay, self.probes = max(damping, damping_floor), decay, 0
-        self.left = [numpy.zeros((outputs, outputs)) for outputs, _ in shapes]
-        self.right = [numpy.zeros((inputs + 1, inputs + 1)) for _, inputs in shapes]
-        # Each layer's scale and inverted damped factors, kept until a probe or a change of the damping.
-        self._inverses = None
-
-    def _layers(self, gradient):
-        """Each layer's gradient as a matrix of outputs by inputs and one: the weights', then the biases'."""
-        numpy, first = self._numpy, 0
-        values = numpy.asarray(gradient, dtype=numpy.float64)
-        for outputs, inputs in self.shapes:
-            weights = values[first:first + outputs * inputs].reshape(outputs, inputs)
-            bias = values[first + outputs * inputs:first + outputs * (inputs + 1)]
-            yield numpy.concatenate([weights, bias[:, None]], axis=1)
-            first += outputs * (inputs + 1)
-
-    def probe(self, gradient):
-        """Take one probe's gradient into the factors."""
-        self.probes += 1
-        for layer, matrix in enumerate(self._layers(gradient)):
-            self.left[layer] = self.decay * self.left[layer] + (1 - self.decay) * matrix @ matrix.T
-            self.right[layer] = self.decay * self.right[layer] + (1 - self.decay) * matrix.T @ matrix
-        self._inverses = None
-
-    def precondition(self, gradient):
-        """The damped Gauss-Newton step for every parameter, in the order the gradient lists them."""
-        if self._inverses is None:
-            self._inverses = self._inverted()
-        steps = []
-        for (scale, left, right), matrix in zip(self._inverses, self._layers(gradient)):
-            step = self._bounded(scale * left @ matrix @ right)
-            steps.extend((step[:, :-1].ravel(), step[:, -1]))
-        return array("f", self._numpy.concatenate(steps).astype(self._numpy.float32).tobytes())
-
-    def _inverted(self):
-        """Each layer's scale, the factors' common trace, and its two damped factors inverted."""
-        numpy, correction, inverses = self._numpy, 1 - self.decay ** self.probes, []
-        for left, right in zip(self.left, self.right):
-            left, right = left / correction, right / correction
-            scale = numpy.trace(left)
-            inverses.append((scale, numpy.linalg.inv(left + self.damping * scale / len(left) * numpy.eye(len(left))),
-                             numpy.linalg.inv(right + self.damping * scale / len(right) * numpy.eye(len(right)))))
-        return inverses
-
-    def _bounded(self, step):
-        """A layer's step, scaled down to a root mean square of step_bound where it is larger."""
-        size = float(self._numpy.sqrt(self._numpy.mean(step * step)))
-        return step * (self.step_bound / size) if self.step_bound is not None and size > self.step_bound else step
-
-    def kept(self):
-        """A step lowered its block's loss: trust the curvature more, down to the floor."""
-        self._damped(max(self.damping / 2, self.damping_floor, _LEAST_DAMPING))
-
-    def refused(self):
-        """A step raised its block's loss: trust the curvature less."""
-        self._damped(min(self.damping * 4, _MOST_DAMPING))
-
-    def _damped(self, damping):
-        """Take a new damping; the inverted factors hold only for the one they were damped by."""
-        if damping != self.damping:
-            self.damping, self._inverses = damping, None
-
-
 class BlockLearner:
     """Runs a network's chunks, or a population's, block by block on its GPU."""
 
@@ -162,8 +77,8 @@ class BlockLearner:
         self._model = model
         # Whether the next chunk follows the last block in time, so that its first block may fit the gains.
         self.continues = False
-        # Each network's Gauss-Newton curvature, from its first Gauss-Newton step on.
-        self.curvatures = None
+        # Each network's Gauss-Newton curvature, from its first Gauss-Newton step on, and their steps.
+        self.curvatures = self._preconditioner = None
         # Gauss-Newton blocks run, and probes drawn.
         self._blocks = self._probes = 0
         self.accepted = self.rejected = 0
@@ -192,6 +107,7 @@ class BlockLearner:
         if self.curvatures is None:
             self.curvatures = [Curvature(shapes, newton["damping"], newton["curvature_decay"], newton["damping_floor"],
                                          newton["step_bound"]) for _ in range(gpu.networks)]
+            self._preconditioner = Preconditioner(self.curvatures)
         widths = batch * shapes[0][1], batch * shapes[-1][0]
         totals = [0.0] * gpu.networks
         for first in range(0, steps, length):
@@ -215,8 +131,8 @@ class BlockLearner:
             self._probe(gpu, chunk, settings, newton["seed"])
         self._blocks += 1
         kept = gpu.raw_state() if trusting else None
-        for network, (curvature, gradient) in enumerate(zip(self.curvatures, gradients)):
-            gpu.set_gradient(curvature.precondition(gradient), network)
+        for network, step in enumerate(self._preconditioner.steps(gradients)):
+            gpu.set_gradient(step, network)
         gpu.run_blocks(*chunk, _plan(settings, _STEP, True))
         if not trusting:
             return before
