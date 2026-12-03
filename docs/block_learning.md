@@ -47,8 +47,8 @@ therefore moves the neurons of a wider one further: when the layers grow
 
 On CUDA and ROCm the curvature and the step's products stay on the device
 while `damping_floor` is at least 0.001, and after a probe or a change of
-damping the device inverts the factors too; [the backends'
-notes](backends.md#block-learning) say how.
+damping the device inverts the factors too; [the Gauss-Newton
+notes](gauss_newton.md) say how.
 
 ## Many sequences in one call
 

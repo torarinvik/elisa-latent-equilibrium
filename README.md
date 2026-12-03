@@ -589,7 +589,8 @@ on any number of threads.
 CUDA kernels support, `sm_70` by default, and `ROCM_KERNEL_TARGET` the AMD
 GPU the ROCm kernels are compiled for, the installed one by default.
 [How the backends share out a training step](docs/backends.md) describes
-each backend's work in detail.
+each backend's work in detail, and [how the GPU backends take the
+Gauss-Newton step](docs/gauss_newton.md) that step's.
 
 ## Checkpoint and resume
 

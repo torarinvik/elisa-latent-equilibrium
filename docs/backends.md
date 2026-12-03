@@ -402,7 +402,8 @@ between a block's passes: the hold of the gradient, the probe and its
 fold into the factors, the inversion of every network's damped factors
 and the step's products. After an inversion it waits to read what each
 factor reported. Where one was not positive definite it inverts that
-network's factors anew with their diagonals raised, as below, and where
+network's factors anew with their diagonals raised, as [the Gauss-Newton
+notes](gauss_newton.md#when-a-decomposition-fails) say, and where
 that fails too it stops before that block's step and says so, for Python
 to invert that network's factors and call again from the step.
 
@@ -456,94 +457,9 @@ new buffer of zeroes, which takes over everything the last one held, its tapes t
 asks for more tapes than the call before, as a reverse after a call that only taped does, reads what
 that call taped.
 
-For Gauss-Newton a probe reruns the reverse on random output errors over
-the tape already there, drawn by each value's place on its own network's
-tape of rates, so a network probes in a population as it would alone and
-the same way whatever else the buffer holds. The trust region replays every
-network's block at once and keeps or refuses each network's step by that
-network's own loss. On Metal the host reads each network's gradient out and
-writes its step back; it keeps the matrices in NumPy, one pair of factors
-per layer and network, and takes every network's step for a layer in one
-batched product, with the inverted factors kept until a probe or a change
-of damping.
-
-CUDA and ROCm keep the matrices on the device, in a curvature buffer of
-their own ([`src/gpu/newton/`](../src/gpu/newton)), wherever the damping
-floor is at least 0.001; under a smaller floor the single-precision factors
-would not be damped beyond their rounding, and the host takes the products
-as on Metal. Each network's share of the buffer holds every layer's two
-factors, then their damped inverses in the same order, then what a step
-works in: each layer's gradient as a matrix with the biases as one more
-input, held for the step; another being worked on; and a product. A kernel
-copies the gradients from the block buffer to those matrices. The matrix
-library folds a probe's gradient into a layer's factors in two products
-and takes a layer's step in two more; where no layer has more than 128
-neurons or inputs, kernels take them instead, a thread per value and one
-launch for every layer and network, since the matrix library takes longer
-to be asked for so small a product than the product takes. With
-`matrix_precision="half"` or `"plain_half"`, a layer with at least 256
-neurons and 256 inputs on CUDA, and 1,024 of each on ROCm, where narrowing
-costs more beside the products, takes its fold's two products and its
-step's two with half-precision operands: each operand is narrowed by a power of two of its own, as a
-span's are, into regions at the start of the half buffer that the
-operands take in turn, and each product sums in single precision. A fold
-narrows the probe's gradient once for both of its products, which add to
-what each factor keeps of itself. A step's inverted factors stay the same
-until the next inversion, so the first step after an inversion narrows
-them into a buffer of their own, and every step until the next one reads
-them there. The biases make a layer's inputs one
-more than its weights' rows, so the matrices' sizes are seldom multiples
-of the eight halves the matrix library's fastest products need: the
-narrowings pad each matrix with zeroes to such multiples, which leaves
-every product's values as they were, and a padded product writes its
-result into a padded region of its own, from where a kernel copies it
-into the layer's matrix. A kernel sums each layer's squared
-step in parts of a block of threads each, spread over the whole GPU,
-another adds each layer's parts in order, and a third writes the step, bounded, back over the gradient in the
-block buffer, where the block's step phase reads it. After a probe or a
-change of damping the inverses are taken anew, and between those nothing
-of the step crosses to the host. The device inverts the factors where they
-lie ([`src/gpu/newton/newton_inverse.elisa`](../src/gpu/newton/newton_inverse.elisa)):
-a kernel sums the trace of each factor over a layer's neurons, and another
-writes the damped factors where the inverses go. One launch then inverts
-every factor of fewer than 256 rows, a block of threads each, by
-Gauss-Jordan elimination, which needs no pivoting since a damped factor is
-positive definite; asking the solver library for so small an inversion
-takes longer than the inversion. The solver library takes each larger
-factor's Cholesky decomposition and from it the inverse in the lower
-triangle, and a kernel mirrors that triangle. Layers in a row that share
-their sizes keep their factors equally far apart, so such a run's factors
-are taken in one call. On CUDA the solver takes the run's decompositions
-in turn and then inverts each factor from its decomposition on its own.
-On ROCm three calls take a whole run: the solver decomposes every factor
-into a triangle L, one triangular solve of L W = I inverts every triangle,
-and one batched product writes each inverse, W transposed times W, where
-its factor lay, which takes less time than the solver's own inversion of
-one factor after another. A decomposition or an inversion of one factor
-keeps only part of a GPU busy, so on CUDA six solvers take the factors,
-each on a stream of its own: the factors over the layers' neurons start at
-the first and those over their inputs at the fourth, and each run's
-factors go round the solvers in turn.
-With `curvature_block` the damped copy keeps only each factor's diagonal
-blocks and zeroes the rest, so Gauss-Jordan elimination inverts it block by
-block on its own; the solver library takes one call for each diagonal
-block of a run's factors, reading the block where it lies inside its
-factor, and the blocks go round the solvers in turn too.
-Every solver starts after the work queued before the inversion, and the
-trainer's stream waits for all of them before the inverses are used. Each
-inversion's reports stay in the curvature buffer, a run of layers' reports
-side by side, one such run for each of up to 16 diagonal blocks. Where one says a damped factor was not positive definite in
-single precision, the device inverts that network's factors anew with
-every diagonal value raised by a small share of itself: 2^-21 (about
-4.8e-7) times the factor's rows. A single-precision Cholesky decomposition
-fails where the factor, scaled to a unit diagonal, has an eigenvalue under
-a few times its rows times the precision's rounding, which happens to
-wide factors drawn from few probes; the raise lifts every eigenvalue above
-that. Only where this too fails does the host read the network's factors,
-invert them damped in double precision, and write the inverses back,
-which takes seconds for factors of thousands of rows.
-`learner.curvature` reads the factors from the device when it is asked for
-them.
+For Gauss-Newton, [the Gauss-Newton notes](gauss_newton.md) say how a probe
+reruns the reverse, where each backend keeps the curvature, and how the
+device folds the probes into it, steps along it and inverts it.
 
 ## CUDA and ROCm
 
