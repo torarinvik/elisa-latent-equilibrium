@@ -10,7 +10,8 @@ from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
 from elisa_latent_equilibrium._gpu_training import _blocks
 
 HAS_SPANS = BLOCK_DEVICE in ("cuda", "rocm", "metal")
-# Left to itself, Metal takes the wavefronts wherever the network fits them, since they beat its spans at such widths.
+# Left to itself, Metal takes the wavefronts wherever the network fits them, since a wavefront takes each pass of a
+# block in one launch, with no matrix products.
 SPANS_PAST_WAVEFRONTS = BLOCK_DEVICE == "metal"
 # Forty steps are enough for a scan to share a neuron's steps out among four segments.
 NETWORKS, BATCH, WIDTHS, STEPS = 2, 3, (2, 7, 5, 3), 40

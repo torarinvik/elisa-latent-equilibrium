@@ -178,8 +178,9 @@ module BlockRun:
         `shape` of networks of `layers`. Spans need their kernels and Metal
         Performance Shaders on the device. A network that fits a wavefront
         takes the wavefronts where the plan leaves the choice to the host,
-        since they beat spans at such widths; a wider one takes spans for
-        long blocks.
+        since a wavefront takes each pass of a block in one launch, with no
+        matrix products and no pause of the command buffer; a wider one
+        takes spans for long blocks.
         """
         def settled(trainer: Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan) -> BlockHost::Plan:
             fits: bool = plan.passes == BlockHost::Passes.Fastest and fits_wavefronts(trainer, BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan))
