@@ -96,7 +96,7 @@ class LibraryAdam:
 class LibraryGaussNewton(LibraryAdam):
     rule = "Gauss-Newton"
 
-    def __init__(self, model, steps, matrix_precision, probe_every):
+    def __init__(self, model, steps, matrix_precision, probe_every=4):
         super().__init__(model, steps, matrix_precision)
         # A probe and an inversion come every `probe_every` updates, so a group of that many is timed together.
         self.group = probe_every
