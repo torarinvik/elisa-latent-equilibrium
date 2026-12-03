@@ -14,7 +14,9 @@ The cases compared, each one weight update on a batch of sequences:
 - library Adam: train_blocks over the whole sequence with Adam;
 - library Gauss-Newton: the same with optimizer="gauss_newton", a probe every
   fourth update, so a group of four updates is timed and divided by four;
-- library half: each of the two with matrix_precision="half";
+- library half and plain half: each of the two with matrix_precision="half",
+  and with "plain_half", whose forward products read each layer's inputs
+  rounded to half precision alone, as PyTorch's autocast does;
 - PyTorch: backprop_reference.ProspectiveNetwork's summed cross-entropy,
   its gradient by autograd and a fused Adam step, eager, compiled by
   torch.compile, and compiled with half-precision products (autocast and a
@@ -44,6 +46,8 @@ from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
 from benchmarks.backprop_reference import ProspectiveNetwork
 
 STEP, CLASSES = 0.05, 10
+# What a library case's name adds for each matrix precision.
+PRECISION_NAMES = {"single": "", "half": " half", "plain_half": " plain half"}
 MEMBRANE_TIMES = (STEP, 0.6, 1.2)
 
 
@@ -78,7 +82,7 @@ class LibraryAdam:
 
     def __init__(self, model, steps, matrix_precision):
         self.model, self.steps, self.matrix_precision = model, steps, matrix_precision
-        self.name = f"library {self.rule}" + (" half" if matrix_precision == "half" else "")
+        self.name = f"library {self.rule}{PRECISION_NAMES[matrix_precision]}"
 
     rule = "Adam"
 
@@ -196,7 +200,7 @@ def library_side(arguments, torch_device, width, batch, data):
     torch_device.release()
     # The library's cases share one network, whose buffers the widest networks fill the device with once; how long an
     # update takes does not depend on the values of the weights it starts from.
-    cases = [rule(model, arguments.steps, precision) for precision in ("single", "half")
+    cases = [rule(model, arguments.steps, precision) for precision in ("single", "half", "plain_half")
              for rule in (LibraryAdam, LibraryGaussNewton)]
     return checkpoint, agreement, *timed(cases, data, arguments.rounds)
 
