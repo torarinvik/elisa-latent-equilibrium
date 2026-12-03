@@ -403,8 +403,13 @@ module Session:
             Buffer::release[u16](&workspace.blocks.halves)
             Buffer::release[f32](&workspace.blocks.scales)
 
+        # The bytes of every device buffer the trainer holds.
         def workspace_bytes(workspace: Host::Workspace&) -> usize:
-            Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[f32](&workspace.gradients) + Buffer::bytes[Layout::LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.element_sums) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals) + Buffer::bytes[f32](&workspace.blocks.values) + Buffer::bytes[f32](&workspace.blocks.curvature) + Buffer::bytes[BlockLayout::Layer](&workspace.blocks.table)
+            Buffer::bytes[f32](&workspace.state) + Buffer::bytes[f32](&workspace.chunk) + Buffer::bytes[f32](&workspace.sums) + Buffer::bytes[f32](&workspace.squares) + Buffer::bytes[f32](&workspace.gradients) + Buffer::bytes[Layout::LayerLayout](&workspace.layouts) + Buffer::bytes[f64](&workspace.element_sums) + Buffer::bytes[f64](&workspace.losses) + Buffer::bytes[i64](&workspace.arrivals) + block_bytes(&workspace.blocks)
+
+        # The bytes of every device buffer of block learning.
+        def block_bytes(blocks: Host::BlockWorkspace&) -> usize:
+            Buffer::bytes[f32](&blocks.values) + Buffer::bytes[f32](&blocks.curvature) + Buffer::bytes[f32](&blocks.solver_work) + Buffer::bytes[BlockLayout::Layer](&blocks.table) + Buffer::bytes[u32](&blocks.batches) + Buffer::bytes[u16](&blocks.halves) + Buffer::bytes[f32](&blocks.scales)
 
         def run_plan(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan, source: ChunkSource, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
