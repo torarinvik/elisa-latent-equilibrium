@@ -6,10 +6,10 @@ import unittest
 from unittest import mock
 
 from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
-from elisa_latent_equilibrium import MultilayerGLE, _sequences
+from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE, _sequences
 from elisa_latent_equilibrium._curvature import Curvature
 
-SEQUENCES, BATCH, WIDTHS = 5, 3, (2, 7, 5, 3)
+SEQUENCES, BATCH, WIDTHS, NETWORKS = 5, 3, (2, 7, 5, 3), 3
 # Long enough for the CUDA and ROCm hosts to take every sequence as spans, and short enough for wavefronts.
 STEP_COUNTS = (70, 30)
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
@@ -23,9 +23,9 @@ def sequences_of(steps, width, phase):
               for sample in range(BATCH)] for step in range(steps)] for sequence in range(SEQUENCES)]
 
 
-def parameters(model):
-    """Every weight and bias of the network, in order."""
-    return [value for layer in model.state_dict()["layers"] for name in ("weights", "bias") for value in layer[name]]
+def parameters(checkpoint):
+    """Every weight and bias of a network's checkpoint, in order."""
+    return [value for layer in checkpoint["layers"] for name in ("weights", "bias") for value in layer[name]]
 
 
 def trained(steps, one_call, **options):
@@ -36,7 +36,30 @@ def trained(steps, one_call, **options):
     with nullcontext() if one_call else mock.patch.object(_sequences, "_in_one_call", return_value=False):
         model.reset_state()
         losses = model.train_sequences(inputs, targets, **{**INTEGRATION, **options})
-    return losses, parameters(model)
+    return losses, parameters(model.state_dict())
+
+
+def population_trained(steps, one_call, **options):
+    """The losses of one call of a population over every network's own sequences, and each network's parameters
+    after it, as `trained` takes them."""
+    members = [MultilayerGLE.from_widths(BATCH, WIDTHS, seed=seed) for seed in range(NETWORKS)]
+    population = GLEPopulation(members, device=BLOCK_DEVICE)
+    inputs = [sequences_of(steps, WIDTHS[0], .7 + network) for network in range(NETWORKS)]
+    targets = [sequences_of(steps, WIDTHS[-1], -.4 - network) for network in range(NETWORKS)]
+    with nullcontext() if one_call else mock.patch.object(_sequences, "_in_one_call", return_value=False):
+        losses = population.train_sequences(inputs, targets, **{**INTEGRATION, **options})
+    return losses, [parameters(checkpoint) for checkpoint in population.state_dicts()]
+
+
+def alone_trained(steps, **options):
+    """What each network of `population_trained`'s population comes to when it trains alone."""
+    results = []
+    for network in range(NETWORKS):
+        model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=network, device=BLOCK_DEVICE)
+        losses = model.train_sequences(sequences_of(steps, WIDTHS[0], .7 + network),
+                                       sequences_of(steps, WIDTHS[-1], -.4 - network), **{**INTEGRATION, **options})
+        results.append((losses, parameters(model.state_dict())))
+    return results
 
 
 @unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
@@ -93,7 +116,24 @@ class Sequences(unittest.TestCase):
         model.reset_state()
         losses = model.train_sequences(inputs, targets, eta=.02, **INTEGRATION)
         self.assertEqual(list(losses), list(listed[0]))
-        self.assertEqual(parameters(model), listed[1])
+        self.assertEqual(parameters(model.state_dict()), listed[1])
+
+    @unittest.skipUnless(HAS_NUMPY, "Gauss-Newton steps need NumPy")
+    def test_each_network_of_a_population_trains_as_it_would_alone(self):
+        steps = STEP_COUNTS[0]
+        for options in (dict(eta=.01, optimizer="adam"),
+                        dict(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2)):
+            with self.subTest(**options):
+                losses, weights = population_trained(steps, True, **options)
+                self.assertEqual(len(losses), SEQUENCES)
+                for network, (alone_losses, alone_weights) in enumerate(alone_trained(steps, **options)):
+                    self.assert_close([each[network] for each in losses], alone_losses, 5, "losses")
+                    self.assert_close(weights[network], alone_weights, 5, "parameters")
+                fallback_losses, fallback_weights = population_trained(steps, False, **options)
+                for one, other in zip(losses, fallback_losses):
+                    self.assert_close(one, other, 5, "losses of a call per sequence")
+                for one, other in zip(weights, fallback_weights):
+                    self.assert_close(one, other, 5, "parameters of a call per sequence")
 
     def test_mismatched_sequences_are_refused(self):
         model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)

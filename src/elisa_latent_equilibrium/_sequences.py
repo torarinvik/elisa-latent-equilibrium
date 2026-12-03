@@ -1,7 +1,8 @@
 """Training on many independent sequences in one call, on a GPU.
 
 Each sequence is one block of block learning with the zero boundary, from
-a fresh state, and one update. Where the backend has the entry for it, the
+a fresh state, and one update; a population's networks each take their own
+sequences in the same launches. Where the backend has the entry for it, the
 device takes every sequence in one call: it zeroes the neurons' dynamics
 before each, scales each sequence's learning rate by its share, counts
 Adam's steps, and runs the Gauss-Newton moves between a block's phases, so
@@ -13,8 +14,7 @@ from ctypes import Structure, addressof, byref, c_char_p, c_float, c_uint, c_voi
 from numbers import Real
 
 from ._arguments import _finite_fp32, _step_parameters, _weight_keep
-from ._blocks import (_STEP, _borrowed, _bounds, _credit_phases, _layer_shapes, _plan, _probe_interval, _settings,
-                      train_blocks)
+from ._blocks import _STEP, _borrowed, _bounds, _credit_phases, _layer_shapes, _plan, _probe_interval, _settings
 from ._curvature import DevicePreconditioner
 from ._descent import _QUIET_ADAM, _descent, _wanted_moments
 from ._gpu import _pointer
@@ -46,12 +46,14 @@ class _Outcome(Structure):
 def train_sequences(model, inputs, targets, *, dt, tau_m, tau_r, eta, whiten, whiten_cut, whiten_band, weight_decay,
                     optimizer, momentum, nesterov, betas, epsilon, damping, curvature_decay, probe_seed, probe_every,
                     damping_floor, step_bound, matrix_precision):
-    """What `MultilayerGLE.train_sequences` does, for the model it is called on. Returns one loss per sequence."""
+    """What `train_sequences` does for the network or population it is called on. Returns one loss per sequence,
+    or for a population one per network for each sequence."""
     gpu, first, last = model._gpu, model._layers[0], model._layers[-1]
     if gpu is None or not gpu.learns_blocks:
         raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
-    frames, sequences, steps = _sequence_of(inputs, first.batch, first.inputs, "inputs")
-    wanted, wanted_sequences, wanted_steps = _sequence_of(targets, first.batch, last.outputs, "targets")
+    frames, sequences, steps = _networks_sequences(inputs, gpu.networks, first.batch, first.inputs, "inputs")
+    wanted, wanted_sequences, wanted_steps = _networks_sequences(targets, gpu.networks, first.batch, last.outputs,
+                                                                 "targets")
     if (wanted_sequences, wanted_steps) != (sequences, steps):
         raise ValueError("inputs and targets must hold the same sequences of the same steps")
     base, shares = _rates(eta, sequences)
@@ -61,7 +63,7 @@ def train_sequences(model, inputs, targets, *, dt, tau_m, tau_r, eta, whiten, wh
                    probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
                    matrix_precision=matrix_precision)
     if not _in_one_call(model, optimizer, options):
-        return _one_by_one(model, (frames, wanted), steps, base, shares, options)
+        return _one_by_one(model, (frames, wanted), (first.batch, steps), base, shares, options)
     if gpu.has_backward_weights:
         raise ValueError("block learning carries credit through the forward weights; the layers must have no "
                          "backward weights")
@@ -76,12 +78,43 @@ def train_sequences(model, inputs, targets, *, dt, tau_m, tau_r, eta, whiten, wh
         # Starting moments the network keeps none of yet builds its GPU state anew, so the call takes the new one.
         model._start_moments(_wanted_moments(descent[0], descent[2]))
         plan = _plan(settings, _credit_phases(settings) | _STEP, False)
-        losses, _ = _device_call(model._gpu, chunk, plan, (shares, _Schedule(), array("f", [0.0]) * gpu.networks),
-                                 descent)
+        found, _ = _device_call(model._gpu, chunk, plan, (shares, _Schedule(), array("f", [0.0]) * gpu.networks),
+                                descent)
+        losses = _per_sequence(found, gpu.networks)
         model._adam_steps += sequences if descent[2]["stepping"] else 0
     model._steps += steps * sequences
     model._block_learner.continues = True
     return tuple(losses)
+
+
+def _networks_sequences(values, networks, batch, width, name):
+    """Every network's sequences of `values` as one native FP32 buffer, network by network, with how many
+    sequences and steps each network has. A population's values have shape (networks, sequences, steps, batch,
+    width), or are one network's values for each network; a C-contiguous FP32 block is read where it lies."""
+    if networks == 1:
+        return _sequence_of(values, batch, width, name)
+    try:
+        view = memoryview(values)
+    except TypeError:
+        view = None
+    if view is not None and view.ndim == 5:
+        if view.shape[0] != networks or view.shape[3:] != (batch, width):
+            raise ValueError(f"{name} expects shape ({networks}, sequences, steps, {batch}, {width}), "
+                             f"received {view.shape}")
+        if view.format != "f":
+            raise TypeError(f"{name} expects native FP32, received format {view.format!r}; convert to float32")
+        if not view.nbytes:
+            raise ValueError(f"{name} must hold at least one sequence of one step")
+        return (view.cast("B").cast("f") if view.c_contiguous else array("f", view.tobytes())), *view.shape[1:3]
+    each = [_sequence_of(network, batch, width, f"{name}[{place}]") for place, network in enumerate(values)]
+    if len(each) != networks:
+        raise ValueError(f"{name} expects sequences for each of {networks} networks, received {len(each)}")
+    if len({(sequences, steps) for _, sequences, steps in each}) != 1:
+        raise ValueError(f"{name} must hold the same sequences of the same steps for every network")
+    joined = array("f")
+    for packed, _, _ in each:
+        joined.frombytes(memoryview(packed).cast("B"))
+    return joined, *each[0][1:]
 
 
 def _sequence_of(values, batch, width, name):
@@ -138,19 +171,33 @@ def _newton_settings(model, options):
             **_bounds(options["damping_floor"], options["step_bound"])}
 
 
-def _one_by_one(model, chunks, steps, base, shares, options):
+def _one_by_one(model, chunks, shape, base, shares, options):
     """Every sequence a call of its own, from a fresh state: the path of backends without the entry, and of
     Gauss-Newton steps whose products the host takes."""
-    batch, widths = model._layers[0].batch, (model._layers[0].inputs, model._layers[-1].outputs)
-    views = [memoryview(values).cast("B").cast("f") for values in chunks]
+    batch, steps = shape
+    widths, networks = (model._layers[0].inputs, model._layers[-1].outputs), model._gpu.networks
     losses = []
     for sequence, share in enumerate(shares):
         model.reset_state()
-        frames, wanted = (view[sequence * steps * batch * width:(sequence + 1) * steps * batch * width]
-                          .cast("B").cast("f", (steps, batch, width)) for view, width in zip(views, widths))
-        losses.append(train_blocks(model, frames, wanted, block=steps, boundary="zero", forgetting=1.0, trust=False,
-                                   **{**options, "eta": base * share}))
+        frames, wanted = (_sequence_at(values, sequence, len(shares), networks, (steps, batch, width))
+                          for values, width in zip(chunks, widths))
+        losses.append(model.train_blocks(frames, wanted, block=steps, boundary="zero", forgetting=1.0, trust=False,
+                                         **{**options, "eta": base * share}))
     return tuple(losses)
+
+
+def _sequence_at(values, sequence, sequences, networks, shape):
+    """Sequence `sequence` of `sequences` of every network's values, of shape (steps, batch, width) for one
+    network, else copied out as (networks, steps, batch, width)."""
+    view = memoryview(values).cast("B").cast("f")
+    each = len(view) // (networks * sequences)
+    if networks == 1:
+        return view[sequence * each:(sequence + 1) * each].cast("B").cast("f", shape)
+    parts = array("f")
+    for network in range(networks):
+        first = (network * sequences + sequence) * each
+        parts.frombytes(view[first:first + each].cast("B"))
+    return memoryview(parts).cast("B").cast("f", (networks, *shape))
 
 
 def _newton(model, chunk, settings, shares, options):
@@ -170,8 +217,8 @@ def _newton(model, chunk, settings, shares, options):
                              decay=options["curvature_decay"], bound=options["step_bound"] or 0.0,
                              stale=int(preconditioner.stale), resumes=resumes)
         dampings = array("f", (each.damping for each in preconditioner.curvatures))
-        rest = (_from(frames, first, sequences), _from(wanted, first, sequences), batch, (sequences - first) * length,
-                time)
+        rest = (_from(frames, first, sequences, gpu.networks), _from(wanted, first, sequences, gpu.networks), batch,
+                (sequences - first) * length, time)
         found, outcome = _device_call(gpu, rest, plan, (shares[first:], schedule, dampings), (0.0, False, _QUIET_ADAM))
         taped = outcome.blocks + outcome.refused
         losses += found[resumes * gpu.networks:taped * gpu.networks]
@@ -180,14 +227,25 @@ def _newton(model, chunk, settings, shares, options):
         if outcome.refused:
             preconditioner.invert(gpu)
         first, resumes = first + outcome.blocks, outcome.refused
-    return losses if gpu.networks == 1 else [tuple(losses[at:at + gpu.networks])
-                                             for at in range(0, len(losses), gpu.networks)]
+    return _per_sequence(losses, gpu.networks)
 
 
-def _from(values, first, sequences):
-    """The part of every sequence's values that starts with sequence `first` of `sequences`."""
+def _per_sequence(losses, networks):
+    """Losses laid out sequence by sequence, network by network within one: as they are for one network, else a
+    tuple of each network's loss for each sequence."""
+    return losses if networks == 1 else [tuple(losses[at:at + networks]) for at in range(0, len(losses), networks)]
+
+
+def _from(values, first, sequences, networks):
+    """Every network's values from sequence `first` of `sequences` on: a view for one network, else a copy."""
     view = memoryview(values).cast("B").cast("f")
-    return view[first * len(view) // sequences:]
+    each = len(view) // networks
+    if networks == 1:
+        return view[first * each // sequences:]
+    parts = array("f")
+    for network in range(networks):
+        parts.frombytes(view[network * each + first * each // sequences:(network + 1) * each].cast("B"))
+    return parts
 
 
 def _device_call(gpu, chunk, plan, newton, descent):

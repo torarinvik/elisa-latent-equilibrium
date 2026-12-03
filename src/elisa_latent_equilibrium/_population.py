@@ -14,6 +14,7 @@ from ._blocks import BlockLearner, train_population_blocks
 from ._descent import _descent, _start_entry_moments, _wanted_moments
 from ._devices import _check_device
 from ._population_fit import PopulationFitting
+from ._sequences import train_sequences
 from ._workflow import _chunk, _repeat
 
 
@@ -227,6 +228,28 @@ class GLEPopulation(PopulationFitting):
                                        damping=damping, curvature_decay=curvature_decay, trust=trust,
                                        probe_seed=probe_seed, probe_every=probe_every, damping_floor=damping_floor,
                                        step_bound=step_bound, matrix_precision=matrix_precision)
+
+    def train_sequences(self, inputs, targets, *, dt, tau_m, tau_r, eta, whiten=0.0, whiten_cut=None, whiten_band=0.0,
+                        weight_decay=0.0, optimizer="sgd", momentum=0.0, nesterov=False, betas=None, epsilon=None,
+                        damping=0.01, curvature_decay=0.95, probe_seed=0, probe_every=4, damping_floor=0.01,
+                        step_bound=0.005, matrix_precision="single"):
+        """Train every network on its own independent sequences in one call, on a GPU.
+
+        Each network learns as MultilayerGLE.train_sequences describes, and
+        every network runs in the same kernel launches. inputs and targets
+        hold each network's sequences, with shapes (networks, sequences,
+        steps, batch, inputs) and (networks, sequences, steps, batch,
+        outputs), or one network's sequences for each network; every
+        network takes as many sequences of as many steps. Returns, for each
+        sequence, each network's mean squared error.
+        """
+        losses = train_sequences(self, inputs, targets, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta, whiten=whiten,
+                                 whiten_cut=whiten_cut, whiten_band=whiten_band, weight_decay=weight_decay,
+                                 optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas,
+                                 epsilon=epsilon, damping=damping, curvature_decay=curvature_decay,
+                                 probe_seed=probe_seed, probe_every=probe_every, damping_floor=damping_floor,
+                                 step_bound=step_bound, matrix_precision=matrix_precision)
+        return tuple(each if isinstance(each, tuple) else (each,) for each in losses)
 
     def _start_moments(self, names):
         """Give every network's layers zero moments `names` where they keep none yet."""

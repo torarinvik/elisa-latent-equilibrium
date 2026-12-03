@@ -254,6 +254,16 @@ class GLEPopulation:
                      trust: bool = False, probe_seed: SupportsIndex = 0, probe_every: int = 4,
                      damping_floor: float = 0.01, step_bound: float | None = 0.005,
                      matrix_precision: Literal["single", "half"] = "single") -> tuple[float, ...]: ...
+    def train_sequences(self, inputs: Iterable[Iterable[Iterable[_Matrix] | Buffer] | Buffer] | Buffer,
+                        targets: Iterable[Iterable[Iterable[_Matrix] | Buffer] | Buffer] | Buffer, *,
+                        dt: float, tau_m: float, tau_r: float, eta: float | Iterable[float],
+                        whiten: float = 0.0, whiten_cut: float | None = None, whiten_band: float = 0.0,
+                        weight_decay: float = 0.0, optimizer: Literal["sgd", "adam", "gauss_newton"] = "sgd",
+                        momentum: float = 0.0, nesterov: bool = False, betas: tuple[float, float] | None = None,
+                        epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
+                        probe_seed: SupportsIndex = 0, probe_every: int = 4, damping_floor: float = 0.01,
+                        step_bound: float | None = 0.005,
+                        matrix_precision: Literal["single", "half"] = "single") -> tuple[tuple[float, ...], ...]: ...
     def fit(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
             targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, epochs: SupportsIndex, dt: float,
             tau_m: float, tau_r: float, eta: float, chunk_steps: SupportsIndex | None = None,

@@ -68,6 +68,12 @@ settings are those of `train_blocks()`, the trust region aside. The
 inputs and targets may be NumPy arrays of FP32, which the call reads where
 they lie, or lists of sequences.
 
+A `GLEPopulation` takes each network's own sequences, with shapes
+`(networks, sequences, steps, batch, inputs)` and `(networks, sequences,
+steps, batch, outputs)`, or one network's sequences for each network, and
+returns each sequence's losses network by network. Every network learns
+as it would alone, all in the same launches.
+
 On CUDA and ROCm the GPU runs every sequence in turn: it zeroes the
 neurons' dynamics before each, scales each one's learning rate, counts
 Adam's steps, and runs Gauss-Newton's probes, inversions and steps between
