@@ -42,7 +42,7 @@ _TAPE_PHASE = 1
 
 
 class BlockPlan(Structure):
-    """What a call asks of a chunk's blocks, as the backend's `BlockPlan` lays it out."""
+    """What a call asks of a chunk's blocks, as the backend's `BlockHost::Plan` lays it out."""
     _fields_ = [("length", c_uint), ("phases", c_uint), ("boundary", c_uint), ("probing", c_uint),
                 ("seed", c_uint), ("continues", c_uint), ("feeds_back", c_uint), ("supervised", c_uint),
                 ("record_layer", c_uint), ("passes", c_uint), ("forgetting", c_float), ("strength", c_float), ("cut", c_float),

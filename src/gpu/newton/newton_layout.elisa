@@ -81,17 +81,17 @@ module NewtonLayout:
                 _: parts.worked
 
         # How many values the two factors of the layers at table places `first` up to, not including, `last` take together.
-        def factors_in(layers: BlockLayer&, first: u32, last: u32) -> u32:
+        def factors_in(layers: BlockLayout::Layer&, first: u32, last: u32) -> u32:
             for position in first..<last |total: u32 = 0| -> total:
                 total <- total + layers[position].call.layer.outputs * layers[position].call.layer.outputs + (layers[position].call.layer.inputs + 1) * (layers[position].call.layer.inputs + 1)
 
         # How many values the working matrices of the layers at table places `first` up to, not including, `last` take together.
-        def work_in(layers: BlockLayer&, first: u32, last: u32) -> u32:
+        def work_in(layers: BlockLayout::Layer&, first: u32, last: u32) -> u32:
             for position in first..<last |total: u32 = 0| -> total:
                 total <- total + 3 * (layers[position].call.layer.inputs + 1) * layers[position].call.layer.outputs + 2
 
         # How many values one network's matrices and the solver's reports take together, for layers at table places `first` up to, not including, `last`.
-        def stride_of(layers: BlockLayer&, first: u32, last: u32) -> u32:
+        def stride_of(layers: BlockLayout::Layer&, first: u32, last: u32) -> u32:
             2 * factors_in(layers, first, last) + work_in(layers, first, last) + NewtonStatuses::A_LAYER * (last - first)
 
         # Where the curvature buffer holds what the solver reports of the inversions of layer `layer` of network `network`.
@@ -105,7 +105,7 @@ module NewtonLayout:
             call.first_layer + network * call.layer_count + layer
 
         # Where the matrices of layer `layer` of network `network` lie in the curvature buffer.
-        def parts_of(layers: BlockLayer&, call: Call, network: u32, layer: u32) -> Parts:
+        def parts_of(layers: BlockLayout::Layer&, call: Call, network: u32, layer: u32) -> Parts:
             requires network < call.networks and layer < call.layer_count
             placed(network * call.stride + factors_in(layers, place(call, network, 0), place(call, network, layer)), network * call.stride + 2 * call.factors + work_in(layers, place(call, network, 0), place(call, network, layer)), call.factors, layers[place(call, network, layer)].call.layer.outputs, layers[place(call, network, layer)].call.layer.inputs + 1)
 

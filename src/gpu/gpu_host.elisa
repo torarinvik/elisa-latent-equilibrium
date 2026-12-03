@@ -113,8 +113,8 @@ struct BlockWorkspace:
     values: mutable DeviceBuffer[f32]
     curvature: mutable DeviceBuffer[f32]
     solver_work: mutable DeviceBuffer[f32]
-    table: mutable DeviceBuffer[BlockLayer]
-    staged_table: mutable PinnedBuffer[BlockLayer]
+    table: mutable DeviceBuffer[BlockLayout::Layer]
+    staged_table: mutable PinnedBuffer[BlockLayout::Layer]
     losses: mutable PinnedBuffer[f32]
 
 struct Workspace:
@@ -125,7 +125,7 @@ struct Workspace:
     squares: mutable DeviceBuffer[f32]
     # One layer's summed weight gradients, which the matrix path writes for a layer that keeps moments.
     gradients: mutable DeviceBuffer[f32]
-    layouts: mutable DeviceBuffer[LayerLayout]
+    layouts: mutable DeviceBuffer[Layout::LayerLayout]
     # One running sum of squared errors per output element of every network.
     element_sums: mutable DeviceBuffer[f64]
     # A chunk's summed squared error per network. The matrix path keeps its one
@@ -256,9 +256,9 @@ module Message:
 module Plan:
     public:
         # The chunk buffer holds every network's frames, then their signals, then their recorded rates.
-        def build(layers: LayerLayout&, layer_count: u32, network_count: u32, state_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, alignment: AlignmentPlan) -> ChunkPlan:
+        def build(layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, state_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, alignment: Layout::AlignmentPlan) -> Layout::ChunkPlan:
             requires layer_count > 0 and network_count > 0
-            ChunkPlan{
+            Layout::ChunkPlan{
                 network_count: network_count,
                 state_stride: state_count / network_count,
                 layer_count: layer_count,
@@ -285,32 +285,32 @@ module Plan:
         potential into its rate on its own, which softmax does not, shares the
         call's time constants, and has no backward weights.
         """
-        def all_plain(layers: LayerLayout&, plan: ChunkPlan) -> bool:
+        def all_plain(layers: Layout::LayerLayout&, plan: Layout::ChunkPlan) -> bool:
             for index in 0..<plan.layer_count:
-                return false if layers[index].activation == SOFTMAX or layers[index].tau_m != ABSENT or layers[index].tau_r != ABSENT or layers[index].backward != ABSENT
+                return false if layers[index].activation == Layout::Activation.Softmax or layers[index].tau_m != Layout::ABSENT or layers[index].tau_r != Layout::ABSENT or layers[index].backward != Layout::ABSENT
             true
 
         # The most weights any layer that keeps moments has, or zero where none keeps any.
-        def widest_moments(layers: LayerLayout&, plan: ChunkPlan) -> usize:
+        def widest_moments(layers: Layout::LayerLayout&, plan: Layout::ChunkPlan) -> usize:
             for index in 0..<plan.layer_count |widest: usize = 0| -> widest:
-                widest <- larger(widest, layers[index].inputs.usize() * layers[index].outputs.usize()) if layers[index].descent.velocity != ABSENT
+                widest <- larger(widest, layers[index].inputs.usize() * layers[index].outputs.usize()) if layers[index].descent.velocity != Layout::ABSENT
 
         # The most elements any single task of a step has to cover, over all networks.
-        def widest_task(layers: LayerLayout&, plan: ChunkPlan) -> usize:
+        def widest_task(layers: Layout::LayerLayout&, plan: Layout::ChunkPlan) -> usize:
             plan.network_count.usize() * widest_network_task(layers, plan)
 
-        def widest_network_task(layers: LayerLayout&, plan: ChunkPlan) -> usize:
+        def widest_network_task(layers: Layout::LayerLayout&, plan: Layout::ChunkPlan) -> usize:
             for index in 0..<plan.layer_count |widest: usize = 0| -> widest:
                 widest <- larger(widest, larger(plan.batch.usize() * larger(layers[index].inputs.usize(), layers[index].outputs.usize()), layers[index].outputs.usize() * (layers[index].inputs.usize() + 1)))
 
         # How many values each network's frames, signals and recorded rates take in the chunk buffer.
-        def frame_count(plan: ChunkPlan) -> usize:
+        def frame_count(plan: Layout::ChunkPlan) -> usize:
             plan.network_count.usize() * plan.steps.usize() * plan.input_stride.usize()
 
-        def signal_count(plan: ChunkPlan) -> usize:
+        def signal_count(plan: Layout::ChunkPlan) -> usize:
             plan.network_count.usize() * plan.steps.usize() * plan.signal_stride.usize()
 
-        def capture_count(plan: ChunkPlan) -> usize:
+        def capture_count(plan: Layout::ChunkPlan) -> usize:
             plan.network_count.usize() * plan.steps.usize() * plan.capture_stride.usize()
 
         """
@@ -318,19 +318,19 @@ module Plan:
         matrix multiplies than in one launch: once a layer's forward pass or
         its weights alone outweigh the matrix path's launches.
         """
-        def prefers_matrices(layers: LayerLayout&, plan: ChunkPlan) -> bool:
+        def prefers_matrices(layers: Layout::LayerLayout&, plan: Layout::ChunkPlan) -> bool:
             largest_product(layers, plan) >= MATRIX_THRESHOLD or largest_layer(layers, plan) >= MATRIX_WEIGHT_THRESHOLD
 
         # The multiply-accumulate count of the largest layer's forward pass.
-        def largest_product(layers: LayerLayout&, plan: ChunkPlan) -> usize:
+        def largest_product(layers: Layout::LayerLayout&, plan: Layout::ChunkPlan) -> usize:
             plan.batch.usize() * largest_layer(layers, plan)
 
         # The most weights any layer has.
-        def largest_layer(layers: LayerLayout&, plan: ChunkPlan) -> usize:
+        def largest_layer(layers: Layout::LayerLayout&, plan: Layout::ChunkPlan) -> usize:
             for index in 0..<plan.layer_count |largest: usize = 0| -> largest:
                 largest <- larger(largest, layers[index].inputs.usize() * layers[index].outputs.usize())
 
-        def widest_output(layers: LayerLayout&, plan: ChunkPlan) -> usize:
+        def widest_output(layers: Layout::LayerLayout&, plan: Layout::ChunkPlan) -> usize:
             for index in 0..<plan.layer_count |widest: usize = 0| -> widest:
                 widest <- larger(widest, layers[index].outputs.usize())
 
@@ -361,7 +361,7 @@ module Launch:
 module Resident:
     public:
         # Runs the whole chunk in one cooperative launch.
-        def run(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan) -> i32 can[Unsafe.PointerCast]:
+        def run(trainer: mutable Trainer&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan) -> i32 can[Unsafe.PointerCast]:
             run_blocks(trainer, plan, block_count(trainer, layers, plan))
 
     private:
@@ -370,14 +370,14 @@ module Resident:
         blocks. A stage of only a few elements per thread stays in one block,
         whose barrier costs less than the work a second block would take over.
         """
-        def block_count(trainer: Trainer&, layers: LayerLayout&, plan: ChunkPlan) -> u32:
+        def block_count(trainer: Trainer&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan) -> u32:
             return 1 if Plan::widest_task(layers, plan) <= SINGLE_BLOCK_ELEMENTS
             Plan::larger(1, smaller((Plan::widest_task(layers, plan) - 1) / (CHUNK_THREADS / 2).usize() + 1, trainer.resident_blocks.usize())).u32()
 
         def smaller(left: usize, right: usize) -> usize:
             left if left < right else right
 
-        def run_blocks(trainer: mutable Trainer&, plan: ChunkPlan, blocks: u32) -> i32 can[Unsafe.PointerCast]:
+        def run_blocks(trainer: mutable Trainer&, plan: Layout::ChunkPlan, blocks: u32) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = Buffer::reserve[f64](&trainer.workspace.losses, plan.network_count.usize())
             status <- Buffer::reserve[f64](&trainer.workspace.element_sums, plan.network_count.usize() * plan.signal_stride.usize()) if status == 0
             status <- Driver::zero_async(trainer.workspace.element_sums.address, plan.network_count.usize() * plan.signal_stride.usize() * size_of(f64), trainer.stream) if status == 0
@@ -386,8 +386,8 @@ module Resident:
             status <- launch(trainer, plan, blocks) if status == 0
             status
 
-        def launch(trainer: mutable Trainer&, plan: ChunkPlan, blocks: u32) -> i32 can[Unsafe.PointerCast]:
-            launch_plan: mutable ChunkPlan = plan
+        def launch(trainer: mutable Trainer&, plan: Layout::ChunkPlan, blocks: u32) -> i32 can[Unsafe.PointerCast]:
+            launch_plan: mutable Layout::ChunkPlan = plan
             Launch::start_cooperative(trainer, trainer.kernels.train_chunk, blocks, CHUNK_THREADS, (&trainer.workspace.state.address).cast[uintptr], (&trainer.workspace.chunk.address).cast[uintptr], (&trainer.workspace.layouts.address).cast[uintptr], (&launch_plan).cast[uintptr], (&trainer.workspace.element_sums.address).cast[uintptr], (&trainer.workspace.losses.address).cast[uintptr], (&trainer.workspace.arrivals.address).cast[uintptr])
 
 module Matrices:
@@ -400,7 +400,7 @@ module Matrices:
         holds two events per phase of each layer, or is zero when no phase
         timing was asked for.
         """
-        def run(trainer: mutable Trainer&, layers: LayerLayout&, plan: ChunkPlan, events: uintptr) -> i32 can[Unsafe.PointerCast]:
+        def run(trainer: mutable Trainer&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan, events: uintptr) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = Buffer::reserve[f32](&trainer.workspace.sums, plan.batch.usize() * Plan::widest_output(layers, plan))
             status <- Buffer::reserve[f32](&trainer.workspace.squares, plan.signal_stride.usize() * plan.steps.usize()) if status == 0
             status <- Buffer::reserve[f32](&trainer.workspace.gradients, Plan::widest_moments(layers, plan)) if status == 0
@@ -414,12 +414,12 @@ module Matrices:
             status
 
         # How many phases a layer has: forward, feedback and, when learning, the update.
-        def phase_count(plan: ChunkPlan) -> u32:
+        def phase_count(plan: Layout::ChunkPlan) -> u32:
             3 if plan.eta != 0.0 else 2
 
     private:
         # The address of a layer's first event on the first step, else zero.
-        def phase_events(events: uintptr, plan: ChunkPlan, index: u32, step: u32) -> uintptr:
+        def phase_events(events: uintptr, plan: Layout::ChunkPlan, index: u32, step: u32) -> uintptr:
             events + (index * phase_count(plan) * 2).usize() * size_of(uintptr) if events != 0 and step == 0 else 0
 
         # Records event `offset` of a layer when phase timing is on.
@@ -428,7 +428,7 @@ module Matrices:
                 _ = Driver::record_event((events.cast[uintptr&] can Unsafe.PointerCast)[offset], trainer.stream)
 
         # Steps one layer at step `step` of the chunk; a supervised layer leaves its squared errors in that step's run.
-        def layer_step(trainer: mutable Trainer&, call: Dispatch, plan: ChunkPlan, step: u32, events: uintptr) -> i32 can[Unsafe.PointerCast]:
+        def layer_step(trainer: mutable Trainer&, call: Layout::Dispatch, plan: Layout::ChunkPlan, step: u32, events: uintptr) -> i32 can[Unsafe.PointerCast]:
             mark(trainer, events, 0)
             status: mutable i32 = forward(trainer, call, Buffer::float_at(&trainer.workspace.squares, step * plan.signal_stride))
             mark(trainer, events, 1)
@@ -443,13 +443,13 @@ module Matrices:
             status
 
         # The device address of a layer's input: the chunk's frames or the previous layer's rates.
-        def presynaptic(trainer: Trainer&, call: Dispatch) -> uintptr:
+        def presynaptic(trainer: Trainer&, call: Layout::Dispatch) -> uintptr:
             Buffer::float_at(&trainer.workspace.chunk, call.input) if call.external_input != 0 else Buffer::float_at(&trainer.workspace.state, call.input)
 
         def multiply_status(status: i32) -> i32:
             0 if status == 0 else MATRIX_FAILURE
 
-        def forward(trainer: mutable Trainer&, call: Dispatch, squares: uintptr) -> i32 can[Unsafe.PointerCast]:
+        def forward(trainer: mutable Trainer&, call: Layout::Dispatch, squares: uintptr) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
             status: mutable i32 = multiply_status(Driver::multiply(trainer.matrices, true, false, call.layer.outputs.i32(), call.batch.i32(), call.layer.inputs.i32(), (&one).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32(), presynaptic(trainer, call), call.layer.inputs.i32(), (&zero).cast[uintptr], trainer.workspace.sums.address, call.layer.outputs.i32()))
@@ -457,19 +457,19 @@ module Matrices:
             status
 
         # Advances the layer's neurons from the sums the multiply wrote; a supervised layer writes its squared errors to `squares`.
-        def advance_layer(trainer: mutable Trainer&, call: Dispatch, squares: uintptr) -> i32 can[Unsafe.PointerCast]:
-            launch_call: mutable Dispatch = call
+        def advance_layer(trainer: mutable Trainer&, call: Layout::Dispatch, squares: uintptr) -> i32 can[Unsafe.PointerCast]:
+            launch_call: mutable Layout::Dispatch = call
             step_squares: mutable uintptr = squares
             Launch::start(trainer, trainer.kernels.advance_layer, Launch::groups(call.batch * call.layer.outputs), GROUP_THREADS, (&trainer.workspace.state.address).cast[uintptr], (&trainer.workspace.chunk.address).cast[uintptr], (&trainer.workspace.sums.address).cast[uintptr], (&step_squares).cast[uintptr], (&launch_call).cast[uintptr])
 
-        def feedback(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
+        def feedback(trainer: mutable Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
             multiply_status(Driver::multiply(trainer.matrices, false, false, call.layer.inputs.i32(), call.batch.i32(), call.layer.outputs.i32(), (&one).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&zero).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.feedback), call.layer.inputs.i32()))
 
         # Biases update first: they read the same errors and are independent of weights.
-        def learn(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
-            return learn_through_moments(trainer, call) if call.layer.descent.velocity != ABSENT
+        def learn(trainer: mutable Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
+            return learn_through_moments(trainer, call) if call.layer.descent.velocity != Layout::ABSENT
             learn_plainly(trainer, call)
 
         """
@@ -477,23 +477,23 @@ module Matrices:
         by one matrix multiply, and a kernel then moves every weight through
         its moments as the single-launch path does.
         """
-        def learn_through_moments(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
+        def learn_through_moments(trainer: mutable Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = learn_bias(trainer, call)
             status <- sum_weight_gradients(trainer, call) if status == 0
             status <- step_weights(trainer, call) if status == 0
             status
 
         # Writes each weight's gradient, summed over the batch, to the workspace's gradients.
-        def sum_weight_gradients(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
+        def sum_weight_gradients(trainer: mutable Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
             multiply_status(Driver::multiply(trainer.matrices, false, true, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&one).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&zero).cast[uintptr], trainer.workspace.gradients.address, call.layer.inputs.i32()))
 
-        def step_weights(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
-            launch_call: mutable Dispatch = call
+        def step_weights(trainer: mutable Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
+            launch_call: mutable Layout::Dispatch = call
             Launch::start(trainer, trainer.kernels.step_weights, Launch::groups(call.layer.inputs * call.layer.outputs), GROUP_THREADS, (&trainer.workspace.state.address).cast[uintptr], (&trainer.workspace.gradients.address).cast[uintptr], (&launch_call).cast[uintptr], 0, 0)
 
-        def learn_plainly(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
+        def learn_plainly(trainer: mutable Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
             # The weights are scaled by `weight_keep` as the gradient is added, which is the weight decay.
             keep: mutable f32 = call.weight_keep
             rate: mutable f32 = call.eta / call.batch.f32()
@@ -501,8 +501,8 @@ module Matrices:
             status <- multiply_status(Driver::multiply(trainer.matrices, false, true, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&rate).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&keep).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32())) if status == 0
             status
 
-        def learn_bias(trainer: mutable Trainer&, call: Dispatch) -> i32 can[Unsafe.PointerCast]:
-            launch_call: mutable Dispatch = call
+        def learn_bias(trainer: mutable Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
+            launch_call: mutable Layout::Dispatch = call
             Launch::start(trainer, trainer.kernels.learn_bias, Launch::groups(call.layer.outputs), GROUP_THREADS, (&trainer.workspace.state.address).cast[uintptr], (&trainer.workspace.chunk.address).cast[uintptr], (&launch_call).cast[uintptr], 0, 0)
 
         """
@@ -512,12 +512,12 @@ module Matrices:
         sums to the total in order, so the total is what adding them step by
         step would give.
         """
-        def add_losses(trainer: mutable Trainer&, plan: ChunkPlan) -> i32 can[Unsafe.PointerCast]:
+        def add_losses(trainer: mutable Trainer&, plan: Layout::ChunkPlan) -> i32 can[Unsafe.PointerCast]:
             status: i32 = sum_steps(trainer, plan)
             status if status != 0 else add_step_sums(trainer, plan)
 
         # Sums each step's squared errors into the step's slot after the total, one block per step.
-        def sum_steps(trainer: Trainer&, plan: ChunkPlan) -> i32 can[Unsafe.PointerCast]:
+        def sum_steps(trainer: Trainer&, plan: Layout::ChunkPlan) -> i32 can[Unsafe.PointerCast]:
             requires plan.steps > 0
             count: mutable u32 = plan.signal_stride
             step_sums: mutable uintptr = trainer.workspace.losses.address + size_of(f64)
@@ -525,7 +525,7 @@ module Matrices:
             Launch::start(trainer, trainer.kernels.sum_step_squares, plan.steps, CHUNK_THREADS, (&trainer.workspace.squares.address).cast[uintptr], (&count).cast[uintptr], (&step_sums).cast[uintptr], (&shares).cast[uintptr], 0)
 
         # Adds the steps' sums to the total in slot zero, step after step.
-        def add_step_sums(trainer: Trainer&, plan: ChunkPlan) -> i32 can[Unsafe.PointerCast]:
+        def add_step_sums(trainer: Trainer&, plan: Layout::ChunkPlan) -> i32 can[Unsafe.PointerCast]:
             step_sums: mutable uintptr = trainer.workspace.losses.address + size_of(f64)
             steps: mutable u32 = plan.steps
             total: mutable uintptr = trainer.workspace.losses.address

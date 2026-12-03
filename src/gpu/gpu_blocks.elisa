@@ -42,24 +42,24 @@ module BlockStore:
             filled.status
 
         # Where the chunk buffer keeps each network's squared failures of one step: after the frames, the signals and the recorded rates.
-        def squares_offset(chunk: ChunkPlan) -> u32:
+        def squares_offset(chunk: Layout::ChunkPlan) -> u32:
             (chunk.capture_offset.usize() + Plan::capture_count(chunk)).u32()
 
         # Queues the copy of every network's frames and signals to the chunk buffer, which has room for the squared failures after them.
-        def stage_chunk(trainer: mutable Trainer&, chunk: ChunkPlan, inputs: uintptr, signals: uintptr) -> i32:
+        def stage_chunk(trainer: mutable Trainer&, chunk: Layout::ChunkPlan, inputs: uintptr, signals: uintptr) -> i32:
             status: mutable i32 = Buffer::reserve[f32](&trainer.workspace.chunk, squares_offset(chunk).usize() + (chunk.network_count * chunk.signal_stride).usize())
             status <- Driver::copy_to_device_async(trainer.workspace.chunk.address, inputs, Plan::frame_count(chunk) * size_of(f32), trainer.stream) if status == 0
             status <- Driver::copy_to_device_async(Buffer::float_at(&trainer.workspace.chunk, chunk.signal_offset), signals, Plan::signal_count(chunk) * size_of(f32), trainer.stream) if status == 0
             status
 
         # Writes every block's layers to the host's copy of the table and queues its copy to the device.
-        def stage_table(workspace: mutable BlockWorkspace&, stream: uintptr, layers: LayerLayout&, chunk: ChunkPlan, plan: BlockPlan) -> i32 can[Unsafe.PointerCast]:
+        def stage_table(workspace: mutable BlockWorkspace&, stream: uintptr, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan) -> i32 can[Unsafe.PointerCast]:
             entries: usize = BlockTable::entry_count(chunk, plan).usize()
-            status: mutable i32 = Pinned::reserve[BlockLayer](&workspace.staged_table, entries)
-            status <- Buffer::reserve[BlockLayer](&workspace.table, entries) if status == 0
+            status: mutable i32 = Pinned::reserve[BlockLayout::Layer](&workspace.staged_table, entries)
+            status <- Buffer::reserve[BlockLayout::Layer](&workspace.table, entries) if status == 0
             if status == 0:
-                BlockTable::fill((workspace.staged_table.address.cast[mutable BlockLayer&] can Unsafe.PointerCast), layers, chunk, plan, squares_offset(chunk))
-            Driver::copy_to_device_async(workspace.table.address, workspace.staged_table.address, entries * size_of(BlockLayer), stream) if status == 0 else status
+                BlockTable::fill((workspace.staged_table.address.cast[mutable BlockLayout::Layer&] can Unsafe.PointerCast), layers, chunk, plan, squares_offset(chunk))
+            Driver::copy_to_device_async(workspace.table.address, workspace.staged_table.address, entries * size_of(BlockLayout::Layer), stream) if status == 0 else status
 
     private:
         def smaller(left: usize, right: usize) -> usize:
@@ -68,15 +68,15 @@ module BlockStore:
 module BlockLaunch:
     public:
         # Launches the phases `plan` asks of one block, for every network, in the order a block runs them.
-        def block(trainer: Trainer&, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> i32 can[Unsafe.PointerCast]:
+        def block(trainer: Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
             kernels: BlockKernels = trainer.kernels.blocks
-            status: mutable i32 = forward_pass(trainer, plan, sizes, call) if BlockPhases::asks(plan, TAPES_PHASE) else 0
-            status <- reverse_pass(trainer, plan, sizes, call) if status == 0 and BlockPhases::asks(plan, REVERSE_PHASE)
-            status <- BlockStart::spread(trainer, kernels.calibrate, sizes.networks * sizes.neurons, call) if status == 0 and BlockPhases::asks(plan, CALIBRATE_PHASE)
-            status <- BlockStart::spread(trainer, kernels.whiten, sizes.networks * sizes.batch * sizes.neurons, call) if status == 0 and BlockPhases::asks(plan, WHITEN_PHASE)
-            status <- partial_gradients(trainer, plan, sizes, call) if status == 0 and BlockPhases::asks(plan, GRADIENT_PHASE)
-            status <- BlockStart::spread(trainer, kernels.gather, sizes.networks * sizes.parameters, call) if status == 0 and BlockPhases::asks(plan, GRADIENT_PHASE)
-            BlockStart::spread(trainer, kernels.step, sizes.networks * sizes.parameters, call) if status == 0 and BlockPhases::asks(plan, STEP_PHASE) else status
+            status: mutable i32 = forward_pass(trainer, plan, sizes, call) if BlockPhases::asks(plan, BlockPhases::TAPES) else 0
+            status <- reverse_pass(trainer, plan, sizes, call) if status == 0 and BlockPhases::asks(plan, BlockPhases::REVERSE)
+            status <- BlockStart::spread(trainer, kernels.calibrate, sizes.networks * sizes.neurons, call) if status == 0 and BlockPhases::asks(plan, BlockPhases::CALIBRATE)
+            status <- BlockStart::spread(trainer, kernels.whiten, sizes.networks * sizes.batch * sizes.neurons, call) if status == 0 and BlockPhases::asks(plan, BlockPhases::WHITEN)
+            status <- partial_gradients(trainer, plan, sizes, call) if status == 0 and BlockPhases::asks(plan, BlockPhases::GRADIENT)
+            status <- BlockStart::spread(trainer, kernels.gather, sizes.networks * sizes.parameters, call) if status == 0 and BlockPhases::asks(plan, BlockPhases::GRADIENT)
+            BlockStart::spread(trainer, kernels.step, sizes.networks * sizes.parameters, call) if status == 0 and BlockPhases::asks(plan, BlockPhases::STEP) else status
 
     private:
         """
@@ -87,24 +87,24 @@ module BlockLaunch:
         layer's weights from a transposed copy, which a thread per weight
         makes first.
         """
-        def forward_pass(trainer: Trainer&, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> i32 can[Unsafe.PointerCast]:
+        def forward_pass(trainer: Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
             kernels: BlockKernels = trainer.kernels.blocks
             return SpanLaunch::forward(trainer, sizes, call) if BlockPhases::spans(plan)
-            width: u32 = wavefront_width(kernels.forward_wavefront_limit, sizes) if plan.feeds_back == 0 and plan.passes == BlockPasses.Wavefronts else 0
+            width: u32 = wavefront_width(kernels.forward_wavefront_limit, sizes) if plan.feeds_back == 0 and plan.passes == BlockHost::Passes.Wavefronts else 0
             transposed: i32 = BlockStart::spread(trainer, kernels.transpose, sizes.networks * BlockBuffer::weight_count(sizes), call)
             BlockStart::launch(trainer, kernels.forward_wavefront if width != 0 else kernels.forward, sizes.networks * sizes.batch, width if width != 0 else SAMPLE_THREADS, call) if transposed == 0 else transposed
 
         # The reverse: as a span where the settled plan says so, else with a block of threads per sample, as a wavefront where the network fits one and a layer at a time where not.
-        def reverse_pass(trainer: Trainer&, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> i32 can[Unsafe.PointerCast]:
+        def reverse_pass(trainer: Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
             kernels: BlockKernels = trainer.kernels.blocks
             return SpanLaunch::reverse(trainer, sizes, call) if BlockPhases::spans(plan)
-            width: u32 = wavefront_width(kernels.reverse_wavefront_limit, sizes) if plan.passes == BlockPasses.Wavefronts else 0
+            width: u32 = wavefront_width(kernels.reverse_wavefront_limit, sizes) if plan.passes == BlockHost::Passes.Wavefronts else 0
             BlockStart::launch(trainer, kernels.reverse_wavefront if width != 0 else kernels.reverse, sizes.networks * sizes.batch, width if width != 0 else SAMPLE_THREADS, call)
 
         # Every parameter's partial gradients: a span's multiplies where the settled plan says so, else a block of threads per part of each tile.
-        def partial_gradients(trainer: Trainer&, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> i32 can[Unsafe.PointerCast]:
+        def partial_gradients(trainer: Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
             return SpanLaunch::gradient(trainer, sizes, call) if BlockPhases::spans(plan)
-            BlockStart::launch(trainer, trainer.kernels.blocks.gradient, sizes.networks * sizes.tiles * GRADIENT_PARTS, TILE_PART_THREADS, call)
+            BlockStart::launch(trainer, trainer.kernels.blocks.gradient, sizes.networks * sizes.tiles * GradientTiles::PARTS, TILE_PART_THREADS, call)
 
         """
         How many threads a sample's block of threads takes in a wavefront:
@@ -112,9 +112,9 @@ module BlockLaunch:
         one: where a value of every neuron does not fit in shared memory, or
         where the kernel allows fewer threads in a block.
         """
-        def wavefront_width(limit: u32, sizes: BlockSizes) -> u32:
-            width: u32 = (sizes.neurons + WAVEFRONT_GROUP - 1) / WAVEFRONT_GROUP * WAVEFRONT_GROUP
-            width if sizes.neurons <= WAVEFRONT_NEURONS and width <= limit else 0
+        def wavefront_width(limit: u32, sizes: BlockHost::Sizes) -> u32:
+            width: u32 = (sizes.neurons + WavefrontSizes::GROUP - 1) / WavefrontSizes::GROUP * WavefrontSizes::GROUP
+            width if sizes.neurons <= WavefrontSizes::NEURONS and width <= limit else 0
 
 module BlockRun:
     public:
@@ -125,14 +125,14 @@ module BlockRun:
         the chunk where the blocks were taped, and `trajectory`, where it is
         not zero, the recorded layer's rates at every step.
         """
-        def run(trainer: mutable Trainer&, layers: LayerLayout&, chunk: ChunkPlan, plan: BlockPlan, inputs: uintptr, signals: uintptr, losses: mutable f32&, trajectory: uintptr) -> i32 can[Unsafe.PointerCast]:
+        def run(trainer: mutable Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, inputs: uintptr, signals: uintptr, losses: mutable f32&, trajectory: uintptr) -> i32 can[Unsafe.PointerCast]:
             requires plan.length > 0 and chunk.steps > 0
-            sizes: BlockSizes = BlockBuffer::sizes(layers, chunk, plan)
+            sizes: BlockHost::Sizes = BlockBuffer::sizes(layers, chunk, plan)
             status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
             status <- BlockStore::reserve(&trainer.workspace.blocks.values, trainer.stream, BlockBuffer::value_count(sizes).usize(), BlockBuffer::tapes_start(sizes).usize()) if status == 0
             status <- BlockStore::stage_chunk(trainer, chunk, inputs, signals) if status == 0
             status <- BlockStore::stage_table(&trainer.workspace.blocks, trainer.stream, layers, chunk, plan) if status == 0
-            status <- zero_losses(trainer, sizes) if status == 0 and BlockPhases::asks(plan, TAPES_PHASE)
+            status <- zero_losses(trainer, sizes) if status == 0 and BlockPhases::asks(plan, BlockPhases::TAPES)
             for block in 0..<BlockTable::count(chunk, plan) |status|:
                 status <- BlockLaunch::block(trainer, plan, sizes, BlockTable::call_for(chunk, plan, sizes, block)) if status == 0
             status <- read_losses(trainer, chunk, sizes, losses) if status == 0
@@ -144,7 +144,7 @@ module BlockRun:
 
     private:
         # Starts each network's samples' losses at zero.
-        def zero_losses(trainer: Trainer&, sizes: BlockSizes) -> i32:
+        def zero_losses(trainer: Trainer&, sizes: BlockHost::Sizes) -> i32:
             status: mutable i32 = 0
             for network in 0..<sizes.networks |status|:
                 status <- Driver::zero_async(Buffer::float_at(&trainer.workspace.blocks.values, BlockBuffer::losses(sizes, network)), sizes.batch.usize() * size_of(f32), trainer.stream) if status == 0
@@ -155,7 +155,7 @@ module BlockRun:
         waits for them, and hands out each network's mean squared failure:
         its samples' losses added in order, over its outputs of every step.
         """
-        def read_losses(trainer: mutable Trainer&, chunk: ChunkPlan, sizes: BlockSizes, losses: mutable f32&) -> i32 can[Unsafe.PointerCast]:
+        def read_losses(trainer: mutable Trainer&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes, losses: mutable f32&) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = Pinned::reserve[f32](&trainer.workspace.blocks.losses, (sizes.networks * sizes.batch).usize())
             for network in 0..<sizes.networks |status|:
                 status <- Driver::copy_to_host_async(trainer.workspace.blocks.losses.address + (network * sizes.batch).usize() * size_of(f32), Buffer::float_at(&trainer.workspace.blocks.values, BlockBuffer::losses(sizes, network)), sizes.batch.usize() * size_of(f32), trainer.stream) if status == 0

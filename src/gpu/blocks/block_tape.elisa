@@ -21,9 +21,9 @@ struct Member:
 module BlockTape:
     public:
         # A layer's work `step` steps into its block.
-        def at_step(layer: BlockLayer, block: BlockCall, step: u32) -> Dispatch:
-            call: Dispatch = layer.call
-            Dispatch{
+        def at_step(layer: BlockLayout::Layer, block: BlockLayout::Block, step: u32) -> Layout::Dispatch:
+            call: Layout::Dispatch = layer.call
+            Layout::Dispatch{
                 layer: call.layer,
                 batch: call.batch,
                 input: call.input + step * block.input_stride if call.external_input != 0 else call.input,
@@ -45,9 +45,9 @@ module BlockTape:
             }
 
         # The block as network `network` sees it: its own entries of the table, its own losses and its own number.
-        def for_network(block: BlockCall, network: u32) -> BlockCall:
+        def for_network(block: BlockLayout::Block, network: u32) -> BlockLayout::Block:
             requires network < block.population.networks
-            BlockCall{..block, first_layer: block.first_layer + network * block.layer_count, losses: block.losses + network * block.population.loss_stride, population: BlockPopulation{..block.population, network: network}}
+            BlockLayout::Block{..block, first_layer: block.first_layer + network * block.layer_count, losses: block.losses + network * block.population.loss_stride, population: BlockLayout::Population{..block.population, network: network}}
 
         # The network and place of element `index` of a launch that covers `count` elements of each network.
         def member(index: u32, count: u32) -> Member:
@@ -55,25 +55,25 @@ module BlockTape:
             Member{network: index / count, index: index % count}
 
         # The batch every network of the block trains on.
-        def batch_of(block: BlockCall, layers: BlockLayer&) -> u32:
+        def batch_of(block: BlockLayout::Block, layers: BlockLayout::Layer&) -> u32:
             layers[block.first_layer].call.batch
 
         # How many tiles one network's gradient has.
-        def tile_count(block: BlockCall, layers: BlockLayer&) -> u32:
+        def tile_count(block: BlockLayout::Block, layers: BlockLayout::Layer&) -> u32:
             for position in block.first_layer..<block.first_layer + block.layer_count |total: u32 = 0| -> total:
                 total <- total + GradientTiles::count(layers[position].call.layer.outputs, layers[position].call.layer.inputs)
 
         # Where a tape that starts at `part` keeps the first neuron of `sample` at `step`.
-        def taped(part: u32, call: Dispatch, step: u32, sample: u32) -> u32:
+        def taped(part: u32, call: Layout::Dispatch, step: u32, sample: u32) -> u32:
             part + (step * call.batch + sample) * call.layer.outputs
 
         # Where in the table the layer of neuron `index` of the network lies.
-        def layer_of_neuron(layers: BlockLayer&, block: BlockCall, index: u32) -> u32:
+        def layer_of_neuron(layers: BlockLayout::Layer&, block: BlockLayout::Block, index: u32) -> u32:
             for position in block.first_layer..<block.first_layer + block.layer_count |found: u32 = block.first_layer| -> found:
                 found <- position if layers[position].first_neuron <= index else found
 
         # Where in the table the layer of parameter `index` of the network lies.
-        def layer_of_parameter(layers: BlockLayer&, block: BlockCall, index: u32) -> u32:
+        def layer_of_parameter(layers: BlockLayout::Layer&, block: BlockLayout::Block, index: u32) -> u32:
             for position in block.first_layer..<block.first_layer + block.layer_count |found: u32 = block.first_layer| -> found:
                 found <- position if layers[position].first_parameter <= index else found
 
@@ -82,11 +82,11 @@ module BlockTape:
             Lane{sample: Gpu::block_in_grid() % batch, index: Gpu::thread_in_block(), width: Gpu::threads_per_block()}
 
         # Leaves a supervised layer's squared failure of neuron `index` in the chunk; only that layer has room for them.
-        def keep_square(chunk: mutable f32&, call: Dispatch, index: u32, square: f32) -> void:
+        def keep_square(chunk: mutable f32&, call: Layout::Dispatch, index: u32, square: f32) -> void:
             if call.supervised != 0:
                 chunk[call.squares + index] <- square
 
         # Adds the squared failures of the sample's outputs, which start at `first`, to its loss at `loss`.
-        def add_loss(chunk: mutable f32&, call: Dispatch, tape: mutable f32&, loss: u32, first: u32) -> void:
+        def add_loss(chunk: mutable f32&, call: Layout::Dispatch, tape: mutable f32&, loss: u32, first: u32) -> void:
             tape[loss] <- for output in 0..<call.layer.outputs |total: f32 = tape[loss]| -> total:
                 total <- total + chunk[call.squares + first + output]

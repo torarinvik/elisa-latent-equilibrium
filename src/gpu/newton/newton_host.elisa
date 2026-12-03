@@ -38,7 +38,7 @@ module Newton:
         # What the kernels are told for `networks` networks of `layer_count` layers each, read from the host's copy of the table: a launch that writes the held gradients, with no bound and no decay.
         def call_for(trainer: Trainer&, networks: u32, layer_count: u32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
             requires ready(trainer, networks, layer_count)
-            table: BlockLayer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayer&] can Unsafe.PointerCast)
+            table: BlockLayout::Layer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast)
             NewtonLayout::Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(table, layer_count), factors: NewtonLayout::factors_in(table, 0, layer_count), stride: NewtonLayout::stride_of(table, 0, layer_count), target: NewtonLayout::Target.Held, bound: 0.0, decay: 0.0, network: 0, damping: 0.0, correction: 1.0}
 
         # What the kernels are told for the inversion of network `network`'s factors under `damping`, their running means at `correction` of their final weight.
@@ -112,7 +112,7 @@ module Newton:
 
         # Whether every layer of the call's networks, which share their layers' sizes, is narrow.
         def narrow(trainer: Trainer&, call: NewtonLayout::Call) -> bool can[Unsafe.PointerCast]:
-            table: BlockLayer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayer&] can Unsafe.PointerCast)
+            table: BlockLayout::Layer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast)
             for layer in 0..<call.layer_count |fits: bool = true| -> fits:
                 fits <- fits and table[layer].call.layer.outputs <= Narrow::WIDEST and table[layer].call.layer.inputs < Narrow::WIDEST
 
@@ -128,7 +128,7 @@ module Newton:
             launch(trainer, trainer.kernels.blocks.newton.second, Launch::groups(call.networks * call.parameters), GROUP_THREADS, call) if first == 0 else first
 
         # How many parameters one network's `layer_count` layers have: each neuron's weights and its bias.
-        def parameters(table: BlockLayer&, layer_count: u32) -> u32:
+        def parameters(table: BlockLayout::Layer&, layer_count: u32) -> u32:
             for layer in 0..<layer_count |total: u32 = 0| -> total:
                 total <- total + table[layer].call.layer.outputs * (table[layer].call.layer.inputs + 1)
 
@@ -148,7 +148,7 @@ module Newton:
             inputs: i32
 
         def shape_of(trainer: Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> Shape can[Unsafe.PointerCast]:
-            table: BlockLayer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayer&] can Unsafe.PointerCast)
+            table: BlockLayout::Layer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast)
             Shape{parts: NewtonLayout::parts_of(table, call, network, layer), outputs: table[NewtonLayout::place(call, network, layer)].call.layer.outputs.i32(), inputs: (table[NewtonLayout::place(call, network, layer)].call.layer.inputs + 1).i32()}
 
         def at(trainer: Trainer&, place: u32) -> uintptr:

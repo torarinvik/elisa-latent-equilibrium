@@ -123,7 +123,7 @@ struct Integration:
     eta_backward: f32
     # What each update multiplies the weights by first: one less eta times the weight decay.
     weight_keep: f32
-    alignment: AlignmentPlan
+    alignment: Layout::AlignmentPlan
 
 """
 One chunk's size, and where its parts start in the chunk buffer, counted
@@ -165,7 +165,7 @@ struct NetworkStrides:
 
 # One layer's work for one step of every network. `call` describes the first network.
 struct PopulationDispatch:
-    call: Dispatch
+    call: Layout::Dispatch
     strides: NetworkStrides
 
 module Message:
@@ -199,7 +199,7 @@ module Message:
 
 module Shape:
     public:
-        def build(layers: LayerLayout&, layer_count: u32, network_count: u32, state_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, rule: Integration) -> ChunkShape:
+        def build(layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, state_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, rule: Integration) -> ChunkShape:
             requires layer_count > 0 and network_count > 0
             input_stride: u32 = batch * layers[0].inputs
             signal_stride: u32 = batch * layers[layer_count - 1].outputs
@@ -236,12 +236,12 @@ module Shape:
             shape.network_count * shape.steps * shape.capture_stride
 
         # One layer's work for one step of every network.
-        def dispatch_for(layers: LayerLayout&, shape: ChunkShape, index: u32, step: u32) -> PopulationDispatch:
+        def dispatch_for(layers: Layout::LayerLayout&, shape: ChunkShape, index: u32, step: u32) -> PopulationDispatch:
             requires index < shape.layer_count
             first: bool = index == 0
             last: bool = index + 1 == shape.layer_count
             PopulationDispatch{
-                call: Dispatch{
+                call: Layout::Dispatch{
                     layer: layers[index],
                     batch: shape.batch,
                     input: step * shape.input_stride if first else layers[index - 1].rates,
@@ -272,12 +272,12 @@ module Shape:
             }
 
         # Sums one step's squared errors into that step's loss, for each network.
-        def step_reduction(shape: ChunkShape, step: u32) -> LossReduction:
-            LossReduction{squares: shape.square_offset, loss: shape.loss_offset + step, count: shape.signal_stride, steps: 1, square_stride: shape.signal_stride, loss_stride: shape.steps + 1}
+        def step_reduction(shape: ChunkShape, step: u32) -> Layout::LossReduction:
+            Layout::LossReduction{squares: shape.square_offset, loss: shape.loss_offset + step, count: shape.signal_stride, steps: 1, square_stride: shape.signal_stride, loss_stride: shape.steps + 1}
 
         # Sums each network's step losses into its chunk loss, which follows them.
-        def chunk_reduction(shape: ChunkShape) -> LossReduction:
-            LossReduction{squares: shape.loss_offset, loss: shape.loss_offset + shape.steps, count: shape.steps, steps: 1, square_stride: shape.steps + 1, loss_stride: shape.steps + 1}
+        def chunk_reduction(shape: ChunkShape) -> Layout::LossReduction:
+            Layout::LossReduction{squares: shape.loss_offset, loss: shape.loss_offset + shape.steps, count: shape.steps, steps: 1, square_stride: shape.steps + 1, loss_stride: shape.steps + 1}
 
         # Where network `network` keeps its chunk loss.
         def chunk_loss_of(shape: ChunkShape, network: u32) -> u32:

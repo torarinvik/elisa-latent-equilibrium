@@ -69,14 +69,14 @@ const SUMS_PART: u32 = 2
 One piece of work for `threads` threads, or for `threads` threadgroups in a
 sweep. A reducing segment reads `reduction` and the others read `every`.
 `timed_slot` names the timing slot of a segment that runs in a command
-buffer of its own, else it is ABSENT. The order matches `layout.h`.
+buffer of its own, else it is Layout::ABSENT. The order matches `layout.h`.
 """
 struct Segment:
     kind: u32
     threads: u32
     timed_slot: u32
     every: PopulationDispatch
-    reduction: LossReduction
+    reduction: Layout::LossReduction
 
 # A run of segments that one dispatch covers.
 struct Slot:
@@ -126,7 +126,7 @@ module Schedule:
         Writes the chunk's segments to `segments`, slot by slot, and returns
         where each slot's segments lie. The caller frees the table's slots.
         """
-        def build(layers: LayerLayout&, shape: ChunkShape, segments: uintptr, timed: bool) -> SlotTable can[Unsafe.PointerCast]:
+        def build(layers: Layout::LayerLayout&, shape: ChunkShape, segments: uintptr, timed: bool) -> SlotTable can[Unsafe.PointerCast]:
             table: uintptr = calloc(segment_limit(shape) + 1, size_of(Slot))
             count: u32 =
                 ledger: uintptr = calloc(ledger_length(shape), size_of(u32))
@@ -162,7 +162,7 @@ module Schedule:
             value
 
         # Whether a segment of some layer fills the device.
-        def fills_device(layers: LayerLayout&, shape: ChunkShape) -> bool:
+        def fills_device(layers: Layout::LayerLayout&, shape: ChunkShape) -> bool:
             for layer in 0..<shape.layer_count |filled: bool = false| -> filled:
                 filled <- filled or work_of(Shape::dispatch_for(layers, shape, layer, 0)) >= WORK_THAT_FILLS_DEVICE
 
@@ -171,7 +171,7 @@ module Schedule:
             every.strides.count.u64() * every.call.batch.u64() * every.call.layer.inputs.u64() * every.call.layer.outputs.u64()
 
         # The samples each threadgroup of a sweep takes: as many as SWEEP_THREADS lanes give the widest layer, as `kernels.h` reckons.
-        def sweep_samples(layers: LayerLayout&, shape: ChunkShape) -> u32:
+        def sweep_samples(layers: Layout::LayerLayout&, shape: ChunkShape) -> u32:
             larger(1, SWEEP_THREADS / widest_layer(layers, shape))
 
         """
@@ -179,27 +179,27 @@ module Schedule:
         sweep, and whose layers each give every neuron a thread of a sweep's
         threadgroup at once.
         """
-        def sweeps_network(layers: LayerLayout&, shape: ChunkShape) -> bool:
+        def sweeps_network(layers: Layout::LayerLayout&, shape: ChunkShape) -> bool:
             shape.network_count == 1 and widest_layer(layers, shape) <= SWEEP_THREADS and weight_count(layers, shape) * shape.batch.u64() <= WORK_THAT_SWEEPS
 
         # The most inputs or outputs any layer has.
-        def widest_layer(layers: LayerLayout&, shape: ChunkShape) -> u32:
+        def widest_layer(layers: Layout::LayerLayout&, shape: ChunkShape) -> u32:
             for layer in 0..<shape.layer_count |widest: u32 = 1| -> widest:
                 widest <- larger(widest, larger(layers[layer].inputs, layers[layer].outputs))
 
         # The weights of every layer of one network.
-        def weight_count(layers: LayerLayout&, shape: ChunkShape) -> u64:
+        def weight_count(layers: Layout::LayerLayout&, shape: ChunkShape) -> u64:
             for layer in 0..<shape.layer_count |total: u64 = 0| -> total:
                 total <- total + weights_of(layers[layer])
 
-        def weights_of(layer: LayerLayout) -> u64:
+        def weights_of(layer: Layout::LayerLayout) -> u64:
             layer.inputs.u64() * layer.outputs.u64()
 
         """
         Counts each slot's segments with the `counting` planner, lays the slots
         out one after another, then writes the segments. Returns the slot count.
         """
-        def fill(counting: Planner, layers: LayerLayout&, shape: ChunkShape, segments: uintptr) -> u32 can[Unsafe.PointerCast]:
+        def fill(counting: Planner, layers: Layout::LayerLayout&, shape: ChunkShape, segments: uintptr) -> u32 can[Unsafe.PointerCast]:
             requires counting.segments == 0 and counting.highest == 0
             lay_out((counting.table.cast[mutable Slot&] can Unsafe.PointerCast), walk(counting, layers, shape).highest)
             _ = memset(counting.ledger, 0, ledger_length(shape) * size_of(u32))
@@ -213,24 +213,24 @@ module Schedule:
                 slots[slot].count <- 0
 
         # Visits every segment of the chunk in the order the model defines. Returns the planner as the visit leaves it.
-        def walk(planner: Planner, layers: LayerLayout&, shape: ChunkShape) -> Planner can[Unsafe.PointerCast]:
+        def walk(planner: Planner, layers: Layout::LayerLayout&, shape: ChunkShape) -> Planner can[Unsafe.PointerCast]:
             stepped: Planner = for step in 0..<shape.steps |state: Planner = planner| -> state:
                 state <- walk_step(state, layers, shape, step)
             place(stepped, reducing(layers, shape, Shape::chunk_reduction(shape)), summing(shape, SUMS_PART)) if shape.supervised != 0 else stepped
 
-        def walk_step(planner: Planner, layers: LayerLayout&, shape: ChunkShape, step: u32) -> Planner can[Unsafe.PointerCast]:
+        def walk_step(planner: Planner, layers: Layout::LayerLayout&, shape: ChunkShape, step: u32) -> Planner can[Unsafe.PointerCast]:
             advanced: Planner = sweep_step(planner, layers, shape, step) if planner.sweeps else walk_layers(planner, layers, shape, step)
             place(advanced, reducing(layers, shape, Shape::step_reduction(shape, step)), summing(shape, SQUARES_PART)) if shape.supervised != 0 else advanced
 
-        def walk_layers(planner: Planner, layers: LayerLayout&, shape: ChunkShape, step: u32) -> Planner can[Unsafe.PointerCast]:
+        def walk_layers(planner: Planner, layers: Layout::LayerLayout&, shape: ChunkShape, step: u32) -> Planner can[Unsafe.PointerCast]:
             for layer in 0..<shape.layer_count |state: Planner = planner| -> state:
-                state <- walk_layer(state, Shape::dispatch_for(layers, shape, layer, step), layer, step + 1 == shape.steps, layer * SEGMENTS_PER_LAYER if planner.timed and step == 0 else ABSENT)
+                state <- walk_layer(state, Shape::dispatch_for(layers, shape, layer, step), layer, step + 1 == shape.steps, layer * SEGMENTS_PER_LAYER if planner.timed and step == 0 else Layout::ABSENT)
 
         """
         Places a step's forward passes and feedback, through every layer, in one
         slot after every slot so far, then each layer's updates after them.
         """
-        def sweep_step(planner: Planner, layers: LayerLayout&, shape: ChunkShape, step: u32) -> Planner can[Unsafe.PointerCast]:
+        def sweep_step(planner: Planner, layers: Layout::LayerLayout&, shape: ChunkShape, step: u32) -> Planner can[Unsafe.PointerCast]:
             swept: Planner =
                 slot: u32 = planner.highest + 1
                 runs: u32 =
@@ -239,28 +239,28 @@ module Schedule:
                 for layer in 0..<shape.layer_count |state: Planner = planner| -> state:
                     state <- sweep_layer(state, Shape::dispatch_for(layers, shape, layer, step), layer, step + 1 == shape.steps, slot, runs)
             for layer in 0..<shape.layer_count |state: Planner = swept| -> state:
-                state <- learn_layer(state, Shape::dispatch_for(layers, shape, layer, step), layer, ABSENT)
+                state <- learn_layer(state, Shape::dispatch_for(layers, shape, layer, step), layer, Layout::ABSENT)
 
         # Places a layer's piece of the sweep in `slot`, with its feedback where the layer feeds back.
         def sweep_layer(planner: Planner, every: PopulationDispatch, layer: u32, final_step: bool, slot: u32, runs: u32) -> Planner can[Unsafe.PointerCast]:
             feeds_back: bool = Layout::feeds_back(every.call, final_step)
-            segment: Segment = Segment{kind: SWEEP_WORK if feeds_back else SWEEP_SILENT_WORK, threads: every.strides.count * runs, timed_slot: ABSENT, every: every, reduction: no_reduction()}
+            segment: Segment = Segment{kind: SWEEP_WORK if feeds_back else SWEEP_SILENT_WORK, threads: every.strides.count * runs, timed_slot: Layout::ABSENT, every: every, reduction: no_reduction()}
             place_in(planner, segment, joined(advancing(every.call, layer), feeding_back(layer)) if feeds_back else advancing(every.call, layer), slot)
 
-        # `first_timed_slot` is the layer's first timing slot where its segments are timed, else ABSENT.
+        # `first_timed_slot` is the layer's first timing slot where its segments are timed, else Layout::ABSENT.
         def walk_layer(planner: mutable Planner, every: PopulationDispatch, layer: u32, final_step: bool, first_timed_slot: u32) -> Planner can[Unsafe.PointerCast]:
             planner <- place(planner, working(every, FORWARD_WORK, grouped(every, every.call.batch, every.call.layer.outputs), first_timed_slot), advancing(every.call, layer))
             # A softmax layer's rates depend on all of a sample's potentials, so one thread per sample finishes them.
-            if every.call.layer.activation == SOFTMAX:
+            if every.call.layer.activation == Layout::Activation.Softmax:
                 planner <- place(planner, working(every, SETTLE_WORK, every.call.batch, first_timed_slot), advancing(every.call, layer))
             # A timed step runs every phase, so that each has a time.
-            if first_timed_slot != ABSENT or Layout::feeds_back(every.call, final_step):
+            if first_timed_slot != Layout::ABSENT or Layout::feeds_back(every.call, final_step):
                 planner <- place(planner, working(every, FEEDBACK_WORK, grouped(every, every.call.batch, every.call.layer.inputs), first_timed_slot), feeding_back(layer))
             learn_layer(planner, every, layer, first_timed_slot)
 
         # Places a layer's updates: of its weights, then of its backward weights.
         def learn_layer(planner: mutable Planner, every: PopulationDispatch, layer: u32, first_timed_slot: u32) -> Planner can[Unsafe.PointerCast]:
-            call: Dispatch = every.call
+            call: Layout::Dispatch = every.call
             if call.eta != 0.0:
                 planner <- place(planner, working(every, LEARN_WORK, grouped(every, call.layer.outputs, call.layer.inputs) + call.layer.outputs, first_timed_slot), Access{layer: layer, reads: ERRORS_PART, writes: WEIGHTS_PART, reads_below: RATES_PART, reads_above: 0, chunk_writes: 0})
             place(planner, working(every, LEARN_BACKWARD_WORK, call.layer.inputs * call.layer.outputs, first_timed_slot), Access{layer: layer, reads: PULL_PART | CORRECTED_PART, writes: BACKWARD_PART, reads_below: 0, reads_above: 0, chunk_writes: 0}) if Layout::learns_backward_weights(call) else planner
@@ -280,7 +280,7 @@ module Schedule:
             1 if size < 4 else size
 
         # What advancing a layer's neurons touches, whether in the forward pass or in settling.
-        def advancing(call: Dispatch, layer: u32) -> Access:
+        def advancing(call: Layout::Dispatch, layer: u32) -> Access:
             Access{layer: layer, reads: WEIGHTS_PART, writes: RATES_PART | ERRORS_PART | TRACES_PART | CORRECTED_PART, reads_below: RATES_PART, reads_above: FEEDBACK_PART, chunk_writes: SQUARES_PART if call.supervised != 0 else 0}
 
         # What carrying a layer's errors back to its inputs touches.
@@ -298,15 +298,15 @@ module Schedule:
 
         # A segment of `count` threads per network.
         def working(every: PopulationDispatch, kind: u32, count: u32, first_timed_slot: u32) -> Segment:
-            Segment{kind: kind, threads: every.strides.count * count, timed_slot: first_timed_slot + kind if first_timed_slot != ABSENT else ABSENT, every: every, reduction: no_reduction()}
+            Segment{kind: kind, threads: every.strides.count * count, timed_slot: first_timed_slot + kind if first_timed_slot != Layout::ABSENT else Layout::ABSENT, every: every, reduction: no_reduction()}
 
         # The reduction of a segment that does not sum, which it never reads.
-        def no_reduction() -> LossReduction:
-            LossReduction{squares: 0, loss: 0, count: 0, steps: 1, square_stride: 0, loss_stride: 0}
+        def no_reduction() -> Layout::LossReduction:
+            Layout::LossReduction{squares: 0, loss: 0, count: 0, steps: 1, square_stride: 0, loss_stride: 0}
 
         # A segment with one thread per network. Its dispatch is not read.
-        def reducing(layers: LayerLayout&, shape: ChunkShape, reduction: LossReduction) -> Segment:
-            Segment{kind: REDUCE_WORK, threads: shape.network_count, timed_slot: ABSENT, every: Shape::dispatch_for(layers, shape, 0, 0), reduction: reduction}
+        def reducing(layers: Layout::LayerLayout&, shape: ChunkShape, reduction: Layout::LossReduction) -> Segment:
+            Segment{kind: REDUCE_WORK, threads: shape.network_count, timed_slot: Layout::ABSENT, every: Shape::dispatch_for(layers, shape, 0, 0), reduction: reduction}
 
         # Finds the segment's slot, records what it touches there, and counts or writes it.
         def place(planner: Planner, segment: Segment, access: Access) -> Planner can[Unsafe.PointerCast]:

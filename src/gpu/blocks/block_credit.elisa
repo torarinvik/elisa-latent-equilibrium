@@ -16,8 +16,8 @@ struct Neuron:
 module BlockCredit:
     public:
         # Gives one membrane, `index` among its layer's for the batch, what the steps after the block owe it.
-        def start_adjoint(state: mutable f32&, block: BlockCall, layer: BlockLayer, tape: mutable f32&, index: u32) -> void:
-            tape[layer.parts.adjoint + index] <- tape[layer.parts.gains + index % layer.call.layer.outputs] * noted_feature(state, layer, tape, index) if block.probing == 0 and block.boundary == CALIBRATED_BOUNDARY else 0.0
+        def start_adjoint(state: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, index: u32) -> void:
+            tape[layer.parts.adjoint + index] <- tape[layer.parts.gains + index % layer.call.layer.outputs] * noted_feature(state, layer, tape, index) if block.probing == 0 and block.boundary == BlockLayout::Boundary.Calibrated else 0.0
 
         """
         What an output neuron is shown at one step: a probe's noise, the
@@ -26,12 +26,12 @@ module BlockCredit:
         network's own tape of rates, so each network of a population probes
         as it would alone, whatever else the block buffer holds.
         """
-        def output_signal(chunk: mutable f32&, call: Dispatch, block: BlockCall, tape: mutable f32&, index: u32, taped: u32) -> f32:
+        def output_signal(chunk: mutable f32&, call: Layout::Dispatch, block: BlockLayout::Block, tape: mutable f32&, index: u32, taped: u32) -> f32:
             return Noise::value(block.key, taped - block.population.rates_tape - block.population.network * block.population.tape_stride, Noise::scale_for(1.0)) if block.probing != 0
             chunk[call.signal + index] - tape[taped] if call.supervised != 0 else chunk[call.signal + index]
 
         # Joins what one neuron is shown at one step with what its membrane is owed, into its credit, which it returns, and what it owes the step before.
-        def credit_neuron(state: mutable f32&, layer: BlockLayer, call: Dispatch, tape: mutable f32&, neuron: Neuron, signal: f32) -> f32:
+        def credit_neuron(state: mutable f32&, layer: BlockLayout::Layer, call: Layout::Dispatch, tape: mutable f32&, neuron: Neuron, signal: f32) -> f32:
             tape[layer.parts.credits + neuron.taped] <- |state, tape|
                 shares: Shares = shares_of(state, call, neuron.index % call.layer.outputs)
                 prospective: f32 = Rates::slope(call.layer.activation, tape[layer.parts.rates + neuron.taped]) * signal
@@ -47,7 +47,7 @@ module BlockCredit:
         membrane time constant times the state's slope, and that slope moved
         the state, so the two give the slope and the error the neuron was shown.
         """
-        def feature_of(state: mutable f32&, call: Dispatch, index: u32) -> f32:
+        def feature_of(state: mutable f32&, call: Layout::Dispatch, index: u32) -> f32:
             membrane_time: f32 = Training::time_of(state, call.layer.tau_m, index % call.layer.outputs, call.tau_m)
             return 0.0 if membrane_time <= call.dt
             rate_time: f32 = Training::time_of(state, call.layer.tau_r, index % call.layer.outputs, call.tau_r)
@@ -58,7 +58,7 @@ module BlockCredit:
             (lookahead_error - rate_time / membrane_time * shown) / (call.dt / membrane_time)
 
         # The feature of one neuron of one sample, which it also leaves for the gains to learn from.
-        def noted_feature(state: mutable f32&, layer: BlockLayer, tape: mutable f32&, index: u32) -> f32:
+        def noted_feature(state: mutable f32&, layer: BlockLayout::Layer, tape: mutable f32&, index: u32) -> f32:
             feature: f32 = feature_of(state, layer.call, index)
             tape[layer.parts.feature + index] <- feature
             feature
@@ -68,6 +68,6 @@ module BlockCredit:
             lookahead: f32
             leak: f32
 
-        def shares_of(state: mutable f32&, call: Dispatch, output: u32) -> Shares:
+        def shares_of(state: mutable f32&, call: Layout::Dispatch, output: u32) -> Shares:
             membrane_time: f32 = Training::time_of(state, call.layer.tau_m, output, call.tau_m)
             Shares{lookahead: Training::time_of(state, call.layer.tau_r, output, call.tau_r) / membrane_time, leak: call.dt / membrane_time}

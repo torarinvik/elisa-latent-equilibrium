@@ -14,11 +14,11 @@ const SHARED_WIDTH: u32 = 256
 module BlockActivity:
     public:
         # Whether the layer of `call` reads its inputs from shared memory: they come from a layer below that fits there.
-        def holds_inputs(call: Dispatch) -> bool:
+        def holds_inputs(call: Layout::Dispatch) -> bool:
             call.external_input == 0 and call.layer.inputs <= SHARED_WIDTH
 
         # Whether the layer of `call` leaves its rates in shared memory for the layer above.
-        def holds_outputs(call: Dispatch) -> bool:
+        def holds_outputs(call: Layout::Dispatch) -> bool:
             call.layer.outputs <= SHARED_WIDTH
 
         # The half a layer leaves its rates in, from its place among the network's layers.
@@ -37,18 +37,18 @@ module BlockActivity:
         starts at `transposed` in `tape` and holds each input's weights to
         every output together.
         """
-        def weighted(state: f32&, tape: f32&, transposed: u32, call: Dispatch, half: u32, output: u32) -> f32 can[Global.Read]:
+        def weighted(state: f32&, tape: f32&, transposed: u32, call: Layout::Dispatch, half: u32, output: u32) -> f32 can[Global.Read]:
             can Global.Read:
                 return weighted_from(state, tape, transposed, call, half * SHARED_WIDTH, output)
 
         # The same sum, of rates that start at `first_rate` in shared memory.
-        def weighted_from(state: f32&, tape: f32&, transposed: u32, call: Dispatch, first_rate: u32, output: u32) -> f32 can[Global.Read]:
+        def weighted_from(state: f32&, tape: f32&, transposed: u32, call: Layout::Dispatch, first_rate: u32, output: u32) -> f32 can[Global.Read]:
             whole: u32 = call.layer.inputs / 4 * 4
             can Global.Read:
                 return rest(tape, Pair{weight: transposed + output + whole * call.layer.outputs, rate: first_rate + whole}, Shape{stride: call.layer.outputs, count: call.layer.inputs - whole}, fours(tape, Pair{weight: transposed + output, rate: first_rate}, call.layer.outputs, Sum{rounds: whole / 4, start: state[call.layer.bias + output]}))
 
         # Whether the credits of the layer of `call` pass to the layer below through shared memory.
-        def holds_credits(call: Dispatch) -> bool:
+        def holds_credits(call: Layout::Dispatch) -> bool:
             call.layer.outputs <= SHARED_WIDTH
 
         """
@@ -56,12 +56,12 @@ module BlockActivity:
         its weights to its input `input`, summed in the order
         `Products::sum` sums, four products a round.
         """
-        def carried(state: f32&, upper: Dispatch, half: u32, input: u32) -> f32 can[Global.Read]:
+        def carried(state: f32&, upper: Layout::Dispatch, half: u32, input: u32) -> f32 can[Global.Read]:
             can Global.Read:
                 return carried_from(state, upper, half * SHARED_WIDTH, input)
 
         # The same sum, of credits that start at `first_credit` in shared memory.
-        def carried_from(state: f32&, upper: Dispatch, first_credit: u32, input: u32) -> f32 can[Global.Read]:
+        def carried_from(state: f32&, upper: Layout::Dispatch, first_credit: u32, input: u32) -> f32 can[Global.Read]:
             whole: u32 = upper.layer.outputs / 4 * 4
             can Global.Read:
                 return rest_down(state, upper, Pair{weight: upper.layer.weights + whole * upper.layer.inputs + input, rate: first_credit + whole}, fours_down(state, upper, Pair{weight: upper.layer.weights + input, rate: first_credit}, whole / 4))
@@ -99,7 +99,7 @@ module BlockActivity:
                 return summed
 
         # Four products a round down one column of the weights of `upper`, whose rows lie `upper.layer.inputs` apart.
-        def fours_down(state: f32&, upper: Dispatch, start: Pair, rounds: u32) -> f32 can[Global.Read]:
+        def fours_down(state: f32&, upper: Layout::Dispatch, start: Pair, rounds: u32) -> f32 can[Global.Read]:
             step: u32 = upper.layer.inputs
             can Global.Read:
                 total: f32 = for round in 0..<rounds |sum: f32 = 0.0| -> sum:
@@ -109,7 +109,7 @@ module BlockActivity:
                     sum <- sum + state[start.weight + (4 * round + 3) * step] * BlockScratch::read(start.rate + 4 * round + 3)
                 return total
 
-        def rest_down(state: f32&, upper: Dispatch, start: Pair, total: f32) -> f32 can[Global.Read]:
+        def rest_down(state: f32&, upper: Layout::Dispatch, start: Pair, total: f32) -> f32 can[Global.Read]:
             can Global.Read:
                 summed: f32 = for index in 0..<upper.layer.outputs % 4 |sum: f32 = total| -> sum:
                     sum <- sum + state[start.weight + index * upper.layer.inputs] * BlockScratch::read(start.rate + index)

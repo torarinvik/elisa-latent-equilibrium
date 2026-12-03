@@ -1,197 +1,196 @@
 """
 Data layouts shared by the GPU hosts and their kernels. The hosts pass these
-structs to kernels by value, and Python fills `LayerLayout` through the C
+structs to kernels by value, and Python fills `Layout::LayerLayout` through the C
 interface, so every field is 32 bits wide and the order matches `layout.h`,
 which the Metal kernels read.
 """
 include "../noise.elisa"
 include "../adam.elisa"
 
-# The offset of a part a layer does not have.
-const ABSENT: u32 = 0xFFFFFFFF
-
-# The activations, numbered as the CPU backend numbers them.
-const HYPERBOLIC_TANGENT: u32 = 1
-const LOGISTIC: u32 = 2
-const RECTIFIER: u32 = 3
-const SOFTMAX: u32 = 4
-const LEAKY_RECTIFIER: u32 = 5
-const EXPONENTIAL_LINEAR: u32 = 6
-const SOFTPLUS: u32 = 7
-
-# The slope of the leaky rectifier below zero.
-const LEAK: f32 = 0.01
-
-"""
-Where a layer with backward weights keeps what Phaseless Alignment Learning
-needs: the aligned weights, shaped as the backward weights, each neuron's
-rate change over the step, and the noise each input's neuron received. Each
-is ABSENT where the layer has no backward weights.
-"""
-struct AlignmentLayout:
-    aligned: u32
-    rate_change: u32
-    input_noise: u32
-
-"""
-How a chunk runs Adam, where `stepping` is one: how many Adam steps the
-network took before the chunk, how the second moments decay, and what keeps
-a step finite where a second moment is zero.
-"""
-struct AdamLayout:
-    stepping: u32
-    first_step: u32
-    second_decay: f32
-    epsilon: f32
-
-"""
-Where a layer keeps each forward weight's velocity and then each bias's, and
-Adam's second moments in the same order, or ABSENT where it keeps none. Each
-velocity is multiplied by `momentum` before a step's gradient is added to
-it, or decays by it under Adam. Where `nesterov` is one, a step moves along
-the velocity times momentum plus the gradient instead of the velocity.
-"""
-struct DescentLayout:
-    velocity: u32
-    second_moment: u32
-    momentum: f32
-    nesterov: u32
-    adam: AdamLayout
-    # What the layer multiplies the chunk's learning rate and weight decay by; one leaves them as they are.
-    eta_scale: f32
-
-"""
-Where one layer's buffers start inside the packed model state. `tau_m` and
-`tau_r` hold one time constant per neuron, or are ABSENT to use the call's.
-`backward` holds weights that carry errors to the inputs, with inputs as
-rows, or is ABSENT to use the transposed weights. The next four parts are
-what learning the backward weights keeps: each error's last slope, the
-errors with their second difference scaled out by each time constant, and
-the pull on each input.
-"""
-struct LayerLayout:
-    inputs: u32
-    outputs: u32
-    weights: u32
-    bias: u32
-    soma: u32
-    error_state: u32
-    rates: u32
-    errors: u32
-    feedback: u32
-    activation: u32
-    tau_m: u32
-    tau_r: u32
-    backward: u32
-    error_slope: u32
-    corrected_m: u32
-    corrected_r: u32
-    pull: u32
-    alignment: AlignmentLayout
-    descent: DescentLayout
-
-"""
-How a chunk runs Phaseless Alignment Learning. Neurons below a layer with
-backward weights receive noise of standard deviation `deviation`, and zero
-turns learning by noise off. Aligned weights learn at `rate` and decay by
-`decay`. `seed` and `first_step`, the network's step count when the chunk
-starts, pick the noise.
-"""
-struct AlignmentPlan:
-    deviation: f32
-    rate: f32
-    decay: f32
-    seed: u32
-    first_step: u32
-
-"""
-What one layer's step needs of Phaseless Alignment Learning. `scale` is the
-noise one count of a drawn integer is worth, or zero where learning by noise
-is off. The layer's own neurons receive noise from stream `key` when `noisy`
-is one. `input_key` is the stream of the layer below.
-"""
-struct AlignmentCall:
-    scale: f32
-    rate: f32
-    decay: f32
-    noisy: u32
-    key: u32
-    input_key: u32
-
-# What one layer's step needs of Adam: whether it steps by Adam, the decay of the second moments, epsilon, and the bias corrections of both moments at this step.
-struct AdamCall:
-    stepping: u32
-    second_decay: f32
-    epsilon: f32
-    first_correction: f32
-    second_correction: f32
-
-"""
-Everything a kernel needs to find one chunk's data and settings. A chunk
-trains `network_count` networks of one shape side by side. Network `n` keeps
-its state `n * state_stride` values after the first network's, and its
-frames, signals and recorded rates follow the previous network's in the
-chunk buffer.
-"""
-struct ChunkPlan:
-    network_count: u32
-    state_stride: u32
-    layer_count: u32
-    batch: u32
-    steps: u32
-    input_stride: u32
-    signal_offset: u32
-    signal_stride: u32
-    capture_offset: u32
-    capture_stride: u32
-    record_layer: u32
-    supervised: u32
-    dt: f32
-    tau_m: f32
-    tau_r: f32
-    eta: f32
-    eta_backward: f32
-    # What each update multiplies the weights by first: one less eta times the weight decay.
-    weight_keep: f32
-    alignment: AlignmentPlan
-
-# One layer's work for one step. The flags are 32-bit so the layout matches C.
-struct Dispatch:
-    layer: LayerLayout
-    batch: u32
-    input: u32
-    signal: u32
-    squares: u32
-    capture: u32
-    external_input: u32
-    external_signal: u32
-    supervised: u32
-    recording: u32
-    dt: f32
-    tau_m: f32
-    tau_r: f32
-    eta: f32
-    eta_backward: f32
-    # What each update multiplies the weights by first: one less eta times the weight decay.
-    weight_keep: f32
-    alignment: AlignmentCall
-    adam: AdamCall
-
-"""
-One sum per network over `count` values, written to that network's `loss`.
-Network `n` keeps its values `n * square_stride` after the first network's
-and its loss `n * loss_stride` after the first network's.
-"""
-struct LossReduction:
-    squares: u32
-    loss: u32
-    count: u32
-    steps: u32
-    square_stride: u32
-    loss_stride: u32
-
 module Layout:
     public:
+        # The offset of a part a layer does not have.
+        const ABSENT: u32 = 0xFFFFFFFF
+
+        # How a neuron's prospective potential becomes its rate, numbered as the CPU backend numbers the activations.
+        const enum Activation of u32:
+            Linear = 0
+            HyperbolicTangent = 1
+            Logistic = 2
+            Rectifier = 3
+            Softmax = 4
+            LeakyRectifier = 5
+            ExponentialLinear = 6
+            Softplus = 7
+
+        """
+        Where a layer with backward weights keeps what Phaseless Alignment Learning
+        needs: the aligned weights, shaped as the backward weights, each neuron's
+        rate change over the step, and the noise each input's neuron received. Each
+        is ABSENT where the layer has no backward weights.
+        """
+        struct AlignmentLayout:
+            aligned: u32
+            rate_change: u32
+            input_noise: u32
+
+        """
+        How a chunk runs Adam, where `stepping` is one: how many Adam steps the
+        network took before the chunk, how the second moments decay, and what keeps
+        a step finite where a second moment is zero.
+        """
+        struct AdamLayout:
+            stepping: u32
+            first_step: u32
+            second_decay: f32
+            epsilon: f32
+
+        """
+        Where a layer keeps each forward weight's velocity and then each bias's, and
+        Adam's second moments in the same order, or ABSENT where it keeps none. Each
+        velocity is multiplied by `momentum` before a step's gradient is added to
+        it, or decays by it under Adam. Where `nesterov` is one, a step moves along
+        the velocity times momentum plus the gradient instead of the velocity.
+        """
+        struct DescentLayout:
+            velocity: u32
+            second_moment: u32
+            momentum: f32
+            nesterov: u32
+            adam: AdamLayout
+            # What the layer multiplies the chunk's learning rate and weight decay by; one leaves them as they are.
+            eta_scale: f32
+
+        """
+        Where one layer's buffers start inside the packed model state. `tau_m` and
+        `tau_r` hold one time constant per neuron, or are ABSENT to use the call's.
+        `backward` holds weights that carry errors to the inputs, with inputs as
+        rows, or is ABSENT to use the transposed weights. The next four parts are
+        what learning the backward weights keeps: each error's last slope, the
+        errors with their second difference scaled out by each time constant, and
+        the pull on each input.
+        """
+        struct LayerLayout:
+            inputs: u32
+            outputs: u32
+            weights: u32
+            bias: u32
+            soma: u32
+            error_state: u32
+            rates: u32
+            errors: u32
+            feedback: u32
+            activation: Activation
+            tau_m: u32
+            tau_r: u32
+            backward: u32
+            error_slope: u32
+            corrected_m: u32
+            corrected_r: u32
+            pull: u32
+            alignment: AlignmentLayout
+            descent: DescentLayout
+
+        """
+        How a chunk runs Phaseless Alignment Learning. Neurons below a layer with
+        backward weights receive noise of standard deviation `deviation`, and zero
+        turns learning by noise off. Aligned weights learn at `rate` and decay by
+        `decay`. `seed` and `first_step`, the network's step count when the chunk
+        starts, pick the noise.
+        """
+        struct AlignmentPlan:
+            deviation: f32
+            rate: f32
+            decay: f32
+            seed: u32
+            first_step: u32
+
+        """
+        What one layer's step needs of Phaseless Alignment Learning. `scale` is the
+        noise one count of a drawn integer is worth, or zero where learning by noise
+        is off. The layer's own neurons receive noise from stream `key` when `noisy`
+        is one. `input_key` is the stream of the layer below.
+        """
+        struct AlignmentCall:
+            scale: f32
+            rate: f32
+            decay: f32
+            noisy: u32
+            key: u32
+            input_key: u32
+
+        # What one layer's step needs of Adam: whether it steps by Adam, the decay of the second moments, epsilon, and the bias corrections of both moments at this step.
+        struct AdamCall:
+            stepping: u32
+            second_decay: f32
+            epsilon: f32
+            first_correction: f32
+            second_correction: f32
+
+        """
+        Everything a kernel needs to find one chunk's data and settings. A chunk
+        trains `network_count` networks of one shape side by side. Network `n` keeps
+        its state `n * state_stride` values after the first network's, and its
+        frames, signals and recorded rates follow the previous network's in the
+        chunk buffer.
+        """
+        struct ChunkPlan:
+            network_count: u32
+            state_stride: u32
+            layer_count: u32
+            batch: u32
+            steps: u32
+            input_stride: u32
+            signal_offset: u32
+            signal_stride: u32
+            capture_offset: u32
+            capture_stride: u32
+            record_layer: u32
+            supervised: u32
+            dt: f32
+            tau_m: f32
+            tau_r: f32
+            eta: f32
+            eta_backward: f32
+            # What each update multiplies the weights by first: one less eta times the weight decay.
+            weight_keep: f32
+            alignment: AlignmentPlan
+
+        # One layer's work for one step. The flags are 32-bit so the layout matches C.
+        struct Dispatch:
+            layer: LayerLayout
+            batch: u32
+            input: u32
+            signal: u32
+            squares: u32
+            capture: u32
+            external_input: u32
+            external_signal: u32
+            supervised: u32
+            recording: u32
+            dt: f32
+            tau_m: f32
+            tau_r: f32
+            eta: f32
+            eta_backward: f32
+            # What each update multiplies the weights by first: one less eta times the weight decay.
+            weight_keep: f32
+            alignment: AlignmentCall
+            adam: AdamCall
+
+        """
+        One sum per network over `count` values, written to that network's `loss`.
+        Network `n` keeps its values `n * square_stride` after the first network's
+        and its loss `n * loss_stride` after the first network's.
+        """
+        struct LossReduction:
+            squares: u32
+            loss: u32
+            count: u32
+            steps: u32
+            square_stride: u32
+            loss_stride: u32
+
         # One layer's work for one step of a chunk.
         def dispatch_for(layers: LayerLayout&, plan: ChunkPlan, index: u32, step: u32) -> Dispatch:
             requires index < plan.layer_count
