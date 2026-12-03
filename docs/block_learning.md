@@ -17,6 +17,7 @@ block.
 | `damping=`, `curvature_decay=`, `probe_every=` | For `"gauss_newton"`: each layer's gradient is divided by a Kronecker-factored Gauss-Newton matrix estimated from random probes of the block's reverse, one every `probe_every` blocks (4 by default), with running means that decay by `curvature_decay`, and damped by `damping` (0.01 by default), relative to the mean curvature. It needs NumPy. |
 | `trust=` | For `"gauss_newton"`: replays each block and keeps its step only where the block's loss is lower; the damping halves after a kept step, down to `damping_floor`, and quadruples after a refused one. Off by default, since the replay costs a forward pass per block. |
 | `damping_floor=`, `step_bound=` | For `"gauss_newton"`: the least damping, relative to the mean curvature (0.01 by default), and the largest root mean square of a layer's step before `eta` (0.005 by default; `None` for no bound). A few probes leave directions of little curvature poorly measured, and an unbounded step along them can throw a layer into saturation. With the bound met, `eta` times `step_bound` is how far a layer moves per block, so the two are set together for each task. |
+| `matrix_precision=` | `"single"` by default. `"half"` lets the matrix products of blocks that run as spans on CUDA and ROCm round their operands to half precision and sum their terms in single precision; the tapes, the scans along time and the step stay in single precision. |
 
 ## Gauss-Newton steps
 

@@ -49,11 +49,11 @@ class BlockMethods:
 
         matrix_precision="half" lets the matrix products of blocks that run
         as spans on CUDA and ROCm read their operands rounded to half
-        precision and sum their terms in single precision, which a GPU's
-        matrix units take several times faster. The tapes, the scans along
-        time and the step stay in single precision. "single" keeps every
-        product in single precision; the other backends take "half" as
-        "single".
+        precision and sum their terms in single precision, so that the
+        matrix library may take them on a GPU's half-precision matrix units.
+        The tapes, the scans along time and the step stay in single
+        precision. "single" keeps every product in single precision; the
+        other backends take "half" as "single".
         """
         return train_blocks(self, inputs, targets, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta,
                             boundary=boundary, forgetting=forgetting, whiten=whiten, whiten_cut=whiten_cut,
