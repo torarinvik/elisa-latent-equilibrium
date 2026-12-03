@@ -118,13 +118,15 @@ and a thread finds its network from its place in the launch.
 1. The forward pass takes every sample through the block's steps and
    tapes each layer's rates. One threadgroup has one sample. Where no
    error neuron hears from the layer above, as with the zero boundary, and
-   two steps of every neuron's rates fit in the threadgroup's memory, the
-   pass runs as a wavefront
+   the network has at most 1,024 neurons and the device allows a thread
+   for each in one threadgroup, the pass runs as a wavefront
    ([`src/gpu/blocks/block_wavefront.elisa`](../src/gpu/blocks/block_wavefront.elisa)):
    a thread per neuron, and every layer advances at once, each a step
-   behind the layer below, reading the rates that layer left in the
-   threadgroup's memory on the tick before. A block of S steps through L
-   layers then takes S + L − 1 rounds of barriers rather than S × L.
+   behind the layer below. Each tick every layer reads the rates the layer
+   below left in the threadgroup's memory on the tick before, and after a
+   barrier leaves its own in their place, one value per neuron. A block of
+   S steps through L layers then takes S + L − 1 rounds of barriers rather
+   than S × L.
    Otherwise its threads share out each layer's neurons and meet at a
    barrier before the next layer reads what they wrote, the layer's rates
    passing up through the threadgroup's memory too; a layer wider than 256

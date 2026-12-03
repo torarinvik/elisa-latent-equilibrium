@@ -153,15 +153,24 @@ class BlockLearning(unittest.TestCase):
         if importlib.util.find_spec("numpy") is not None:
             choices.append(dict(boundary="zero", optimizer="gauss_newton", eta=1.0, probe_every=1))
         for choice in choices:
-            results = []
-            for layer_by_layer in (0, 1):
-                with mock.patch.object(_blocks, "_LAYER_BY_LAYER", layer_by_layer):
-                    model, losses = network(), []
-                    for _ in range(3):
-                        model.reset_state()
-                        losses.append(model.train_blocks(INPUTS, TARGETS, block=5, **choice, **INTEGRATION))
-                    results.append((losses, parameters(model)))
-            self.assertEqual(results[0], results[1], msg=str(choice))
+            self.assert_both_passes_agree(WIDTHS, choice)
+
+    def test_a_network_of_more_than_512_neurons_takes_the_wavefronts_with_the_same_bits(self):
+        """The wavefronts keep one value of each neuron in shared memory, so a network of up to 1,024 neurons fits."""
+        self.assert_both_passes_agree((2, 500, 30, 3), dict(boundary="zero", optimizer="adam", eta=.05))
+
+    def assert_both_passes_agree(self, widths, choice):
+        """Trains a network of `widths` with the wavefronts allowed and with the layers taken one at a time, from the
+        same start, and checks that every loss and parameter is the same."""
+        results = []
+        for layer_by_layer in (0, 1):
+            with mock.patch.object(_blocks, "_LAYER_BY_LAYER", layer_by_layer):
+                model, losses = MultilayerGLE.from_widths(BATCH, widths, seed=0, device="metal"), []
+                for _ in range(3):
+                    model.reset_state()
+                    losses.append(model.train_blocks(INPUTS, TARGETS, block=5, **choice, **INTEGRATION))
+                results.append((losses, parameters(model)))
+        self.assertEqual(results[0], results[1], msg=f"{widths} {choice}")
 
     def test_a_softmax_output_learns_in_blocks(self):
         """Each sample holds its own steady input, and the network learns to name the sample."""

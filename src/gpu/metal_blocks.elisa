@@ -296,9 +296,8 @@ module Blocks:
         """
         How many threads a sample's threadgroup takes in a wavefront: one
         per neuron, in whole SIMD groups. Zero where the network does not
-        fit one: where two steps of every neuron's values do not fit in
-        shared memory, or where the device allows fewer threads in a
-        threadgroup.
+        fit one: where a value of every neuron does not fit in shared
+        memory, or where the device allows fewer threads in a threadgroup.
         """
         def wavefront_width(pipeline: Pipeline, sizes: BlockSizes) -> u32:
             width: u32 = (sizes.neurons + WAVEFRONT_GROUP - 1) / WAVEFRONT_GROUP * WAVEFRONT_GROUP
