@@ -466,9 +466,10 @@ and takes a layer's step in two more; where no layer has more than 128
 neurons or inputs, kernels take them instead, a thread per value and one
 launch for every layer and network, since the matrix library takes longer
 to be asked for so small a product than the product takes. With
-`matrix_precision="half"` or `"plain_half"`, a layer with 256 neurons and 256 inputs or more
-takes its fold's two products and its step's two with half-precision
-operands: each operand is narrowed by a power of two of its own, as a
+`matrix_precision="half"` or `"plain_half"`, a layer with at least 256
+neurons and 256 inputs on CUDA, and 1,024 of each on ROCm, where narrowing
+costs more beside the products, takes its fold's two products and its
+step's two with half-precision operands: each operand is narrowed by a power of two of its own, as a
 span's are, into regions at the start of the half buffer that the
 operands take in turn, and each product sums in single precision. A fold
 narrows the probe's gradient once for both of its products, which add to

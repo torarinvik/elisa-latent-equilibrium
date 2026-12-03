@@ -109,6 +109,9 @@ module Driver:
         # How many solvers invert the Gauss-Newton step's factors at once, each on a stream of its own: one, since the solver takes a run's decompositions in one call.
         const SOLVER_LANES: u32 = 1
 
+        # The fewest neurons, and inputs with the biases as one more, of a layer whose Gauss-Newton fold and step take their products with half-precision operands where a call asks for them: from this width on the products save more than narrowing their operands takes, which on ROCm is wider than on CUDA, since narrowing costs more there beside the products.
+        const NEWTON_HALVED_FROM: i32 = 1024
+
         # The device memory the solvers work in: `each` bytes for every lane, lane after lane from `address` on.
         struct SolverWork:
             address: uintptr

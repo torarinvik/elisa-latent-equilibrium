@@ -17,6 +17,10 @@ WIDE_WIDTHS = (2, 140, 3)
 # sizes, so one call of the solver decomposes both layers' factors, beside the calls for the first
 # layer's and the last one's.
 SOLVED_WIDTHS = (2, 260, 260, 260, 3)
+# The fewest neurons and inputs of a layer whose fold and step take half-precision products, each driver's
+# NEWTON_HALVED_FROM, and hidden layers wide enough for the layers between them to take such products.
+HALVED_FROM = {"cuda": 256, "rocm": 1024}.get(BLOCK_DEVICE, 256)
+HALVED_WIDTHS = (2, HALVED_FROM + 4, HALVED_FROM + 4, HALVED_FROM + 4, 3)
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 NEWTON = dict(optimizer="gauss_newton", eta=1.0, probe_every=2, boundary="zero")
 # A half-precision operand keeps eleven significant bits, and a step's two products read four narrowed operands, so
@@ -91,9 +95,9 @@ class DeviceNewton(unittest.TestCase):
         solver's inverses close to the host's. One call keeps the comparison to the step's own rounding: each later
         call trains from parameters the step moved, which spreads that rounding through the network."""
         options = dict(damping=1.0, matrix_precision="half", calls=1)
-        start = parameters(MultilayerGLE.from_widths(BATCH, SOLVED_WIDTHS, seed=0, device=BLOCK_DEVICE).state_dict())
-        losses, weights, _ = trained(True, STEPS, SOLVED_WIDTHS, **options)
-        expected_losses, expected_weights, _ = trained(False, STEPS, SOLVED_WIDTHS, **options)
+        start = parameters(MultilayerGLE.from_widths(BATCH, HALVED_WIDTHS, seed=0, device=BLOCK_DEVICE).state_dict())
+        losses, weights, _ = trained(True, STEPS, HALVED_WIDTHS, **options)
+        expected_losses, expected_weights, _ = trained(False, STEPS, HALVED_WIDTHS, **options)
         self.assert_relatively_close(losses, expected_losses, "losses")
         self.assert_relatively_close([end - begun for end, begun in zip(weights, start)],
                                      [end - begun for end, begun in zip(expected_weights, start)], "moves")
@@ -115,9 +119,9 @@ class DeviceNewton(unittest.TestCase):
             return newton(training, move, *arguments)
 
         with mock.patch.object(GPUTraining, "newton", narrowed_anew):
-            losses, weights, _ = trained(True, STEPS // 4, SOLVED_WIDTHS, **options)
+            losses, weights, _ = trained(True, STEPS // 4, HALVED_WIDTHS, **options)
         self.assertEqual(len(written), 4)
-        expected_losses, expected_weights, _ = trained(True, STEPS // 4, SOLVED_WIDTHS, **options)
+        expected_losses, expected_weights, _ = trained(True, STEPS // 4, HALVED_WIDTHS, **options)
         self.assert_close(losses, expected_losses, 6, "losses")
         self.assert_close(weights, expected_weights, 6, "parameters")
 

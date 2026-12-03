@@ -150,11 +150,7 @@ module Newton:
 
         # Whether a layer of `shape` takes its fold's and step's products with half-precision operands where they are `products`: where it is wide enough that the products save more than narrowing their operands takes.
         def halved(shape: Shape, products: BlockHost::Products) -> bool:
-            BlockHost::in_half_precision(products) and shape.outputs >= HalfMoves::NARROWEST and shape.inputs >= HalfMoves::NARROWEST
-
-        # The fewest neurons, and inputs with the biases as one more, of a layer whose fold's and step's products take half-precision operands where the call asks for them.
-        const module HalfMoves:
-            NARROWEST: i32 = 256
+            BlockHost::in_half_precision(products) and shape.outputs >= Driver::NEWTON_HALVED_FROM and shape.inputs >= Driver::NEWTON_HALVED_FROM
 
         # The move `action` on the gradients of the networks `shared` describes.
         def taken(trainer: Host::Trainer&, shared: NewtonLayout::Call, action: Move) -> i32 can[Unsafe.PointerCast]:
