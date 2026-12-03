@@ -51,6 +51,21 @@ extern hipblasSetStream(handle: uintptr, stream: uintptr) -> i32
 # result <- scale * left * right + keep * result, on column-major device matrices.
 # `scale` and `keep` are host addresses of one 32-bit float each.
 extern hipblasSgemm(handle: uintptr, left_operation: i32, right_operation: i32, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, right: uintptr, right_stride: i32, keep: uintptr, result: uintptr, result_stride: i32) -> i32
+# As the multiply above for `count` products at once: product `p` reads its operands and writes its result `p` strides after the first's.
+extern hipblasSgemmStridedBatched(handle: uintptr, left_operation: i32, right_operation: i32, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, left_apart: i64, right: uintptr, right_stride: i32, right_apart: i64, keep: uintptr, result: uintptr, result_stride: i32, result_apart: i64, count: i32) -> i32
+
+# The shape of each of `count` products: a result of `rows` by `columns` summed over `inner` terms.
+struct PartShape:
+    rows: i32
+    columns: i32
+    inner: i32
+    count: i32
+
+# How many values apart successive products' left operands, right operands and results start.
+struct PartStrides:
+    left: i64
+    right: i64
+    result: i64
 
 module Driver:
     public:
@@ -178,6 +193,15 @@ module Driver:
         """
         def multiply(handle: uintptr, transpose_left: bool, transpose_right: bool, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, right: uintptr, right_stride: i32, keep: uintptr, result: uintptr, result_stride: i32) -> i32:
             hipblasSgemm(handle, operation(transpose_left), operation(transpose_right), rows, columns, inner, scale, left, left_stride, right, right_stride, keep, result, result_stride)
+
+        """
+        `count` products of one shape in one call: product `p` multiplies the
+        matrices `p * apart.left` and `p * apart.right` values after `left`
+        and `right` into the one `p * apart.result` values after `result`,
+        with the left operand as it stands and the right one transposed.
+        """
+        def multiply_parts(handle: uintptr, shape: PartShape, scale: uintptr, left: uintptr, right: uintptr, keep: uintptr, result: uintptr, apart: PartStrides) -> i32:
+            hipblasSgemmStridedBatched(handle, operation(false), operation(true), shape.rows, shape.columns, shape.inner, scale, left, shape.rows, apart.left, right, shape.columns, apart.right, keep, result, shape.rows, apart.result, shape.count)
 
     private:
         const STREAM_NON_BLOCKING: u32 = 1

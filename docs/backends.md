@@ -139,7 +139,7 @@ whole chunk in one command buffer; the CUDA and ROCm host
 same launches on its stream and waits once, after the chunk's last block.
 Both lay out the block buffer and the table of layers as
 [`src/gpu/blocks/block_host.elisa`](../src/gpu/blocks/block_host.elisa)
-says, and each block takes at most one launch per phase. Each launch
+says, and each block takes at most one launch per phase, spans aside. Each launch
 covers every network of a population: the table of layers holds each
 block's layers network by network, each entry pointing at its network's
 state and its share of the block buffer, and a thread finds its network
@@ -188,6 +188,41 @@ the kernel itself allows in one block.
    parts in order and divides by the batch.
 6. The step moves the parameters, plainly, along their velocities or by
    Adam.
+
+On CUDA and ROCm a block of 64 steps or more with the zero boundary takes
+its forward pass, its reverse and its gradient as spans
+([`src/gpu/blocks/block_span.elisa`](../src/gpu/blocks/block_span.elisa) and
+[`src/gpu/gpu_spans.elisa`](../src/gpu/gpu_spans.elisa)): each layer in
+turn is taken over the whole span of the block's steps. The weights stay
+still over a block and a layer hears only from the layer below, so cuBLAS
+or hipBLAS multiplies the layer's weights with the taped rates of the
+layer below for every step and sample at once, which leaves every neuron's
+weighted inputs where its rates go. A launch then scans each neuron of
+each sample through the steps: its soma follows its weighted inputs by a
+first-order linear recurrence, with nothing left to sum. The reverse takes
+the layers from the output down the same way, a multiply carrying the
+layer above's credits through its weights and a scan joining them with
+what each membrane is owed. The gradient is one batched multiply per
+layer, of each part of the block's inputs with its credits, and a launch
+that sums the biases' share; a thread per parameter adds the parts in
+order as it adds a tile's eight.
+
+A scan's recurrences are linear, so a neuron's steps need not run in one
+go. Where a layer has too few neurons and samples to keep the GPU busy,
+each neuron's steps are shared out among up to 32 threads of one block of
+threads. Every thread first finds what its segment alone would leave from
+a start of nothing, the threads meet at a barrier, and each then starts
+from what the segments before it left and takes its own steps for good. A
+block of threads takes at least 16 neighbouring neurons, a segment's
+threads side by side, so neighbouring threads read neighbouring values of
+each step.
+
+Spans take a few launches per layer whatever the block's length, where a
+wavefront's rounds of barriers grow with it. Shorter blocks, and blocks
+whose error neurons hear from the layer above, keep the passes above, as
+every block does on Metal. The sums of a product are not taken in the
+order of a pass a layer at a time, so spans agree with the other passes to
+rounding and not to the bit.
 
 On Metal, a chunk that leaves the weights still, as `predict`, `evaluate`
 and any call with `eta=0` and no momentum, Adam or alignment do, runs only

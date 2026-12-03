@@ -23,6 +23,14 @@ const WHITEN_PHASE: u32 = 8
 const GRADIENT_PHASE: u32 = 16
 const STEP_PHASE: u32 = 32
 
+# How a plan's passes run: as the host finds fastest, always a layer at a time, as spans where the host has them, or as wavefronts where the network fits them and else a layer at a time.
+const FASTEST_PASSES: u32 = 0
+const LAYER_PASSES: u32 = 1
+const SPAN_PASSES: u32 = 2
+const WAVEFRONT_PASSES: u32 = 3
+# The fewest steps of a block that the fastest passes take as a span: a span's launches cost the same whatever the block's length, a wavefront's work grows with it.
+const SPAN_STEPS: u32 = 64
+
 # The tapes in the order the block buffer holds them: the rates, the credits, and the smoothed credits.
 const RATES_TAPE: u32 = 0
 const CREDITS_TAPE: u32 = 1
@@ -34,10 +42,9 @@ phases every block runs, what the reverse starts from, whether it runs a
 probe on noise seeded with `seed`, whether the chunk's first block follows
 the block before it in time, whether the hidden layers' error neurons hear
 from the layers above, whether the signals are targets, which layer's rates
-are recorded (none past the last), whether the forward pass and the reverse
-take the layers one at a time even where the network fits a wavefront,
-how the gains forget, and how credits are whitened. Python fills it through the C interface, so every field is
-32 bits wide.
+are recorded (none past the last), how the forward pass and the reverse
+run, how the gains forget, and how credits are whitened. Python fills it
+through the C interface, so every field is 32 bits wide.
 """
 struct BlockPlan:
     length: u32
@@ -49,14 +56,15 @@ struct BlockPlan:
     feeds_back: u32
     supervised: u32
     record_layer: u32
-    layer_by_layer: u32
+    passes: u32
     forgetting: f32
     whitening: Whitening
 
 """
 How many networks train side by side, how many neurons and parameters one
 network has, its batch, the steps of a full block, the tiles of its
-gradient, and how many tapes a call needs: the rates; the credits where it
+gradient, the most parts a block's gradient is summed in, and how many
+tapes a call needs: the rates; the credits where it
 reverses, whitens or sums a gradient; and the smoothed credits where
 whitening lifts the credits above them.
 """
@@ -67,6 +75,7 @@ struct BlockSizes:
     batch: u32
     steps: u32
     tiles: u32
+    parts: u32
     tapes: u32
 
 module BlockPhases:
@@ -75,10 +84,29 @@ module BlockPhases:
         def asks(plan: BlockPlan, phase: u32) -> bool:
             (plan.phases & phase) != 0
 
+        """
+        `plan` with its passes settled for a host that has spans or has
+        none: spans where the host has them, no error neuron hears from
+        the layer above, and the plan asks for them or leaves the choice
+        open with blocks of SPAN_STEPS steps or more; else a layer at a
+        time where it asks for that, and else wavefronts.
+        """
+        def settled(plan: BlockPlan, has_spans: bool) -> BlockPlan:
+            spanning: bool = has_spans and plan.feeds_back == 0 and (plan.passes == SPAN_PASSES or (plan.passes == FASTEST_PASSES and plan.length >= SPAN_STEPS))
+            BlockPlan{..plan, passes: SPAN_PASSES if spanning else LAYER_PASSES if plan.passes == LAYER_PASSES else WAVEFRONT_PASSES}
+
+        # Whether a settled plan's blocks run as spans.
+        def spans(plan: BlockPlan) -> bool:
+            plan.passes == SPAN_PASSES
+
 module BlockBuffer:
     public:
         def sizes(layers: LayerLayout&, chunk: ChunkPlan, plan: BlockPlan) -> BlockSizes:
-            BlockSizes{networks: chunk.network_count, neurons: neurons_below(layers, chunk.layer_count), parameters: parameters_below(layers, chunk.layer_count), batch: chunk.batch, steps: plan.length, tiles: tiles_below(layers, chunk.layer_count), tapes: tapes_needed(plan, chunk.dt)}
+            BlockSizes{networks: chunk.network_count, neurons: neurons_below(layers, chunk.layer_count), parameters: parameters_below(layers, chunk.layer_count), batch: chunk.batch, steps: plan.length, tiles: tiles_below(layers, chunk.layer_count), parts: parts_for(plan, plan.length * chunk.batch, parameters_below(layers, chunk.layer_count)), tapes: tapes_needed(plan, chunk.dt)}
+
+        # How many parts the gradient of a block of `rows` rows of steps and samples is summed in: a span's own count, else the tiles' fixed one.
+        def parts_for(plan: BlockPlan, rows: u32, parameters: u32) -> u32:
+            GradientParts::count(rows, parameters) if BlockPhases::spans(plan) and parameters > 0 else GRADIENT_PARTS
 
         # How many values one network keeps from call to call. Every network's lie first.
         def kept_count(sizes: BlockSizes) -> u32:
@@ -86,7 +114,7 @@ module BlockBuffer:
 
         # How many values of one network's share belong to one call, its tapes left out: those that depend on the batch, its weights transposed, and its partial gradients.
         def call_count(sizes: BlockSizes) -> u32:
-            3 * sizes.batch * sizes.neurons + sizes.batch + weight_count(sizes) + GRADIENT_PARTS * sizes.parameters
+            3 * sizes.batch * sizes.neurons + sizes.batch + weight_count(sizes) + sizes.parts * sizes.parameters
 
         # How many weights one network has: its parameters but the biases, one per neuron.
         def weight_count(sizes: BlockSizes) -> u32:
@@ -199,8 +227,15 @@ module BlockTable:
                 learns_gains: flag(block > 0 or plan.continues != 0),
                 forgetting: plan.forgetting,
                 whitening: plan.whitening,
-                population: BlockPopulation{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes), rates_tape: BlockBuffer::tapes_start(sizes), tape_stride: BlockBuffer::tape_length(sizes), network: 0}
+                population: BlockPopulation{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes), rates_tape: BlockBuffer::tapes_start(sizes), tape_stride: BlockBuffer::tape_length(sizes), network: 0},
+                span: BlockSpan{layer: 0, segments: 1},
+                split: GradientSplit{parts: GradientParts::used(steps_in(chunk, plan, block) * chunk.batch, part_rows(plan, sizes)), rows: part_rows(plan, sizes)} if BlockPhases::spans(plan) else GradientSplit{parts: GRADIENT_PARTS, rows: 0}
             }
+
+        # How many rows of steps and samples each part of a span's gradient takes.
+        def part_rows(plan: BlockPlan, sizes: BlockSizes) -> u32:
+            requires sizes.parts > 0
+            GradientParts::rows_each(plan.length * sizes.batch, sizes.parts)
 
     private:
         # A table entry's block, network, and layer of that network, and where the first network's squared failures lie.

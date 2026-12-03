@@ -53,6 +53,10 @@ struct BlockKernels:
     forward_wavefront: mutable uintptr
     reverse: mutable uintptr
     reverse_wavefront: mutable uintptr
+    span_forward: mutable uintptr
+    span_loss: mutable uintptr
+    span_reverse: mutable uintptr
+    span_bias: mutable uintptr
     calibrate: mutable uintptr
     whiten: mutable uintptr
     gradient: mutable uintptr

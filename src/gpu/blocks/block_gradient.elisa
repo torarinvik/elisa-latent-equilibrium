@@ -55,14 +55,14 @@ module BlockGradient:
                 if square < TILE_THREADS:
                     store(source, tape, square, summed)
 
-        # Adds parameter `local` of `layer` over the parts, whose partial gradients lie `stride` apart, in order, and leaves it over the batch as its gradient.
-        def gather(layer: BlockLayer, tape: mutable f32&, stride: u32, local: u32) -> void:
-            tape[layer.parts.gradient + local] <- summed_parts(tape, layer.parts.partials + local, stride) / layer.call.batch.f32()
+        # Adds parameter `local` of `layer` over the block's parts, whose partial gradients lie a network's parameters apart, in order, and leaves it over the batch as its gradient.
+        def gather(block: BlockCall, layer: BlockLayer, tape: mutable f32&, local: u32) -> void:
+            tape[layer.parts.gradient + local] <- summed_parts(tape, layer.parts.partials + local, block.parameters, block.split.parts) / layer.call.batch.f32()
 
     private:
-        # The parts of one sum, the first at `first` and each `stride` after the one before, added in order.
-        def summed_parts(tape: f32&, first: u32, stride: u32) -> f32:
-            for part in 0..<GRADIENT_PARTS |sum: f32 = 0.0| -> sum:
+        # `count` parts of one sum, the first at `first` and each `stride` after the one before, added in order.
+        def summed_parts(tape: f32&, first: u32, stride: u32, count: u32) -> f32:
+            for part in 0..<count |sum: f32 = 0.0| -> sum:
                 sum <- sum + tape[first + part * stride]
 
         """

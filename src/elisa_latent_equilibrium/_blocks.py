@@ -55,9 +55,10 @@ def _probe_interval(probe_every):
     return probe_every
 
 
-# Whether block passes take the layers one at a time even where the network fits a wavefront; tests set it to
-# compare the two.
-_LAYER_BY_LAYER = 0
+# How block passes run, as the backend numbers the choices: as it finds fastest, a layer at a time, as spans where
+# it has them, or as wavefronts where the network fits them; tests set it to compare them.
+_FASTEST_PASSES, _LAYER_PASSES, _SPAN_PASSES, _WAVEFRONT_PASSES = 0, 1, 2, 3
+_PASSES = _FASTEST_PASSES
 
 
 def _plan(settings, phases, continues, probing=0, seed=0):
@@ -65,7 +66,7 @@ def _plan(settings, phases, continues, probing=0, seed=0):
     error neurons hear from above where the calibrated boundary reads them."""
     return BlockPlan(phases=phases, continues=int(continues), probing=probing, seed=seed % _COUNTER_RANGE,
                      feeds_back=int(settings["boundary"] == _BOUNDARIES["calibrated"]), supervised=1,
-                     record_layer=_NOTHING_RECORDED, layer_by_layer=_LAYER_BY_LAYER, **settings)
+                     record_layer=_NOTHING_RECORDED, passes=_PASSES, **settings)
 
 
 def _credit_phases(settings):

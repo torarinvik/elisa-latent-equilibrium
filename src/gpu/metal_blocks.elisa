@@ -73,7 +73,7 @@ module Blocks:
         # The forward pass: as a wavefront where no error neuron hears from the layer above and the network fits one, else a layer at a time.
         def forward_pass(trainer: Trainer&, encoder: uintptr, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: BlockPipelines = trainer.pipelines.blocks
-            width: u32 = wavefront_width(kernels.forward_wavefront, sizes) if plan.feeds_back == 0 and plan.layer_by_layer == 0 else 0
+            width: u32 = wavefront_width(kernels.forward_wavefront, sizes) if plan.feeds_back == 0 and plan.passes == WAVEFRONT_PASSES else 0
             if width != 0:
                 dispatch(trainer, encoder, Pipeline{state: kernels.forward_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
             else:
@@ -82,7 +82,7 @@ module Blocks:
         # The reverse: as a wavefront where the network fits one, else a layer at a time.
         def reverse_pass(trainer: Trainer&, encoder: uintptr, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: BlockPipelines = trainer.pipelines.blocks
-            width: u32 = wavefront_width(kernels.reverse_wavefront, sizes) if plan.layer_by_layer == 0 else 0
+            width: u32 = wavefront_width(kernels.reverse_wavefront, sizes) if plan.passes == WAVEFRONT_PASSES else 0
             if width != 0:
                 dispatch(trainer, encoder, Pipeline{state: kernels.reverse_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
             else:

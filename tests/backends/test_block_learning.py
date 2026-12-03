@@ -167,8 +167,8 @@ class BlockLearning(unittest.TestCase):
         """Trains a network of `widths` with the wavefronts allowed and with the layers taken one at a time, from the
         same start, and checks that every loss and parameter is the same."""
         results = []
-        for layer_by_layer in (0, 1):
-            with mock.patch.object(_blocks, "_LAYER_BY_LAYER", layer_by_layer):
+        for passes in (_blocks._WAVEFRONT_PASSES, _blocks._LAYER_PASSES):
+            with mock.patch.object(_blocks, "_PASSES", passes):
                 model, losses = MultilayerGLE.from_widths(BATCH, widths, seed=0, device=BLOCK_DEVICE), []
                 for _ in range(3):
                     model.reset_state()

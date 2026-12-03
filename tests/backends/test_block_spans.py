@@ -1,0 +1,101 @@
+"""Block passes as spans on CUDA and ROCm: each layer over all of a block's steps, to rounding as a layer at a time."""
+import importlib.util
+from math import sin
+import unittest
+from unittest import mock
+
+from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
+from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE, _blocks
+
+HAS_SPANS = BLOCK_DEVICE in ("cuda", "rocm")
+# Forty steps are enough for a scan to share a neuron's steps out among four segments.
+NETWORKS, BATCH, WIDTHS, STEPS = 2, 3, (2, 7, 5, 3), 40
+INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
+CHOICES = [dict(optimizer="sgd", eta=.05, momentum=.5), dict(optimizer="adam", eta=.01),
+           dict(optimizer="sgd", eta=.05, whiten=1.0, whiten_cut=.2, whiten_band=.2)]
+if importlib.util.find_spec("numpy") is not None:
+    CHOICES.append(dict(optimizer="gauss_newton", eta=1.0, probe_every=2))
+
+
+def inputs_of(network=0):
+    return [[[sin(.7 * step + sample + feature + network) for feature in range(WIDTHS[0])] for sample in range(BATCH)]
+            for step in range(STEPS)]
+
+
+def targets_of(network=0):
+    return [[[.5 * sin(.3 * step + 2 * sample + output - network) for output in range(WIDTHS[-1])]
+             for sample in range(BATCH)] for step in range(STEPS)]
+
+
+def parameters(checkpoint):
+    """Every weight and bias of one network's checkpoint, in order."""
+    return [value for layer in checkpoint["layers"] for name in ("weights", "bias") for value in layer[name]]
+
+
+def trained(passes, block, choice, **options):
+    """A network's losses and parameters after three calls on the same sequence with its block passes run as `passes`."""
+    with mock.patch.object(_blocks, "_PASSES", passes):
+        model, losses = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE, **options), []
+        for _ in range(3):
+            model.reset_state()
+            losses.append(model.train_blocks(inputs_of(), targets_of(), block=block, boundary="zero", **choice,
+                                             **INTEGRATION))
+    return losses, parameters(model.state_dict())
+
+
+@unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
+class BlockSpans(unittest.TestCase):
+    def assert_close(self, one, other, places, message):
+        self.assertEqual(len(one), len(other), msg=message)
+        for left, right in zip(one, other):
+            self.assertAlmostEqual(left, right, places=places, msg=message)
+
+    @unittest.skipUnless(HAS_SPANS, "spans need the CUDA or ROCm host")
+    def test_spans_learn_as_the_passes_a_layer_at_a_time(self):
+        """One block of four segments, blocks of two segments with a short last one, and blocks of one segment,
+        each with every way to step, a softmax output among them."""
+        for block in (STEPS, 17, 5):
+            for choice in CHOICES:
+                for options in ({}, dict(output_activation="softmax")):
+                    with self.subTest(block=block, **choice, **options):
+                        losses, weights = trained(_blocks._SPAN_PASSES, block, choice, **options)
+                        expected_losses, expected_weights = trained(_blocks._LAYER_PASSES, block, choice, **options)
+                        self.assert_close(losses, expected_losses, 6, "losses")
+                        self.assert_close(weights, expected_weights, 4, "parameters")
+
+    @unittest.skipUnless(HAS_SPANS, "spans need the CUDA or ROCm host")
+    def test_long_blocks_span_unless_told_otherwise(self):
+        """Left to the backend, a block of SPAN_STEPS steps or more takes spans and a shorter one the wavefronts."""
+        long_inputs, long_targets = inputs_of() + inputs_of(), targets_of() + targets_of()
+        for block, passes in ((80, _blocks._SPAN_PASSES), (40, _blocks._WAVEFRONT_PASSES)):
+            results = []
+            for chosen in (_blocks._FASTEST_PASSES, passes):
+                with mock.patch.object(_blocks, "_PASSES", chosen):
+                    model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
+                    results.append((model.train_blocks(long_inputs, long_targets, block=block, boundary="zero", eta=.05,
+                                                       **INTEGRATION), parameters(model.state_dict())))
+            self.assertEqual(results[0], results[1], msg=f"block {block}")
+
+    @unittest.skipUnless(HAS_SPANS, "spans need the CUDA or ROCm host")
+    def test_each_network_of_a_population_spans_as_it_would_alone(self):
+        with mock.patch.object(_blocks, "_PASSES", _blocks._SPAN_PASSES):
+            members = [MultilayerGLE.from_widths(BATCH, WIDTHS, seed=seed) for seed in range(NETWORKS)]
+            population = GLEPopulation(members, device=BLOCK_DEVICE)
+            alone = [MultilayerGLE.from_state_dict(member.state_dict(), device=BLOCK_DEVICE) for member in members]
+            for _ in range(3):
+                together = population.train_blocks([inputs_of(n) for n in range(NETWORKS)],
+                                                   [targets_of(n) for n in range(NETWORKS)], block=STEPS, eta=.05,
+                                                   boundary="zero", optimizer="adam", **INTEGRATION)
+                separate = [model.train_blocks(inputs_of(n), targets_of(n), block=STEPS, eta=.05, boundary="zero",
+                                               optimizer="adam", **INTEGRATION) for n, model in enumerate(alone)]
+                self.assert_close(together, separate, 6, "losses")
+            for checkpoint, model in zip(population.state_dicts(), alone):
+                self.assert_close(parameters(checkpoint), parameters(model.state_dict()), 6, "parameters")
+
+    @unittest.skipIf(HAS_SPANS, "the host has spans")
+    def test_a_host_without_spans_takes_the_wavefronts_instead(self):
+        self.assertEqual(trained(_blocks._SPAN_PASSES, STEPS, CHOICES[0]), trained(_blocks._WAVEFRONT_PASSES, STEPS, CHOICES[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()
