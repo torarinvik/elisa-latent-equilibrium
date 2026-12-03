@@ -61,7 +61,7 @@ module Blocks:
     private:
         # Encodes block `block`'s phases, then copies its recorded rates where a span left them on its tape.
         def with_block(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, sizes: BlockHost::Sizes, block: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            call: BlockLayout::Block = BlockTable::call_for(plan_of(shape), plan, sizes, block)
+            call: BlockLayout::Call = BlockTable::call_for(plan_of(shape), plan, sizes, block)
             encoded: Commands::Buffer[Recording] = encode_block(trainer, move recording, plan, sizes, call)
             kept_taped_rates(trainer, move encoded, layers, shape, sizes, call, block) if records_from_tapes(shape, plan) else move encoded
 
@@ -75,7 +75,7 @@ module Blocks:
         The tape keeps a layer's rates step by step and sample by sample, as
         the chunk buffer keeps the recorded ones.
         """
-        def kept_taped_rates(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], layers: Layout::LayerLayout&, shape: Shape::ChunkShape, sizes: BlockHost::Sizes, call: BlockLayout::Block, block: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def kept_taped_rates(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], layers: Layout::LayerLayout&, shape: Shape::ChunkShape, sizes: BlockHost::Sizes, call: BlockLayout::Call, block: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires shape.record_layer < shape.layer_count
             copies: Commands::Buffer[Between] = for network in 0..<sizes.networks |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
                 between <- Commands::copy(move between, trainer.blocks, bytes_of(BlockBuffer::parts_of(layers, sizes, shape.record_layer, network).rates), trainer.chunk, bytes_of(shape.capture_offset + (network * shape.steps + block * sizes.steps) * shape.capture_stride), bytes_of(call.steps * shape.capture_stride))
@@ -95,7 +95,7 @@ module Blocks:
         settled plan says so, the forward pass, the reverse and the partial
         gradients run as spans instead.
         """
-        def encode_block(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def encode_block(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             encoded: mutable Commands::Buffer[Recording] = forward_pass(trainer, move recording, plan, sizes, call) if BlockPhases::asks(plan, BlockPhases::TAPES) else move recording
             if BlockPhases::asks(plan, BlockPhases::REVERSE):
                 encoded <- reverse_pass(trainer, move encoded, plan, sizes, call)
@@ -111,7 +111,7 @@ module Blocks:
             (move encoded)
 
         # The forward pass: as a span where the settled plan says so, else a pass with a threadgroup per sample.
-        def forward_pass(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def forward_pass(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             SpanPasses::forward(trainer, move recording, sizes, call) if BlockPhases::spans(plan) else per_sample_forward(trainer, move recording, plan, sizes, call)
 
         """
@@ -120,7 +120,7 @@ module Blocks:
         error neuron hears from the layer above and the network fits one,
         else a layer at a time.
         """
-        def per_sample_forward(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def per_sample_forward(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             BlockLaunch::dispatch(trainer, &recording, trainer.pipelines.blocks.transpose, &call, sizes.networks * BlockBuffer::weight_count(sizes))
             kernels: Host::PerSamplePipelines = trainer.pipelines.blocks.per_sample
             match Wavefronts::pass_for(sizes, widest(kernels.forward_wavefront)) if plan.feeds_back == 0 and plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime:
@@ -129,11 +129,11 @@ module Blocks:
             (move recording)
 
         # The reverse: as a span where the settled plan says so, else with a threadgroup per sample, as a wavefront where the network fits one and a layer at a time where not.
-        def reverse_pass(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def reverse_pass(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             SpanPasses::reverse(trainer, move recording, plan, sizes, call) if BlockPhases::spans(plan) else per_sample_reverse(trainer, move recording, plan, sizes, call)
 
         # The reverse with a threadgroup per sample: as a wavefront where the network fits one, else a layer at a time.
-        def per_sample_reverse(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def per_sample_reverse(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: Host::PerSamplePipelines = trainer.pipelines.blocks.per_sample
             match Wavefronts::pass_for(sizes, widest(kernels.reverse_wavefront)) if plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime:
                 Wavefronts::Pass.Wavefront(width): BlockLaunch::dispatch(trainer, &recording, Host::Pipeline{state: kernels.reverse_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
@@ -141,11 +141,11 @@ module Blocks:
             (move recording)
 
         # Every parameter's partial gradients: a span's products where the settled plan says so, else a threadgroup per part of each tile.
-        def partial_gradients(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def partial_gradients(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             SpanPasses::gradient(trainer, move recording, plan, sizes, call) if BlockPhases::spans(plan) else tiled_gradients(trainer, move recording, sizes, call)
 
         # Every parameter's partial gradients, a threadgroup per part of each tile.
-        def tiled_gradients(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def tiled_gradients(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             BlockLaunch::dispatch(trainer, &recording, trainer.pipelines.blocks.gradient, &call, sizes.networks * sizes.tiles * GradientTiles::PARTS * trainer.pipelines.blocks.gradient.width)
             (move recording)
 

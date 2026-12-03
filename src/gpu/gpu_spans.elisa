@@ -19,12 +19,12 @@ include "./blocks/span_plan.elisa"
 module BlockStart:
     public:
         # Launches a thread for each of `elements` elements; the threads past the last stay idle.
-        def spread(trainer: Host::Trainer&, kernel: uintptr, elements: u32, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def spread(trainer: Host::Trainer&, kernel: uintptr, elements: u32, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             launch(trainer, kernel, Launch::groups(elements), KernelThreads::GROUP, call)
 
         # Every block kernel takes the model state, the chunk, the block's call, the table and the block buffer.
-        def launch(trainer: Host::Trainer&, kernel: uintptr, blocks: u32, threads: u32, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
-            launch_call: mutable BlockLayout::Block = call
+        def launch(trainer: Host::Trainer&, kernel: uintptr, blocks: u32, threads: u32, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
+            launch_call: mutable BlockLayout::Call = call
             Launch::start(trainer, kernel, blocks, threads, (&trainer.workspace.state.address).cast[uintptr], (&trainer.workspace.chunk.address).cast[uintptr], (&launch_call).cast[uintptr], (&trainer.workspace.blocks.table.address).cast[uintptr], (&trainer.workspace.blocks.values.address).cast[uintptr])
 
 module SpanMatrices:
@@ -125,7 +125,7 @@ module SpanLaunch:
         each sample then finishes the output layer, and a scan of the
         samples adds up their losses.
         """
-        def forward(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def forward(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             # The finish writes each step's squared failures on the output layer's tape of credits.
             requires sizes.tapes >= 2
             spanned: mutable i32 = for place in 0..<call.layer_count |status: i32 = 0| -> status:
@@ -144,7 +144,7 @@ module SpanLaunch:
         its credits, and the first layer's follow the last scan, so that a
         layer's narrowed credits serve both products at once.
         """
-        def reverse(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def reverse(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             inside: bool = BlockPhases::gradient_in_reverse(plan)
             reversed: i32 = for below_last in 0..<call.layer_count |status: i32 = 0| -> status:
                 status <- multiplied(trainer, plan, sizes, spanned_call(trainer, sizes, call, call.layer_count - 1 - below_last, SpanPlan::ScanKind.Reverse), Multiply.Carries) if status == 0 and below_last > 0
@@ -158,18 +158,18 @@ module SpanLaunch:
         per part and neuron for the biases, from the sums the reverse left
         where it took the weights'.
         """
-        def gradient(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def gradient(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             inside: bool = BlockPhases::gradient_in_reverse(plan)
             summed: i32 =
                 remaining: u32 = 0 if inside else call.layer_count
                 for place in 0..<remaining |status: i32 = 0| -> status:
                     status <- weight_gradients(trainer, plan, sizes, call, place) if status == 0
-            BlockStart::spread(trainer, trainer.kernels.blocks.spans.bias, sizes.networks * call.split.parts * sizes.neurons, BlockLayout::Block{..call, span: ScanGroups::Span{..call.span, leaves: ScanGroups::leaving(false, inside)}}) if summed == 0 else summed
+            BlockStart::spread(trainer, trainer.kernels.blocks.spans.bias, sizes.networks * call.split.parts * sizes.neurons, BlockLayout::Call{..call, span: ScanGroups::Span{..call.span, leaves: ScanGroups::leaving(false, inside)}}) if summed == 0 else summed
 
     private:
         # The partial gradients of the weights of the layer `place` places above the block's first, for every network.
-        def weight_gradients(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block, place: u32) -> i32 can[Unsafe.PointerCast]:
-            multiplied(trainer, plan, sizes, BlockLayout::Block{..call, span: ScanGroups::Span{layer: place, segments: 1, leaves: ScanGroups::credits_only()}}, Multiply.Gradients)
+        def weight_gradients(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32) -> i32 can[Unsafe.PointerCast]:
+            multiplied(trainer, plan, sizes, BlockLayout::Call{..call, span: ScanGroups::Span{layer: place, segments: 1, leaves: ScanGroups::credits_only()}}, Multiply.Gradients)
 
         # The multiplies a span asks of the matrix library for one layer.
         enum Multiply:
@@ -182,11 +182,11 @@ module SpanLaunch:
             (trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast)[entry]
 
         # How many neurons the layer `place` places above the block's first has.
-        def width(trainer: Host::Trainer&, call: BlockLayout::Block, place: u32) -> u32 can[Unsafe.PointerCast]:
+        def width(trainer: Host::Trainer&, call: BlockLayout::Call, place: u32) -> u32 can[Unsafe.PointerCast]:
             entry_of(trainer, call.first_layer + place).call.layer.outputs
 
         # The block's call for a span's work on the layer `place` places above its first.
-        def spanned_call(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Block, place: u32, kind: SpanPlan::ScanKind) -> BlockLayout::Block can[Unsafe.PointerCast]:
+        def spanned_call(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32, kind: SpanPlan::ScanKind) -> BlockLayout::Call can[Unsafe.PointerCast]:
             SpanPlan::with_segments(call, place, sizes.networks * sizes.batch * width(trainer, call, place), ScanBlocks::THREADS, room(trainer), kind)
 
         # How many of a scan's threads the device runs at once.
@@ -202,23 +202,23 @@ module SpanLaunch:
         reverse in the same call, each neuron's credits summed over the steps
         for the biases'.
         """
-        def reverse_call(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block, place: u32) -> BlockLayout::Block can[Unsafe.PointerCast]:
-            spanned: BlockLayout::Block = spanned_call(trainer, sizes, call, place, SpanPlan::ScanKind.Reverse)
-            BlockLayout::Block{..spanned, span: ScanGroups::Span{..spanned.span, leaves: ScanGroups::leaving(BlockHost::in_half_precision(plan.products) and sizes.networks * scan_blocks(trainer, sizes, call, place, spanned.span.segments) <= HalfLayout::Slots::LARGEST_BLOCKS, BlockPhases::gradient_in_reverse(plan))}}
+        def reverse_call(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32) -> BlockLayout::Call can[Unsafe.PointerCast]:
+            spanned: BlockLayout::Call = spanned_call(trainer, sizes, call, place, SpanPlan::ScanKind.Reverse)
+            BlockLayout::Call{..spanned, span: ScanGroups::Span{..spanned.span, leaves: ScanGroups::leaving(BlockHost::in_half_precision(plan.products) and sizes.networks * scan_blocks(trainer, sizes, call, place, spanned.span.segments) <= HalfLayout::Slots::LARGEST_BLOCKS, BlockPhases::gradient_in_reverse(plan))}}
 
         # How many blocks of threads one network's scan of the layer `place` places above the block's first takes, in `segments` segments.
-        def scan_blocks(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Block, place: u32, segments: u32) -> u32 can[Unsafe.PointerCast]:
+        def scan_blocks(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32, segments: u32) -> u32 can[Unsafe.PointerCast]:
             ScanGroups::count(sizes.batch * width(trainer, call, place), ScanBlocks::THREADS, segments)
 
         # Where the reverse scan of the layer `place` places above the block's first left network `network`'s blocks' largest credit magnitudes, if it left them.
-        def scanned(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block, place: u32, network: u32) -> SpanHalves::Found can[Unsafe.PointerCast]:
-            scan: BlockLayout::Block = reverse_call(trainer, plan, sizes, call, place)
+        def scanned(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32, network: u32) -> SpanHalves::Found can[Unsafe.PointerCast]:
+            scan: BlockLayout::Call = reverse_call(trainer, plan, sizes, call, place)
             blocks: u32 = scan_blocks(trainer, sizes, call, place, scan.span.segments)
             SpanHalves::Found{first: HalfLayout::Slots::SCANNED + network * blocks, blocks: blocks} if scan.span.leaves.largest != 0 else SpanHalves::nothing_found()
 
         # Launches the reverse scan of every network's `lines` lines, which also takes the scales of half-precision products.
-        def reverse_scan(trainer: Host::Trainer&, sizes: BlockHost::Sizes, lines: u32, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
-            launch_call: mutable BlockLayout::Block = call
+        def reverse_scan(trainer: Host::Trainer&, sizes: BlockHost::Sizes, lines: u32, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
+            launch_call: mutable BlockLayout::Call = call
             reverse_with(trainer, sizes.networks * ScanGroups::count(lines, ScanBlocks::THREADS, call.span.segments), [(&trainer.workspace.state.address).cast[uintptr], (&trainer.workspace.chunk.address).cast[uintptr], (&launch_call).cast[uintptr], (&trainer.workspace.blocks.table.address).cast[uintptr], (&trainer.workspace.blocks.values.address).cast[uintptr], (&trainer.workspace.blocks.scales.address).cast[uintptr]])
 
         # Launches the reverse scan on `blocks` blocks of threads, `arguments` holding where each of its six arguments lies.
@@ -227,11 +227,11 @@ module SpanLaunch:
             Driver::launch(trainer.kernels.blocks.spans.reverse, blocks, ScanBlocks::THREADS, trainer.stream, (&lent[0]).cast[uintptr])
 
         # Launches a scan of every network's `lines` lines.
-        def scan(trainer: Host::Trainer&, kernel: uintptr, sizes: BlockHost::Sizes, lines: u32, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def scan(trainer: Host::Trainer&, kernel: uintptr, sizes: BlockHost::Sizes, lines: u32, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             BlockStart::launch(trainer, kernel, sizes.networks * ScanGroups::count(lines, ScanBlocks::THREADS, call.span.segments), ScanBlocks::THREADS, call)
 
         # One multiply of kind `kind` for the spanned layer of each network, its operands in half precision where the plan asks for that.
-        def multiplied(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block, kind: Multiply) -> i32 can[Unsafe.PointerCast]:
+        def multiplied(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, kind: Multiply) -> i32 can[Unsafe.PointerCast]:
             for network in 0..<sizes.networks |status: i32 = 0| -> status:
                 status <- (multiply_halves(trainer, plan, sizes, call, network, kind) if BlockHost::in_half_precision(plan.products) else multiply(trainer, sizes, call, call.first_layer + network * call.layer_count + call.span.layer, kind)) if status == 0
 
@@ -246,7 +246,7 @@ module SpanLaunch:
         gradient does not follow the carry at once, since the narrowed
         credits of every layer share one region.
         """
-        def multiply_halves(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block, network: u32, kind: Multiply) -> i32 can[Unsafe.PointerCast]:
+        def multiply_halves(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, network: u32, kind: Multiply) -> i32 can[Unsafe.PointerCast]:
             entry: u32 = call.first_layer + network * call.layer_count + call.span.layer
             rows: u32 = call.steps * sizes.batch
             match kind:
@@ -255,11 +255,11 @@ module SpanLaunch:
                 Multiply.Gradients: SpanMatrices::partial_gradients_halves(trainer, half_place(trainer, sizes, call, network, call.span.layer), SpanHalves::Missing{inputs: not BlockPhases::asks(plan, BlockPhases::TAPES), credits: call.span.layer == 0 or not BlockPhases::gradient_in_reverse(plan)}, scanned(trainer, plan, sizes, call, 0, network) if call.span.layer == 0 and BlockPhases::gradient_in_reverse(plan) else SpanHalves::nothing_found(), entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), call.split, call.parameters, rows)
 
         # Where layer `layer` of network `network` keeps its narrowed operands, for blocks as long as the chunk's full ones.
-        def half_place(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Block, network: u32, layer: u32) -> SpanHalves::Place can[Unsafe.PointerCast]:
+        def half_place(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Call, network: u32, layer: u32) -> SpanHalves::Place can[Unsafe.PointerCast]:
             SpanHalves::place_of((trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast), call.first_layer, call.layer_count, network, layer, sizes.steps * sizes.batch)
 
         # The multiply of kind `kind` for the layer at `entry` of the table, whose neighbours lie beside it.
-        def multiply(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Block, entry: u32, kind: Multiply) -> i32 can[Unsafe.PointerCast]:
+        def multiply(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Call, entry: u32, kind: Multiply) -> i32 can[Unsafe.PointerCast]:
             match kind:
                 Multiply.Drives: SpanMatrices::drive(trainer, entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), call.steps * sizes.batch)
                 Multiply.Carries: SpanMatrices::carry(trainer, entry_of(trainer, entry), entry_of(trainer, entry + 1), call.steps * sizes.batch)

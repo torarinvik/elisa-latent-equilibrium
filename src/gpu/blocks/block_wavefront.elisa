@@ -49,29 +49,29 @@ module Wavefront:
 
         # A block, and a seat on one of its ticks.
         struct Moment:
-            block: BlockLayout::Block
+            block: BlockLayout::Call
             turn: Turn
 
-        def seat_of(layers: BlockLayout::Layer&, block: BlockLayout::Block, lane: BlockTape::Lane) -> Seat:
+        def seat_of(layers: BlockLayout::Layer&, block: BlockLayout::Call, lane: BlockTape::Lane) -> Seat:
             position: u32 = BlockTape::layer_of_neuron(layers, block, lane.index)
             Seat{sample: lane.sample, neuron: lane.index, position: position, place: position - block.first_layer, output: lane.index - layers[position].first_neuron, seated: lane.index < block.neurons}
 
         # Whether a layer `behind` ticks behind the wavefront's first layer works on tick `tick`: its count of steps taken, `tick - behind`, lies in the block.
-        def works(block: BlockLayout::Block, behind: u32, tick: u32) -> bool:
+        def works(block: BlockLayout::Call, behind: u32, tick: u32) -> bool:
             tick >= behind and tick - behind < block.steps
 
         # How many ticks' values of every neuron shared memory holds: two where they fit, else one.
-        def turns(block: BlockLayout::Block) -> u32:
+        def turns(block: BlockLayout::Call) -> u32:
             requires block.neurons <= WavefrontSizes::NEURONS
             2 if 2 * block.neurons <= WavefrontSizes::NEURONS else 1
 
         # Where neuron `neuron` keeps its value of tick `tick` in shared memory: the ticks take turns where two fit.
-        def shared_place(block: BlockLayout::Block, tick: u32, neuron: u32) -> u32:
+        def shared_place(block: BlockLayout::Call, tick: u32, neuron: u32) -> u32:
             requires neuron < block.neurons and block.neurons <= WavefrontSizes::NEURONS
             tick % turns(block) * block.neurons + neuron
 
         # Whether the seat's layer, `behind` ticks behind the layer the wavefront starts from, works on this tick and has a neighbour that reads what it leaves in shared memory.
-        def leaves(seat: Seat, block: BlockLayout::Block, tick: u32, behind: u32) -> bool:
+        def leaves(seat: Seat, block: BlockLayout::Call, tick: u32, behind: u32) -> bool:
             seat.seated and works(block, behind, tick) and behind + 1 < block.layer_count
 
         # Where the seat's neuron of the sample lies among a layer's values for the batch.
@@ -81,7 +81,7 @@ module Wavefront:
 module ForwardWavefront:
     public:
         # Advances one sample through the block's steps, every layer on every tick, and tapes every layer's rates.
-        def run(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
+        def run(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
             requires block.neurons <= WavefrontSizes::NEURONS and block.layer_count > 0
             seat: Wavefront::Seat = Wavefront::seat_of(layers, block, BlockTape::lane(BlockTape::batch_of(block, layers)))
             layer: BlockLayout::Layer = layers[seat.position]
@@ -99,7 +99,7 @@ module ForwardWavefront:
 
     private:
         # The seat's neuron takes its layer's step of this tick, where its layer works on it.
-        def advance(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, turn: Wavefront::Turn) -> void:
+        def advance(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layer: BlockLayout::Layer, tape: mutable f32&, turn: Wavefront::Turn) -> void:
             if turn.seat.seated and Wavefront::works(block, turn.seat.place, turn.tick):
                 can Global{Read, Write}:
                     take_step(state, chunk, tape, layer, Wavefront::Moment{block: block, turn: turn})
@@ -125,7 +125,7 @@ module ForwardWavefront:
             tape[BlockTape::taped(layer.parts.rates, call, moment.turn.tick - moment.turn.seat.place, moment.turn.seat.sample) + moment.turn.seat.output] <- state[call.layer.rates + Wavefront::index_of(call, moment.turn.seat)]
 
         # Leaves the neuron's rate of this tick in shared memory, for the layer above to read on the next.
-        def share_rate(state: f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, turn: Wavefront::Turn) -> void:
+        def share_rate(state: f32&, block: BlockLayout::Call, layer: BlockLayout::Layer, turn: Wavefront::Turn) -> void:
             if Wavefront::leaves(turn.seat, block, turn.tick, turn.seat.place):
                 (BlockScratch::write(Wavefront::shared_place(block, turn.tick, turn.seat.neuron), state[layer.call.layer.rates + Wavefront::index_of(layer.call, turn.seat)]) can Global{Read, Write})
 
@@ -134,7 +134,7 @@ module ForwardWavefront:
         its first neuron turns the sample's potentials into rates, then
         every neuron of the layer moves its error and leaves its rate.
         """
-        def settle(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, top: BlockLayout::Layer, tape: mutable f32&, turn: Wavefront::Turn) -> void:
+        def settle(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, top: BlockLayout::Layer, tape: mutable f32&, turn: Wavefront::Turn) -> void:
             if turn.seat.neuron == top.first_neuron and Wavefront::works(block, block.layer_count - 1, turn.tick):
                 Training::normalise(state, BlockTape::at_step(top, block, turn.tick - (block.layer_count - 1)), turn.seat.sample)
             Gpu::block_barrier()
@@ -151,7 +151,7 @@ module ForwardWavefront:
                 tape_rate(state, tape, top, call, moment)
 
         # The thread of the output layer's first neuron adds the sample's squared failures of this tick's step to its loss.
-        def add_loss(chunk: mutable f32&, block: BlockLayout::Block, top: BlockLayout::Layer, tape: mutable f32&, turn: Wavefront::Turn) -> void:
+        def add_loss(chunk: mutable f32&, block: BlockLayout::Call, top: BlockLayout::Layer, tape: mutable f32&, turn: Wavefront::Turn) -> void:
             if top.call.supervised != 0 and turn.seat.neuron == top.first_neuron and Wavefront::works(block, block.layer_count - 1, turn.tick):
                 BlockTape::add_loss(chunk, BlockTape::at_step(top, block, turn.tick - (block.layer_count - 1)), tape, block.losses + turn.seat.sample, turn.seat.sample * top.call.layer.outputs)
 
@@ -162,7 +162,7 @@ module ReverseWavefront:
         the output layer takes the block's steps from the last to the first,
         and each layer below follows a tick behind the layer above it.
         """
-        def run(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
+        def run(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
             requires block.neurons <= WavefrontSizes::NEURONS and block.layer_count > 0
             seat: Wavefront::Seat = Wavefront::seat_of(layers, block, BlockTape::lane(BlockTape::batch_of(block, layers)))
             layer: BlockLayout::Layer = layers[seat.position]

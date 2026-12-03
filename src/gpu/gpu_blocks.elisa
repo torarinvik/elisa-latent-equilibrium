@@ -82,7 +82,7 @@ module BlockStore:
 module BlockLaunch:
     public:
         # Launches the phases `plan` asks of one block, for every network, in the order a block runs them.
-        def block(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def block(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             kernels: KernelSets::Blocks = trainer.kernels.blocks
             status: mutable i32 = forward_pass(trainer, plan, sizes, call) if BlockPhases::asks(plan, BlockPhases::TAPES) else 0
             status <- reverse_pass(trainer, plan, sizes, call) if status == 0 and BlockPhases::asks(plan, BlockPhases::REVERSE)
@@ -101,26 +101,26 @@ module BlockLaunch:
         layer's weights from a transposed copy, which a thread per weight
         makes first.
         """
-        def forward_pass(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def forward_pass(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             kernels: KernelSets::Blocks = trainer.kernels.blocks
             return SpanLaunch::forward(trainer, plan, sizes, call) if BlockPhases::spans(plan)
             transposed: i32 = BlockStart::spread(trainer, kernels.transpose, sizes.networks * BlockBuffer::weight_count(sizes), call)
             per_sample(trainer, Wavefronts::pass_for(sizes, kernels.forward_wavefront_limit) if plan.feeds_back == 0 and plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime, kernels.forward_wavefront, kernels.forward, sizes, call) if transposed == 0 else transposed
 
         # The reverse: as a span where the settled plan says so, else with a block of threads per sample, as a wavefront where the network fits one and a layer at a time where not.
-        def reverse_pass(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def reverse_pass(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             kernels: KernelSets::Blocks = trainer.kernels.blocks
             return SpanLaunch::reverse(trainer, plan, sizes, call) if BlockPhases::spans(plan)
             per_sample(trainer, Wavefronts::pass_for(sizes, kernels.reverse_wavefront_limit) if plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime, kernels.reverse_wavefront, kernels.reverse, sizes, call)
 
         # Launches a pass with a block of threads per sample: the `wavefront` kernel, as wide as `way` says, or the kernel that takes a layer at a time.
-        def per_sample(trainer: Host::Trainer&, way: Wavefronts::Pass, wavefront: uintptr, layered: uintptr, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def per_sample(trainer: Host::Trainer&, way: Wavefronts::Pass, wavefront: uintptr, layered: uintptr, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             match way:
                 Wavefronts::Pass.Wavefront(width): BlockStart::launch(trainer, wavefront, sizes.networks * sizes.batch, width, call)
                 Wavefronts::Pass.LayerAtATime: BlockStart::launch(trainer, layered, sizes.networks * sizes.batch, BlockThreads::SAMPLE, call)
 
         # Every parameter's partial gradients: a span's multiplies where the settled plan says so, else a block of threads per part of each tile.
-        def partial_gradients(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def partial_gradients(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             return SpanLaunch::gradient(trainer, plan, sizes, call) if BlockPhases::spans(plan)
             BlockStart::launch(trainer, trainer.kernels.blocks.gradient, sizes.networks * sizes.tiles * GradientTiles::PARTS, BlockThreads::TILE_PART, call)
 

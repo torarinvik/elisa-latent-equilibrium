@@ -201,14 +201,15 @@ module BlockLayout:
             network: u32
 
         """
-        One phase of one block, as the first network sees it. `first_layer` is
-        where the block's layers start in the table and `losses` where the block
-        buffer keeps each sample's summed squared failure. The recorded layer's
-        rates of one step lie `capture_stride` after those of the step before. A
-        probe runs the reverse on noise from stream `key` in place of the output
-        errors. `forgetting` weighs the gains' earlier sums down.
+        One call of a block kernel: one phase of one block, as the first
+        network sees it. `first_layer` is where the block's layers start in the
+        table and `losses` where the block buffer keeps each sample's summed
+        squared failure. The recorded layer's rates of one step lie
+        `capture_stride` after those of the step before. A probe runs the
+        reverse on noise from stream `key` in place of the output errors.
+        `forgetting` weighs the gains' earlier sums down.
         """
-        struct Block:
+        struct Call:
             first_layer: u32
             layer_count: u32
             steps: u32

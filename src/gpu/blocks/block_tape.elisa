@@ -21,7 +21,7 @@ module BlockTape:
             index: u32
 
         # A layer's work `step` steps into its block.
-        def at_step(layer: BlockLayout::Layer, block: BlockLayout::Block, step: u32) -> Layout::Dispatch:
+        def at_step(layer: BlockLayout::Layer, block: BlockLayout::Call, step: u32) -> Layout::Dispatch:
             call: Layout::Dispatch = layer.call
             Layout::Dispatch{
                 layer: call.layer,
@@ -45,9 +45,9 @@ module BlockTape:
             }
 
         # The block as network `network` sees it: its own entries of the table, its own losses and its own number.
-        def for_network(block: BlockLayout::Block, network: u32) -> BlockLayout::Block:
+        def for_network(block: BlockLayout::Call, network: u32) -> BlockLayout::Call:
             requires network < block.population.networks
-            BlockLayout::Block{..block, first_layer: block.first_layer + network * block.layer_count, losses: block.losses + network * block.population.loss_stride, population: BlockLayout::Population{..block.population, network: network}}
+            BlockLayout::Call{..block, first_layer: block.first_layer + network * block.layer_count, losses: block.losses + network * block.population.loss_stride, population: BlockLayout::Population{..block.population, network: network}}
 
         # The network and place of element `index` of a launch that covers `count` elements of each network.
         def member(index: u32, count: u32) -> Member:
@@ -55,11 +55,11 @@ module BlockTape:
             Member{network: index / count, index: index % count}
 
         # The batch every network of the block trains on.
-        def batch_of(block: BlockLayout::Block, layers: BlockLayout::Layer&) -> u32:
+        def batch_of(block: BlockLayout::Call, layers: BlockLayout::Layer&) -> u32:
             layers[block.first_layer].call.batch
 
         # How many tiles one network's gradient has.
-        def tile_count(block: BlockLayout::Block, layers: BlockLayout::Layer&) -> u32:
+        def tile_count(block: BlockLayout::Call, layers: BlockLayout::Layer&) -> u32:
             for position in block.first_layer..<block.first_layer + block.layer_count |total: u32 = 0| -> total:
                 total <- total + GradientTiles::count(layers[position].call.layer.outputs, layers[position].call.layer.inputs)
 
@@ -68,12 +68,12 @@ module BlockTape:
             part + (step * call.batch + sample) * call.layer.outputs
 
         # Where in the table the layer of neuron `index` of the network lies.
-        def layer_of_neuron(layers: BlockLayout::Layer&, block: BlockLayout::Block, index: u32) -> u32:
+        def layer_of_neuron(layers: BlockLayout::Layer&, block: BlockLayout::Call, index: u32) -> u32:
             for position in block.first_layer..<block.first_layer + block.layer_count |found: u32 = block.first_layer| -> found:
                 found <- position if layers[position].first_neuron <= index else found
 
         # Where in the table the layer of parameter `index` of the network lies.
-        def layer_of_parameter(layers: BlockLayout::Layer&, block: BlockLayout::Block, index: u32) -> u32:
+        def layer_of_parameter(layers: BlockLayout::Layer&, block: BlockLayout::Call, index: u32) -> u32:
             for position in block.first_layer..<block.first_layer + block.layer_count |found: u32 = block.first_layer| -> found:
                 found <- position if layers[position].first_parameter <= index else found
 

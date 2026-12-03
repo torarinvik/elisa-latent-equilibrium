@@ -121,21 +121,21 @@ module SpanScan:
             taking: bool
 
         # The layer a span's launch works on.
-        def layer_of(block: BlockLayout::Block, layers: BlockLayout::Layer&) -> BlockLayout::Layer:
+        def layer_of(block: BlockLayout::Call, layers: BlockLayout::Layer&) -> BlockLayout::Layer:
             requires block.span.layer < block.layer_count
             layers[block.first_layer + block.span.layer]
 
         # How many lines a scan of one network's spanned layer has: one for each neuron of each sample.
-        def lines(block: BlockLayout::Block, layers: BlockLayout::Layer&) -> u32:
+        def lines(block: BlockLayout::Call, layers: BlockLayout::Layer&) -> u32:
             requires block.span.layer < block.layer_count
             layer_of(block, layers).call.batch * layer_of(block, layers).call.layer.outputs
 
         # How many blocks of threads a scan of `lines` lines of one network takes.
-        def groups(block: BlockLayout::Block, lines: u32) -> u32:
+        def groups(block: BlockLayout::Call, lines: u32) -> u32:
             ScanGroups::count(lines, Gpu::threads_per_block(), block.span.segments)
 
         # This thread's seat in block of threads `group` of its network's scan of `lines` lines. Neighbouring threads of a segment take neighbouring lines.
-        def of(block: BlockLayout::Block, lines: u32, group: u32) -> SpanScan::Seat:
+        def of(block: BlockLayout::Call, lines: u32, group: u32) -> SpanScan::Seat:
             requires block.span.segments > 0 and block.span.segments <= Gpu::threads_per_block() and block.steps > 0
             each: u32 = Gpu::threads_per_block() / block.span.segments
             segment: SpanSegments::Segment = SpanSegments::of(block.steps, block.span.segments, Gpu::thread_in_block() / each)
@@ -151,7 +151,7 @@ module ForwardSpan:
         leaves the soma and the last rate in the model state for the block
         after. `group` is this block of threads' place in its network's scan.
         """
-        def run(state: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, group: u32) -> void can[Global.Read, Global.Write]:
+        def run(state: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, group: u32) -> void can[Global.Read, Global.Write]:
             requires block.span.layer < block.layer_count and block.steps > 0
             layer: BlockLayout::Layer = SpanScan::layer_of(block, layers)
             seat: SpanScan::Seat = SpanScan::of(block, SpanScan::lines(block, layers), group)
@@ -186,7 +186,7 @@ module ForwardSpan:
             Course{soma: call.layer.soma + seat.index, rate: call.layer.rates + seat.index, taped: layer.parts.rates + seat.index, stride: call.batch * call.layer.outputs, offset: state[call.layer.bias + output] + (Noise::value(call.alignment.key, seat.index, call.alignment.scale) if call.alignment.noisy != 0 else 0.0), membrane_time: Training::time_of(state, call.layer.tau_m, output, call.tau_m), rate_time: Training::time_of(state, call.layer.tau_r, output, call.tau_r), dt: call.dt, activation: call.layer.activation}
 
         # Takes the seat's segment for good, from where the segments before it leave the soma.
-        def take(state: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat) -> void can[Global.Read]:
+        def take(state: mutable f32&, block: BlockLayout::Call, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat) -> void can[Global.Read]:
             course: Course = course_of(state, layer, seat)
             soma: f32 = advanced(tape, course, seat.segment, (start_of(state, course, seat) can Global.Read), true)
             if seat.segment.place + 1 == seat.segment.count:
@@ -224,7 +224,7 @@ module SpanFinish:
         through the block's steps, and within a step through its samples,
         so every step is finished at once.
         """
-        def run(chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, index: u32) -> void:
+        def run(chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, index: u32) -> void:
             requires block.layer_count > 0 and index < block.steps * BlockTape::batch_of(block, layers)
             top: BlockLayout::Layer = layers[block.first_layer + block.layer_count - 1]
             step: u32 = index / top.call.batch
@@ -266,7 +266,7 @@ module SpanLoss:
         the model state. `group` is this block of threads' place in its
         network's scan of the batch.
         """
-        def run(state: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, group: u32) -> void can[Global.Read, Global.Write]:
+        def run(state: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, group: u32) -> void can[Global.Read, Global.Write]:
             requires block.layer_count > 0 and block.steps > 0
             top: BlockLayout::Layer = layers[block.first_layer + block.layer_count - 1]
             seat: SpanScan::Seat = SpanScan::of(block, top.call.batch, group)
@@ -305,7 +305,7 @@ module ReverseSpan:
         `scales`, and each neuron's credits summed over the block's steps.
         `group` is this block of threads' place in its network's scan.
         """
-        def run(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, scales: mutable f32&, group: u32) -> void can[Global.Read, Global.Write]:
+        def run(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, scales: mutable f32&, group: u32) -> void can[Global.Read, Global.Write]:
             requires block.span.layer < block.layer_count and block.steps > 0
             layer: BlockLayout::Layer = SpanScan::layer_of(block, layers)
             seat: SpanScan::Seat = SpanScan::of(block, SpanScan::lines(block, layers), group)
@@ -366,14 +366,14 @@ module ReverseSpan:
             Gpu::threads_per_block() + seat.within
 
         # Leaves in shared memory what the seat's segment alone would owe the steps before it, and from the first segment what the steps after the block owe the neuron.
-        def sketch(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat) -> void can[Global.Write]:
+        def sketch(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat) -> void can[Global.Write]:
             if seat.segment.place == 0:
                 (BlockScratch::write(boundary_place(seat), tape[layer.parts.adjoint + seat.index]) can Global.Write)
             can Global.Write:
                 BlockScratch::write(seat.segment.place * seat.lines + seat.within, credited(chunk, block, layer, tape, Stretch{seat: seat, shares: shares_of(state, layer.call, seat.index % layer.call.layer.outputs), start: 0.0, taping: false}).adjoint)
 
         # Takes the seat's segment for good, from what the segments after it owe, and returns the largest magnitude among the credits it tapes and their sum.
-        def take(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat) -> Owed can[Global.Read]:
+        def take(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat) -> Owed can[Global.Read]:
             owed: Owed = |state, chunk, tape|
                 shares: Shares = shares_of(state, layer.call, seat.index % layer.call.layer.outputs)
                 credited(chunk, block, layer, tape, Stretch{seat: seat, shares: shares, start: (owed_after(block, seat, shares) can Global.Read) if seat.segment.count > 1 else tape[layer.parts.adjoint + seat.index], taping: true})
@@ -411,7 +411,7 @@ module ReverseSpan:
         Below the output layer the steps go in runs whose rates and carried
         credits load at once.
         """
-        def credited(chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, stretch: Stretch) -> Owed:
+        def credited(chunk: mutable f32&, block: BlockLayout::Call, layer: BlockLayout::Layer, tape: mutable f32&, stretch: Stretch) -> Owed:
             return credited_at_output(chunk, block, layer, tape, stretch) if block.span.layer + 1 == block.layer_count
             count: u32 = stretch.seat.segment.last - stretch.seat.segment.first
             stride: u32 = layer.call.batch * layer.call.layer.outputs
@@ -424,7 +424,7 @@ module ReverseSpan:
                         owed <- stepped(tape, layer, stretch, stretch.seat.segment.last - 1 - taken - ahead, Rates::slope(layer.call.layer.activation, rates[ahead]) * carried[ahead], owed)
 
         # As `credited`, at the output layer, whose neurons are shown their targets, probes or the caller's error signals, a step at a time.
-        def credited_at_output(chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, stretch: Stretch) -> Owed:
+        def credited_at_output(chunk: mutable f32&, block: BlockLayout::Call, layer: BlockLayout::Layer, tape: mutable f32&, stretch: Stretch) -> Owed:
             for taken in 0..<stretch.seat.segment.last - stretch.seat.segment.first |owed: Owed = owing(stretch.start), tape| -> owed:
                 owed <- stepped(tape, layer, stretch, stretch.seat.segment.last - 1 - taken, prospective_at(chunk, block, layer, tape, stretch.seat, stretch.seat.segment.last - 1 - taken), owed)
 
@@ -443,16 +443,16 @@ module ReverseSpan:
             seat.index + step * layer.call.batch * layer.call.layer.outputs
 
         # The neuron's prospective error at one step: what it is shown, through the slope of its activation at its taped rate.
-        def prospective_at(chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat, step: u32) -> f32:
+        def prospective_at(chunk: mutable f32&, block: BlockLayout::Call, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat, step: u32) -> f32:
             Rates::slope(layer.call.layer.activation, tape[layer.parts.rates + place_at(layer, seat, step)]) * shown(chunk, block, layer, tape, seat, step)
 
         # What the neuron is shown at one step: at the output layer a probe's noise, the distance to its target or the caller's error signal, else what lies where its credit goes.
-        def shown(chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat, step: u32) -> f32:
+        def shown(chunk: mutable f32&, block: BlockLayout::Call, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat, step: u32) -> f32:
             return tape[layer.parts.credits + place_at(layer, seat, step)] if block.span.layer + 1 != block.layer_count
             BlockCredit::output_signal(chunk, BlockTape::at_step(layer, block, step), block, tape, seat.index, layer.parts.rates + place_at(layer, seat, step))
 
         # What the neuron's membrane is owed after the seat's last step: what the block's last step is owed, decayed over each later segment, with what that segment alone left.
-        def owed_after(block: BlockLayout::Block, seat: SpanScan::Seat, shares: Shares) -> f32 can[Global.Read]:
+        def owed_after(block: BlockLayout::Call, seat: SpanScan::Seat, shares: Shares) -> f32 can[Global.Read]:
             decay: f32 = SpanSegments::power(1.0 - shares.leak, seat.segment.length)
             last_decay: f32 = SpanSegments::power(1.0 - shares.leak, block.steps - (seat.segment.count - 1) * seat.segment.length)
             can Global.Read:
@@ -471,7 +471,7 @@ module SpanBias:
         counts through the parts, and within a part the network's neurons, so
         neighbouring threads read neighbouring values.
         """
-        def run(block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, index: u32) -> void:
+        def run(block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, index: u32) -> void:
             requires block.neurons > 0 and index < block.split.parts * block.neurons
             layer: BlockLayout::Layer = layers[BlockTape::layer_of_neuron(layers, block, index % block.neurons)]
             output: u32 = index % block.neurons - layer.first_neuron
@@ -480,7 +480,7 @@ module SpanBias:
 
     private:
         # The neuron's credits over the rows of part `part` of the block.
-        def over_rows(block: BlockLayout::Block, layer: BlockLayout::Layer, tape: f32&, part: u32, output: u32) -> f32:
+        def over_rows(block: BlockLayout::Call, layer: BlockLayout::Layer, tape: f32&, part: u32, output: u32) -> f32:
             rows: u32 = block.steps * layer.call.batch
             first: u32 = part * block.split.rows
             for row in first..<(first + block.split.rows if first + block.split.rows < rows else rows) |sum: f32 = 0.0| -> sum:

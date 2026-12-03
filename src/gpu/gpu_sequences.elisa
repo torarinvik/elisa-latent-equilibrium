@@ -114,9 +114,9 @@ module SequenceBlocks:
         the noise that call would draw. A sequence starts from a fresh state
         at the zero boundary, which reads no gains, so none are fitted.
         """
-        def call_of(turn: Sequences::Turn, plan: BlockHost::Plan) -> BlockLayout::Block:
-            own: BlockLayout::Block = BlockTable::call_for(turn.chunk, plan, turn.sizes, turn.block)
-            BlockLayout::Block{..own, key: Noise::key(plan.seed, 0, turn.chunk.layer_count), learns_gains: 0}
+        def call_of(turn: Sequences::Turn, plan: BlockHost::Plan) -> BlockLayout::Call:
+            own: BlockLayout::Call = BlockTable::call_for(turn.chunk, plan, turn.sizes, turn.block)
+            BlockLayout::Call{..own, key: Noise::key(plan.seed, 0, turn.chunk.layer_count), learns_gains: 0}
 
     private:
         # Zeroes the ranges of the model state that `given` names.

@@ -23,7 +23,7 @@ module BlockGradient:
         all of them reach every barrier; with fewer threads than TILE_THREADS
         each takes several squares.
         """
-        def run(chunk: f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&, piece: Piece) -> void can[Global.Read, Global.Write]:
+        def run(chunk: f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, piece: Piece) -> void can[Global.Read, Global.Write]:
             requires piece.part < GradientTiles::PARTS
             source: Source =
                 tile: Tile = tile_of(block, layers, piece.tile)
@@ -36,7 +36,7 @@ module BlockGradient:
                     store(source, tape, square, summed)
 
         # Adds parameter `local` of `layer` over the block's parts, whose partial gradients lie a network's parameters apart, in order, and leaves it over the batch as its gradient.
-        def gather(block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, local: u32) -> void:
+        def gather(block: BlockLayout::Call, layer: BlockLayout::Layer, tape: mutable f32&, local: u32) -> void:
             tape[layer.parts.gradient + local] <- summed_parts(tape, layer.parts.partials + local, block.parameters, block.split.parts) / layer.call.batch.f32()
 
     private:
@@ -89,7 +89,7 @@ module BlockGradient:
             first: u32
             last: u32
 
-        def source_of(block: BlockLayout::Block, layers: BlockLayout::Layer&, tile: Tile, part: u32) -> Source:
+        def source_of(block: BlockLayout::Call, layers: BlockLayout::Layer&, tile: Tile, part: u32) -> Source:
             layer: BlockLayout::Layer = layers[tile.position]
             external: bool = layer.call.external_input != 0
             Source{credits: layer.parts.credits, partials: layer.parts.partials + part * block.parameters, rates: layer.call.input if external else layers[tile.position - 1].parts.rates, external: external, outputs: layer.call.layer.outputs, inputs: layer.call.layer.inputs, rows: block.steps * layer.call.batch, slices: slices_of(block.steps * layer.call.batch, part), first_output: tile.first_output, first_input: tile.first_input}
@@ -101,7 +101,7 @@ module BlockGradient:
             Slices{first: part * each, last: (part + 1) * each}
 
         # The tile the block of threads at `group` computes, counting the tiles of each layer in turn.
-        def tile_of(block: BlockLayout::Block, layers: BlockLayout::Layer&, group: u32) -> Tile:
+        def tile_of(block: BlockLayout::Call, layers: BlockLayout::Layer&, group: u32) -> Tile:
             for position in block.first_layer..<block.first_layer + block.layer_count |found: Tile = Tile{position: block.first_layer + block.layer_count, first_output: 0, first_input: 0}, before: u32 = 0| -> found:
                 count: u32 = GradientTiles::count(layers[position].call.layer.outputs, layers[position].call.layer.inputs)
                 if group >= before and group < before + count:

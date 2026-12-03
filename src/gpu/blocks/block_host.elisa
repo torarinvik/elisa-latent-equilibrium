@@ -287,8 +287,8 @@ module BlockTable:
                 table[entry] <- layer_in(layers, chunk, plan, sizes, TableEntry{block: entry / per_block, network: entry % per_block / chunk.layer_count, index: entry % chunk.layer_count, squares: squares})
 
         # What the kernels are told of block `block`.
-        def call_for(chunk: Layout::ChunkPlan, plan: BlockHost::Plan, sizes: BlockHost::Sizes, block: u32) -> BlockLayout::Block:
-            BlockLayout::Block{
+        def call_for(chunk: Layout::ChunkPlan, plan: BlockHost::Plan, sizes: BlockHost::Sizes, block: u32) -> BlockLayout::Call:
+            BlockLayout::Call{
                 first_layer: block * chunk.network_count * chunk.layer_count,
                 layer_count: chunk.layer_count,
                 steps: steps_in(chunk, plan, block),

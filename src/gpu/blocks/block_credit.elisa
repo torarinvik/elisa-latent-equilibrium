@@ -16,7 +16,7 @@ module BlockCredit:
             taped: u32
 
         # Gives one membrane, `index` among its layer's for the batch, what the steps after the block owe it.
-        def start_adjoint(state: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, index: u32) -> void:
+        def start_adjoint(state: mutable f32&, block: BlockLayout::Call, layer: BlockLayout::Layer, tape: mutable f32&, index: u32) -> void:
             tape[layer.parts.adjoint + index] <- tape[layer.parts.gains + index % layer.call.layer.outputs] * noted_feature(state, layer, tape, index) if block.probing == 0 and block.boundary == BlockLayout::Boundary.Calibrated else 0.0
 
         """
@@ -26,7 +26,7 @@ module BlockCredit:
         network's own tape of rates, so each network of a population probes
         as it would alone, whatever else the block buffer holds.
         """
-        def output_signal(chunk: mutable f32&, call: Layout::Dispatch, block: BlockLayout::Block, tape: mutable f32&, index: u32, taped: u32) -> f32:
+        def output_signal(chunk: mutable f32&, call: Layout::Dispatch, block: BlockLayout::Call, tape: mutable f32&, index: u32, taped: u32) -> f32:
             return Noise::value(block.key, taped - block.population.rates_tape - block.population.network * block.population.tape_stride, Noise::scale_for(1.0)) if block.probing != 0
             chunk[call.signal + index] - tape[taped] if call.supervised != 0 else chunk[call.signal + index]
 
