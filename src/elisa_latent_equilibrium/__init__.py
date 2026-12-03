@@ -381,7 +381,7 @@ class MultilayerGLE(NetworkWorkflow):
     def train_blocks(self, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary="calibrated", forgetting=0.99,
                      whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
                      nesterov=False, betas=None, epsilon=None, damping=0.01, curvature_decay=0.95, trust=False,
-                     probe_seed=0, probe_every=4, damping_floor=0.01, step_bound=0.005):
+                     probe_seed=0, probe_every=4, damping_floor=0.01, step_bound=0.005, matrix_precision="single"):
         """Train on targets with exact credit over blocks of `block` steps, on a GPU. Returns mean squared error.
 
         The weights stay still while a block is taped. The exact reverse of
@@ -417,15 +417,23 @@ class MultilayerGLE(NetworkWorkflow):
         times step_bound is the most a layer moves per block; None leaves
         the step unbounded. It needs NumPy. The layers must have no
         backward weights.
+
+        matrix_precision="half" lets the matrix products of blocks that run
+        as spans round their operands to half precision and sum their terms
+        in single precision, which an NVIDIA GPU's tensor cores take several
+        times faster; the tapes, the scans along time and the step stay in
+        single precision. "single" keeps every product in single precision,
+        and backends without such products take "half" as "single".
         """
         return train_blocks(self, inputs, targets, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta,
                             boundary=boundary, forgetting=forgetting, whiten=whiten, whiten_cut=whiten_cut,
                             whiten_band=whiten_band, weight_decay=weight_decay, optimizer=optimizer,
                             momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon, damping=damping,
                             curvature_decay=curvature_decay, trust=trust, probe_seed=probe_seed,
-                            probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound)
+                            probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
+                            matrix_precision=matrix_precision)
 
-    def run_blocks(self, inputs, *, block, dt, tau_m, tau_r, record_layer=-1):
+    def run_blocks(self, inputs, *, block, dt, tau_m, tau_r, record_layer=-1, matrix_precision="single"):
         """Advance over inputs in blocks of `block` steps, on a GPU, and return a layer's rates.
 
         Nothing is taught and no weight moves: each block is the forward
@@ -435,8 +443,10 @@ class MultilayerGLE(NetworkWorkflow):
         record_layer selects, the last by default, with shape (steps,
         batch, selected width). The network's state moves on over the
         sequence as in run(); reset_state() starts the next one afresh.
+        matrix_precision is as in train_blocks().
         """
-        return run_blocks(self, inputs, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, record_layer=record_layer)
+        return run_blocks(self, inputs, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, record_layer=record_layer,
+                          matrix_precision=matrix_precision)
 
     def _models(self, dt):
         """One model per layer for the CPU backend, or none when every layer is plain."""

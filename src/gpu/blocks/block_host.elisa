@@ -25,14 +25,25 @@ module BlockHost:
             Wavefronts = 3
 
         """
+        How a span's matrix products take their terms: in single precision, or
+        with each operand rounded to half precision and the terms summed in
+        single precision, which a GPU's tensor cores take many times faster. A
+        host without tensor cores for them takes both in single precision.
+        """
+        const enum Products of u32:
+            Single = 0
+            Half = 1
+
+        """
         What a caller asks of a chunk's blocks: how many steps a block has, which
         phases every block runs, what the reverse starts from, whether it runs a
         probe on noise seeded with `seed`, whether the chunk's first block follows
         the block before it in time, whether the hidden layers' error neurons hear
         from the layers above, whether the signals are targets, which layer's rates
         are recorded (none past the last), how the forward pass and the reverse
-        run, how the gains forget, and how credits are whitened. Python fills it
-        through the C interface, so every field is 32 bits wide.
+        run, how the gains forget, how credits are whitened, and how a span's
+        matrix products take their terms. Python fills it through the C
+        interface, so every field is 32 bits wide.
         """
         struct Plan:
             length: u32
@@ -47,6 +58,7 @@ module BlockHost:
             passes: Passes
             forgetting: f32
             whitening: BlockLayout::Whitening
+            products: Products
 
         """
         How many networks train side by side, how many neurons and parameters one

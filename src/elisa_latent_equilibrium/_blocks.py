@@ -17,17 +17,21 @@ from ._gpu import BlockPlan
 # The phases a block may run, as the backend numbers them.
 _TAPE, _REVERSE, _CALIBRATE, _WHITEN, _GRADIENT, _STEP = 1, 2, 4, 8, 16, 32
 _BOUNDARIES = {"zero": 0, "calibrated": 1}
+# How a span's matrix products take their terms, as the backend numbers the choices.
+_MATRIX_PRECISIONS = {"single": 0, "half": 1}
 _COUNTER_RANGE = 2**32
 # A recorded layer past every network's last: the block kernels record nothing.
 _NOTHING_RECORDED = 2**32 - 1
 
 
-def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt):
-    """What every block of a call shares, checked: its length, boundary and whitening."""
+def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt, matrix_precision):
+    """What every block of a call shares, checked: its length, boundary, whitening and matrix precision."""
     if type(block) is not int or block < 1:
         raise ValueError("block expects a positive number of steps")
     if boundary not in _BOUNDARIES:
         raise ValueError(f"unknown boundary {boundary!r}; choose zero or calibrated")
+    if matrix_precision not in _MATRIX_PRECISIONS:
+        raise ValueError(f"unknown matrix_precision {matrix_precision!r}; choose single or half")
     numbers = {"forgetting": forgetting, "whiten": whiten, "whiten_band": whiten_band,
                "whiten_cut": dt if whiten_cut is None else whiten_cut}
     numbers = {name: _finite_fp32(value, name) for name, value in numbers.items()}
@@ -36,7 +40,8 @@ def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt):
     if min(numbers["whiten"], numbers["whiten_band"]) < 0 or numbers["whiten_cut"] <= 0:
         raise ValueError("whiten and whiten_band must not be negative, and whiten_cut must be positive")
     return {"length": block, "boundary": _BOUNDARIES[boundary], "forgetting": numbers["forgetting"],
-            "strength": numbers["whiten"], "cut": numbers["whiten_cut"], "band": numbers["whiten_band"]}
+            "strength": numbers["whiten"], "cut": numbers["whiten_cut"], "band": numbers["whiten_band"],
+            "products": _MATRIX_PRECISIONS[matrix_precision]}
 
 
 def _bounds(damping_floor, step_bound):
@@ -211,7 +216,7 @@ def train_blocks(model, inputs, targets, **options):
     return _train(model, frames, wanted, first.batch, steps, **options)
 
 
-def run_blocks(model, inputs, *, block, dt, tau_m, tau_r, record_layer):
+def run_blocks(model, inputs, *, block, dt, tau_m, tau_r, record_layer, matrix_precision):
     """What `MultilayerGLE.run_blocks` does, for the model it is called on."""
     from . import _sequence_buffer
     gpu, first, last = model._gpu, model._layers[0], model._layers[-1]
@@ -223,7 +228,7 @@ def run_blocks(model, inputs, *, block, dt, tau_m, tau_r, record_layer):
     if steps == 0:
         raise ValueError("inputs must contain at least one frame")
     _, *integration = _step_parameters(1, dt, tau_m, tau_r, 0.0)
-    settings = _settings(block, "zero", 1.0, 0.0, None, 0.0, integration[0])
+    settings = _settings(block, "zero", 1.0, 0.0, None, 0.0, integration[0], matrix_precision)
     width = model._layers[recorded].outputs
     trajectory = array("f", bytes(4 * steps * first.batch * width))
     silence = array("f", bytes(4 * steps * first.batch * last.outputs))
@@ -260,7 +265,7 @@ def train_population_blocks(population, inputs, targets, **options):
 
 def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta, boundary, forgetting, whiten,
            whiten_cut, whiten_band, weight_decay, optimizer, momentum, nesterov, betas, epsilon, damping,
-           curvature_decay, trust, probe_seed, probe_every, damping_floor, step_bound):
+           curvature_decay, trust, probe_seed, probe_every, damping_floor, step_bound, matrix_precision):
     """Trains a network, or every network of a population, on frames and targets packed network by network."""
     gpu = owner._gpu
     if gpu is None or not gpu.learns_blocks:
@@ -270,7 +275,7 @@ def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta,
                          "backward weights")
     _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
     integration.append(_weight_keep(integration[3], weight_decay))
-    settings = _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, integration[0])
+    settings = _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, integration[0], matrix_precision)
     learner = owner._block_learner
     if optimizer == "gauss_newton":
         newton = {"damping": damping, "curvature_decay": curvature_decay, "trust": trust, "seed": probe_seed,

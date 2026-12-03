@@ -55,6 +55,9 @@ extern cublasSetStream_v2(handle: uintptr, stream: uintptr) -> i32
 extern cublasSgemm_v2(handle: uintptr, left_operation: i32, right_operation: i32, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, right: uintptr, right_stride: i32, keep: uintptr, result: uintptr, result_stride: i32) -> i32
 # As the multiply above for `count` products at once: product `p` reads its operands and writes its result `p` strides after the first's.
 extern cublasSgemmStridedBatched(handle: uintptr, left_operation: i32, right_operation: i32, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, left_apart: i64, right: uintptr, right_stride: i32, right_apart: i64, keep: uintptr, result: uintptr, result_stride: i32, result_apart: i64, count: i32) -> i32
+# The two multiplies above with each operand's and the result's type and the type the terms are computed in named, and the algorithm left to cuBLAS.
+extern cublasGemmEx(handle: uintptr, left_operation: i32, right_operation: i32, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_type: i32, left_stride: i32, right: uintptr, right_type: i32, right_stride: i32, keep: uintptr, result: uintptr, result_type: i32, result_stride: i32, compute_type: i32, algorithm: i32) -> i32
+extern cublasGemmStridedBatchedEx(handle: uintptr, left_operation: i32, right_operation: i32, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_type: i32, left_stride: i32, left_apart: i64, right: uintptr, right_type: i32, right_stride: i32, right_apart: i64, keep: uintptr, result: uintptr, result_type: i32, result_stride: i32, result_apart: i64, count: i32, compute_type: i32, algorithm: i32) -> i32
 
 extern cusolverDnCreate(handle: mutable uintptr&) -> i32
 extern cusolverDnDestroy(handle: uintptr) -> i32
@@ -85,6 +88,15 @@ module Driver:
         const enum Operation of i32:
             Keep = 0
             Transpose = 1
+
+        """
+        How a multiply of single-precision matrices takes its terms: in single
+        precision, or with each operand rounded to half precision and the
+        terms summed in single precision, on the tensor cores.
+        """
+        enum Precision:
+            Single
+            HalfOperands
 
         # What failure messages name this driver.
         def name() -> sview:
@@ -237,19 +249,37 @@ module Driver:
         def multiply(handle: uintptr, left_operation: Operation, right_operation: Operation, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, right: uintptr, right_stride: i32, keep: uintptr, result: uintptr, result_stride: i32) -> i32:
             cublasSgemm_v2(handle, left_operation.i32(), right_operation.i32(), rows, columns, inner, scale, left, left_stride, right, right_stride, keep, result, result_stride)
 
+        # As `multiply`, with the terms taken as `precision` says.
+        def multiply_as(handle: uintptr, precision: Precision, left_operation: Operation, right_operation: Operation, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, right: uintptr, right_stride: i32, keep: uintptr, result: uintptr, result_stride: i32) -> i32:
+            match precision:
+                Precision.Single: multiply(handle, left_operation, right_operation, rows, columns, inner, scale, left, left_stride, right, right_stride, keep, result, result_stride)
+                Precision.HalfOperands: cublasGemmEx(handle, left_operation.i32(), right_operation.i32(), rows, columns, inner, scale, left, DataType::SINGLE, left_stride, right, DataType::SINGLE, right_stride, keep, result, DataType::SINGLE, result_stride, ComputeType::HALF_OPERANDS, ComputeType::DEFAULT_ALGORITHM)
+
         """
-        `count` products of one shape in one call: product `p` multiplies the
-        matrices `p * apart.left` and `p * apart.right` values after `left`
-        and `right` into the one `p * apart.result` values after `result`,
-        with the left operand as it stands and the right one transposed.
+        `count` products of one shape in one call, their terms taken as
+        `precision` says: product `p` multiplies the matrices `p * apart.left`
+        and `p * apart.right` values after `left` and `right` into the one
+        `p * apart.result` values after `result`, with the left operand as it
+        stands and the right one transposed.
         """
-        def multiply_parts(handle: uintptr, shape: PartShape, scale: uintptr, left: uintptr, right: uintptr, keep: uintptr, result: uintptr, apart: PartStrides) -> i32:
-            cublasSgemmStridedBatched(handle, Operation.Keep.i32(), Operation.Transpose.i32(), shape.rows, shape.columns, shape.inner, scale, left, shape.rows, apart.left, right, shape.columns, apart.right, keep, result, shape.rows, apart.result, shape.count)
+        def multiply_parts(handle: uintptr, precision: Precision, shape: PartShape, scale: uintptr, left: uintptr, right: uintptr, keep: uintptr, result: uintptr, apart: PartStrides) -> i32:
+            match precision:
+                Precision.Single: cublasSgemmStridedBatched(handle, Operation.Keep.i32(), Operation.Transpose.i32(), shape.rows, shape.columns, shape.inner, scale, left, shape.rows, apart.left, right, shape.columns, apart.right, keep, result, shape.rows, apart.result, shape.count)
+                Precision.HalfOperands: cublasGemmStridedBatchedEx(handle, Operation.Keep.i32(), Operation.Transpose.i32(), shape.rows, shape.columns, shape.inner, scale, left, DataType::SINGLE, shape.rows, apart.left, right, DataType::SINGLE, shape.columns, apart.right, keep, result, DataType::SINGLE, shape.rows, apart.result, shape.count, ComputeType::HALF_OPERANDS, ComputeType::DEFAULT_ALGORITHM)
 
     private:
         # The solver's name for a matrix's lower triangle.
         const module Triangle:
             LOWER: i32 = 0
+
+        # cuBLAS's number for a matrix of single-precision values.
+        const module DataType:
+            SINGLE: i32 = 0
+
+        # cuBLAS's numbers for single-precision sums of operands rounded to half precision, and for leaving the algorithm to it.
+        const module ComputeType:
+            HALF_OPERANDS: i32 = 74
+            DEFAULT_ALGORITHM: i32 = -1
 
         const STREAM_NON_BLOCKING: u32 = 1
         const MULTIPROCESSOR_COUNT_ATTRIBUTE: i32 = 16

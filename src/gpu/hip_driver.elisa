@@ -84,6 +84,16 @@ module Driver:
             Keep = 111
             Transpose = 112
 
+        """
+        How a multiply of single-precision matrices takes its terms, as the
+        CUDA driver names the choices. hipBLAS takes both in single precision
+        here: its matrix library has no rounding of single-precision operands
+        to half precision.
+        """
+        enum Precision:
+            Single
+            HalfOperands
+
         # What failure messages name this driver.
         def name() -> sview:
             "HIP"
@@ -236,13 +246,18 @@ module Driver:
         def multiply(handle: uintptr, left_operation: Operation, right_operation: Operation, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, right: uintptr, right_stride: i32, keep: uintptr, result: uintptr, result_stride: i32) -> i32:
             hipblasSgemm(handle, left_operation.i32(), right_operation.i32(), rows, columns, inner, scale, left, left_stride, right, right_stride, keep, result, result_stride)
 
+        # As `multiply`; every precision is taken in single precision here.
+        def multiply_as(handle: uintptr, precision: Precision, left_operation: Operation, right_operation: Operation, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, right: uintptr, right_stride: i32, keep: uintptr, result: uintptr, result_stride: i32) -> i32:
+            multiply(handle, left_operation, right_operation, rows, columns, inner, scale, left, left_stride, right, right_stride, keep, result, result_stride)
+
         """
-        `count` products of one shape in one call: product `p` multiplies the
-        matrices `p * apart.left` and `p * apart.right` values after `left`
-        and `right` into the one `p * apart.result` values after `result`,
-        with the left operand as it stands and the right one transposed.
+        `count` products of one shape in one call, in single precision
+        whatever `precision` asks: product `p` multiplies the matrices
+        `p * apart.left` and `p * apart.right` values after `left` and `right`
+        into the one `p * apart.result` values after `result`, with the left
+        operand as it stands and the right one transposed.
         """
-        def multiply_parts(handle: uintptr, shape: PartShape, scale: uintptr, left: uintptr, right: uintptr, keep: uintptr, result: uintptr, apart: PartStrides) -> i32:
+        def multiply_parts(handle: uintptr, precision: Precision, shape: PartShape, scale: uintptr, left: uintptr, right: uintptr, keep: uintptr, result: uintptr, apart: PartStrides) -> i32:
             hipblasSgemmStridedBatched(handle, Operation.Keep.i32(), Operation.Transpose.i32(), shape.rows, shape.columns, shape.inner, scale, left, shape.rows, apart.left, right, shape.columns, apart.right, keep, result, shape.rows, apart.result, shape.count)
 
     private:

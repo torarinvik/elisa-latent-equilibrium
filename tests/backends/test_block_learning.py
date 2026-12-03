@@ -218,7 +218,7 @@ class BlockLearning(unittest.TestCase):
         model.train_blocks(INPUTS[:4], TARGETS[:4], block=2, eta=.01, **INTEGRATION)
         before = kept_values(model._gpu)
         self.assertTrue(any(before[model._gpu.parameter_count:]), "the second block fits gains")
-        settings = _blocks._settings(STEPS, "calibrated", .99, 0.0, None, 0.0, INTEGRATION["dt"])
+        settings = _blocks._settings(STEPS, "calibrated", .99, 0.0, None, 0.0, INTEGRATION["dt"], "single")
         model._gpu.run_blocks(_sequence_buffer(INPUTS, BATCH, WIDTHS[0], "inputs"),
                               _sequence_buffer(TARGETS, BATCH, WIDTHS[-1], "targets"), BATCH, STEPS,
                               (*INTEGRATION.values(), 0.0, 1.0), _blocks._plan(settings, _blocks._TAPE, True))

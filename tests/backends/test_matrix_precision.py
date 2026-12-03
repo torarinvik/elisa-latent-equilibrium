@@ -1,0 +1,85 @@
+"""Half-precision matrix products in block learning: they learn as single-precision ones do, to half precision."""
+from math import sin
+import unittest
+
+from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
+from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
+
+# Eighty steps make a whole-sequence block long enough to run as a span where the host has spans.
+BATCH, WIDTHS, STEPS = 4, (3, 48, 32, 5), 80
+INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
+# A half-precision operand keeps eleven significant bits, so sums of products agree to about one part in a thousand.
+RELATIVE = 5e-3
+
+
+def inputs_of(network=0):
+    return [[[sin(.7 * step + sample + feature + network) for feature in range(WIDTHS[0])] for sample in range(BATCH)]
+            for step in range(STEPS)]
+
+
+def targets_of(network=0):
+    return [[[.5 * sin(.3 * step + 2 * sample + output - network) for output in range(WIDTHS[-1])]
+             for sample in range(BATCH)] for step in range(STEPS)]
+
+
+def parameters(checkpoint):
+    """Every weight and bias of one network's checkpoint, in order."""
+    return [value for layer in checkpoint["layers"] for name in ("weights", "bias") for value in layer[name]]
+
+
+def trained(matrix_precision, **choice):
+    """A network's losses and parameters after three whole-sequence updates with products in `matrix_precision`."""
+    model, losses = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE), []
+    for _ in range(3):
+        model.reset_state()
+        losses.append(model.train_blocks(inputs_of(), targets_of(), block=STEPS, boundary="zero",
+                                         matrix_precision=matrix_precision, **choice, **INTEGRATION))
+    return losses, parameters(model.state_dict())
+
+
+@unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
+class MatrixPrecision(unittest.TestCase):
+    def assert_close(self, one, other, message):
+        """Each pair of values within RELATIVE of the larger of the pair's values and the largest value."""
+        self.assertEqual(len(one), len(other), msg=message)
+        largest = max(abs(value) for value in one + other)
+        for left, right in zip(one, other):
+            self.assertLessEqual(abs(left - right), RELATIVE * max(abs(left), abs(right), largest), msg=message)
+
+    def test_half_products_learn_as_single_products(self):
+        """Plain descent and Adam, whose steps follow the gradient's size and its direction."""
+        for choice in (dict(optimizer="sgd", eta=.02), dict(optimizer="adam", eta=.01)):
+            with self.subTest(**choice):
+                losses, weights = trained("half", **choice)
+                expected_losses, expected_weights = trained("single", **choice)
+                self.assert_close(losses, expected_losses, "losses")
+                self.assert_close(weights, expected_weights, "parameters")
+
+    def test_a_forward_pass_with_half_products_records_the_rates_of_single_products(self):
+        recorded = []
+        for matrix_precision in ("half", "single"):
+            model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=1, device=BLOCK_DEVICE)
+            rates = model.run_blocks(inputs_of(), block=STEPS, record_layer=1, matrix_precision=matrix_precision,
+                                     **INTEGRATION)
+            recorded.append([value for step in rates.tolist() for sample in step for value in sample])
+        self.assert_close(*recorded, "rates")
+
+    def test_each_network_of_a_population_takes_the_precision_it_is_given(self):
+        results = []
+        for matrix_precision in ("half", "single"):
+            population = GLEPopulation.from_widths(2, BATCH, WIDTHS, seed=2, device=BLOCK_DEVICE)
+            losses = population.train_blocks([inputs_of(0), inputs_of(1)], [targets_of(0), targets_of(1)], block=STEPS,
+                                             boundary="zero", optimizer="sgd", eta=.02,
+                                             matrix_precision=matrix_precision, **INTEGRATION)
+            results.append(list(losses))
+        self.assert_close(*results, "losses")
+
+    def test_an_unknown_precision_is_refused(self):
+        model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
+        with self.assertRaisesRegex(ValueError, "matrix_precision"):
+            model.train_blocks(inputs_of(), targets_of(), block=STEPS, eta=.02, matrix_precision="double",
+                               **INTEGRATION)
+
+
+if __name__ == "__main__":
+    unittest.main()
