@@ -12,7 +12,7 @@ the transposed forward weights, see `dense_alignment.elisa`.
 extend DenseLayer:
     private:
         def is_plain(model: LayerModel) -> bool:
-            model.activation == Activation::LINEAR and model.tau_m.len == 0 and model.tau_r.len == 0 and model.backward.len == 0
+            model.activation == Activation::Kind.Linear.usize() and model.tau_m.len == 0 and model.tau_r.len == 0 and model.backward.len == 0
 
         def learns_backward(work: LayerStep&) -> bool:
             work.rule.eta_backward != 0.0 and work.model.backward.len != 0
@@ -24,7 +24,7 @@ extend DenseLayer:
         def model_valid(model: LayerModel, layer: LayerBuffers, is_last: bool) -> bool:
             return false if:
                 not Activation::is_known(model.activation)
-                model.activation == Activation::SOFTMAX and not is_last
+                model.activation == Activation::Kind.Softmax.usize() and not is_last
                 model.tau_m.len != 0 and model.tau_m.len != layer.bias.len
                 model.tau_r.len != 0 and model.tau_r.len != layer.bias.len
                 model.backward.len != 0 and model.backward.len != layer.weights.len
@@ -41,7 +41,7 @@ extend DenseLayer:
 
         # The plain model, whose every part is an empty view of `layer`.
         def plain_model(layer: LayerBuffers) -> LayerModel:
-            LayerModel{activation: Activation::LINEAR, tau_m: layer.bias[0:0], tau_r: layer.bias[0:0], backward: layer.weights[0:0], error_slope: layer.rates[0:0], aligned: layer.weights[0:0]}
+            LayerModel{activation: Activation::Kind.Linear.usize(), tau_m: layer.bias[0:0], tau_r: layer.bias[0:0], backward: layer.weights[0:0], error_slope: layer.rates[0:0], aligned: layer.weights[0:0]}
 
         def model_of(models: darray[LayerModel], layers: darray[LayerBuffers], position: usize) -> LayerModel:
             models[position] if models.count != 0 else plain_model(layers[position])
@@ -91,7 +91,7 @@ extend DenseLayer:
             for lane in 0..<BLOCK_RUNS:
                 drives[sample * output_count + output + lane] <- sums[lane]
 
-        def activate(rates: mutable view[f32], position: usize, kind: usize) -> void:
+        def activate(rates: mutable view[f32], position: usize, kind: Activation::Kind) -> void:
             rates[position] <- Activation::rate(kind, rates[position])
 
         """
@@ -115,36 +115,30 @@ extend DenseLayer:
         def settle_potentials(work: LayerStep&, sample: usize) -> void:
             add_noise(work, sample)
             settle_sample(work.layer, work.model, sample, work.outputs, work.rule)
-            if work.model.activation == Activation::SOFTMAX:
+            if work.model.activation == Activation::Kind.Softmax.usize():
                 Activation::normalise(work.layer.rates, sample * work.outputs, work.outputs)
             note_rate_changes(work, sample)
 
         # Advances one sample's potentials and turns them into rates. Each activation has a loop of its own, which knows its rate.
         def settle_sample(layer: LayerBuffers, model: LayerModel, sample: usize, outputs: usize, rule: Rule) -> void:
-            if model.activation == Activation::HYPERBOLIC_TANGENT:
-                settle_through(Activation::HYPERBOLIC_TANGENT, layer, model, sample, outputs, rule)
-            elif model.activation == Activation::LOGISTIC:
-                settle_through(Activation::LOGISTIC, layer, model, sample, outputs, rule)
-            elif model.activation == Activation::RECTIFIER:
-                settle_through(Activation::RECTIFIER, layer, model, sample, outputs, rule)
-            elif model.activation == Activation::LEAKY_RECTIFIER:
-                settle_through(Activation::LEAKY_RECTIFIER, layer, model, sample, outputs, rule)
-            elif model.activation == Activation::EXPONENTIAL_LINEAR:
-                settle_through(Activation::EXPONENTIAL_LINEAR, layer, model, sample, outputs, rule)
-            elif model.activation == Activation::SOFTPLUS:
-                settle_through(Activation::SOFTPLUS, layer, model, sample, outputs, rule)
-            else:
+            match Activation::kind_of(model.activation):
+                Activation::Kind.HyperbolicTangent: settle_through(Activation::Kind.HyperbolicTangent, layer, model, sample, outputs, rule)
+                Activation::Kind.Logistic: settle_through(Activation::Kind.Logistic, layer, model, sample, outputs, rule)
+                Activation::Kind.Rectifier: settle_through(Activation::Kind.Rectifier, layer, model, sample, outputs, rule)
+                Activation::Kind.LeakyRectifier: settle_through(Activation::Kind.LeakyRectifier, layer, model, sample, outputs, rule)
+                Activation::Kind.ExponentialLinear: settle_through(Activation::Kind.ExponentialLinear, layer, model, sample, outputs, rule)
+                Activation::Kind.Softplus: settle_through(Activation::Kind.Softplus, layer, model, sample, outputs, rule)
                 # A linear neuron's rate is its potential, as is a softmax neuron's until its layer is normalised.
-                settle_through(Activation::LINEAR, layer, model, sample, outputs, rule)
+                _: settle_through(Activation::Kind.Linear, layer, model, sample, outputs, rule)
 
         """
-        Inlined into each branch above, where `kind` is a constant, so that
+        Inlined into each arm above, where `kind` is a constant, so that
         the rate's test of it folds away. Each neuron's time constants are
         looked up inside the loop, so its traces divide by them exactly
         whether they are its own or the network's.
         """
         @inline(always)
-        def settle_through(kind: usize, layer: LayerBuffers, model: LayerModel, sample: usize, outputs: usize, rule: Rule) -> void:
+        def settle_through(kind: Activation::Kind, layer: LayerBuffers, model: LayerModel, sample: usize, outputs: usize, rule: Rule) -> void:
             for output in 0..<outputs:
                 position: usize = sample * outputs + output
                 advance_trace(layer.soma, layer.rates, position, layer.rates[position], rule.dt, time_of(model.tau_m, output, rule.tau_m), time_of(model.tau_r, output, rule.tau_r))
@@ -164,7 +158,7 @@ extend DenseLayer:
             if learns_backward(work):
                 for output in 0..<work.outputs:
                     position: usize = sample * work.outputs + output
-                    advance_error(work, position, output, Activation::slope(work.model.activation, work.layer.rates[position]) * work.signals[position])
+                    advance_error(work, position, output, Activation::slope(Activation::kind_of(work.model.activation), work.layer.rates[position]) * work.signals[position])
             else:
                 move_sample_errors(work.layer, work.model, work.signals, sample, work.outputs, work.rule)
 
@@ -174,25 +168,19 @@ extend DenseLayer:
         of its own, which knows its slope.
         """
         def move_sample_errors(layer: LayerBuffers, model: LayerModel, signals: view[f32], sample: usize, outputs: usize, rule: Rule) -> void:
-            if model.activation == Activation::HYPERBOLIC_TANGENT:
-                move_errors_through(Activation::HYPERBOLIC_TANGENT, layer, model, signals, sample, outputs, rule)
-            elif model.activation == Activation::LOGISTIC:
-                move_errors_through(Activation::LOGISTIC, layer, model, signals, sample, outputs, rule)
-            elif model.activation == Activation::RECTIFIER:
-                move_errors_through(Activation::RECTIFIER, layer, model, signals, sample, outputs, rule)
-            elif model.activation == Activation::LEAKY_RECTIFIER:
-                move_errors_through(Activation::LEAKY_RECTIFIER, layer, model, signals, sample, outputs, rule)
-            elif model.activation == Activation::EXPONENTIAL_LINEAR:
-                move_errors_through(Activation::EXPONENTIAL_LINEAR, layer, model, signals, sample, outputs, rule)
-            elif model.activation == Activation::SOFTPLUS:
-                move_errors_through(Activation::SOFTPLUS, layer, model, signals, sample, outputs, rule)
-            else:
+            match Activation::kind_of(model.activation):
+                Activation::Kind.HyperbolicTangent: move_errors_through(Activation::Kind.HyperbolicTangent, layer, model, signals, sample, outputs, rule)
+                Activation::Kind.Logistic: move_errors_through(Activation::Kind.Logistic, layer, model, signals, sample, outputs, rule)
+                Activation::Kind.Rectifier: move_errors_through(Activation::Kind.Rectifier, layer, model, signals, sample, outputs, rule)
+                Activation::Kind.LeakyRectifier: move_errors_through(Activation::Kind.LeakyRectifier, layer, model, signals, sample, outputs, rule)
+                Activation::Kind.ExponentialLinear: move_errors_through(Activation::Kind.ExponentialLinear, layer, model, signals, sample, outputs, rule)
+                Activation::Kind.Softplus: move_errors_through(Activation::Kind.Softplus, layer, model, signals, sample, outputs, rule)
                 # A linear or softmax neuron's slope is one.
-                move_errors_through(Activation::LINEAR, layer, model, signals, sample, outputs, rule)
+                _: move_errors_through(Activation::Kind.Linear, layer, model, signals, sample, outputs, rule)
 
         # As `settle_through`, inlined where `kind` is a constant, with each neuron's time constants looked up inside the loop.
         @inline(always)
-        def move_errors_through(kind: usize, layer: LayerBuffers, model: LayerModel, signals: view[f32], sample: usize, outputs: usize, rule: Rule) -> void:
+        def move_errors_through(kind: Activation::Kind, layer: LayerBuffers, model: LayerModel, signals: view[f32], sample: usize, outputs: usize, rule: Rule) -> void:
             for output in 0..<outputs:
                 position: usize = sample * outputs + output
                 advance_trace(layer.error_state, layer.errors, position, Activation::slope(kind, layer.rates[position]) * signals[position], rule.dt, time_of(model.tau_r, output, rule.tau_r), time_of(model.tau_m, output, rule.tau_m))
@@ -200,7 +188,7 @@ extend DenseLayer:
         # Moves one output neuron's error toward its target and returns how far its rate was from it.
         def target_error(work: LayerStep&, position: usize, output: usize) -> f64:
             difference: f32 = work.signals[position] - work.layer.rates[position]
-            advance_error(work, position, output, Activation::slope(work.model.activation, work.layer.rates[position]) * difference)
+            advance_error(work, position, output, Activation::slope(Activation::kind_of(work.model.activation), work.layer.rates[position]) * difference)
             difference.f64()
 
         # One sample of a layer trained on targets; returns the squared distance of its rates from them.

@@ -7,61 +7,58 @@ extern tanhf(value: f32) -> f32
 
 module Activation:
     public:
-        const LINEAR: usize = 0
-        const HYPERBOLIC_TANGENT: usize = 1
-        const LOGISTIC: usize = 2
-        const RECTIFIER: usize = 3
-        # Normalised exponentials over a layer's neurons, for an output layer.
-        const SOFTMAX: usize = 4
-        # A rectifier that passes a small fraction of a negative potential.
-        const LEAKY_RECTIFIER: usize = 5
-        # The exponential linear unit: e to the potential, less one, below zero.
-        const EXPONENTIAL_LINEAR: usize = 6
-        # A smooth rectifier: the logarithm of one plus e to the potential.
-        const SOFTPLUS: usize = 7
+        # The activations, numbered as Python numbers a layer's.
+        const enum Kind of usize:
+            Linear = 0
+            HyperbolicTangent = 1
+            Logistic = 2
+            Rectifier = 3
+            # Normalised exponentials over a layer's neurons, for an output layer.
+            Softmax = 4
+            # A rectifier that passes a small fraction of a negative potential.
+            LeakyRectifier = 5
+            # The exponential linear unit: e to the potential, less one, below zero.
+            ExponentialLinear = 6
+            # A smooth rectifier: the logarithm of one plus e to the potential.
+            Softplus = 7
+
         # The slope of the leaky rectifier below zero.
         const LEAK: f32 = 0.01
 
-        def is_known(kind: usize) -> bool:
-            kind <= SOFTPLUS
+        # Whether `number` is the number of a kind.
+        def is_known(number: usize) -> bool:
+            number <= Kind.Softplus.usize()
+
+        # The kind that `number` is the number of.
+        def kind_of(number: usize) -> Kind:
+            requires is_known(number)
+            number.Kind()
 
         # The rate of one neuron. A softmax layer is finished by `normalise`.
-        def rate(kind: usize, potential: f32) -> f32:
-            if kind == HYPERBOLIC_TANGENT:
-                tanhf(potential)
-            elif kind == LOGISTIC:
-                1.0 / (1.0 + expf(-potential))
-            elif kind == RECTIFIER:
-                potential if potential > 0.0 else 0.0
-            elif kind == LEAKY_RECTIFIER:
-                potential if potential > 0.0 else LEAK * potential
-            elif kind == EXPONENTIAL_LINEAR:
-                potential if potential > 0.0 else expf(potential) - 1.0
-            elif kind == SOFTPLUS:
-                softplus(potential)
-            else:
-                potential
+        def rate(kind: Kind, potential: f32) -> f32:
+            match kind:
+                Kind.HyperbolicTangent: tanhf(potential)
+                Kind.Logistic: 1.0 / (1.0 + expf(-potential))
+                Kind.Rectifier: potential if potential > 0.0 else 0.0
+                Kind.LeakyRectifier: potential if potential > 0.0 else LEAK * potential
+                Kind.ExponentialLinear: potential if potential > 0.0 else expf(potential) - 1.0
+                Kind.Softplus: softplus(potential)
+                _: potential
 
         """
         The slope of the activation at a neuron, found from its rate. A
         softmax layer is trained on the difference between target and rate,
         which already is the gradient of its cross-entropy, so its slope is one.
         """
-        def slope(kind: usize, rate: f32) -> f32:
-            if kind == HYPERBOLIC_TANGENT:
-                1.0 - rate * rate
-            elif kind == LOGISTIC:
-                rate * (1.0 - rate)
-            elif kind == RECTIFIER:
-                1.0 if rate > 0.0 else 0.0
-            elif kind == LEAKY_RECTIFIER:
-                1.0 if rate > 0.0 else LEAK
-            elif kind == EXPONENTIAL_LINEAR:
-                1.0 if rate > 0.0 else rate + 1.0
-            elif kind == SOFTPLUS:
-                1.0 - expf(-rate)
-            else:
-                1.0
+        def slope(kind: Kind, rate: f32) -> f32:
+            match kind:
+                Kind.HyperbolicTangent: 1.0 - rate * rate
+                Kind.Logistic: rate * (1.0 - rate)
+                Kind.Rectifier: 1.0 if rate > 0.0 else 0.0
+                Kind.LeakyRectifier: 1.0 if rate > 0.0 else LEAK
+                Kind.ExponentialLinear: 1.0 if rate > 0.0 else rate + 1.0
+                Kind.Softplus: 1.0 - expf(-rate)
+                _: 1.0
 
         # Turns `count` potentials from `first` on into rates that sum to one.
         def normalise(potentials: mutable view[f32], first: usize, count: usize) -> void:
