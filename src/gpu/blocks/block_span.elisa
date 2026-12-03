@@ -74,6 +74,32 @@ module SpanSegments:
         def larger(left: u32, right: u32) -> u32:
             left if left > right else right
 
+"""
+Loads of a run of a line's steps at once. A scan takes a line's steps one
+after another, but what it reads at each step does not depend on the steps
+before, so it loads `ScanGroups::LOADS_AHEAD` steps' values before it takes
+them, and the loads overlap instead of each waiting for the one before.
+"""
+module RunLoads:
+    public:
+        # How many runs of ScanGroups::LOADS_AHEAD steps cover `steps` steps.
+        def runs(steps: u32) -> u32:
+            (steps + ScanGroups::LOADS_AHEAD - 1) / ScanGroups::LOADS_AHEAD
+
+        # The values of a line at steps `first` on, `stride` apart from `start` on the tape; zero from step `last` on.
+        def forward(tape: f32&, start: u32, stride: u32, first: u32, last: u32) -> f32[ScanGroups::LOADS_AHEAD]:
+            values: mutable f32[ScanGroups::LOADS_AHEAD] = zeroed
+            for ahead in 0..<ScanGroups::LOADS_AHEAD |values, tape|:
+                values[ahead] <- tape[start + (first + ahead) * stride] if first + ahead < last else 0.0
+            values
+
+        # The values of a line at the step before `last` and the steps before it, `stride` apart from `start` on the tape; zero past `count` of them.
+        def backward(tape: f32&, start: u32, stride: u32, last: u32, count: u32) -> f32[ScanGroups::LOADS_AHEAD]:
+            values: mutable f32[ScanGroups::LOADS_AHEAD] = zeroed
+            for ahead in 0..<ScanGroups::LOADS_AHEAD |values, tape|:
+                values[ahead] <- tape[start + (last - 1 - ahead) * stride] if ahead < count else 0.0
+            values
+
 module SpanScan:
     public:
         """
@@ -164,13 +190,17 @@ module ForwardSpan:
                 state[course.soma] <- soma
                 state[course.rate] <- tape[course.taped + (block.steps - 1) * course.stride]
 
-        # The soma after the segment's steps from a soma of `start` before them; where `taping`, each step's rate replaces its weighted input on the tape.
+        # The soma after the segment's steps from a soma of `start` before them; where `taping`, each step's rate replaces its weighted input on the tape. The steps go in runs whose weighted inputs load at once.
         def advanced(tape: mutable f32&, course: Course, segment: SpanSegments::Segment, start: f32, taping: bool) -> f32:
-            for step in segment.first..<segment.last |soma: f32 = start, tape| -> soma:
-                membrane_slope: f32 = (tape[course.taped + step * course.stride] + course.offset - soma) / course.membrane_time
-                if taping:
-                    tape[course.taped + step * course.stride] <- Rates::rate(course.activation, soma + course.rate_time * membrane_slope)
-                soma <- soma + course.dt * membrane_slope
+            for run in 0..<RunLoads::runs(segment.last - segment.first) |soma: f32 = start, tape| -> soma:
+                first: u32 = segment.first + run * ScanGroups::LOADS_AHEAD
+                inputs: f32[ScanGroups::LOADS_AHEAD] = RunLoads::forward(tape, course.taped, course.stride, first, segment.last)
+                for ahead in 0..<ScanGroups::LOADS_AHEAD |soma, tape|:
+                    if first + ahead < segment.last:
+                        membrane_slope: f32 = (inputs[ahead] + course.offset - soma) / course.membrane_time
+                        if taping:
+                            tape[course.taped + (first + ahead) * course.stride] <- Rates::rate(course.activation, soma + course.rate_time * membrane_slope)
+                        soma <- soma + course.dt * membrane_slope
 
         # The soma before the seat's first step: the block's start decayed over each segment before it, with what that segment alone left.
         def start_of(state: f32&, course: Course, seat: SpanScan::Seat) -> f32 can[Global.Read]:
@@ -319,8 +349,29 @@ module ReverseSpan:
             if seat.segment.place == 0:
                 tape[layer.parts.adjoint + seat.index] <- adjoint
 
-        # What the neuron's membrane is owed before the segment's first step; where the stretch tapes, each step's credit replaces what the neuron was shown.
+        """
+        What the neuron's membrane is owed before the segment's first step;
+        where the stretch tapes, each step's credit replaces what the neuron
+        was shown. Below the output layer the steps go in runs whose rates
+        and carried credits load at once.
+        """
         def credited(chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, stretch: Stretch) -> f32:
+            return credited_at_output(chunk, block, layer, tape, stretch) if block.span.layer + 1 == block.layer_count
+            count: u32 = stretch.seat.segment.last - stretch.seat.segment.first
+            stride: u32 = layer.call.batch * layer.call.layer.outputs
+            for run in 0..<RunLoads::runs(count) |adjoint: f32 = stretch.start, tape| -> adjoint:
+                taken: u32 = run * ScanGroups::LOADS_AHEAD
+                rates: f32[ScanGroups::LOADS_AHEAD] = RunLoads::backward(tape, layer.parts.rates + stretch.seat.index, stride, stretch.seat.segment.last - taken, count - taken)
+                carried: f32[ScanGroups::LOADS_AHEAD] = RunLoads::backward(tape, layer.parts.credits + stretch.seat.index, stride, stretch.seat.segment.last - taken, count - taken)
+                for ahead in 0..<ScanGroups::LOADS_AHEAD |adjoint, tape|:
+                    if taken + ahead < count:
+                        prospective: f32 = Rates::slope(layer.call.layer.activation, rates[ahead]) * carried[ahead]
+                        if stretch.taping:
+                            tape[layer.parts.credits + place_at(layer, stretch.seat, stretch.seat.segment.last - 1 - taken - ahead)] <- stretch.shares.lookahead * prospective + stretch.shares.leak * adjoint
+                        adjoint <- (1.0 - stretch.shares.lookahead) * prospective + (1.0 - stretch.shares.leak) * adjoint
+
+        # As `credited`, at the output layer, whose neurons are shown their targets, probes or the caller's error signals, a step at a time.
+        def credited_at_output(chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, stretch: Stretch) -> f32:
             for taken in 0..<stretch.seat.segment.last - stretch.seat.segment.first |adjoint: f32 = stretch.start, tape| -> adjoint:
                 prospective: f32 = prospective_at(chunk, block, layer, tape, stretch.seat, stretch.seat.segment.last - 1 - taken)
                 if stretch.taping:

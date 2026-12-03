@@ -27,6 +27,9 @@ module ScanGroups:
         # The fewest steps a segment of a span's scan takes, where the block has as many.
         const SEGMENT_STEPS: u32 = 8
 
+        # How many steps a scan loads at once before it takes them, so that their loads overlap.
+        const LOADS_AHEAD: u32 = 8
+
         """
         A span's launch: the layer it works on, `layer` places above the block's
         first, and how many segments its scan takes each neuron's steps in.

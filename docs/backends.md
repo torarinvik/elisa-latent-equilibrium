@@ -223,11 +223,14 @@ a start of nothing, the threads meet at a barrier, and each then starts
 from what the segments before it left and takes its own steps for good. A
 block of threads takes at least 8 neighbouring neurons, a segment's
 threads side by side, so neighbouring threads read neighbouring values of
-each step. Each segment reads its steps twice, so a scan takes only as
-many segments as leave all of its threads running at once: the driver
-says how many of its blocks of threads a multiprocessor runs together,
-and a layer whose neurons and samples fill the GPU alone keeps one thread
-per neuron.
+each step. A thread loads its steps in runs of eight: it asks for all
+eight steps' values before it uses the first, so eight loads are under way
+at once rather than one. Only the reverse at the output layer, which works
+out what each step is owed from the targets, takes its steps one at a
+time. Each segment reads its steps twice, so a scan takes only as many
+segments as leave all of its threads running at once: the driver says how
+many of its blocks of threads a multiprocessor runs together, and a layer
+whose neurons and samples fill the GPU alone keeps one thread per neuron.
 
 With `matrix_precision="half"` every product of a span reads half-precision
 copies of its operands and sums its terms in single precision into the
