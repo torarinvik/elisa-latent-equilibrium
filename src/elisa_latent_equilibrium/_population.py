@@ -10,11 +10,11 @@ from . import (MultilayerGLE, _ACTIVATIONS, _MODEL_PARTS, _adam_count, _borrowed
                _model_part, _record, _sequence_buffer)
 from ._arguments import (_alignment, _check_time_constants, _eta_scale, _finite_fp32, _step_parameters,
                          _population_thread_count, _weight_keep)
-from ._blocks import BlockLearner, train_population_blocks
+from ._gpu_training._blocks import BlockLearner, train_population_blocks
 from ._descent import _descent, _start_entry_moments, _wanted_moments
 from ._devices import _check_device
 from ._population_fit import PopulationFitting
-from ._sequences import train_sequences
+from ._gpu_training._sequences import train_sequences
 from ._workflow import _chunk, _repeat
 
 
@@ -79,7 +79,7 @@ class GLEPopulation(PopulationFitting):
         self._gpu = None
         self._block_learner = BlockLearner(self)
         if device != "cpu":
-            from ._gpu import GPUTraining, device_state
+            from ._gpu_training._gpu import GPUTraining, device_state
             kinds = [[_kind(layer) for layer in member.layers] for member in members]
             if any(kind != kinds[0] for kind in kinds):
                 raise ValueError("networks on a GPU must use the same kind of layers: activation, "

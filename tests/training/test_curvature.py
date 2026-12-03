@@ -6,7 +6,7 @@ try:
 except ImportError:
     numpy = None
 
-from elisa_latent_equilibrium._curvature import Curvature, Preconditioner
+from elisa_latent_equilibrium._gpu_training._curvature import Curvature, Preconditioner
 
 # Two layers, as (outputs, inputs): each gradient holds a layer's weights, then its biases.
 SHAPES = [(3, 2), (2, 3)]

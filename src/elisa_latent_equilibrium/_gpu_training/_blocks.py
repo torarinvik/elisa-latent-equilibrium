@@ -9,9 +9,9 @@ neuron that later blocks fit.
 from array import array
 from operator import index
 
-from ._arguments import _finite_fp32, _step_parameters, _weight_keep
+from .._arguments import _finite_fp32, _step_parameters, _weight_keep
 from ._curvature import Curvature, preconditioner_for
-from ._descent import _QUIET_ADAM, _descent, _wanted_moments
+from .._descent import _QUIET_ADAM, _descent, _wanted_moments
 from ._gpu import BlockPlan
 
 # The phases a block may run, as the backend numbers them.
@@ -224,7 +224,7 @@ def _block_of(values, width, steps, first, count):
 def _borrowed(values, rows, columns, name):
     """`values` as one native FP32 sequence of (rows, columns) matrices: a view of the caller's memory where it is
     one C-contiguous FP32 block of shape (steps, rows, columns), which the call only reads, else a packed copy."""
-    from . import _sequence_buffer
+    from .. import _sequence_buffer
     try:
         view = memoryview(values)
     except TypeError:

@@ -8,7 +8,8 @@ import unittest
 
 from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
 import elisa_latent_equilibrium
-from elisa_latent_equilibrium import MultilayerGLE, _gpu
+from elisa_latent_equilibrium import MultilayerGLE
+from elisa_latent_equilibrium._gpu_training import _gpu
 
 HOST = Path(elisa_latent_equilibrium.__file__).with_name("_metal.dylib")
 # A first value so near the end of 32 bits that adding a few values to it wraps.

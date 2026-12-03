@@ -9,7 +9,7 @@ import sys
 from threading import Lock
 from time import perf_counter
 
-from ._descent import _QUIET_ADAM
+from .._descent import _QUIET_ADAM
 
 _UINT_MAX = 2**32 - 1
 # The offset the kernels read as "this layer has no such part".
@@ -79,7 +79,8 @@ def _backend(device):
         if device in _BACKENDS:
             return _BACKENDS[device]
         extension = ".dylib" if device == "metal" else ".so"
-        library = Path(__file__).with_name("_" + device + extension)
+        # The backend libraries lie in the package beside this subpackage.
+        library = Path(__file__).parent.with_name("_" + device + extension)
         try:
             native = CDLL(str(library))
         except OSError as error:

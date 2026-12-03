@@ -5,8 +5,9 @@ import unittest
 from unittest import mock
 
 from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
-from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE, _blocks
-from elisa_latent_equilibrium._gpu import GPUTraining
+from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
+from elisa_latent_equilibrium._gpu_training import _blocks
+from elisa_latent_equilibrium._gpu_training._gpu import GPUTraining
 
 ON_DEVICE = BLOCK_DEVICE in ("cuda", "rocm") and importlib.util.find_spec("numpy") is not None
 NETWORKS, BATCH, WIDTHS, STEPS = 2, 3, (2, 7, 5, 3), 40

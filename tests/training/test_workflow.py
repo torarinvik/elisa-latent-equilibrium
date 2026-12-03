@@ -83,7 +83,7 @@ class DescriptionTests(unittest.TestCase):
             while isinstance(node, ast.Attribute):
                 names, node = [node.attr, *names], node.value
             return [node.id, *names] if isinstance(node, ast.Name) else []
-        for path in Path(package.__file__).parent.glob("*.py"):
+        for path in Path(package.__file__).parent.rglob("*.py"):
             finalizers = (node for node in ast.walk(ast.parse(path.read_text()))
                           if isinstance(node, ast.FunctionDef) and node.name == "__del__")
             for call in (node for finalizer in finalizers for node in ast.walk(finalizer)

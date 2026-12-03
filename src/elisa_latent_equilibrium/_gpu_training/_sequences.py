@@ -14,10 +14,10 @@ from array import array
 from ctypes import Structure, addressof, byref, c_float, c_uint, c_void_p, create_string_buffer
 from numbers import Real
 
-from ._arguments import _finite_fp32, _step_parameters, _weight_keep
+from .._arguments import _finite_fp32, _step_parameters, _weight_keep
 from ._blocks import _STEP, _borrowed, _bounds, _credit_phases, _layer_shapes, _plan, _probe_interval, _settings
 from ._curvature import DevicePreconditioner
-from ._descent import _QUIET_ADAM, _descent, _wanted_moments
+from .._descent import _QUIET_ADAM, _descent, _wanted_moments
 from ._gpu import _View, _view
 
 

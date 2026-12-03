@@ -4,9 +4,9 @@ from array import array
 from operator import index
 from types import SimpleNamespace
 
-from ._blocks import BlockLearner
-from ._block_methods import BlockMethods
-from ._examples import DeviceExamples
+from ._gpu_training._blocks import BlockLearner
+from ._gpu_training._block_methods import BlockMethods
+from ._gpu_training._examples import DeviceExamples
 from ._arguments import (_alignment, _buffer, _check_time_constants, _eta_scale, _finite_fp32, _matrix,
                          _step_parameters, _thread_count, _time_constants, _weight_keep)
 from ._descent import (_check_moments, _descent, _restore_moments, _start_entry_moments, _start_layer_moments,
@@ -252,7 +252,7 @@ class MultilayerGLE(NetworkWorkflow, BlockMethods):
         if any(layer.activation == "softmax" for layer in self._layers[:-1]):
             raise ValueError("softmax is an activation for the last layer")
         if device != "cpu":
-            from ._gpu import GPUTraining, device_state
+            from ._gpu_training._gpu import GPUTraining, device_state
             self._gpu = GPUTraining(device, self._layers,
                                     [device_state(layer, state) for layer, state in zip(self._layers, states)],
                                     [_ACTIVATIONS.index(layer.activation) for layer in self._layers])

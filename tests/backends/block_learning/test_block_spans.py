@@ -5,7 +5,8 @@ import unittest
 from unittest import mock
 
 from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
-from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE, _blocks
+from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
+from elisa_latent_equilibrium._gpu_training import _blocks
 
 HAS_SPANS = BLOCK_DEVICE in ("cuda", "rocm")
 # Forty steps are enough for a scan to share a neuron's steps out among four segments.
