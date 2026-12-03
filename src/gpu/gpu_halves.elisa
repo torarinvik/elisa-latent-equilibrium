@@ -14,15 +14,18 @@ saturated neuron's rate tells what it does by how far it stays from its
 bound, of which one high half keeps only a few bits. The reverse span's
 and the gradient's products take the high halves alone.
 
-The half buffer holds, network by network and layer by layer, a layer's
-inputs over a block (the chunk's frames for the first layer, else the rates
-of the layer below) as high halves and then low halves, its credits over a
-block as high halves, and its weights as high halves and then low halves,
-each from a boundary of `ALIGNMENT` values so that the matrix library may
-take its fastest paths. The forward span splits each layer's inputs, the
-reverse span narrows the credits of each layer it carries down from, and
-the gradient narrows what it still lacks; a product narrows or splits the
-weights it reads, since a step may have moved them since.
+The half buffer first holds what one product at a time needs and every
+product shares, since the products run one after another: the low halves
+of a layer's inputs, and the high and low halves of its weights, each with
+room for the largest layer. A product narrows or splits the weights it
+reads, since a step may have moved them since. Then it holds, network by
+network and layer by layer, what the gradient reads after the whole
+reverse: the high halves of a layer's inputs over a block (the chunk's
+frames for the first layer, else the rates of the layer below), which the
+forward span splits, and of its credits over a block, which the reverse
+span narrows as it carries them down; the gradient narrows what neither
+left it. Every region starts on a boundary of `ALIGNMENT` values so that
+the matrix library may take its fastest paths.
 """
 include "./gpu_host.elisa"
 include "./blocks/block_host.elisa"
@@ -35,7 +38,7 @@ module SpanHalves:
             high: u32
             low: u32
 
-        # Where one layer of one network keeps its split inputs, its narrowed credits and its split weights, and the first of its three scale slots.
+        # Where one layer of one network finds its split inputs, its narrowed credits and its split weights, and the first of its three scale slots.
         struct Place:
             inputs: Operand
             credits: u32
@@ -50,9 +53,11 @@ module SpanHalves:
 
         # How many half values every network's narrowed operands take for blocks of `rows` rows of steps and samples.
         def value_count(layers: Layout::LayerLayout&, networks: u32, layer_count: u32, rows: u32) -> u32:
+            shared: Shared = for layer in 0..<layer_count |room: Shared = Shared{inputs: 0, weights: 0}| -> room:
+                room <- with_layer(room, rows, layers[layer].inputs, layers[layer].outputs)
             each: u32 = for layer in 0..<layer_count |total: u32 = 0| -> total:
-                total <- total + layer_values(rows, layers[layer].inputs, layers[layer].outputs)
-            networks * each
+                total <- total + kept_values(rows, layers[layer].inputs, layers[layer].outputs)
+            shared_values(shared) + networks * each
 
         # How many values the scales buffer takes for `networks` networks of `layer_count` layers.
         def scale_count(networks: u32, layer_count: u32) -> u32:
@@ -66,14 +71,14 @@ module SpanHalves:
         """
         def place_of(table: BlockLayout::Layer&, first: u32, layer_count: u32, network: u32, layer: u32, rows: u32) -> Place:
             requires layer < layer_count
+            shared: Shared = for each in 0..<layer_count |room: Shared = Shared{inputs: 0, weights: 0}| -> room:
+                room <- with_layer(room, rows, table[first + each].call.layer.inputs, table[first + each].call.layer.outputs)
             before: u32 =
                 whole: u32 = for each in 0..<layer_count |total: u32 = 0| -> total:
-                    total <- total + layer_values(rows, table[first + each].call.layer.inputs, table[first + each].call.layer.outputs)
-                for each in 0..<layer |total: u32 = network * whole| -> total:
-                    total <- total + layer_values(rows, table[first + each].call.layer.inputs, table[first + each].call.layer.outputs)
-            inputs: u32 = aligned(rows * table[first + layer].call.layer.inputs)
-            credits: u32 = aligned(rows * table[first + layer].call.layer.outputs)
-            Place{inputs: operand_at(before, inputs), credits: before + 2 * inputs, weights: operand_at(before + 2 * inputs + credits, aligned(table[first + layer].call.layer.outputs * table[first + layer].call.layer.inputs)), slot: HalfLayout::Slots::FIRST_OPERAND + SLOTS_PER_LAYER * (network * layer_count + layer)}
+                    total <- total + kept_values(rows, table[first + each].call.layer.inputs, table[first + each].call.layer.outputs)
+                for each in 0..<layer |total: u32 = shared_values(shared) + network * whole| -> total:
+                    total <- total + kept_values(rows, table[first + each].call.layer.inputs, table[first + each].call.layer.outputs)
+            Place{inputs: Operand{high: before, low: 0}, credits: before + aligned(rows * table[first + layer].call.layer.inputs), weights: Operand{high: shared.inputs, low: shared.inputs + shared.weights}, slot: HalfLayout::Slots::FIRST_OPERAND + SLOTS_PER_LAYER * (network * layer_count + layer)}
 
         """
         The forward span's product for one layer: its weights, at `weights`,
@@ -158,13 +163,22 @@ module SpanHalves:
         def aligned(count: u32) -> u32:
             (count + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT
 
-        # An operand of `count` aligned values whose high halves start at `first`, its low halves just after them.
-        def operand_at(first: u32, count: u32) -> Operand:
-            Operand{high: first, low: first + count}
+        # The room, aligned, that every product shares: for the low halves of a layer's inputs, and for each of the high and low halves of its weights.
+        struct Shared:
+            inputs: u32
+            weights: u32
 
-        # The half values one layer takes, each run aligned: high and low halves of its inputs over `rows` rows, high halves of its credits over them, and high and low halves of its weights.
-        def layer_values(rows: u32, inputs: u32, outputs: u32) -> u32:
-            2 * aligned(rows * inputs) + aligned(rows * outputs) + 2 * aligned(outputs * inputs)
+        # `shared` grown to fit a layer of `inputs` inputs and `outputs` outputs over `rows` rows.
+        def with_layer(shared: Shared, rows: u32, inputs: u32, outputs: u32) -> Shared:
+            Shared{inputs: larger(shared.inputs, aligned(rows * inputs)), weights: larger(shared.weights, aligned(outputs * inputs))}
+
+        # The half values the shared room takes.
+        def shared_values(shared: Shared) -> u32:
+            shared.inputs + 2 * shared.weights
+
+        # The half values one layer of one network keeps for the gradient, each run aligned: the high halves of its inputs and of its credits over `rows` rows.
+        def kept_values(rows: u32, inputs: u32, outputs: u32) -> u32:
+            aligned(rows * inputs) + aligned(rows * outputs)
 
         """
         The product of two split operands into `result`: each operand's low
@@ -243,3 +257,6 @@ module SpanHalves:
 
         def smaller(left: u32, right: u32) -> u32:
             left if left < right else right
+
+        def larger(left: u32, right: u32) -> u32:
+            left if left > right else right
