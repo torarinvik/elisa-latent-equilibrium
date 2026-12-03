@@ -125,6 +125,21 @@ learns a bias or a small layer's weights, loads sixteen values before
 adding any. Each sum still adds its terms in order, so the bits match
 taking the items one at a time.
 
+A chunk's dispatches are recorded into one command buffer, which is then
+committed to the device and waited for before its results are read
+([`src/gpu/metal/metal_commands.elisa`](../src/gpu/metal/metal_commands.elisa)).
+Metal stops the process if a dispatch is recorded into a committed buffer
+or a buffer's encoder is let go without being ended, and a wait for a
+buffer that was never committed never returns. So the host gives a
+command buffer a type for each of its states, recording, committed and
+completed. A buffer moves from one state to the next only by being handed
+to the call that takes it there, and only a completed buffer tells how
+the device ran it. The compiler refuses a program that records into a
+committed buffer, waits for one that was not committed, or reads the
+outcome of one that has not completed. Phase timing commits each timed
+piece in a buffer of its own and reads the pieces' times only once the
+chunk's buffer, committed after them all, has completed.
+
 ### Block learning
 
 `train_blocks()` runs kernels written in Elisa

@@ -4,7 +4,7 @@ the block kernels read, and encodes each block's phases, one dispatch per
 phase. The block buffer's layout and the table are those of
 `blocks/block_host.elisa`, which the CUDA and ROCm host shares.
 """
-include "./metal_host.elisa"
+include "./metal_commands.elisa"
 include "../blocks/block_host.elisa"
 
 module Blocks:
@@ -38,11 +38,11 @@ module Blocks:
             BlockTable::entry_count(plan_of(shape), plan).usize() * size_of(BlockLayout::Layer)
 
         # Encodes the phases `plan` asks of every block of the chunk, in order.
-        def encode(trainer: Host::Trainer&, encoder: uintptr, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def encode(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             chunk: Layout::ChunkPlan = plan_of(shape)
             sizes: BlockHost::Sizes = BlockBuffer::sizes(layers, chunk, plan)
             for block in 0..<BlockTable::count(chunk, plan):
-                encode_block(trainer, encoder, plan, sizes, BlockTable::call_for(chunk, plan, sizes, block))
+                encode_block(trainer, recording, plan, sizes, BlockTable::call_for(chunk, plan, sizes, block))
 
     private:
         """
@@ -53,36 +53,36 @@ module Blocks:
         threadgroup per part of each tile, and then a thread per parameter
         to add the parts; the step one thread per parameter.
         """
-        def encode_block(trainer: Host::Trainer&, encoder: uintptr, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def encode_block(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: Host::BlockPipelines = trainer.pipelines.blocks
             if BlockPhases::asks(plan, BlockPhases::TAPES):
-                dispatch(trainer, encoder, kernels.transpose, &call, sizes.networks * BlockBuffer::weight_count(sizes))
-                forward_pass(trainer, encoder, plan, sizes, call)
+                dispatch(trainer, recording, kernels.transpose, &call, sizes.networks * BlockBuffer::weight_count(sizes))
+                forward_pass(trainer, recording, plan, sizes, call)
             if BlockPhases::asks(plan, BlockPhases::REVERSE):
-                reverse_pass(trainer, encoder, plan, sizes, call)
+                reverse_pass(trainer, recording, plan, sizes, call)
             if BlockPhases::asks(plan, BlockPhases::CALIBRATE):
-                dispatch(trainer, encoder, kernels.calibrate, &call, sizes.networks * sizes.neurons)
+                dispatch(trainer, recording, kernels.calibrate, &call, sizes.networks * sizes.neurons)
             if BlockPhases::asks(plan, BlockPhases::WHITEN):
-                dispatch(trainer, encoder, kernels.whiten, &call, sizes.networks * sizes.batch * sizes.neurons)
+                dispatch(trainer, recording, kernels.whiten, &call, sizes.networks * sizes.batch * sizes.neurons)
             if BlockPhases::asks(plan, BlockPhases::GRADIENT):
-                dispatch(trainer, encoder, kernels.gradient, &call, sizes.networks * sizes.tiles * GradientTiles::PARTS * kernels.gradient.width)
-                dispatch(trainer, encoder, kernels.gather, &call, sizes.networks * sizes.parameters)
+                dispatch(trainer, recording, kernels.gradient, &call, sizes.networks * sizes.tiles * GradientTiles::PARTS * kernels.gradient.width)
+                dispatch(trainer, recording, kernels.gather, &call, sizes.networks * sizes.parameters)
             if BlockPhases::asks(plan, BlockPhases::STEP):
-                dispatch(trainer, encoder, kernels.step, &call, sizes.networks * sizes.parameters)
+                dispatch(trainer, recording, kernels.step, &call, sizes.networks * sizes.parameters)
 
         # The forward pass: as a wavefront where no error neuron hears from the layer above and the network fits one, else a layer at a time.
-        def forward_pass(trainer: Host::Trainer&, encoder: uintptr, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def forward_pass(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: Host::BlockPipelines = trainer.pipelines.blocks
             match Wavefronts::pass_for(sizes, widest(kernels.forward_wavefront)) if plan.feeds_back == 0 and plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime:
-                Wavefronts::Pass.Wavefront(width): dispatch(trainer, encoder, Host::Pipeline{state: kernels.forward_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
-                Wavefronts::Pass.LayerAtATime: dispatch(trainer, encoder, kernels.forward, &call, sizes.networks * sizes.batch * kernels.forward.width)
+                Wavefronts::Pass.Wavefront(width): dispatch(trainer, recording, Host::Pipeline{state: kernels.forward_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
+                Wavefronts::Pass.LayerAtATime: dispatch(trainer, recording, kernels.forward, &call, sizes.networks * sizes.batch * kernels.forward.width)
 
         # The reverse: as a wavefront where the network fits one, else a layer at a time.
-        def reverse_pass(trainer: Host::Trainer&, encoder: uintptr, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def reverse_pass(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: Host::BlockPipelines = trainer.pipelines.blocks
             match Wavefronts::pass_for(sizes, widest(kernels.reverse_wavefront)) if plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime:
-                Wavefronts::Pass.Wavefront(width): dispatch(trainer, encoder, Host::Pipeline{state: kernels.reverse_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
-                Wavefronts::Pass.LayerAtATime: dispatch(trainer, encoder, kernels.reverse, &call, sizes.networks * sizes.batch * kernels.reverse.width)
+                Wavefronts::Pass.Wavefront(width): dispatch(trainer, recording, Host::Pipeline{state: kernels.reverse_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
+                Wavefronts::Pass.LayerAtATime: dispatch(trainer, recording, kernels.reverse, &call, sizes.networks * sizes.batch * kernels.reverse.width)
 
         # The most threads a threadgroup of a wavefront's `pipeline` may have: none where the device has no such pipeline.
         def widest(pipeline: Host::Pipeline) -> u32:
@@ -94,8 +94,8 @@ module Blocks:
         place and width, which holds only where every threadgroup is full;
         each kernel leaves the threads past its last element idle.
         """
-        def dispatch(trainer: Host::Trainer&, encoder: uintptr, pipeline: Host::Pipeline, call: BlockLayout::Block&, threads: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            Encoder::dispatch(trainer.selectors, encoder, pipeline, call.cast[uintptr], size_of(BlockLayout::Block), (threads + pipeline.width - 1) / pipeline.width * pipeline.width)
+        def dispatch(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, call: BlockLayout::Block&, threads: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            Commands::dispatch(trainer.selectors, recording, pipeline, call.cast[uintptr], size_of(BlockLayout::Block), (threads + pipeline.width - 1) / pipeline.width * pipeline.width)
 
 module BlockRun:
     public:
@@ -112,13 +112,14 @@ module BlockRun:
             return Message::fail(message, "a block needs at least one step") if plan.length == 0 or shape.steps == 0
             return Message::fail(message, "unable to allocate Metal block workspace") if not reserve(trainer, shape, plan, BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan))
             stage(trainer, layers, shape, plan, inputs, signals)
-            command_buffer: uintptr = Objc::call(trainer.queue, "commandBuffer")
-            encoded: bool =
-                encoder: uintptr = Encoder::begin(trainer, command_buffer)
-                Blocks::encode(trainer, encoder, layers, shape, plan)
-                Encoder::finish(encoder, command_buffer)
-            _ = Objc::call(command_buffer, "waitUntilCompleted")
-            finish(trainer, shape, BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan), command_buffer, encoded, losses, trajectory, message)
+            completed: Commands::Buffer[Completed] =
+                committed: Commands::Buffer[Committed] =
+                    recording: Commands::Buffer[Recording] = Commands::begin(trainer)
+                    Blocks::encode(trainer, &recording, layers, shape, plan)
+                    Commands::commit(move recording)
+                Commands::wait(move committed)
+            status: i32 = finish(trainer, shape, BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan), &completed, losses, trajectory, message)
+            Commands::finished(move completed, status)
 
     private:
         # Makes the chunk buffer, the table and the block buffer at least as long as the chunk needs. False if the device has no room.
@@ -153,9 +154,9 @@ module BlockRun:
                     _ = memset(Objc::call(trainer.blocks, "contents") + BlockBuffer::losses(sizes, network).usize() * size_of(f32), 0, shape.batch.usize() * size_of(f32))
 
         # Checks that the blocks ran and hands each network's mean squared failure and the recorded rates out. Returns one on success.
-        def finish(trainer: Host::Trainer&, shape: Shape::ChunkShape, sizes: BlockHost::Sizes, command_buffer: uintptr, encoded: bool, losses: mutable f32&, trajectory: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            return Message::fail(message, "unable to create a Metal compute command encoder") if not encoded
-            return Message::fail_with(message, Objc::call(command_buffer, "error"), "Metal block learning failed") if Objc::call(command_buffer, "status") != MetalNames::BUFFER_COMPLETED
+        def finish(trainer: Host::Trainer&, shape: Shape::ChunkShape, sizes: BlockHost::Sizes, completed: Commands::Buffer[Completed]&, losses: mutable f32&, trajectory: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return Message::fail(message, "unable to create a Metal compute command encoder") if not Commands::encoded(completed)
+            return Message::fail_with(message, Commands::failure(completed), "Metal block learning failed") if not Commands::completed(completed)
             for network in 0..<sizes.networks |losses|:
                 losses[network] <- summed((Objc::call(trainer.blocks, "contents").cast[f32&] can Unsafe.PointerCast), BlockBuffer::losses(sizes, network), shape.batch) / (shape.signal_stride * shape.steps).f32()
             if trajectory != 0 and shape.capture_stride != 0:

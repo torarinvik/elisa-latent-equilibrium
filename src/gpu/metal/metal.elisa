@@ -5,6 +5,7 @@ call are returned to it by the autorelease pool each entry point opens.
 """
 include "./metal_host.elisa"
 include "./metal_schedule.elisa"
+include "./metal_commands.elisa"
 include "./metal_blocks.elisa"
 
 module Kernels:
@@ -295,7 +296,7 @@ module Session:
             trainer.queue <- Objc::call(trainer.device, "newCommandQueue")
             trainer.state <- Objc::send_three(trainer.device, Objc::selector("newBufferWithBytes:length:options:"), Views::address(initial), initial.len * size_of(f32), MetalNames::STORAGE_SHARED)
             trainer.state_count <- initial.len.u32()
-            trainer.selectors <- Encoder::selectors()
+            trainer.selectors <- Commands::selectors()
             1 if is_complete(trainer) else Message::fail_with(message, failure, "unable to allocate Metal training resources")
 
         def compiled_in(handle: uintptr, source: cstr, message: mutable view[u8]) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -346,13 +347,14 @@ module Chunk:
             status: i32 =
                 table: Schedule::SlotTable = Schedule::build(layers, shape, Objc::call(trainer.schedule, "contents"), timed != 0)
                 outcome: i32 =
-                    command_buffer: uintptr = Objc::call(trainer.queue, "commandBuffer")
-                    encoded: bool =
-                        encoder: uintptr = Encoder::begin(trainer, command_buffer)
-                        encode_slots(trainer, encoder, table, timed)
-                        Encoder::finish(encoder, command_buffer)
-                    _ = Objc::call(command_buffer, "waitUntilCompleted")
-                    finish(trainer, shape, command_buffer, encoded and table.slots != 0, timed, losses, trajectory, gpu_seconds, memory_bytes, phase_seconds, message)
+                    completed: Commands::Buffer[Completed] =
+                        committed: Commands::Buffer[Committed] =
+                            recording: Commands::Buffer[Recording] = Commands::begin(trainer)
+                            encode_slots(trainer, &recording, table, timed)
+                            Commands::commit(move recording)
+                        Commands::wait(move committed)
+                    status: i32 = finish(trainer, shape, &completed, table.slots != 0, timed, losses, trajectory, gpu_seconds, memory_bytes, phase_seconds, message)
+                    Commands::finished(move completed, status)
                 Schedule::discard(table, outcome)
             Profile::close(timed, status)
 
@@ -380,14 +382,14 @@ module Chunk:
             base + index.usize() * size_of(f32)
 
         # Encodes one dispatch per slot of the chunk's schedule.
-        def encode_slots(trainer: Host::Trainer&, encoder: uintptr, table: Schedule::SlotTable, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def encode_slots(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, table: Schedule::SlotTable, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             if table.slots != 0:
                 slots: Schedule::Slot& = table.slots.cast[Schedule::Slot&] can Unsafe.PointerCast
                 segments: Schedule::Segment& = Objc::call(trainer.schedule, "contents").cast[Schedule::Segment&] can Unsafe.PointerCast
                 for slot in 1..<table.count + 1 |slots, segments|:
                     first: Schedule::Segment = segments[slots[slot].first]
                     pipeline: Host::Pipeline = Kernels::for_slot(trainer.pipelines, first.kind, slots[slot].count)
-                    submit(trainer, encoder, pipeline, settings_of(table, segments, slot, slots[slot]), settings_length(slots[slot], first.kind), threads_of(segments, slots[slot], pipeline), first.timed_slot, timed)
+                    submit(trainer, recording, pipeline, settings_of(table, segments, slot, slots[slot]), settings_length(slots[slot], first.kind), threads_of(segments, slots[slot], pipeline), first.timed_slot, timed)
 
         # The threads of a slot's dispatch. Each of a sweep's threadgroups is as wide as its pipeline's.
         def threads_of(segments: Schedule::Segment&, slot: Schedule::Slot, pipeline: Host::Pipeline) -> u32:
@@ -413,28 +415,26 @@ module Chunk:
             reduction.cast[uintptr]
 
         """
-        Encodes one slot's dispatch of `threads` threads of `pipeline`, in a
-        command buffer of its own where its one segment is being timed.
+        Encodes one slot's dispatch of `threads` threads of `pipeline` into
+        the chunk's buffer, or, where its one segment is being timed, into a
+        command buffer of its own, committed before the chunk's.
         """
-        def submit(trainer: Host::Trainer&, encoder: uintptr, pipeline: Host::Pipeline, settings: uintptr, length: usize, threads: u32, timed_slot: u32, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def submit(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, settings: uintptr, length: usize, threads: u32, timed_slot: u32, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             if timed == 0 or timed_slot == Layout::ABSENT:
-                Encoder::dispatch(trainer.selectors, encoder, pipeline, settings, length, threads)
+                Commands::dispatch(trainer.selectors, recording, pipeline, settings, length, threads)
             else:
-                command_buffer: uintptr = Objc::call(trainer.queue, "commandBuffer")
-                _ =
-                    isolated: uintptr = Encoder::begin(trainer, command_buffer)
-                    Encoder::dispatch(trainer.selectors, isolated, pipeline, settings, length, threads)
-                    Encoder::finish(isolated, command_buffer)
-                Profile::keep(timed, timed_slot.usize(), command_buffer)
+                isolated: Commands::Buffer[Recording] = Commands::begin(trainer)
+                Commands::dispatch(trainer.selectors, &isolated, pipeline, settings, length, threads)
+                Profile::keep(timed, timed_slot.usize(), Commands::commit(move isolated))
 
         # Checks that the chunk ran and copies its results out. Returns one on success.
-        def finish(trainer: Host::Trainer&, shape: Shape::ChunkShape, command_buffer: uintptr, encoded: bool, timed: uintptr, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            return Message::fail(message, "unable to create a Metal compute command encoder") if not encoded
-            return Message::fail_with(message, Objc::call(command_buffer, "error"), "Metal training failed") if Objc::call(command_buffer, "status") != MetalNames::BUFFER_COMPLETED
+        def finish(trainer: Host::Trainer&, shape: Shape::ChunkShape, completed: Commands::Buffer[Completed]&, scheduled: bool, timed: uintptr, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return Message::fail(message, "unable to create a Metal compute command encoder") if not (Commands::encoded(completed) and scheduled)
+            return Message::fail_with(message, Commands::failure(completed), "Metal training failed") if not Commands::completed(completed)
             if timed != 0:
-                return Message::fail(message, "Metal phase profiling failed") if not Profile::collect((timed.cast[uintptr&] can Unsafe.PointerCast), shape, phase_seconds.cast[mutable f64&] can Unsafe.PointerCast)
+                return Message::fail(message, "Metal phase profiling failed") if not Profile::collect((timed.cast[uintptr&] can Unsafe.PointerCast), shape, (phase_seconds.cast[mutable f64&] can Unsafe.PointerCast), completed)
             copy_results(Objc::call(trainer.chunk, "contents"), shape, losses, trajectory)
-            gpu_seconds[0] <- Profile::seconds_on_device(command_buffer)
+            gpu_seconds[0] <- Commands::seconds_on_device(completed)
             memory_bytes[0] <- (Objc::call(trainer.state, "length") + Objc::call(trainer.chunk, "length") + Objc::call(trainer.schedule, "length")).u64()
             1
 
