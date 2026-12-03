@@ -15,167 +15,105 @@ extern free(address: uintptr) -> void
 extern memcpy(destination: uintptr, source: uintptr, bytes: usize) -> uintptr
 extern memset(destination: uintptr, value: i32, bytes: usize) -> uintptr
 
-# The size of the caller's failure message buffer.
-const MESSAGE_CAPACITY: usize = 1024
 # Metal's names for these are MTLResourceStorageModeShared, MTLBarrierScopeBuffers,
 # MTLCommandBufferStatusCompleted and MTLMathModeSafe.
-const STORAGE_SHARED: usize = 0
-const BARRIER_BUFFERS: usize = 1
-const BUFFER_COMPLETED: usize = 4
-const MATH_SAFE: usize = 0
-# The kernel's argument table: the model state, the chunk, one dispatch's settings, and the chunk's schedule or its table of block layers.
-const STATE_SLOT: usize = 0
-const CHUNK_SLOT: usize = 1
-const SETTINGS_SLOT: usize = 2
-const SCHEDULE_SLOT: usize = 3
-# The block buffer, which only the block kernels read.
-const BLOCKS_SLOT: usize = 4
-# Forward, feedback and learning are timed apart when a caller asks for phases.
-const FORWARD_PHASE: usize = 0
-const FEEDBACK_PHASE: usize = 1
-const LEARN_PHASE: usize = 2
-# A layer's work in one step, each piece timed in a slot of its own: the three
-# phases, then settling a softmax layer and learning the backward weights.
-const SLOTS_PER_LAYER: usize = 5
-const SETTLE_SLOT: usize = 3
-const LEARN_BACKWARD_SLOT: usize = 4
-
-# Metal's MTLSize.
-struct Extent:
-    width: usize
-    height: usize
-    depth: usize
-
-# A compiled kernel and how many threads the device runs of it at once.
-struct Pipeline:
-    state: mutable uintptr
-    width: mutable u32
+const module MetalNames:
+    STORAGE_SHARED: usize = 0
+    BARRIER_BUFFERS: usize = 1
+    BUFFER_COMPLETED: usize = 4
+    MATH_SAFE: usize = 0
 
 """
-One pipeline for each phase of a block. The forward pass and the reverse
-take a threadgroup per sample, whose `width` is their pipeline's; as
-wavefronts they take as wide a threadgroup as the network needs, up to
-their pipeline's `width`. Each state is zero until the block kernels are
-compiled.
+Where the kernel's argument table holds each buffer: the model state, the
+chunk, one dispatch's settings, the chunk's schedule or its table of block
+layers, and the block buffer, which only the block kernels read.
 """
-struct BlockPipelines:
-    transpose: mutable Pipeline
-    forward: mutable Pipeline
-    forward_wavefront: mutable Pipeline
-    reverse: mutable Pipeline
-    reverse_wavefront: mutable Pipeline
-    calibrate: mutable Pipeline
-    whiten: mutable Pipeline
-    gradient: mutable Pipeline
-    gather: mutable Pipeline
-    step: mutable Pipeline
+const module ArgumentSlots:
+    STATE: usize = 0
+    CHUNK: usize = 1
+    SETTINGS: usize = 2
+    SCHEDULE: usize = 3
+    BLOCKS: usize = 4
 
-"""
-One pipeline for each kind of work, for a slot with a single segment,
-`mixed` for a slot with several, and `sweep` for a slot that sweeps. A
-sweep's `width` is the width of each of its threadgroups. `blocks` holds
-the pipelines of block learning.
-"""
-struct Pipelines:
-    forward: mutable Pipeline
-    feedback: mutable Pipeline
-    learn: mutable Pipeline
-    settle: mutable Pipeline
-    learn_backward: mutable Pipeline
-    reduce: mutable Pipeline
-    mixed: mutable Pipeline
-    sweep: mutable Pipeline
-    blocks: mutable BlockPipelines
+module Host:
+    public:
+        # A compiled kernel and how many threads the device runs of it at once.
+        struct Pipeline:
+            state: mutable uintptr
+            width: mutable u32
 
-# The selectors every dispatch sends, looked up once.
-struct EncoderSelectors:
-    set_pipeline: mutable uintptr
-    set_bytes: mutable uintptr
-    set_buffer: mutable uintptr
-    dispatch: mutable uintptr
-    barrier: mutable uintptr
+        """
+        One pipeline for each phase of a block. The forward pass and the reverse
+        take a threadgroup per sample, whose `width` is their pipeline's; as
+        wavefronts they take as wide a threadgroup as the network needs, up to
+        their pipeline's `width`. Each state is zero until the block kernels are
+        compiled.
+        """
+        struct BlockPipelines:
+            transpose: mutable Pipeline
+            forward: mutable Pipeline
+            forward_wavefront: mutable Pipeline
+            reverse: mutable Pipeline
+            reverse_wavefront: mutable Pipeline
+            calibrate: mutable Pipeline
+            whiten: mutable Pipeline
+            gradient: mutable Pipeline
+            gather: mutable Pipeline
+            step: mutable Pipeline
 
-# The device and its compiled kernels, which every trainer of a process can share.
-struct Compiled:
-    device: mutable uintptr
-    pipelines: mutable Pipelines
+        """
+        One pipeline for each kind of work, for a slot with a single segment,
+        `mixed` for a slot with several, and `sweep` for a slot that sweeps. A
+        sweep's `width` is the width of each of its threadgroups. `blocks` holds
+        the pipelines of block learning.
+        """
+        struct Pipelines:
+            forward: mutable Pipeline
+            feedback: mutable Pipeline
+            learn: mutable Pipeline
+            settle: mutable Pipeline
+            learn_backward: mutable Pipeline
+            reduce: mutable Pipeline
+            mixed: mutable Pipeline
+            sweep: mutable Pipeline
+            blocks: mutable BlockPipelines
 
-struct Trainer:
-    device: mutable uintptr
-    queue: mutable uintptr
-    state: mutable uintptr
-    # How many values the packed state of every network holds.
-    state_count: mutable u32
-    chunk: mutable uintptr
-    # The segments of the chunk being run, in the order its slots take them, or the table of its blocks' layers.
-    schedule: mutable uintptr
-    # What block learning keeps from call to call, and its tapes.
-    blocks: mutable uintptr
-    pipelines: mutable Pipelines
-    selectors: mutable EncoderSelectors
+        # The selectors every dispatch sends, looked up once.
+        struct EncoderSelectors:
+            set_pipeline: mutable uintptr
+            set_bytes: mutable uintptr
+            set_buffer: mutable uintptr
+            dispatch: mutable uintptr
+            barrier: mutable uintptr
 
-# How a chunk integrates and learns.
-struct Integration:
-    dt: f32
-    tau_m: f32
-    tau_r: f32
-    eta: f32
-    eta_backward: f32
-    # What each update multiplies the weights by first: one less eta times the weight decay.
-    weight_keep: f32
-    alignment: Layout::AlignmentPlan
+        # The device and its compiled kernels, which every trainer of a process can share.
+        struct Compiled:
+            device: mutable uintptr
+            pipelines: mutable Pipelines
 
-"""
-One chunk's size, and where its parts start in the chunk buffer, counted
-in 32-bit floats. Each part holds every network's share, network by
-network: the input frames, the signals, one squared failure per output
-element, one loss per step with the chunk's loss after them, and the
-recorded rates. Network `n` keeps its state `n * state_stride` values
-after the first network's.
-"""
-struct ChunkShape:
-    network_count: u32
-    state_stride: u32
-    layer_count: u32
-    batch: u32
-    steps: u32
-    record_layer: u32
-    supervised: u32
-    input_stride: u32
-    signal_stride: u32
-    signal_offset: u32
-    square_offset: u32
-    loss_offset: u32
-    capture_offset: u32
-    capture_stride: u32
-    rule: Integration
-
-"""
-How far apart the networks of a population lie. Network `n` keeps each part
-`n` strides after the first network's. `input` and `signal` are strides in
-whichever buffer the layer reads them from. The order matches `layout.h`.
-"""
-struct NetworkStrides:
-    count: u32
-    state: u32
-    input: u32
-    signal: u32
-    squares: u32
-    capture: u32
-
-# One layer's work for one step of every network. `call` describes the first network.
-struct PopulationDispatch:
-    call: Layout::Dispatch
-    strides: NetworkStrides
+        # One model on the device: its queue, the buffers the CPU and GPU share, and the kernels' pipelines.
+        struct Trainer:
+            device: mutable uintptr
+            queue: mutable uintptr
+            state: mutable uintptr
+            # How many values the packed state of every network holds.
+            state_count: mutable u32
+            chunk: mutable uintptr
+            # The segments of the chunk being run, in the order its slots take them, or the table of its blocks' layers.
+            schedule: mutable uintptr
+            # What block learning keeps from call to call, and its tapes.
+            blocks: mutable uintptr
+            pipelines: mutable Pipelines
+            selectors: mutable EncoderSelectors
 
 module Message:
     public:
         # Writes `text` for the caller and returns zero, the interface's failure value.
         def fail(message: mutable u8&, text: sview) -> i32:
             for index in 0..<text.len |message, text|:
-                if index + 1 < MESSAGE_CAPACITY:
+                if index + 1 < CAPACITY:
                     message[index] <- text[index]
-            message[text.len if text.len + 1 < MESSAGE_CAPACITY else MESSAGE_CAPACITY - 1] <- 0
+            message[text.len if text.len + 1 < CAPACITY else CAPACITY - 1] <- 0
             0
 
         # Writes the description of the NSError `failure`, or `fallback` where there is none.
@@ -185,9 +123,12 @@ module Message:
             fail_with_c_text(message, description.cast[u8&] can Unsafe.PointerCast)
 
     private:
+        # The size of the caller's failure message buffer.
+        const CAPACITY: usize = 1024
+
         # Writes the C string `text` for the caller and returns zero, like `fail`.
         def fail_with_c_text(message: mutable u8&, text: u8&) -> i32:
-            length: usize = while position + 1 < MESSAGE_CAPACITY and text[position] != 0 |position: usize = 0, message| -> position:
+            length: usize = while position + 1 < CAPACITY and text[position] != 0 |position: usize = 0, message| -> position:
                 message[position] <- text[position]
                 position <- position + 1
             end_at(message, length)
@@ -199,6 +140,60 @@ module Message:
 
 module Shape:
     public:
+        # How a chunk integrates and learns.
+        struct Integration:
+            dt: f32
+            tau_m: f32
+            tau_r: f32
+            eta: f32
+            eta_backward: f32
+            # What each update multiplies the weights by first: one less eta times the weight decay.
+            weight_keep: f32
+            alignment: Layout::AlignmentPlan
+
+        """
+        One chunk's size, and where its parts start in the chunk buffer, counted
+        in 32-bit floats. Each part holds every network's share, network by
+        network: the input frames, the signals, one squared failure per output
+        element, one loss per step with the chunk's loss after them, and the
+        recorded rates. Network `n` keeps its state `n * state_stride` values
+        after the first network's.
+        """
+        struct ChunkShape:
+            network_count: u32
+            state_stride: u32
+            layer_count: u32
+            batch: u32
+            steps: u32
+            record_layer: u32
+            supervised: u32
+            input_stride: u32
+            signal_stride: u32
+            signal_offset: u32
+            square_offset: u32
+            loss_offset: u32
+            capture_offset: u32
+            capture_stride: u32
+            rule: Integration
+
+        """
+        How far apart the networks of a population lie. Network `n` keeps each part
+        `n` strides after the first network's. `input` and `signal` are strides in
+        whichever buffer the layer reads them from. The order matches `layout.h`.
+        """
+        struct NetworkStrides:
+            count: u32
+            state: u32
+            input: u32
+            signal: u32
+            squares: u32
+            capture: u32
+
+        # One layer's work for one step of every network. `call` describes the first network.
+        struct PopulationDispatch:
+            call: Layout::Dispatch
+            strides: NetworkStrides
+
         def build(layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, state_count: u32, batch: u32, steps: u32, record_layer: u32, supervised: u32, rule: Integration) -> ChunkShape:
             requires layer_count > 0 and network_count > 0
             input_stride: u32 = batch * layers[0].inputs
@@ -289,8 +284,8 @@ module Shape:
 
 module Encoder:
     public:
-        def selectors() -> EncoderSelectors:
-            EncoderSelectors{
+        def selectors() -> Host::EncoderSelectors:
+            Host::EncoderSelectors{
                 set_pipeline: Objc::selector("setComputePipelineState:"),
                 set_bytes: Objc::selector("setBytes:length:atIndex:"),
                 set_buffer: Objc::selector("setBuffer:offset:atIndex:"),
@@ -299,26 +294,26 @@ module Encoder:
             }
 
         # A compute encoder on a new command buffer, with the trainer's buffers bound.
-        def begin(trainer: Trainer&, command_buffer: uintptr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def begin(trainer: Host::Trainer&, command_buffer: uintptr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             encoder: uintptr = Objc::call(command_buffer, "computeCommandEncoder")
-            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.state, 0, STATE_SLOT)
-            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.chunk, 0, CHUNK_SLOT)
-            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.schedule, 0, SCHEDULE_SLOT)
-            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.blocks, 0, BLOCKS_SLOT)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.state, 0, ArgumentSlots::STATE)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.chunk, 0, ArgumentSlots::CHUNK)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.schedule, 0, ArgumentSlots::SCHEDULE)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.blocks, 0, ArgumentSlots::BLOCKS)
             encoder
 
         """
         Runs `pipeline` over `count` threads with the `bytes` of settings at
         `settings`, then makes its writes visible to the next dispatch.
         """
-        def dispatch(selectors: EncoderSelectors, encoder: uintptr, pipeline: Pipeline, settings: uintptr, bytes: usize, count: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def dispatch(selectors: Host::EncoderSelectors, encoder: uintptr, pipeline: Host::Pipeline, settings: uintptr, bytes: usize, count: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             _ = Objc::send_one(encoder, selectors.set_pipeline, pipeline.state)
-            _ = Objc::send_three(encoder, selectors.set_bytes, settings, bytes, SETTINGS_SLOT)
+            _ = Objc::send_three(encoder, selectors.set_bytes, settings, bytes, ArgumentSlots::SETTINGS)
             _ =
                 threads: Extent = Extent{width: count.usize(), height: 1, depth: 1}
                 group: Extent = Extent{width: (count if count < pipeline.width else pipeline.width).usize(), height: 1, depth: 1}
                 Objc::send_two(encoder, selectors.dispatch, address_of_extent(&threads), address_of_extent(&group))
-            _ = Objc::send_one(encoder, selectors.barrier, BARRIER_BUFFERS)
+            _ = Objc::send_one(encoder, selectors.barrier, MetalNames::BARRIER_BUFFERS)
 
         # Ends the encoder and submits its command buffer. False if there was no encoder to end.
         def finish(encoder: uintptr, command_buffer: uintptr) -> bool:
@@ -327,6 +322,12 @@ module Encoder:
             encoder != 0
 
     private:
+        # Metal's MTLSize.
+        struct Extent:
+            width: usize
+            height: usize
+            depth: usize
+
         def address_of_extent(extent: Extent&) -> uintptr can[Unsafe.PointerCast]:
             extent.cast[uintptr]
 
@@ -338,7 +339,7 @@ long that one piece took.
 module Profile:
     public:
         # Slots for every layer's dispatches, all empty, or zero where none are wanted or none could be had.
-        def create(shape: ChunkShape, phase_seconds: uintptr) -> uintptr:
+        def create(shape: Shape::ChunkShape, phase_seconds: uintptr) -> uintptr:
             calloc(slot_count(shape), size_of(uintptr)) if phase_seconds != 0 else 0
 
         # Frees the slots and passes the chunk's `status` on.
@@ -350,28 +351,35 @@ module Profile:
             store((slots.cast[mutable uintptr&] can Unsafe.PointerCast), slot, command_buffer)
 
         # Adds each timed dispatch to its phase. False if one of them did not complete.
-        def collect(slots: uintptr&, shape: ChunkShape, phase_seconds: mutable f64&) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def collect(slots: uintptr&, shape: Shape::ChunkShape, phase_seconds: mutable f64&) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             for slot in 0..<slot_count(shape) |complete: bool = true, phase_seconds| -> complete:
                 if slots[slot] != 0:
-                    complete <- complete and Objc::call(slots[slot], "status") == BUFFER_COMPLETED
-                    phase_seconds[phase_of(slot)] <- phase_seconds[phase_of(slot)] + seconds_on_device(slots[slot])
+                    complete <- complete and Objc::call(slots[slot], "status") == MetalNames::BUFFER_COMPLETED
+                    phase_seconds[phase_of(slot).usize()] <- phase_seconds[phase_of(slot).usize()] + seconds_on_device(slots[slot])
 
         def seconds_on_device(command_buffer: uintptr) -> f64 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             Objc::send_for_seconds(command_buffer, Objc::selector("GPUEndTime")) - Objc::send_for_seconds(command_buffer, Objc::selector("GPUStartTime"))
 
     private:
-        def slot_count(shape: ChunkShape) -> usize:
+        # The phases a caller's times are summed by, in the order of its `phase_seconds`.
+        const enum Phase of usize:
+            Forward = 0
+            Feedback = 1
+            Learn = 2
+
+        # A layer's pieces of work in one step, each timed in a slot of its own and numbered as `Schedule::Work` numbers them: the three phases, then settling a softmax layer and learning the backward weights.
+        const SLOTS_PER_LAYER: usize = 5
+
+        def slot_count(shape: Shape::ChunkShape) -> usize:
             shape.layer_count.usize() * SLOTS_PER_LAYER
 
-        # The phase a slot's time counts toward. Settling is part of the forward pass.
-        def phase_of(slot: usize) -> usize:
-            kind: usize = slot % SLOTS_PER_LAYER
-            if kind == SETTLE_SLOT:
-                FORWARD_PHASE
-            elif kind == LEARN_BACKWARD_SLOT:
-                LEARN_PHASE
-            else:
-                kind
+        # The phase a slot's time counts toward. Settling is part of the forward pass, and learning the backward weights of learning.
+        def phase_of(slot: usize) -> Phase:
+            match Schedule::kind_of((slot % SLOTS_PER_LAYER).u32()):
+                Schedule::Work.Forward: Phase.Forward
+                Schedule::Work.Settle: Phase.Forward
+                Schedule::Work.Feedback: Phase.Feedback
+                _: Phase.Learn
 
         def store(slots: mutable uintptr&, slot: usize, command_buffer: uintptr) -> void:
             slots[slot] <- command_buffer
