@@ -26,7 +26,9 @@ them by the weights' high halves in a product half as long, as the other
 products read their operands.
 
 Every host lays out the half buffer's regions and the scales buffer's
-slots for each layer the same way (`blocks/half_places.elisa`). No step
+slots for each layer the same way (`blocks/half_places.elisa`); this one
+packs each row of a layer's narrowed inputs, as long as the layer has
+inputs (`HalfPlaces::InputRows.Packed`). No step
 comes between the two spans of one call, so where a call has no
 forward span alone does the reverse narrow the weights itself. The
 gradient narrows what neither span left it.
@@ -172,6 +174,7 @@ module SpanHalves:
         and joined, in one product over rows twice as long, into `result`.
         """
         def drive(trainer: Host::Trainer&, place: HalfPlaces::Place, shape: HalfPlaces::Shape, weights: uintptr, inputs: Inputs, result: uintptr) -> i32 can[Unsafe.PointerCast]:
+            requires place.stride == shape.inputs
             joined_inputs: u32 = 2 * shape.inputs
             status: mutable i32 = join(trainer, weights, shape, place.slot + HalfPlaces::LayerSlots::WEIGHTS, place.weights)
             status <- split(trainer, inputs, shape, place.slot + HalfPlaces::LayerSlots::INPUTS, place.inputs) if status == 0
@@ -185,6 +188,7 @@ module SpanHalves:
         gradient reads, as after `drive`.
         """
         def drive_plain(trainer: Host::Trainer&, place: HalfPlaces::Place, shape: HalfPlaces::Shape, weights: uintptr, inputs: Inputs, result: uintptr) -> i32 can[Unsafe.PointerCast]:
+            requires place.stride == shape.inputs
             status: mutable i32 = join(trainer, weights, shape, place.slot + HalfPlaces::LayerSlots::WEIGHTS, place.weights)
             status <- narrow_inputs(trainer, inputs, shape, place) if status == 0
             status <- pair(trainer, replacing(place.slot + HalfPlaces::LayerSlots::WEIGHTS, place.slot + HalfPlaces::LayerSlots::INPUTS)) if status == 0
@@ -197,6 +201,7 @@ module SpanHalves:
         span narrowed them. `shape` is the upper layer's.
         """
         def carry(trainer: Host::Trainer&, upper: HalfPlaces::Place, shape: HalfPlaces::Shape, weights: Weights, credits: Credits, result: uintptr) -> i32 can[Unsafe.PointerCast]:
+            requires upper.stride == shape.inputs
             status: mutable i32 = 0 if weights.narrowed else join(trainer, weights.values, shape, upper.slot + HalfPlaces::LayerSlots::WEIGHTS, upper.weights)
             status <- narrow(trainer, credits.values, shape.rows * shape.outputs, upper.slot + HalfPlaces::LayerSlots::CREDITS, upper.credits, credits.found) if status == 0
             status <- pair(trainer, replacing(upper.slot + HalfPlaces::LayerSlots::WEIGHTS, upper.slot + HalfPlaces::LayerSlots::CREDITS)) if status == 0
@@ -211,6 +216,7 @@ module SpanHalves:
         """
         def partial_gradients(trainer: Host::Trainer&, place: HalfPlaces::Place, shape: HalfPlaces::Shape, sources: Sources, missing: Missing, split: GradientParts::Split, parameters: u32, result: uintptr) -> i32 can[Unsafe.PointerCast]:
             requires split.rows > 0
+            requires place.stride == shape.inputs
             full: u32 = shape.rows / split.rows
             inputs: u32 = place.inputs.high
             credits: u32 = place.credits

@@ -84,14 +84,7 @@ module SpanMatrices:
         within one in magnitude.
         """
         def half_inputs(trainer: Host::Trainer&, layer: BlockLayout::Layer, below: BlockLayout::Layer) -> SpanHalves::Inputs:
-            SpanHalves::Inputs{values: inputs_of(trainer, layer, below, 0), power: HalfLayout::Bounded::POWER if layer.call.external_input == 0 and bounded(below.call.layer.activation) else 0.0}
-
-        # Whether an activation keeps every rate within one in magnitude.
-        def bounded(activation: Layout::Activation) -> bool:
-            match activation:
-                Layout::Activation.HyperbolicTangent: true
-                Layout::Activation.Logistic: true
-                _: false
+            SpanHalves::Inputs{values: inputs_of(trainer, layer, below, 0), power: HalfPlaces::inputs_power(layer, below)}
 
         # The matrix library has status codes of its own.
         def status_of(status: i32) -> i32:
@@ -256,7 +249,7 @@ module SpanLaunch:
 
         # Where layer `layer` of network `network` keeps its narrowed operands, for blocks as long as the chunk's full ones.
         def half_place(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Call, network: u32, layer: u32) -> HalfPlaces::Place can[Unsafe.PointerCast]:
-            HalfPlaces::place_of((trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast), call.first_layer, call.layer_count, network, layer, sizes.steps * sizes.batch)
+            HalfPlaces::place_of((trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast), call.first_layer, call.layer_count, network, layer, sizes.steps * sizes.batch, HalfPlaces::InputRows.Packed)
 
         # The multiply of kind `kind` for the layer at `entry` of the table, whose neighbours lie beside it.
         def multiply(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Call, entry: u32, kind: Multiply) -> i32 can[Unsafe.PointerCast]:
