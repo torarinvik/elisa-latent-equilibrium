@@ -328,6 +328,7 @@ module Session:
             status <- Driver::find_kernel(&blocks.spans.reverse, blocks.loaded, "block_span_reverse") if status == 0
             status <- Driver::find_kernel(&blocks.spans.bias, blocks.loaded, "block_span_bias") if status == 0
             status <- Driver::find_kernel(&blocks.newton.lift, blocks.loaded, "newton_lift") if status == 0
+            status <- Driver::find_kernel(&blocks.newton.measure_part, blocks.loaded, "newton_measure_part") if status == 0
             status <- Driver::find_kernel(&blocks.newton.measure, blocks.loaded, "newton_measure") if status == 0
             status <- Driver::find_kernel(&blocks.newton.lower, blocks.loaded, "newton_lower") if status == 0
             status <- Driver::find_kernel(&blocks.newton.first, blocks.loaded, "newton_first") if status == 0

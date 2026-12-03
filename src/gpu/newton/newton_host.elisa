@@ -62,7 +62,7 @@ module Newton:
             requires call.network < call.networks and call.correction > 0.0
             trainer.workspace.blocks.inverses.current <- false
             status: mutable i32 = prepared_solver(trainer, call)
-            status <- launch(trainer, trainer.kernels.blocks.inverse.trace, call.layer_count, Measure::THREADS, call) if status == 0
+            status <- launch(trainer, trainer.kernels.blocks.inverse.trace, call.layer_count, Trace::THREADS, call) if status == 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.damp, Launch::groups(call.factors), KernelThreads::GROUP, call) if status == 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.invert, 2 * call.layer_count, NewtonInversion::THREADS, call) if status == 0
             status <- solved(trainer, call) if status == 0
@@ -182,12 +182,14 @@ module Newton:
         """
         def step(trainer: Host::Trainer&, call: NewtonLayout::Call, products: BlockHost::Products) -> i32 can[Unsafe.PointerCast]:
             measured: i32 =
-                multiplied: i32 = step_products(trainer, call, products)
-                launch(trainer, trainer.kernels.blocks.newton.measure, call.networks * call.layer_count, Measure::THREADS, call) if multiplied == 0 else multiplied
+                parted: i32 =
+                    multiplied: i32 = step_products(trainer, call, products)
+                    launch(trainer, trainer.kernels.blocks.newton.measure_part, call.networks * call.layer_count * NewtonLayout::MeasureParts::MOST, NewtonLayout::MeasureParts::THREADS, call) if multiplied == 0 else multiplied
+                launch(trainer, trainer.kernels.blocks.newton.measure, Launch::groups(call.networks * call.layer_count), KernelThreads::GROUP, call) if parted == 0 else parted
             launch(trainer, trainer.kernels.blocks.newton.lower, Launch::groups(call.networks * call.parameters), KernelThreads::GROUP, call) if measured == 0 else measured
 
-        # Threads per block of the launch that sums a layer's squared step.
-        const module Measure:
+        # Threads per block of the launch that sums the trace of each factor over a layer's neurons.
+        const module Trace:
             THREADS: u32 = 256
 
         # The most neurons, and the most inputs with the biases as one more, of a layer the kernels take the step's products for: up to there a product takes less time than the matrix library takes to be asked for it.

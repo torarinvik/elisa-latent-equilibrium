@@ -37,6 +37,22 @@ const module NewtonInversion:
 
 module NewtonLayout:
     public:
+        """
+        How a step's summed squares spread over the GPU: each layer's values
+        are dealt to parts of a block of `THREADS` threads each, at most
+        `MOST` of them, so that each thread takes about `SHARE` values or
+        more. Each part's partial sum waits in its layer's product matrix,
+        which the step's products are done with by then.
+        """
+        const module MeasureParts:
+            THREADS: u32 = 256
+            MOST: u32 = 32
+            SHARE: u32 = 32
+
+        # How many parts a layer of `count` values deals its summed squares to: at least one, at most `MeasureParts::MOST`.
+        def measure_parts(count: u32) -> u32:
+            parts: u32 = (count + MeasureParts::THREADS * MeasureParts::SHARE - 1) / (MeasureParts::THREADS * MeasureParts::SHARE)
+            parts if parts > 0 and parts < MeasureParts::MOST else (1 if parts == 0 else MeasureParts::MOST)
         # Which of a layer's gradients a launch writes: the one held for the step, or the one a probe is folded from.
         const enum Target of u32:
             Held = 0

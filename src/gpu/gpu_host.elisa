@@ -48,9 +48,10 @@ module KernelSets:
             bias: mutable uintptr
             resident: mutable u32
 
-        # The kernels of the Gauss-Newton step: a gradient's copy to its layers' matrices, a step's summed squares, the bounded step's copy back, and, for narrow layers, the step's two products and a probe's fold.
+        # The kernels of the Gauss-Newton step: a gradient's copy to its layers' matrices, a step's summed squares by parts and then by layer, the bounded step's copy back, and, for narrow layers, the step's two products and a probe's fold.
         struct Newton:
             lift: mutable uintptr
+            measure_part: mutable uintptr
             measure: mutable uintptr
             lower: mutable uintptr
             first: mutable uintptr

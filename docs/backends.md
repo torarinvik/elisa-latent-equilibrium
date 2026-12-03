@@ -434,7 +434,8 @@ narrowings pad each matrix with zeroes to such multiples, which leaves
 every product's values as they were, and a padded product writes its
 result into a padded region of its own, from where a kernel copies it
 into the layer's matrix. A kernel sums each layer's squared
-step, and another writes the step, bounded, back over the gradient in the
+step in parts of a block of threads each, spread over the whole GPU,
+another adds each layer's parts in order, and a third writes the step, bounded, back over the gradient in the
 block buffer, where the block's step phase reads it. After a probe or a
 change of damping the inverses are taken anew, and between those nothing
 of the step crosses to the host. The device inverts the factors where they
