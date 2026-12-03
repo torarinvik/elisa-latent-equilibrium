@@ -176,7 +176,7 @@ module Session:
             trainer: mutable Trainer& = handle.cast[mutable Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "the Gauss-Newton step needs the gradient of a block of these networks") if not Newton::ready(trainer, network_count, layer_count)
             return Message::fail(message, "unknown move of the Gauss-Newton step") if action > NewtonMove::STEP
-            reported(message, moved(trainer, action, Newton::call_for(trainer, network_count, layer_count, NewtonTarget::HELD if action != NewtonMove::FOLD else NewtonTarget::WORKED, amount if action == NewtonMove::STEP else 0.0), amount))
+            reported(message, moved(trainer, action, Newton::call_for(trainer, network_count, layer_count, NewtonTarget::HELD if action != NewtonMove::FOLD else NewtonTarget::WORKED, amount if action == NewtonMove::STEP else 0.0, amount if action == NewtonMove::FOLD else 0.0)))
 
         """
         Runs the phases `plan` asks of every block of one chunk of each of
@@ -192,11 +192,11 @@ module Session:
 
     private:
         # Queues one move of the Gauss-Newton step on the trainer's stream.
-        def moved(trainer: mutable Trainer&, action: u32, call: NewtonLayout::Call, amount: f32) -> i32 can[Unsafe.PointerCast]:
+        def moved(trainer: mutable Trainer&, action: u32, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
             status <- Newton::reserve(trainer, call) if status == 0
             status <- Newton::hold(trainer, call) if status == 0 and action == NewtonMove::HOLD
-            status <- Newton::fold(trainer, call, amount) if status == 0 and action == NewtonMove::FOLD
+            status <- Newton::fold(trainer, call) if status == 0 and action == NewtonMove::FOLD
             status <- Newton::step(trainer, call) if status == 0 and action == NewtonMove::STEP
             status
 
@@ -297,6 +297,9 @@ module Session:
             status <- Driver::find_kernel(&blocks.newton.lift, blocks.loaded, "newton_lift") if status == 0
             status <- Driver::find_kernel(&blocks.newton.measure, blocks.loaded, "newton_measure") if status == 0
             status <- Driver::find_kernel(&blocks.newton.lower, blocks.loaded, "newton_lower") if status == 0
+            status <- Driver::find_kernel(&blocks.newton.first, blocks.loaded, "newton_first") if status == 0
+            status <- Driver::find_kernel(&blocks.newton.second, blocks.loaded, "newton_second") if status == 0
+            status <- Driver::find_kernel(&blocks.newton.fold, blocks.loaded, "newton_fold") if status == 0
             status <- Driver::find_kernel(&blocks.calibrate, blocks.loaded, "block_calibrate") if status == 0
             status <- Driver::find_kernel(&blocks.whiten, blocks.loaded, "block_whiten") if status == 0
             status <- Driver::find_kernel(&blocks.gradient, blocks.loaded, "block_gradient") if status == 0

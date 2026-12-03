@@ -9,6 +9,8 @@ from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE, _blocks
 
 ON_DEVICE = BLOCK_DEVICE in ("cuda", "rocm") and importlib.util.find_spec("numpy") is not None
 NETWORKS, BATCH, WIDTHS, STEPS = 2, 3, (2, 7, 5, 3), 40
+# A hidden layer too wide for the kernels that take a narrow layer's products: the matrix library takes them.
+WIDE_WIDTHS = (2, 140, 3)
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 NEWTON = dict(optimizer="gauss_newton", eta=1.0, probe_every=2, boundary="zero")
 
@@ -28,11 +30,11 @@ def parameters(checkpoint):
     return [value for layer in checkpoint["layers"] for name in ("weights", "bias") for value in layer[name]]
 
 
-def trained(on_device, block, **options):
+def trained(on_device, block, widths=WIDTHS, **options):
     """A network's losses, parameters and curvature after three calls on the same sequence, its Gauss-Newton
     products taken on the device or by the host."""
     with mock.patch.object(_blocks, "_DEVICE_STEP", on_device):
-        model, losses = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE), []
+        model, losses = MultilayerGLE.from_widths(BATCH, widths, seed=0, device=BLOCK_DEVICE), []
         for _ in range(3):
             model.reset_state()
             losses.append(model.train_blocks(inputs_of(), targets_of(), block=block, **{**NEWTON, **options},
@@ -59,13 +61,22 @@ class DeviceNewton(unittest.TestCase):
                     self.assert_close(losses, expected_losses, 5, "losses")
                     self.assert_close(weights, expected_weights, 4, "parameters")
 
+    def test_wide_layers_step_through_the_matrix_library_as_the_host_does(self):
+        for options in ({}, dict(trust=True)):
+            with self.subTest(**options):
+                losses, weights, _ = trained(True, STEPS, WIDE_WIDTHS, **options)
+                expected_losses, expected_weights, _ = trained(False, STEPS, WIDE_WIDTHS, **options)
+                self.assert_close(losses, expected_losses, 5, "losses")
+                self.assert_close(weights, expected_weights, 4, "parameters")
+
     def test_the_curvature_shows_the_factors_the_device_keeps(self):
-        _, _, on_device = trained(True, STEPS)
-        _, _, on_host = trained(False, STEPS)
-        self.assertEqual(on_device.probes, on_host.probes)
-        for kept, expected in zip(on_device.left + on_device.right, on_host.left + on_host.right):
-            scale = float(abs(expected).max())
-            self.assertLess(float(abs(kept - expected).max()), 1e-4 * scale)
+        for widths in (WIDTHS, WIDE_WIDTHS):
+            _, _, on_device = trained(True, STEPS, widths)
+            _, _, on_host = trained(False, STEPS, widths)
+            self.assertEqual(on_device.probes, on_host.probes)
+            for kept, expected in zip(on_device.left + on_device.right, on_host.left + on_host.right):
+                scale = float(abs(expected).max())
+                self.assertLess(float(abs(kept - expected).max()), 1e-4 * scale, msg=f"widths {widths}")
 
     def test_a_damping_floor_too_small_for_the_device_leaves_the_products_to_the_host(self):
         results = [trained(on_device, STEPS, damping_floor=0.0, damping=.01)[:2] for on_device in (True, False)]

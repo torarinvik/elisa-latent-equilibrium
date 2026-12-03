@@ -267,7 +267,11 @@ works in: each layer's gradient as a matrix with the biases as one more
 input, held for the step; another being worked on; and a product. A kernel
 copies the gradients from the block buffer to those matrices. The matrix
 library folds a probe's gradient into a layer's factors in two products
-and takes a layer's step in two more, a kernel sums each layer's squared
+and takes a layer's step in two more; where no layer has more than 128
+neurons or inputs, kernels take them instead, a thread per value and one
+launch for every layer and network, since the matrix library takes longer
+to be asked for so small a product than the product takes. A kernel sums
+each layer's squared
 step, and another writes the step, bounded, back over the gradient in the
 block buffer, where the block's step phase reads it. The host's part is to
 read the factors, invert them damped in double precision, and write the

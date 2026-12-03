@@ -23,10 +23,10 @@ module Newton:
             trainer.kernels.blocks.loaded != 0 and networks > 0 and layer_count > 0 and trainer.workspace.blocks.staged_table.count >= (networks * layer_count).usize()
 
         # What the kernels are told for `networks` networks of `layer_count` layers each, read from the host's copy of the table.
-        def call_for(trainer: Trainer&, networks: u32, layer_count: u32, target: u32, bound: f32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
+        def call_for(trainer: Trainer&, networks: u32, layer_count: u32, target: u32, bound: f32, decay: f32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
             requires ready(trainer, networks, layer_count)
             table: BlockLayer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayer&] can Unsafe.PointerCast)
-            NewtonLayout::Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(table, layer_count), factors: NewtonLayout::factors_in(table, 0, layer_count), stride: 2 * NewtonLayout::factors_in(table, 0, layer_count) + NewtonLayout::work_in(table, 0, layer_count), target: target, bound: bound}
+            NewtonLayout::Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(table, layer_count), factors: NewtonLayout::factors_in(table, 0, layer_count), stride: 2 * NewtonLayout::factors_in(table, 0, layer_count) + NewtonLayout::work_in(table, 0, layer_count), target: target, bound: bound, decay: decay}
 
         # Makes the curvature buffer hold every network's matrices; a new buffer starts as zeroes and takes over what the one before held.
         def reserve(trainer: mutable Trainer&, call: NewtonLayout::Call) -> i32:
@@ -39,14 +39,17 @@ module Newton:
 
         """
         Folds every network's gradient, as a probe left it, into its
-        layers' factors: each factor keeps `decay` of itself and takes the
-        rest from the gradient's products with itself.
+        layers' factors: each factor keeps the call's decay of itself and
+        takes the rest from the gradient's products with itself. One launch
+        takes the products where every layer is narrow, else the matrix
+        library takes them a layer at a time.
         """
-        def fold(trainer: Trainer&, call: NewtonLayout::Call, decay: f32) -> i32 can[Unsafe.PointerCast]:
+        def fold(trainer: Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
             requires call.target == NewtonTarget::WORKED
             lifted: i32 = lift(trainer, call)
+            return launch(trainer, trainer.kernels.blocks.newton.fold, Launch::groups(call.networks * call.factors), GROUP_THREADS, call) if lifted == 0 and narrow(trainer, call)
             for member in 0..<call.networks * call.layer_count |status: i32 = lifted| -> status:
-                status <- fold_layer(trainer, call, member / call.layer_count, member % call.layer_count, decay) if status == 0
+                status <- fold_layer(trainer, call, member / call.layer_count, member % call.layer_count) if status == 0
 
         """
         Replaces every network's gradient in the block buffer by its
@@ -55,8 +58,7 @@ module Newton:
         """
         def step(trainer: Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
             measured: i32 =
-                multiplied: i32 = for member in 0..<call.networks * call.layer_count |status: i32 = 0| -> status:
-                    status <- step_layer(trainer, call, member / call.layer_count, member % call.layer_count) if status == 0
+                multiplied: i32 = products(trainer, call)
                 launch(trainer, trainer.kernels.blocks.newton.measure, call.networks * call.layer_count, Measure::THREADS, call) if multiplied == 0 else multiplied
             launch(trainer, trainer.kernels.blocks.newton.lower, Launch::groups(call.networks * call.parameters), GROUP_THREADS, call) if measured == 0 else measured
 
@@ -64,6 +66,27 @@ module Newton:
         # Threads per block of the launch that sums a layer's squared step.
         const module Measure:
             THREADS: u32 = 256
+
+        # The most neurons, and the most inputs with the biases as one more, of a layer the kernels take the step's products for: up to there a product takes less time than the matrix library takes to be asked for it.
+        const module Narrow:
+            WIDEST: u32 = 128
+
+        # Whether every layer of the call's networks, which share their layers' sizes, is narrow.
+        def narrow(trainer: Trainer&, call: NewtonLayout::Call) -> bool can[Unsafe.PointerCast]:
+            table: BlockLayer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayer&] can Unsafe.PointerCast)
+            for layer in 0..<call.layer_count |fits: bool = true| -> fits:
+                fits <- fits and table[layer].call.layer.outputs <= Narrow::WIDEST and table[layer].call.layer.inputs < Narrow::WIDEST
+
+        # The two products of every layer's step: two launches where every layer is narrow, else the matrix library's, a layer at a time.
+        def products(trainer: Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
+            return narrow_products(trainer, call) if narrow(trainer, call)
+            for member in 0..<call.networks * call.layer_count |status: i32 = 0| -> status:
+                status <- step_layer(trainer, call, member / call.layer_count, member % call.layer_count) if status == 0
+
+        # A thread per parameter takes each of the step's two products in turn.
+        def narrow_products(trainer: Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
+            first: i32 = launch(trainer, trainer.kernels.blocks.newton.first, Launch::groups(call.networks * call.parameters), GROUP_THREADS, call)
+            launch(trainer, trainer.kernels.blocks.newton.second, Launch::groups(call.networks * call.parameters), GROUP_THREADS, call) if first == 0 else first
 
         # How many parameters one network's `layer_count` layers have: each neuron's weights and its bias.
         def parameters(table: BlockLayer&, layer_count: u32) -> u32:
@@ -97,10 +120,10 @@ module Newton:
             0 if status == 0 else MATRIX_FAILURE
 
         # The factor over a layer's neurons takes the worked gradient's product with itself over its inputs, the factor over its inputs the product over its neurons.
-        def fold_layer(trainer: Trainer&, call: NewtonLayout::Call, network: u32, layer: u32, decay: f32) -> i32 can[Unsafe.PointerCast]:
+        def fold_layer(trainer: Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
             shape: Shape = shape_of(trainer, call, network, layer)
-            kept: mutable f32 = decay
-            taken: mutable f32 = 1.0 - decay
+            kept: mutable f32 = call.decay
+            taken: mutable f32 = 1.0 - call.decay
             status: i32 = status_of(Driver::multiply(trainer.matrices, true, false, shape.outputs, shape.outputs, shape.inputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs, at(trainer, shape.parts.worked), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.left), shape.outputs))
             status_of(Driver::multiply(trainer.matrices, false, true, shape.inputs, shape.inputs, shape.outputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs, at(trainer, shape.parts.worked), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.right), shape.inputs)) if status == 0 else status
 

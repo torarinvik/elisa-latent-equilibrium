@@ -40,8 +40,9 @@ module NewtonLayout:
         network's layers and how many each network has, how many networks there
         are, how many parameters each has, how many values one network's factors
         take and how many all its matrices take, which gradient the launch
-        writes, and the root mean square a layer's step is bounded to, zero for
-        none.
+        writes, the root mean square a layer's step is bounded to, zero for
+        none, and how much of itself a factor keeps when a probe is folded
+        into it.
         """
         struct Call:
             first_layer: u32
@@ -52,6 +53,7 @@ module NewtonLayout:
             stride: u32
             target: u32
             bound: f32
+            decay: f32
 
         # How many values the two factors of the layers at table places `first` up to, not including, `last` take together.
         def factors_in(layers: BlockLayer&, first: u32, last: u32) -> u32:

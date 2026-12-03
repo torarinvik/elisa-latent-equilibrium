@@ -52,11 +52,14 @@ module KernelSets:
             reverse: mutable uintptr
             bias: mutable uintptr
 
-        # The kernels of the Gauss-Newton step: a gradient's copy to its layers' matrices, a step's summed squares, and the bounded step's copy back.
+        # The kernels of the Gauss-Newton step: a gradient's copy to its layers' matrices, a step's summed squares, the bounded step's copy back, and, for narrow layers, the step's two products and a probe's fold.
         struct Newton:
             lift: mutable uintptr
             measure: mutable uintptr
             lower: mutable uintptr
+            first: mutable uintptr
+            second: mutable uintptr
+            fold: mutable uintptr
 
 """
 The kernels of block learning, one for each phase of a block, from their

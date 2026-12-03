@@ -1,21 +1,57 @@
 """
-The Gauss-Newton step's kernels. The matrix library takes the step's
-products; these kernels move a network's gradient between the block
-buffer, where it lies layer by layer as the weights and then the biases,
-and the curvature buffer, where each layer's is a matrix, and bound a
-layer's step.
+The Gauss-Newton step's kernels. They move a network's gradient between
+the block buffer, where it lies layer by layer as the weights and then the
+biases, and the curvature buffer, where each layer's is a matrix; bound a
+layer's step; and take the step's products and a probe's fold for networks
+of narrow layers, which the matrix library takes longer to be asked for
+than the products take.
 """
 include "std:gpu.elisa"
 include "./newton_layout.elisa"
 include "../blocks/block_scratch.elisa"
 include "../blocks/block_tape.elisa"
 
+module NewtonSeats:
+    public:
+        # One parameter of one network: its layer's entry in the table, where its layer's matrices lie, its place among its layer's parameters, and its place in its layer's gradient as a matrix.
+        struct Parameter:
+            layer: BlockLayer
+            parts: NewtonLayout::Parts
+            local: u32
+            seat: u32
+
+        # One value of one network's factors: its layer's entry in the table, where its layer's matrices lie, and its place among the values of its layer's two factors, the factor over the neurons first.
+        struct Factor:
+            layer: BlockLayer
+            parts: NewtonLayout::Parts
+            local: u32
+
+        # Parameter `index` of network `network`.
+        def parameter(layers: BlockLayer&, call: NewtonLayout::Call, network: u32, index: u32) -> Parameter:
+            requires network < call.networks and index < call.parameters
+            position: u32 = for layer in 0..<call.layer_count |found: u32 = 0| -> found:
+                found <- layer if layers[NewtonLayout::place(call, network, layer)].first_parameter <= index else found
+            layer: BlockLayer = layers[NewtonLayout::place(call, network, position)]
+            Parameter{layer: layer, parts: NewtonLayout::parts_of(layers, call, network, position), local: index - layer.first_parameter, seat: NewtonLayout::seat(layer.call.layer.outputs, layer.call.layer.inputs, index - layer.first_parameter)}
+
+        # Value `index` of network `network`'s factors.
+        def factor(layers: BlockLayer&, call: NewtonLayout::Call, network: u32, index: u32) -> Factor:
+            requires network < call.networks and index < call.factors
+            position: u32 = for layer in 0..<call.layer_count |found: u32 = 0| -> found:
+                found <- layer if before(layers, call, network, layer) <= index else found
+            Factor{layer: layers[NewtonLayout::place(call, network, position)], parts: NewtonLayout::parts_of(layers, call, network, position), local: index - before(layers, call, network, position)}
+
+    private:
+        # How many values the factors of network `network`'s layers before layer `layer` take.
+        def before(layers: BlockLayer&, call: NewtonLayout::Call, network: u32, layer: u32) -> u32:
+            NewtonLayout::factors_in(layers, NewtonLayout::place(call, network, 0), NewtonLayout::place(call, network, layer))
+
 module NewtonGradient:
     public:
         # Copies parameter `index` of network `network`'s gradient from the block buffer to its layer's matrix, the held one or the worked one as the call says.
         def lift(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&, network: u32, index: u32) -> void:
             requires network < call.networks and index < call.parameters
-            seat: Seat = seat_of(layers, call, network, index)
+            seat: NewtonSeats::Parameter = NewtonSeats::parameter(layers, call, network, index)
             curvature[(seat.parts.held if call.target == NewtonTarget::HELD else seat.parts.worked) + seat.seat] <- tape[seat.layer.parts.gradient + seat.local]
 
         """
@@ -37,26 +73,13 @@ module NewtonGradient:
         # Writes parameter `index` of network `network`'s step, bounded with its layer's, over its gradient in the block buffer.
         def lower(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&, network: u32, index: u32) -> void:
             requires network < call.networks and index < call.parameters
-            seat: Seat = seat_of(layers, call, network, index)
+            seat: NewtonSeats::Parameter = NewtonSeats::parameter(layers, call, network, index)
             tape[seat.layer.parts.gradient + seat.local] <- shrink(call.bound, curvature[seat.parts.measure], values_in(seat.layer)) * curvature[seat.parts.worked + seat.seat]
 
     private:
-        # One parameter of one network: its layer's entry in the table, where its layer's matrices lie, its place among its layer's parameters, and its place in its layer's gradient as a matrix.
-        struct Seat:
-            layer: BlockLayer
-            parts: NewtonLayout::Parts
-            local: u32
-            seat: u32
-
         # How many values a layer's gradient has as a matrix: each neuron's weights and its bias.
         def values_in(layer: BlockLayer) -> u32:
             layer.call.layer.outputs * (layer.call.layer.inputs + 1)
-
-        def seat_of(layers: BlockLayer&, call: NewtonLayout::Call, network: u32, index: u32) -> Seat:
-            position: u32 = for layer in 0..<call.layer_count |found: u32 = 0| -> found:
-                found <- layer if layers[NewtonLayout::place(call, network, layer)].first_parameter <= index else found
-            layer: BlockLayer = layers[NewtonLayout::place(call, network, position)]
-            Seat{layer: layer, parts: NewtonLayout::parts_of(layers, call, network, position), local: index - layer.first_parameter, seat: NewtonLayout::seat(layer.call.layer.outputs, layer.call.layer.inputs, index - layer.first_parameter)}
 
         # The squares of this thread's share of the `count` values from `first` on, added in order: the value at the thread's own place and every one a block of threads further on.
         def squares(curvature: mutable f32&, first: u32, thread: u32, count: u32) -> f32:
@@ -78,6 +101,51 @@ module NewtonGradient:
             size: f32 = Gpu::square_root(squared / count.f32())
             bound / size if bound > 0.0 and size > bound else 1.0
 
+module NewtonProducts:
+    public:
+        # The first product of a layer's step at parameter `index` of network `network`: the inverted factor over the layer's inputs times the held gradient.
+        def first(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, network: u32, index: u32) -> void:
+            requires network < call.networks and index < call.parameters
+            seat: NewtonSeats::Parameter = NewtonSeats::parameter(layers, call, network, index)
+            curvature[seat.parts.product + seat.seat] <- dot(curvature, seat.parts.right_inverse + seat.seat % rows(seat.layer), rows(seat.layer), seat.parts.held + seat.seat / rows(seat.layer) * rows(seat.layer), 1, rows(seat.layer))
+
+        # The second product of a layer's step at parameter `index` of network `network`: the first product times the inverted factor over the layer's neurons, left as the worked gradient.
+        def second(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, network: u32, index: u32) -> void:
+            requires network < call.networks and index < call.parameters
+            seat: NewtonSeats::Parameter = NewtonSeats::parameter(layers, call, network, index)
+            curvature[seat.parts.worked + seat.seat] <- dot(curvature, seat.parts.product + seat.seat % rows(seat.layer), rows(seat.layer), seat.parts.left_inverse + seat.seat / rows(seat.layer) * seat.layer.call.layer.outputs, 1, seat.layer.call.layer.outputs)
+
+        """
+        Folds the worked gradient into value `index` of network `network`'s
+        factors: the factor over a layer's neurons takes the product of two
+        neurons' columns, the factor over its inputs that of two inputs'
+        rows, and each keeps the call's decay of itself.
+        """
+        def fold(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, network: u32, index: u32) -> void:
+            requires network < call.networks and index < call.factors
+            factor: NewtonSeats::Factor = NewtonSeats::factor(layers, call, network, index)
+            # A layer's two factors lie one after the other, so a value's place among them is its place from the first one's start.
+            curvature[factor.parts.left + factor.local] <- call.decay * curvature[factor.parts.left + factor.local] + (1.0 - call.decay) * folded(curvature, factor)
+
+    private:
+        # How many rows a layer's gradient has as a matrix: its inputs and one more for the biases.
+        def rows(layer: BlockLayer) -> u32:
+            layer.call.layer.inputs + 1
+
+        # How many values the factor over a layer's neurons has.
+        def neurons_squared(layer: BlockLayer) -> u32:
+            layer.call.layer.outputs * layer.call.layer.outputs
+
+        # What the worked gradient gives one value of a layer's factors: two neurons' columns multiplied over the rows, or two inputs' rows multiplied over the neurons.
+        def folded(curvature: mutable f32&, factor: NewtonSeats::Factor) -> f32:
+            return dot(curvature, factor.parts.worked + factor.local % factor.layer.call.layer.outputs * rows(factor.layer), 1, factor.parts.worked + factor.local / factor.layer.call.layer.outputs * rows(factor.layer), 1, rows(factor.layer)) if factor.local < neurons_squared(factor.layer)
+            dot(curvature, factor.parts.worked + (factor.local - neurons_squared(factor.layer)) % rows(factor.layer), rows(factor.layer), factor.parts.worked + (factor.local - neurons_squared(factor.layer)) / rows(factor.layer), rows(factor.layer), factor.layer.call.layer.outputs)
+
+        # The sum of `count` products of the values `left_apart` apart from `left` on with the values `right_apart` apart from `right` on.
+        def dot(curvature: mutable f32&, left: u32, left_apart: u32, right: u32, right_apart: u32, count: u32) -> f32:
+            for term in 0..<count |sum: f32 = 0.0| -> sum:
+                sum <- sum + curvature[left + term * left_apart] * curvature[right + term * right_apart]
+
 @callconv(gpu_kernel)
 def newton_lift_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void:
     member: Member = BlockTape::member(Gpu::thread_in_grid(), call.parameters)
@@ -95,6 +163,27 @@ def newton_lower_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers
     if member.network < call.networks:
         NewtonGradient::lower(curvature, call, layers, tape, member.network, member.index)
 
+@callconv(gpu_kernel)
+def newton_first_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void:
+    member: Member = BlockTape::member(Gpu::thread_in_grid(), call.parameters)
+    if member.network < call.networks:
+        NewtonProducts::first(curvature, call, layers, member.network, member.index)
+
+@callconv(gpu_kernel)
+def newton_second_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void:
+    member: Member = BlockTape::member(Gpu::thread_in_grid(), call.parameters)
+    if member.network < call.networks:
+        NewtonProducts::second(curvature, call, layers, member.network, member.index)
+
+@callconv(gpu_kernel)
+def newton_fold_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void:
+    member: Member = BlockTape::member(Gpu::thread_in_grid(), call.factors)
+    if member.network < call.networks:
+        NewtonProducts::fold(curvature, call, layers, member.network, member.index)
+
 export fn newton_lift(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void = newton_lift_entry
 export fn newton_measure(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void = newton_measure_entry
 export fn newton_lower(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void = newton_lower_entry
+export fn newton_first(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void = newton_first_entry
+export fn newton_second(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void = newton_second_entry
+export fn newton_fold(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void = newton_fold_entry
