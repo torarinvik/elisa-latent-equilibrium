@@ -69,6 +69,14 @@ class BlockedSampleTests(unittest.TestCase):
             with self.subTest(supervised=supervised):
                 self.check_each_sample_runs_as_it_would_alone(supervised, ("linear",) * 4, widths)
 
+    def test_neurons_advanced_eight_at_a_time_match_one_by_one(self):
+        """
+        Neurons whose drives are written first advance in blocks of eight;
+        fifteen and nine outputs leave neurons over a block, which advance
+        one at a time. A lone sample advances each neuron as it sums it.
+        """
+        self.check_each_sample_runs_as_it_would_alone(False, ("linear",) * 4, (3, 15, 9, 8, 5))
+
 
 class BlockedOutputTests(unittest.TestCase):
     def test_an_output_learns_the_same_bits_in_any_position(self):

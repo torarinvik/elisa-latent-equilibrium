@@ -28,6 +28,9 @@ drives, the feedback and the weight gradients each take four samples, or
 four outputs, at a time, so every weight row loaded serves four totals;
 each total still adds its rows in order, so the bits match taking them
 one by one. A layer as narrow as four inputs takes them this way too.
+Once a sample's drives are written, its neurons advance eight at a
+time: a block loads all it reads before it stores anything, so the
+eight updates run side by side, each the one its neuron makes alone.
 
 A population's networks share nothing, but each one's steps follow each
 other, so no two threads step one network at once. Each network's chunk is

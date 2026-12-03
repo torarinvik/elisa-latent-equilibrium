@@ -234,6 +234,11 @@ struct Walk:
     phase: usize
     total: f64
 
+# Eight neurons' trace after one step: their prospective values and their state.
+struct MovedLanes:
+    prospective: f32[8]
+    state: f32[8]
+
 """
 Networks of one shape, each with its own chunk. `layers` and `models` are
 the addresses of their LayerBuffers and LayerModel arrays.

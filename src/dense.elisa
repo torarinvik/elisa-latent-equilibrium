@@ -106,6 +106,64 @@ module DenseLayer:
                 drive: f32 = rates[position] if by_input else project_rate(weights, inputs, bias[output], output * input_count, sample * input_count, input_count, vectorized)
                 advance_trace(soma, rates, position, drive, time_step, membrane_time, rate_time)
 
+        # How many neurons advance together from drives already in their rates.
+        const NEURON_BLOCK: usize = 8
+
+        """
+        Advances the sample's neurons from the drives already in its rates,
+        as `update_neurons` does, eight at a time where they fill whole
+        blocks. A block loads everything it reads before it stores anything,
+        so its eight neurons' updates run side by side.
+        """
+        def update_neurons_from_drives(signals: view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], sample: usize, output_count: usize, time_step: f32, membrane_time: f32, rate_time: f32) -> void:
+            requires (sample + 1) * output_count <= signals.len and signals.len == soma.len and soma.len == error_state.len and error_state.len == rates.len and rates.len == errors.len
+            first: usize = sample * output_count
+            blocked: usize = output_count / NEURON_BLOCK * NEURON_BLOCK
+            for block in 0..<blocked / NEURON_BLOCK:
+                advance_neuron_block(signals, soma, error_state, rates, errors, first + NEURON_BLOCK * block, time_step, membrane_time, rate_time)
+            for position in first + blocked..<first + output_count:
+                advance_trace(error_state, errors, position, signals[position], time_step, rate_time, membrane_time)
+                advance_trace(soma, rates, position, rates[position], time_step, membrane_time, rate_time)
+
+        # `advance_trace` for the error and the soma traces of the eight neurons from `position`, whose drives are in their rates.
+        def advance_neuron_block(signals: view[f32], soma: mutable view[f32], error_state: mutable view[f32], rates: mutable view[f32], errors: mutable view[f32], position: usize, time_step: f32, membrane_time: f32, rate_time: f32) -> void:
+            requires position + NEURON_BLOCK <= signals.len and position + NEURON_BLOCK <= soma.len and position + NEURON_BLOCK <= error_state.len and position + NEURON_BLOCK <= rates.len and position + NEURON_BLOCK <= errors.len
+            error_trace: MovedLanes = moved_lanes(neuron_lanes(signals, position), neuron_lanes(error_state, position), time_step, rate_time, membrane_time)
+            store_moved_lanes(soma, rates, position, moved_lanes(neuron_lanes(rates, position), neuron_lanes(soma, position), time_step, membrane_time, rate_time))
+            store_moved_lanes(error_state, errors, position, error_trace)
+
+        # `advance_trace` for eight lanes: each lane's slope from `before` toward `target` over `decay_time`, the prospective values `prediction_time` along it and the state `time_step` along it.
+        def moved_lanes(target: f32[8], before: f32[8], time_step: f32, decay_time: f32, prediction_time: f32) -> MovedLanes:
+            slope: f32[8] = lane_slopes(target, before, decay_time)
+            MovedLanes{prospective: lanes_moved(before, slope, prediction_time), state: lanes_moved(before, slope, time_step)}
+
+        # Stores a trace's moved lanes from `position`, as `advance_trace` stores them.
+        def store_moved_lanes(state: mutable view[f32], prospective: mutable view[f32], position: usize, moved: MovedLanes) -> void:
+            store_neuron_lanes(prospective, position, moved.prospective)
+            store_neuron_lanes(state, position, moved.state)
+
+        # The eight values of `values` from `position`.
+        def neuron_lanes(values: view[f32], position: usize) -> f32[8]:
+            requires position + NEURON_BLOCK <= values.len
+            for lane in 0..<NEURON_BLOCK |lanes: f32[8] = zeroed| -> lanes:
+                lanes[lane] <- values[position + lane]
+
+        # Stores `lanes` into the eight values of `values` from `position`.
+        def store_neuron_lanes(values: mutable view[f32], position: usize, lanes: f32[8]) -> void:
+            requires position + NEURON_BLOCK <= values.len
+            for lane in 0..<NEURON_BLOCK:
+                values[position + lane] <- lanes[lane]
+
+        # Each lane's slope from `before` toward `target` over `decay_time`, as `advance_trace` takes it.
+        def lane_slopes(target: f32[8], before: f32[8], decay_time: f32) -> f32[8]:
+            for lane in 0..<NEURON_BLOCK |slopes: f32[8] = zeroed| -> slopes:
+                slopes[lane] <- (target[lane] - before[lane]) / decay_time
+
+        # Each lane of `before` moved `span` along its slope, as `advance_trace` moves it.
+        def lanes_moved(before: f32[8], slope: f32[8], span: f32) -> f32[8]:
+            for lane in 0..<NEURON_BLOCK |moved: f32[8] = zeroed| -> moved:
+                moved[lane] <- before[lane] + span * slope[lane]
+
         def propagate_feedback(weights: view[f32], errors: view[f32], feedback: mutable view[f32], sample: usize, input_count: usize, output_count: usize) -> void:
             feedback_offset: usize = sample * input_count
             for feature in 0..<input_count:
@@ -201,6 +259,8 @@ module DenseLayer:
         def advance_plain_neurons(work: LayerStep&, sample: usize, drives_written: bool) -> void:
             if work.supervised:
                 store(work.squared_errors, sample, target_neurons(work.layer, drives_written, work.inputs, work.signals, sample, work.width, work.outputs, work.rule.dt, work.rule.tau_m, work.rule.tau_r, work.rule.vectorized))
+            elif drives_written:
+                update_neurons_from_drives(work.signals, work.layer.soma, work.layer.error_state, work.layer.rates, work.layer.errors, sample, work.outputs, work.rule.dt, work.rule.tau_m, work.rule.tau_r)
             else:
                 update_neurons(work.layer.weights, drives_written, work.layer.bias, work.inputs, work.signals, work.layer.soma, work.layer.error_state, work.layer.rates, work.layer.errors, sample, work.width, work.outputs, work.rule.dt, work.rule.tau_m, work.rule.tau_r, work.rule.vectorized)
 
