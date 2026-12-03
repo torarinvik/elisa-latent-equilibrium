@@ -137,8 +137,10 @@ def measure(arguments, width, batch):
     checkpoint = model.state_dict()
     data = batch_of(rng, arguments.steps, batch)
     agreement = gradient_agreement(model, checkpoint, *data, arguments.steps, arguments.device)
-    cases = [rule(MultilayerGLE.from_state_dict(checkpoint, device=arguments.device), arguments.steps, precision)
-             for precision in ("single", "half") for rule in (LibraryAdam, LibraryGaussNewton)]
+    # The library's cases share one network, whose buffers the widest networks fill the device with once; how long an
+    # update takes does not depend on the values of the weights it starts from.
+    cases = [rule(model, arguments.steps, precision) for precision in ("single", "half")
+             for rule in (LibraryAdam, LibraryGaussNewton)]
     cases += [TorchAdam(checkpoint, arguments.steps, arguments.device, compiled, half)
               for compiled, half in ((False, False), (True, False), (True, True)) if compiled or arguments.eager]
     warm_up = {}
