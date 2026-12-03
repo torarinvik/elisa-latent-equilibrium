@@ -40,6 +40,8 @@ extern hipEventRecord(event: uintptr, stream: uintptr) -> i32
 extern hipEventSynchronize(event: uintptr) -> i32
 extern hipEventElapsedTime(milliseconds: mutable f32&, start: uintptr, end: uintptr) -> i32
 extern hipEventDestroy(event: uintptr) -> i32
+# Has `stream` wait, before the work queued on it after this, until `event` is recorded.
+extern hipStreamWaitEvent(stream: uintptr, event: uintptr, flags: u32) -> i32
 
 # `arguments` is the address of an array holding the address of each kernel argument.
 extern hipModuleLaunchKernel(kernel: uintptr, grid_x: u32, grid_y: u32, grid_z: u32, block_x: u32, block_y: u32, block_z: u32, shared_bytes: u32, stream: uintptr, arguments: uintptr, extra: uintptr) -> i32
@@ -94,6 +96,14 @@ module Driver:
             size: i32
             count: i32
             apart: i64
+
+        # How many solvers invert the Gauss-Newton step's factors at once, each on a stream of its own: one, since the solver takes a run's decompositions in one call.
+        const SOLVER_LANES: u32 = 1
+
+        # The device memory the solvers work in: `each` bytes for every lane, lane after lane from `address` on.
+        struct SolverWork:
+            address: uintptr
+            each: usize
 
         # How a multiply takes an operand: as it stands, or transposed first, numbered as the matrix library numbers the two.
         const enum Operation of i32:
@@ -204,6 +214,10 @@ module Driver:
         def destroy_event(event: uintptr) -> i32:
             hipEventDestroy(event)
 
+        # Has `stream` wait, before the work queued on it after this, until `event` is recorded.
+        def wait_event(stream: uintptr, event: uintptr) -> i32:
+            hipStreamWaitEvent(stream, event, 0)
+
         # Starts `kernel` with one-dimensional blocks. `arguments` holds the address of each kernel argument.
         def launch(kernel: uintptr, blocks: u32, threads: u32, stream: uintptr, arguments: uintptr) -> i32:
             hipModuleLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, 0, stream, arguments, 0)
@@ -248,19 +262,20 @@ module Driver:
         """
         Replaces the lower triangle of each of the symmetric
         positive-definite, column-major device matrices `alike` describes,
-        the first at `first`, by that of its inverse: the solver takes all
-        their decompositions in one call, then inverts them one at a time.
-        `decompositions` and `inversions` are the device addresses of a
-        32-bit integer for each matrix, zero after a success. `work` is the
-        device address of `work_bytes` bytes the solver works in.
+        the first at `first`, by that of its inverse: the solver of lane
+        `first_lane`, counted round the lanes, takes all their decompositions
+        in one call, in that lane's share of `work`, then inverts them one at
+        a time. `decompositions` and `inversions` are the device addresses of
+        a 32-bit integer for each matrix, zero after a success.
         """
-        def invert_alike(handle: uintptr, alike: Alike, first: uintptr, work: uintptr, work_bytes: usize, decompositions: uintptr, inversions: uintptr) -> i32:
+        def invert_alike(solvers: uintptr[SOLVER_LANES], first_lane: u32, work: SolverWork, alike: Alike, first: uintptr, decompositions: uintptr, inversions: uintptr) -> i32:
             requires alike.count > 0
+            lane: u32 = first_lane % SOLVER_LANES
             decomposed: i32 =
-                lent: i32 = rocblas_set_workspace(handle, work, work_bytes)
-                rocsolver_spotrf_strided_batched(handle, Triangle::LOWER, alike.size, first, alike.size, alike.apart, decompositions, alike.count) if lent == 0 else lent
+                lent: i32 = rocblas_set_workspace(solvers[lane], work.address + lane.usize() * work.each, work.each)
+                rocsolver_spotrf_strided_batched(solvers[lane], Triangle::LOWER, alike.size, first, alike.size, alike.apart, decompositions, alike.count) if lent == 0 else lent
             for matrix in 0..<alike.count.usize() |status: i32 = decomposed| -> status:
-                status <- rocsolver_spotri(handle, Triangle::LOWER, alike.size, first + matrix * alike.apart.usize() * size_of(f32), alike.size, inversions + matrix * size_of(i32)) if status == 0
+                status <- rocsolver_spotri(solvers[lane], Triangle::LOWER, alike.size, first + matrix * alike.apart.usize() * size_of(f32), alike.size, inversions + matrix * size_of(i32)) if status == 0
 
         """
         result <- scale * left * right + keep * result, on column-major device

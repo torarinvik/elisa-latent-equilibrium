@@ -154,6 +154,21 @@ module Host:
             loss_totals: mutable Buffers::Pinned[f64]
             blocks: mutable BlockWorkspace
 
+        """
+        The solvers that invert the Gauss-Newton step's factors, made at the
+        first inversion that needs them, one for each of Driver::SOLVER_LANES
+        lanes: each works on a stream of its own, so that the lanes invert
+        several factors at once, and that stream records the lane's
+        `finished` event once its inversions are done. The trainer's stream
+        records `started` before an inversion, so that every lane starts after
+        the work queued before it.
+        """
+        struct SolverLanes:
+            solvers: uintptr[Driver::SOLVER_LANES]
+            streams: uintptr[Driver::SOLVER_LANES]
+            finished: uintptr[Driver::SOLVER_LANES]
+            started: uintptr
+
         # One model on one device: the device's stream and libraries, the loaded kernels, and the model's memory.
         struct Trainer:
             device: mutable i32
@@ -163,8 +178,8 @@ module Host:
             start: mutable uintptr
             end: mutable uintptr
             matrices: mutable uintptr
-            # The solver that inverts the Gauss-Newton step's factors, zero until the first inversion.
-            solver: mutable uintptr
+            # The solvers that invert the Gauss-Newton step's factors, zero until the first inversion.
+            lanes: mutable SolverLanes
             # The widest grid `train_chunk` may use: one block per multiprocessor or compute unit.
             resident_blocks: mutable u32
             # The length of the packed state of all networks together.

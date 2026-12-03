@@ -42,6 +42,8 @@ extern cuEventRecord(event: uintptr, stream: uintptr) -> i32
 extern cuEventSynchronize(event: uintptr) -> i32
 extern cuEventElapsedTime(milliseconds: mutable f32&, start: uintptr, end: uintptr) -> i32
 extern cuEventDestroy_v2(event: uintptr) -> i32
+# Has `stream` wait, before the work queued on it after this, until `event` is recorded.
+extern cuStreamWaitEvent(stream: uintptr, event: uintptr, flags: u32) -> i32
 
 # `arguments` is the address of an array holding the address of each kernel argument.
 extern cuLaunchKernel(kernel: uintptr, grid_x: u32, grid_y: u32, grid_z: u32, block_x: u32, block_y: u32, block_z: u32, shared_bytes: u32, stream: uintptr, arguments: uintptr, extra: uintptr) -> i32
@@ -92,6 +94,14 @@ module Driver:
             size: i32
             count: i32
             apart: i64
+
+        # How many solvers invert the Gauss-Newton step's factors at once, each on a stream of its own: a factorization or inversion of one matrix keeps only part of the device busy.
+        const SOLVER_LANES: u32 = 6
+
+        # The device memory the solvers work in: `each` bytes for every lane, lane after lane from `address` on.
+        struct SolverWork:
+            address: uintptr
+            each: usize
 
         # How a multiply takes an operand: as it stands, or transposed first, numbered as the matrix library numbers the two.
         const enum Operation of i32:
@@ -201,6 +211,10 @@ module Driver:
         def destroy_event(event: uintptr) -> i32:
             cuEventDestroy_v2(event)
 
+        # Has `stream` wait, before the work queued on it after this, until `event` is recorded.
+        def wait_event(stream: uintptr, event: uintptr) -> i32:
+            cuStreamWaitEvent(stream, event, 0)
+
         # Starts `kernel` with one-dimensional blocks. `arguments` holds the address of each kernel argument.
         def launch(kernel: uintptr, blocks: u32, threads: u32, stream: uintptr, arguments: uintptr) -> i32:
             cuLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, 0, stream, arguments, 0)
@@ -234,15 +248,18 @@ module Driver:
         """
         Replaces the lower triangle of each of the symmetric
         positive-definite, column-major device matrices `alike` describes,
-        the first at `first`, by that of its inverse, a matrix at a time.
-        `decompositions` and `inversions` are the device addresses of a
-        32-bit integer for each matrix, zero after a success. `work` is the
-        device address of `work_bytes` bytes the solver works in.
+        the first at `first`, by that of its inverse, a matrix at a time:
+        matrix `m` by the solver of lane `first_lane + m`, counted round the
+        lanes, in that lane's share of `work`, so that the lanes' streams
+        take several matrices at once. `decompositions` and `inversions` are
+        the device addresses of a 32-bit integer for each matrix, zero after
+        a success.
         """
-        def invert_alike(handle: uintptr, alike: Alike, first: uintptr, work: uintptr, work_bytes: usize, decompositions: uintptr, inversions: uintptr) -> i32:
+        def invert_alike(solvers: uintptr[SOLVER_LANES], first_lane: u32, work: SolverWork, alike: Alike, first: uintptr, decompositions: uintptr, inversions: uintptr) -> i32:
             requires alike.count > 0
             for matrix in 0..<alike.count.usize() |status: i32 = 0| -> status:
-                status <- invert(handle, alike.size, first + matrix * alike.apart.usize() * size_of(f32), work, (work_bytes / size_of(f32)).i32(), decompositions + matrix * size_of(i32), inversions + matrix * size_of(i32)) if status == 0
+                lane: u32 = (first_lane + matrix.u32()) % SOLVER_LANES
+                status <- invert(solvers[lane], alike.size, first + matrix * alike.apart.usize() * size_of(f32), work.address + lane.usize() * work.each, (work.each / size_of(f32)).i32(), decompositions + matrix * size_of(i32), inversions + matrix * size_of(i32)) if status == 0
 
         def destroy_matrices(handle: uintptr) -> i32:
             cublasDestroy_v2(handle)

@@ -367,8 +367,7 @@ module Session:
                 _ = Driver::synchronize_stream(trainer.stream)
             if trainer.matrices != 0:
                 _ = Driver::destroy_matrices(trainer.matrices)
-            if trainer.solver != 0:
-                _ = Driver::destroy_solver(trainer.solver)
+            close_lanes(&trainer.lanes)
             release_workspace(&trainer.workspace)
             if trainer.start != 0:
                 _ = Driver::destroy_event(trainer.start)
@@ -380,6 +379,19 @@ module Session:
                 _ = Driver::unload_module(trainer.kernels.blocks.loaded)
             if trainer.stream != 0:
                 _ = Driver::destroy_stream(trainer.stream)
+
+        # Destroys what the solver lanes made: each lane's solver, its event and, once its work is done, its stream, and the event that starts them.
+        def close_lanes(lanes: mutable Host::SolverLanes&) -> void:
+            for lane in 0..<Driver::SOLVER_LANES |lanes|:
+                if lanes.solvers[lane] != 0:
+                    _ = Driver::destroy_solver(lanes.solvers[lane])
+                if lanes.finished[lane] != 0:
+                    _ = Driver::destroy_event(lanes.finished[lane])
+                if lanes.streams[lane] != 0:
+                    _ = Driver::synchronize_stream(lanes.streams[lane])
+                    _ = Driver::destroy_stream(lanes.streams[lane])
+            if lanes.started != 0:
+                _ = Driver::destroy_event(lanes.started)
 
         def release_workspace(workspace: mutable Host::Workspace&) -> void:
             Buffer::release[f32](&workspace.state)
