@@ -8,9 +8,6 @@ memory shortens every layer's wait at every step.
 include "../training.elisa"
 include "./block_scratch.elisa"
 
-# The most neurons a layer may have for the layer above to read its rates from shared memory, where two layers' rates of one sample take turns.
-const SHARED_WIDTH: u32 = 256
-
 module BlockActivity:
     public:
         # Whether the layer of `call` reads its inputs from shared memory: they come from a layer below that fits there.
@@ -67,6 +64,9 @@ module BlockActivity:
                 return rest_down(state, upper, Pair{weight: upper.layer.weights + whole * upper.layer.inputs + input, rate: first_credit + whole}, fours_down(state, upper, Pair{weight: upper.layer.weights + input, rate: first_credit}, whole / 4))
 
     private:
+        # The most neurons a layer may have for the layer above to read its rates from shared memory, where two layers' rates of one sample take turns.
+        const SHARED_WIDTH: u32 = 256
+
         # Where a sum's next weight lies in the model state and its next rate in shared memory.
         struct Pair:
             weight: u32

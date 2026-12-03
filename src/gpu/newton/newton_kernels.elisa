@@ -155,7 +155,7 @@ module NewtonProducts:
 
 @callconv(gpu_kernel)
 def newton_lift_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
-    member: Member = BlockTape::member(Gpu::thread_in_grid(), call.parameters)
+    member: BlockTape::Member = BlockTape::member(Gpu::thread_in_grid(), call.parameters)
     if member.network < call.networks:
         NewtonGradient::lift(curvature, call, layers, tape, member.network, member.index)
 
@@ -166,25 +166,25 @@ def newton_measure_entry(curvature: mutable f32&, call: NewtonLayout::Call, laye
 
 @callconv(gpu_kernel)
 def newton_lower_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
-    member: Member = BlockTape::member(Gpu::thread_in_grid(), call.parameters)
+    member: BlockTape::Member = BlockTape::member(Gpu::thread_in_grid(), call.parameters)
     if member.network < call.networks:
         NewtonGradient::lower(curvature, call, layers, tape, member.network, member.index)
 
 @callconv(gpu_kernel)
 def newton_first_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
-    member: Member = BlockTape::member(Gpu::thread_in_grid(), call.parameters)
+    member: BlockTape::Member = BlockTape::member(Gpu::thread_in_grid(), call.parameters)
     if member.network < call.networks:
         NewtonProducts::first(curvature, call, layers, member.network, member.index)
 
 @callconv(gpu_kernel)
 def newton_second_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
-    member: Member = BlockTape::member(Gpu::thread_in_grid(), call.parameters)
+    member: BlockTape::Member = BlockTape::member(Gpu::thread_in_grid(), call.parameters)
     if member.network < call.networks:
         NewtonProducts::second(curvature, call, layers, member.network, member.index)
 
 @callconv(gpu_kernel)
 def newton_fold_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
-    member: Member = BlockTape::member(Gpu::thread_in_grid(), call.factors)
+    member: BlockTape::Member = BlockTape::member(Gpu::thread_in_grid(), call.factors)
     if member.network < call.networks:
         NewtonProducts::fold(curvature, call, layers, member.network, member.index)
 

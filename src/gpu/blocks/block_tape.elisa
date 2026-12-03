@@ -7,19 +7,19 @@ include "std:gpu.elisa"
 include "../training.elisa"
 include "./block_layout.elisa"
 
-# Where a thread of a launch with one block per sample sits: its sample, its place among the block's threads, and how many they are.
-struct Lane:
-    sample: u32
-    index: u32
-    width: u32
-
-# A thread's network, and its place among the elements of that network the launch covers.
-struct Member:
-    network: u32
-    index: u32
-
 module BlockTape:
     public:
+        # Where a thread of a launch with one block per sample sits: its sample, its place among the block's threads, and how many they are.
+        struct Lane:
+            sample: u32
+            index: u32
+            width: u32
+
+        # A thread's network, and its place among the elements of that network the launch covers.
+        struct Member:
+            network: u32
+            index: u32
+
         # A layer's work `step` steps into its block.
         def at_step(layer: BlockLayout::Layer, block: BlockLayout::Block, step: u32) -> Layout::Dispatch:
             call: Layout::Dispatch = layer.call

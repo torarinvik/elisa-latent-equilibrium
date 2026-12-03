@@ -6,13 +6,13 @@ one element's share of a layer's forward pass, feedback and updates.
 include "std:gpu.elisa"
 include "./layout.elisa"
 
-# Where a sum starts in a buffer and how far apart its values lie.
-struct Walk:
-    first: u32
-    step: u32
-
 module Products:
     public:
+        # Where a sum starts in a buffer and how far apart its values lie.
+        struct Walk:
+            first: u32
+            step: u32
+
         """
         Adds `count` products to `start`, in order. Product `k` multiplies
         `left[left_walk.first + k * left_walk.step]` by the matching value
@@ -138,7 +138,7 @@ module Training:
         # Element `index` is one backward weight, from one output to one input, and its aligned weight.
         def learn_backward_element(state: mutable f32&, call: Layout::Dispatch, index: u32) -> void:
             if learns_backward(call):
-                gradient: f32 = Products::sum(state, Walk{first: call.layer.pull + index / call.layer.outputs, step: call.layer.inputs}, state, Walk{first: call.layer.corrected_m + index % call.layer.outputs, step: call.layer.outputs}, call.batch, 0.0)
+                gradient: f32 = Products::sum(state, Products::Walk{first: call.layer.pull + index / call.layer.outputs, step: call.layer.inputs}, state, Products::Walk{first: call.layer.corrected_m + index % call.layer.outputs, step: call.layer.outputs}, call.batch, 0.0)
                 state[call.layer.backward + index] <- state[call.layer.backward + index] + call.eta_backward * gradient / call.batch.f32()
             if Layout::learns_aligned(call):
                 learn_aligned_element(state, call, index)
@@ -201,7 +201,7 @@ module Training:
         input's noise with its output's rate change, less its decay.
         """
         def learn_aligned_element(state: mutable f32&, call: Layout::Dispatch, index: u32) -> void:
-            correlation: f32 = Products::sum(state, Walk{first: call.layer.alignment.rate_change + index % call.layer.outputs, step: call.layer.outputs}, state, Walk{first: call.layer.alignment.input_noise + index / call.layer.outputs, step: call.layer.inputs}, call.batch, 0.0)
+            correlation: f32 = Products::sum(state, Products::Walk{first: call.layer.alignment.rate_change + index % call.layer.outputs, step: call.layer.outputs}, state, Products::Walk{first: call.layer.alignment.input_noise + index / call.layer.outputs, step: call.layer.inputs}, call.batch, 0.0)
             aligned: f32 = state[call.layer.alignment.aligned + index]
             state[call.layer.alignment.aligned + index] <- aligned + call.alignment.rate * (correlation / call.batch.f32() - call.alignment.decay * aligned)
 
@@ -262,19 +262,19 @@ module Training:
         # The bias plus the weighted inputs of one (sample, output) pair.
         def weighted_input(state: mutable f32&, chunk: mutable f32&, call: Layout::Dispatch, index: u32) -> f32:
             output: u32 = index % call.layer.outputs
-            Products::sum(state, Walk{first: call.layer.weights + output * call.layer.inputs, step: 1}, chunk if call.external_input != 0 else state, Walk{first: call.input + (index / call.layer.outputs) * call.layer.inputs, step: 1}, call.layer.inputs, state[call.layer.bias + output])
+            Products::sum(state, Products::Walk{first: call.layer.weights + output * call.layer.inputs, step: 1}, chunk if call.external_input != 0 else state, Products::Walk{first: call.input + (index / call.layer.outputs) * call.layer.inputs, step: 1}, call.layer.inputs, state[call.layer.bias + output])
 
         # One sample's `errors` weighted by the column of weights that leaves one input.
         def weighted_errors(state: mutable f32&, call: Layout::Dispatch, index: u32, errors: u32) -> f32:
-            Products::sum(state, Walk{first: call.layer.weights + index % call.layer.inputs, step: call.layer.inputs}, state, Walk{first: errors + (index / call.layer.inputs) * call.layer.outputs, step: 1}, call.layer.outputs, 0.0)
+            Products::sum(state, Products::Walk{first: call.layer.weights + index % call.layer.inputs, step: call.layer.inputs}, state, Products::Walk{first: errors + (index / call.layer.inputs) * call.layer.outputs, step: 1}, call.layer.outputs, 0.0)
 
         # One sample's `errors` weighted by the row of `matrix`, shaped as the backward weights, that reaches one input.
         def carried_errors(state: mutable f32&, call: Layout::Dispatch, index: u32, matrix: u32, errors: u32) -> f32:
-            Products::sum(state, Walk{first: matrix + (index % call.layer.inputs) * call.layer.outputs, step: 1}, state, Walk{first: errors + (index / call.layer.inputs) * call.layer.outputs, step: 1}, call.layer.outputs, 0.0)
+            Products::sum(state, Products::Walk{first: matrix + (index % call.layer.inputs) * call.layer.outputs, step: 1}, state, Products::Walk{first: errors + (index / call.layer.inputs) * call.layer.outputs, step: 1}, call.layer.outputs, 0.0)
 
         # The batch sum of error times input for the weight at `index`.
         def weight_gradient(state: mutable f32&, chunk: mutable f32&, call: Layout::Dispatch, index: u32) -> f32:
-            Products::sum(state, Walk{first: call.layer.errors + index / call.layer.inputs, step: call.layer.outputs}, chunk if call.external_input != 0 else state, Walk{first: call.input + index % call.layer.inputs, step: call.layer.inputs}, call.batch, 0.0)
+            Products::sum(state, Products::Walk{first: call.layer.errors + index / call.layer.inputs, step: call.layer.outputs}, chunk if call.external_input != 0 else state, Products::Walk{first: call.input + index % call.layer.inputs, step: call.layer.inputs}, call.batch, 0.0)
 
         # The batch sum of one output's errors.
         def bias_gradient(state: mutable f32&, call: Layout::Dispatch, output: u32) -> f32:

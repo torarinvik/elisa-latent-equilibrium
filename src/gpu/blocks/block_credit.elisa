@@ -8,13 +8,13 @@ include "std:gpu.elisa"
 include "../training.elisa"
 include "./block_layout.elisa"
 
-# One neuron of one sample: where it lies in its layer's batch, and where on its layer's tapes at one step.
-struct Neuron:
-    index: u32
-    taped: u32
-
 module BlockCredit:
     public:
+        # One neuron of one sample: where it lies in its layer's batch, and where on its layer's tapes at one step.
+        struct Neuron:
+            index: u32
+            taped: u32
+
         # Gives one membrane, `index` among its layer's for the batch, what the steps after the block owe it.
         def start_adjoint(state: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, index: u32) -> void:
             tape[layer.parts.adjoint + index] <- tape[layer.parts.gains + index % layer.call.layer.outputs] * noted_feature(state, layer, tape, index) if block.probing == 0 and block.boundary == BlockLayout::Boundary.Calibrated else 0.0

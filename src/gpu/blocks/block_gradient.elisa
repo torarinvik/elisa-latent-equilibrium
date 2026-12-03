@@ -10,33 +10,13 @@ thread per parameter then adds the parts in order.
 include "./block_layout.elisa"
 include "./block_scratch.elisa"
 
-# The outputs and inputs a tile covers, and the steps and samples one slice brings into shared memory.
-const TILE: u32 = GradientTiles::SIDE
-const SLICE: u32 = 32
-# How many threads share a tile's squares, each of SQUARE by SQUARE values.
-const TILE_THREADS: u32 = 64
-const SQUARE: u32 = 2
-
-# The tile a block of threads works on, counted over the network's layers, and the part of the tile's rows.
-struct Piece:
-    tile: u32
-    part: u32
-
-# Where one tile of one layer lies: the layer's place in the table, and the tile's first output and input.
-struct Tile:
-    position: u32
-    first_output: u32
-    first_input: u32
-
-# A thread's square of sums, row by row.
-struct Square:
-    top_left: f32
-    top_right: f32
-    bottom_left: f32
-    bottom_right: f32
-
 module BlockGradient:
     public:
+        # The tile a block of threads works on, counted over the network's layers, and the part of the tile's rows.
+        struct Piece:
+            tile: u32
+            part: u32
+
         """
         Leaves part `part` of tile `tile_index` of the block's network its
         partial gradient. Every thread takes part in loading each slice, so
@@ -60,6 +40,26 @@ module BlockGradient:
             tape[layer.parts.gradient + local] <- summed_parts(tape, layer.parts.partials + local, block.parameters, block.split.parts) / layer.call.batch.f32()
 
     private:
+        # The outputs and inputs a tile covers, and the steps and samples one slice brings into shared memory.
+        const TILE: u32 = GradientTiles::SIDE
+        const SLICE: u32 = 32
+        # How many threads share a tile's squares, each of SQUARE by SQUARE values.
+        const TILE_THREADS: u32 = 64
+        const SQUARE: u32 = 2
+
+        # Where one tile of one layer lies: the layer's place in the table, and the tile's first output and input.
+        struct Tile:
+            position: u32
+            first_output: u32
+            first_input: u32
+
+        # A thread's square of sums, row by row.
+        struct Square:
+            top_left: f32
+            top_right: f32
+            bottom_left: f32
+            bottom_right: f32
+
         # `count` parts of one sum, the first at `first` and each `stride` after the one before, added in order.
         def summed_parts(tape: f32&, first: u32, stride: u32, count: u32) -> f32:
             for part in 0..<count |sum: f32 = 0.0| -> sum:

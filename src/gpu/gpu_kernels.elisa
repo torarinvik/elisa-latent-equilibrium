@@ -11,17 +11,17 @@ trainer loads them only once it learns in blocks.
 include "std:gpu.elisa"
 include "./training.elisa"
 
-"""
-Where the single-launch kernel adds up squared errors. `elements` has one
-running sum per output element of every network, which the host zeroes
-before the launch. `networks` receives one total per network.
-"""
-struct SquaredErrors:
-    elements: mutable f64&
-    networks: mutable f64&
-
 module Chunk:
     public:
+        """
+        Where the single-launch kernel adds up squared errors. `elements` has one
+        running sum per output element of every network, which the host zeroes
+        before the launch. `networks` receives one total per network.
+        """
+        struct SquaredErrors:
+            elements: mutable f64&
+            networks: mutable f64&
+
         """
         Every thread in the grid shares each layer's elements evenly, and a
         barrier separates the slots of a chunk. A step takes one stage per
@@ -209,7 +209,7 @@ module Matrices:
 # Kernel entry points. Each exported name is what the host looks up in the compiled kernels.
 @callconv(gpu_kernel)
 def train_chunk_entry(state: mutable f32&, chunk: mutable f32&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan, element_sums: mutable f64&, network_sums: mutable f64&, arrivals: mutable AtomicCell[i64]&) -> void can[Atomics.Rmw, Atomics.Load]:
-    Chunk::train(state, chunk, layers, plan, SquaredErrors{elements: element_sums, networks: network_sums}, arrivals)
+    Chunk::train(state, chunk, layers, plan, Chunk::SquaredErrors{elements: element_sums, networks: network_sums}, arrivals)
 
 @callconv(gpu_kernel)
 def advance_layer_entry(state: mutable f32&, chunk: mutable f32&, sums: f32&, squares: mutable f32&, call: Layout::Dispatch) -> void:

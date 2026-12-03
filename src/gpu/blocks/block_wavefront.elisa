@@ -26,33 +26,33 @@ include "./block_scratch.elisa"
 include "./block_tape.elisa"
 include "./block_credit.elisa"
 
-"""
-Where a thread sits: its sample, its neuron's place among the network's
-neurons, the place of that neuron's layer in the table and among the
-network's layers, and the neuron's place in that layer. A thread past the
-network's last neuron has no neuron and only meets the others at barriers.
-"""
-struct Seat:
-    sample: u32
-    neuron: u32
-    position: u32
-    place: u32
-    output: u32
-    seated: bool
-
-# A seat on one tick of a wavefront.
-struct Turn:
-    seat: Seat
-    tick: u32
-
-# A block, and a seat on one of its ticks.
-struct Moment:
-    block: BlockLayout::Block
-    turn: Turn
-
-module WavefrontSeat:
+module Wavefront:
     public:
-        def seat_of(layers: BlockLayout::Layer&, block: BlockLayout::Block, lane: Lane) -> Seat:
+        """
+        Where a thread sits: its sample, its neuron's place among the network's
+        neurons, the place of that neuron's layer in the table and among the
+        network's layers, and the neuron's place in that layer. A thread past the
+        network's last neuron has no neuron and only meets the others at barriers.
+        """
+        struct Seat:
+            sample: u32
+            neuron: u32
+            position: u32
+            place: u32
+            output: u32
+            seated: bool
+
+        # A seat on one tick of a wavefront.
+        struct Turn:
+            seat: Seat
+            tick: u32
+
+        # A block, and a seat on one of its ticks.
+        struct Moment:
+            block: BlockLayout::Block
+            turn: Turn
+
+        def seat_of(layers: BlockLayout::Layer&, block: BlockLayout::Block, lane: BlockTape::Lane) -> Seat:
             position: u32 = BlockTape::layer_of_neuron(layers, block, lane.index)
             Seat{sample: lane.sample, neuron: lane.index, position: position, place: position - block.first_layer, output: lane.index - layers[position].first_neuron, seated: lane.index < block.neurons}
 
@@ -83,76 +83,76 @@ module ForwardWavefront:
         # Advances one sample through the block's steps, every layer on every tick, and tapes every layer's rates.
         def run(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
             requires block.neurons <= WavefrontSizes::NEURONS and block.layer_count > 0
-            seat: Seat = WavefrontSeat::seat_of(layers, block, BlockTape::lane(BlockTape::batch_of(block, layers)))
+            seat: Wavefront::Seat = Wavefront::seat_of(layers, block, BlockTape::lane(BlockTape::batch_of(block, layers)))
             layer: BlockLayout::Layer = layers[seat.position]
             top: BlockLayout::Layer = layers[block.first_layer + block.layer_count - 1]
             can Global{Read, Write}:
                 for tick in 0..<block.steps + block.layer_count - 1:
-                    advance(state, chunk, block, layer, tape, Turn{seat: seat, tick: tick})
+                    advance(state, chunk, block, layer, tape, Wavefront::Turn{seat: seat, tick: tick})
                     Gpu::block_barrier()
                     if top.call.layer.activation == Layout::Activation.Softmax:
-                        settle(state, chunk, block, top, tape, Turn{seat: seat, tick: tick})
-                    if WavefrontSeat::turns(block) == 1:
-                        share_rate(state, block, layer, Turn{seat: seat, tick: tick})
-                    add_loss(chunk, block, top, tape, Turn{seat: seat, tick: tick})
+                        settle(state, chunk, block, top, tape, Wavefront::Turn{seat: seat, tick: tick})
+                    if Wavefront::turns(block) == 1:
+                        share_rate(state, block, layer, Wavefront::Turn{seat: seat, tick: tick})
+                    add_loss(chunk, block, top, tape, Wavefront::Turn{seat: seat, tick: tick})
                     Gpu::block_barrier()
 
     private:
         # The seat's neuron takes its layer's step of this tick, where its layer works on it.
-        def advance(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, turn: Turn) -> void:
-            if turn.seat.seated and WavefrontSeat::works(block, turn.seat.place, turn.tick):
+        def advance(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, tape: mutable f32&, turn: Wavefront::Turn) -> void:
+            if turn.seat.seated and Wavefront::works(block, turn.seat.place, turn.tick):
                 can Global{Read, Write}:
-                    take_step(state, chunk, tape, layer, Moment{block: block, turn: turn})
+                    take_step(state, chunk, tape, layer, Wavefront::Moment{block: block, turn: turn})
 
         # The neuron advances one step and keeps its squared failure; a neuron of any layer but a softmax one then tapes its rate, and leaves it for the layer above where the ticks take turns.
-        def take_step(state: mutable f32&, chunk: mutable f32&, tape: mutable f32&, layer: BlockLayout::Layer, moment: Moment) -> void:
+        def take_step(state: mutable f32&, chunk: mutable f32&, tape: mutable f32&, layer: BlockLayout::Layer, moment: Wavefront::Moment) -> void:
             call: Layout::Dispatch = BlockTape::at_step(layer, moment.block, moment.turn.tick - moment.turn.seat.place)
             can Global{Read, Write}:
-                BlockTape::keep_square(chunk, call, WavefrontSeat::index_of(call, moment.turn.seat), advanced(state, chunk, tape, layer, call, moment))
+                BlockTape::keep_square(chunk, call, Wavefront::index_of(call, moment.turn.seat), advanced(state, chunk, tape, layer, call, moment))
                 if call.layer.activation != Layout::Activation.Softmax:
                     tape_rate(state, tape, layer, call, moment)
-                if WavefrontSeat::turns(moment.block) == 2:
+                if Wavefront::turns(moment.block) == 2:
                     share_rate(state, moment.block, layer, moment.turn)
 
         # The neuron's squared failure after its step: from the chunk's input in the first layer, else from the rates the layer below left on the tick before.
-        def advanced(state: mutable f32&, chunk: mutable f32&, tape: f32&, layer: BlockLayout::Layer, call: Layout::Dispatch, moment: Moment) -> f32:
-            return Training::forward_element(state, chunk, call, WavefrontSeat::index_of(call, moment.turn.seat)) if call.external_input != 0
-            first_input: u32 = WavefrontSeat::shared_place(moment.block, moment.turn.tick - 1, layer.first_neuron - call.layer.inputs)
-            Training::advance_neuron(state, chunk, call, WavefrontSeat::index_of(call, moment.turn.seat), (BlockActivity::weighted_from(state, tape, layer.parts.transposed, call, first_input, moment.turn.seat.output) can Global.Read))
+        def advanced(state: mutable f32&, chunk: mutable f32&, tape: f32&, layer: BlockLayout::Layer, call: Layout::Dispatch, moment: Wavefront::Moment) -> f32:
+            return Training::forward_element(state, chunk, call, Wavefront::index_of(call, moment.turn.seat)) if call.external_input != 0
+            first_input: u32 = Wavefront::shared_place(moment.block, moment.turn.tick - 1, layer.first_neuron - call.layer.inputs)
+            Training::advance_neuron(state, chunk, call, Wavefront::index_of(call, moment.turn.seat), (BlockActivity::weighted_from(state, tape, layer.parts.transposed, call, first_input, moment.turn.seat.output) can Global.Read))
 
         # Leaves the neuron's rate on the tape.
-        def tape_rate(state: f32&, tape: mutable f32&, layer: BlockLayout::Layer, call: Layout::Dispatch, moment: Moment) -> void:
-            tape[BlockTape::taped(layer.parts.rates, call, moment.turn.tick - moment.turn.seat.place, moment.turn.seat.sample) + moment.turn.seat.output] <- state[call.layer.rates + WavefrontSeat::index_of(call, moment.turn.seat)]
+        def tape_rate(state: f32&, tape: mutable f32&, layer: BlockLayout::Layer, call: Layout::Dispatch, moment: Wavefront::Moment) -> void:
+            tape[BlockTape::taped(layer.parts.rates, call, moment.turn.tick - moment.turn.seat.place, moment.turn.seat.sample) + moment.turn.seat.output] <- state[call.layer.rates + Wavefront::index_of(call, moment.turn.seat)]
 
         # Leaves the neuron's rate of this tick in shared memory, for the layer above to read on the next.
-        def share_rate(state: f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, turn: Turn) -> void:
-            if WavefrontSeat::leaves(turn.seat, block, turn.tick, turn.seat.place):
-                (BlockScratch::write(WavefrontSeat::shared_place(block, turn.tick, turn.seat.neuron), state[layer.call.layer.rates + WavefrontSeat::index_of(layer.call, turn.seat)]) can Global{Read, Write})
+        def share_rate(state: f32&, block: BlockLayout::Block, layer: BlockLayout::Layer, turn: Wavefront::Turn) -> void:
+            if Wavefront::leaves(turn.seat, block, turn.tick, turn.seat.place):
+                (BlockScratch::write(Wavefront::shared_place(block, turn.tick, turn.seat.neuron), state[layer.call.layer.rates + Wavefront::index_of(layer.call, turn.seat)]) can Global{Read, Write})
 
         """
         Finishes a softmax output layer's step of this tick: the thread of
         its first neuron turns the sample's potentials into rates, then
         every neuron of the layer moves its error and leaves its rate.
         """
-        def settle(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, top: BlockLayout::Layer, tape: mutable f32&, turn: Turn) -> void:
-            if turn.seat.neuron == top.first_neuron and WavefrontSeat::works(block, block.layer_count - 1, turn.tick):
+        def settle(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, top: BlockLayout::Layer, tape: mutable f32&, turn: Wavefront::Turn) -> void:
+            if turn.seat.neuron == top.first_neuron and Wavefront::works(block, block.layer_count - 1, turn.tick):
                 Training::normalise(state, BlockTape::at_step(top, block, turn.tick - (block.layer_count - 1)), turn.seat.sample)
             Gpu::block_barrier()
-            if turn.seat.seated and turn.seat.place == block.layer_count - 1 and WavefrontSeat::works(block, turn.seat.place, turn.tick):
+            if turn.seat.seated and turn.seat.place == block.layer_count - 1 and Wavefront::works(block, turn.seat.place, turn.tick):
                 can Global{Read, Write}:
-                    settle_neuron(state, chunk, tape, top, Moment{block: block, turn: turn})
+                    settle_neuron(state, chunk, tape, top, Wavefront::Moment{block: block, turn: turn})
             Gpu::block_barrier()
 
         # The seat's neuron of the softmax output layer moves its error, now that its sample is normalised, and tapes its rate.
-        def settle_neuron(state: mutable f32&, chunk: mutable f32&, tape: mutable f32&, top: BlockLayout::Layer, moment: Moment) -> void:
+        def settle_neuron(state: mutable f32&, chunk: mutable f32&, tape: mutable f32&, top: BlockLayout::Layer, moment: Wavefront::Moment) -> void:
             call: Layout::Dispatch = BlockTape::at_step(top, moment.block, moment.turn.tick - moment.turn.seat.place)
             can Global{Read, Write}:
-                BlockTape::keep_square(chunk, call, WavefrontSeat::index_of(call, moment.turn.seat), Training::settle_element(state, chunk, call, WavefrontSeat::index_of(call, moment.turn.seat)))
+                BlockTape::keep_square(chunk, call, Wavefront::index_of(call, moment.turn.seat), Training::settle_element(state, chunk, call, Wavefront::index_of(call, moment.turn.seat)))
                 tape_rate(state, tape, top, call, moment)
 
         # The thread of the output layer's first neuron adds the sample's squared failures of this tick's step to its loss.
-        def add_loss(chunk: mutable f32&, block: BlockLayout::Block, top: BlockLayout::Layer, tape: mutable f32&, turn: Turn) -> void:
-            if top.call.supervised != 0 and turn.seat.neuron == top.first_neuron and WavefrontSeat::works(block, block.layer_count - 1, turn.tick):
+        def add_loss(chunk: mutable f32&, block: BlockLayout::Block, top: BlockLayout::Layer, tape: mutable f32&, turn: Wavefront::Turn) -> void:
+            if top.call.supervised != 0 and turn.seat.neuron == top.first_neuron and Wavefront::works(block, block.layer_count - 1, turn.tick):
                 BlockTape::add_loss(chunk, BlockTape::at_step(top, block, turn.tick - (block.layer_count - 1)), tape, block.losses + turn.seat.sample, turn.seat.sample * top.call.layer.outputs)
 
 module ReverseWavefront:
@@ -164,53 +164,53 @@ module ReverseWavefront:
         """
         def run(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Block, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
             requires block.neurons <= WavefrontSizes::NEURONS and block.layer_count > 0
-            seat: Seat = WavefrontSeat::seat_of(layers, block, BlockTape::lane(BlockTape::batch_of(block, layers)))
+            seat: Wavefront::Seat = Wavefront::seat_of(layers, block, BlockTape::lane(BlockTape::batch_of(block, layers)))
             layer: BlockLayout::Layer = layers[seat.position]
             upper: BlockLayout::Layer = layers[seat.position + 1 if seat.place + 1 < block.layer_count else seat.position]
             if seat.seated:
                 BlockCredit::start_adjoint(state, block, layer, tape, seat.sample * layer.call.layer.outputs + seat.output)
             can Global{Read, Write}:
                 for tick in 0..<block.steps + block.layer_count - 1:
-                    credit(state, chunk, layer, upper, tape, Moment{block: block, turn: Turn{seat: seat, tick: tick}})
+                    credit(state, chunk, layer, upper, tape, Wavefront::Moment{block: block, turn: Wavefront::Turn{seat: seat, tick: tick}})
                     Gpu::block_barrier()
-                    if WavefrontSeat::turns(block) == 1:
-                        share_credit(layer, tape, Moment{block: block, turn: Turn{seat: seat, tick: tick}})
+                    if Wavefront::turns(block) == 1:
+                        share_credit(layer, tape, Wavefront::Moment{block: block, turn: Wavefront::Turn{seat: seat, tick: tick}})
                         Gpu::block_barrier()
 
     private:
         # The seat's neuron takes its credit at its layer's step of this tick, where its layer works on it.
-        def credit(state: mutable f32&, chunk: mutable f32&, layer: BlockLayout::Layer, upper: BlockLayout::Layer, tape: mutable f32&, moment: Moment) -> void:
-            if moment.turn.seat.seated and WavefrontSeat::works(moment.block, moment.block.layer_count - 1 - moment.turn.seat.place, moment.turn.tick):
+        def credit(state: mutable f32&, chunk: mutable f32&, layer: BlockLayout::Layer, upper: BlockLayout::Layer, tape: mutable f32&, moment: Wavefront::Moment) -> void:
+            if moment.turn.seat.seated and Wavefront::works(moment.block, moment.block.layer_count - 1 - moment.turn.seat.place, moment.turn.tick):
                 can Global{Read, Write}:
                     take_credit(state, chunk, layer, upper, tape, moment)
 
         # The neuron joins what it is shown with what its membrane is owed into its credit, which it tapes, and leaves for the layer below where the ticks take turns.
-        def take_credit(state: mutable f32&, chunk: mutable f32&, layer: BlockLayout::Layer, upper: BlockLayout::Layer, tape: mutable f32&, moment: Moment) -> void:
+        def take_credit(state: mutable f32&, chunk: mutable f32&, layer: BlockLayout::Layer, upper: BlockLayout::Layer, tape: mutable f32&, moment: Wavefront::Moment) -> void:
             call: Layout::Dispatch = BlockTape::at_step(layer, moment.block, step_of(moment))
             can Global{Read, Write}:
                 credit: f32 = BlockCredit::credit_neuron(state, layer, call, tape, neuron_of(call, moment), (shown(state, chunk, layer, upper, call, tape, moment) can Global.Read))
-                if WavefrontSeat::turns(moment.block) == 2:
+                if Wavefront::turns(moment.block) == 2:
                     leave_credit(moment, credit)
 
         # The block's step the seat's layer takes on this tick: the output layer takes the last step first.
-        def step_of(moment: Moment) -> u32:
-            requires WavefrontSeat::works(moment.block, moment.block.layer_count - 1 - moment.turn.seat.place, moment.turn.tick)
+        def step_of(moment: Wavefront::Moment) -> u32:
+            requires Wavefront::works(moment.block, moment.block.layer_count - 1 - moment.turn.seat.place, moment.turn.tick)
             moment.block.steps - 1 - (moment.turn.tick - (moment.block.layer_count - 1 - moment.turn.seat.place))
 
         # The seat's neuron of the sample: where it lies in its layer's batch, and where on its layer's tapes at this tick's step.
-        def neuron_of(call: Layout::Dispatch, moment: Moment) -> Neuron:
-            Neuron{index: WavefrontSeat::index_of(call, moment.turn.seat), taped: BlockTape::taped(0, call, step_of(moment), moment.turn.seat.sample) + moment.turn.seat.output}
+        def neuron_of(call: Layout::Dispatch, moment: Wavefront::Moment) -> BlockCredit::Neuron:
+            BlockCredit::Neuron{index: Wavefront::index_of(call, moment.turn.seat), taped: BlockTape::taped(0, call, step_of(moment), moment.turn.seat.sample) + moment.turn.seat.output}
 
         # What the neuron is shown at this tick's step: its target or a probe at the output layer, else the credits the layer above left in shared memory on the tick before, carried through its weights.
-        def shown(state: mutable f32&, chunk: mutable f32&, layer: BlockLayout::Layer, upper: BlockLayout::Layer, call: Layout::Dispatch, tape: mutable f32&, moment: Moment) -> f32 can[Global.Read]:
-            return BlockCredit::output_signal(chunk, call, moment.block, tape, WavefrontSeat::index_of(call, moment.turn.seat), layer.parts.rates + neuron_of(call, moment).taped) if moment.turn.seat.place + 1 == moment.block.layer_count
-            (BlockActivity::carried_from(state, upper.call, WavefrontSeat::shared_place(moment.block, moment.turn.tick - 1, upper.first_neuron), moment.turn.seat.output) can Global.Read)
+        def shown(state: mutable f32&, chunk: mutable f32&, layer: BlockLayout::Layer, upper: BlockLayout::Layer, call: Layout::Dispatch, tape: mutable f32&, moment: Wavefront::Moment) -> f32 can[Global.Read]:
+            return BlockCredit::output_signal(chunk, call, moment.block, tape, Wavefront::index_of(call, moment.turn.seat), layer.parts.rates + neuron_of(call, moment).taped) if moment.turn.seat.place + 1 == moment.block.layer_count
+            (BlockActivity::carried_from(state, upper.call, Wavefront::shared_place(moment.block, moment.turn.tick - 1, upper.first_neuron), moment.turn.seat.output) can Global.Read)
 
         # Leaves the neuron's credit of this tick, as taped, in shared memory, after the tick's first barrier.
-        def share_credit(layer: BlockLayout::Layer, tape: f32&, moment: Moment) -> void:
-            if WavefrontSeat::leaves(moment.turn.seat, moment.block, moment.turn.tick, moment.block.layer_count - 1 - moment.turn.seat.place):
+        def share_credit(layer: BlockLayout::Layer, tape: f32&, moment: Wavefront::Moment) -> void:
+            if Wavefront::leaves(moment.turn.seat, moment.block, moment.turn.tick, moment.block.layer_count - 1 - moment.turn.seat.place):
                 (leave_credit(moment, tape[layer.parts.credits + neuron_of(BlockTape::at_step(layer, moment.block, step_of(moment)), moment).taped]) can Global.Write)
 
         # Leaves the neuron's credit of this tick in shared memory, for the layer below to read on the next.
-        def leave_credit(moment: Moment, credit: f32) -> void can[Global.Write]:
-            (BlockScratch::write(WavefrontSeat::shared_place(moment.block, moment.turn.tick, moment.turn.seat.neuron), credit) can Global.Write)
+        def leave_credit(moment: Wavefront::Moment, credit: f32) -> void can[Global.Write]:
+            (BlockScratch::write(Wavefront::shared_place(moment.block, moment.turn.tick, moment.turn.seat.neuron), credit) can Global.Write)
