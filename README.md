@@ -18,7 +18,7 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 | Device | Requirements | Build | Run the regression example |
 | --- | --- | --- | --- |
 | CPU | Elisa Stage1 with Python module support and CPython development headers | `make` | `python3 -m examples.regression --device cpu` |
-| Metal | Apple Silicon Mac with Xcode Command Line Tools and an Elisa Stage1 that supports `-emit msl`, the `f16` type, and statements before a protocol `transition` | `make metal` | `python3 -m examples.regression --device metal` |
+| Metal | Apple Silicon Mac with Xcode Command Line Tools and an Elisa Stage1 that supports `-emit msl`, the `f16` type, statements before a protocol `transition`, and a linear value moved in every arm of a `match` | `make metal` | `python3 -m examples.regression --device metal` |
 | CUDA | Linux with an NVIDIA GPU, the CUDA toolkit's cuBLAS and cuSOLVER, a C compiler to link, and an Elisa Stage1 that supports `-emit ptx`, the `f16` type, and a protocol `transition` of a local | `make cuda` | `python3 -m examples.regression --device cuda` |
 | ROCm | Linux with an AMD GPU ROCm supports, ROCm's HIP, hipBLAS and rocSOLVER, a C compiler to link, and an Elisa Stage1 that supports `-emit hsaco`, the `f16` type, and a protocol `transition` of a local | `make rocm` | `python3 -m examples.regression --device rocm` |
 
