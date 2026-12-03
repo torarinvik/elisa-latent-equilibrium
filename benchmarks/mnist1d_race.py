@@ -15,7 +15,8 @@ The network is that of benchmarks/compare_backprop.py. The arms:
   blocks, its step bound 0.02 * sqrt(53 / width);
 - adam: the library's whole-sequence credit with Adam;
 - torch: backpropagation through time in PyTorch with a fused Adam step,
-  compiled, in half precision where --half is given.
+  compiled, in half precision where --half is given, the gradient's norm
+  clipped to --clip where that is positive.
 
 Every arm's learning rate follows one cosine over the run's updates. Both
 keep the training set on the GPU and pick each batch's sequences there.
@@ -118,6 +119,10 @@ class TorchArm:
         with torch.autocast(self.device, dtype=torch.float16, enabled=self.arguments.half):
             loss = self.loss(self.train[:, chosen, None], self.labels[chosen])
         self.scaler.scale(loss).backward()
+        if self.arguments.clip > 0:
+            # The scaler's scale comes off the gradient before its norm is measured.
+            self.scaler.unscale_(self.optimizer)
+            torch.nn.utils.clip_grad_norm_(self.network.parameters(), self.arguments.clip)
         self.scaler.step(self.optimizer)
         self.scaler.update()
         return loss.item()
@@ -180,6 +185,8 @@ def main():
     parser.add_argument("--sequences", type=int, default=32, help="the library's updates in one call")
     parser.add_argument("--rate", type=float, default=3e-3, help="Adam's learning rate at the start of the cosine")
     parser.add_argument("--half", action="store_true", help="PyTorch's products in half precision")
+    parser.add_argument("--clip", type=float, default=0.0,
+                        help="the norm PyTorch's gradient is clipped to before each step, or 0 for no clipping")
     parser.add_argument("--matrix-precision", default="single", choices=("single", "half", "plain_half"),
                         help="the library's span products")
     parser.add_argument("--probe-every", type=int, default=4,
