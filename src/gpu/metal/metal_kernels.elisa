@@ -30,10 +30,12 @@ module Kernels:
             library: uintptr = compile(device, source, failure)
             Objc::release_after[Host::BlockPipelines](library, Host::BlockPipelines{
                 transpose: pipeline(device, library, "block_transpose", failure),
-                forward: grouped_pipeline(device, library, "block_forward", failure),
-                forward_wavefront: widest_pipeline(device, library, "block_forward_wavefront", failure),
-                reverse: grouped_pipeline(device, library, "block_reverse", failure),
-                reverse_wavefront: widest_pipeline(device, library, "block_reverse_wavefront", failure),
+                per_sample: Host::PerSamplePipelines{
+                    forward: grouped_pipeline(device, library, "block_forward", failure),
+                    forward_wavefront: widest_pipeline(device, library, "block_forward_wavefront", failure),
+                    reverse: grouped_pipeline(device, library, "block_reverse", failure),
+                    reverse_wavefront: widest_pipeline(device, library, "block_reverse_wavefront", failure)
+                },
                 spans: Host::SpanPipelines{
                     forward: scan_pipeline(device, library, "block_span_forward", failure),
                     finish: pipeline(device, library, "block_span_finish", failure),
@@ -55,7 +57,7 @@ module Kernels:
 
         # Whether every phase has a pipeline; the wavefronts and the spans may lack one, since each phase can run without them.
         def blocks_are_built(blocks: Host::BlockPipelines) -> bool:
-            built: bool = blocks.transpose.state != 0 and blocks.forward.state != 0 and blocks.reverse.state != 0 and blocks.calibrate.state != 0
+            built: bool = blocks.transpose.state != 0 and blocks.per_sample.forward.state != 0 and blocks.per_sample.reverse.state != 0 and blocks.calibrate.state != 0
             built and blocks.whiten.state != 0 and blocks.gradient.state != 0 and blocks.gather.state != 0 and blocks.step.state != 0
 
         # The pipeline for a slot of `segment_count` segments, the first of which does `kind` of work.
@@ -85,10 +87,10 @@ module Kernels:
             _ = Objc::retained(pipelines.mixed.state)
             _ = Objc::retained(pipelines.sweep.state)
             _ = Objc::retained(pipelines.blocks.transpose.state)
-            _ = Objc::retained(pipelines.blocks.forward.state)
-            _ = Objc::retained(pipelines.blocks.forward_wavefront.state)
-            _ = Objc::retained(pipelines.blocks.reverse_wavefront.state)
-            _ = Objc::retained(pipelines.blocks.reverse.state)
+            _ = Objc::retained(pipelines.blocks.per_sample.forward.state)
+            _ = Objc::retained(pipelines.blocks.per_sample.forward_wavefront.state)
+            _ = Objc::retained(pipelines.blocks.per_sample.reverse_wavefront.state)
+            _ = Objc::retained(pipelines.blocks.per_sample.reverse.state)
             _ = Objc::retained(pipelines.blocks.spans.forward.state)
             _ = Objc::retained(pipelines.blocks.spans.finish.state)
             _ = Objc::retained(pipelines.blocks.spans.loss.state)
@@ -112,10 +114,10 @@ module Kernels:
             Objc::release(blocks.spans.loss.state)
             Objc::release(blocks.spans.finish.state)
             Objc::release(blocks.spans.forward.state)
-            Objc::release(blocks.reverse.state)
-            Objc::release(blocks.reverse_wavefront.state)
-            Objc::release(blocks.forward_wavefront.state)
-            Objc::release(blocks.forward.state)
+            Objc::release(blocks.per_sample.reverse.state)
+            Objc::release(blocks.per_sample.reverse_wavefront.state)
+            Objc::release(blocks.per_sample.forward_wavefront.state)
+            Objc::release(blocks.per_sample.forward.state)
             Objc::release(blocks.transpose.state)
 
         def release(pipelines: Host::Pipelines) -> void:
@@ -147,7 +149,7 @@ module Kernels:
 
         # The pipelines of block learning before its kernels are compiled.
         def no_blocks() -> Host::BlockPipelines:
-            Host::BlockPipelines{transpose: Host::Pipeline{state: 0, width: 0}, forward: Host::Pipeline{state: 0, width: 0}, forward_wavefront: Host::Pipeline{state: 0, width: 0}, reverse: Host::Pipeline{state: 0, width: 0}, reverse_wavefront: Host::Pipeline{state: 0, width: 0}, spans: Host::SpanPipelines{forward: Host::Pipeline{state: 0, width: 0}, finish: Host::Pipeline{state: 0, width: 0}, loss: Host::Pipeline{state: 0, width: 0}, reverse: Host::Pipeline{state: 0, width: 0}, bias: Host::Pipeline{state: 0, width: 0}}, calibrate: Host::Pipeline{state: 0, width: 0}, whiten: Host::Pipeline{state: 0, width: 0}, gradient: Host::Pipeline{state: 0, width: 0}, gather: Host::Pipeline{state: 0, width: 0}, step: Host::Pipeline{state: 0, width: 0}}
+            Host::BlockPipelines{transpose: Host::Pipeline{state: 0, width: 0}, per_sample: Host::PerSamplePipelines{forward: Host::Pipeline{state: 0, width: 0}, forward_wavefront: Host::Pipeline{state: 0, width: 0}, reverse: Host::Pipeline{state: 0, width: 0}, reverse_wavefront: Host::Pipeline{state: 0, width: 0}}, spans: Host::SpanPipelines{forward: Host::Pipeline{state: 0, width: 0}, finish: Host::Pipeline{state: 0, width: 0}, loss: Host::Pipeline{state: 0, width: 0}, reverse: Host::Pipeline{state: 0, width: 0}, bias: Host::Pipeline{state: 0, width: 0}}, calibrate: Host::Pipeline{state: 0, width: 0}, whiten: Host::Pipeline{state: 0, width: 0}, gradient: Host::Pipeline{state: 0, width: 0}, gather: Host::Pipeline{state: 0, width: 0}, step: Host::Pipeline{state: 0, width: 0}}
 
         # The pipeline of a kernel whose threadgroups work together: they take Schedule::SWEEP_THREADS threads where the device allows that many, else one SIMD group.
         def grouped_pipeline(device: uintptr, library: uintptr, name: cstr, failure: mutable uintptr&) -> Host::Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:

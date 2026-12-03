@@ -59,18 +59,26 @@ module Host:
             bias: mutable Pipeline
 
         """
-        One pipeline for each phase of a block. The forward pass and the reverse
-        take a threadgroup per sample, whose `width` is their pipeline's; as
-        wavefronts they take as wide a threadgroup as the network needs, up to
-        their pipeline's `width`; as spans they take the pipelines `spans`
-        holds. Each state is zero until the block kernels are compiled.
+        The pipelines of a block's forward pass and its reverse with a
+        threadgroup per sample: a layer at a time, whose threadgroups are as
+        wide as their pipeline's `width`, or as wavefronts, which take as wide
+        a threadgroup as the network needs, up to their pipeline's `width`.
         """
-        struct BlockPipelines:
-            transpose: mutable Pipeline
+        struct PerSamplePipelines:
             forward: mutable Pipeline
             forward_wavefront: mutable Pipeline
             reverse: mutable Pipeline
             reverse_wavefront: mutable Pipeline
+
+        """
+        One pipeline for each phase of a block. The forward pass and the
+        reverse take the pipelines `per_sample` holds, or as spans those
+        `spans` holds. Each state is zero until the block kernels are
+        compiled.
+        """
+        struct BlockPipelines:
+            transpose: mutable Pipeline
+            per_sample: mutable PerSamplePipelines
             spans: mutable SpanPipelines
             calibrate: mutable Pipeline
             whiten: mutable Pipeline

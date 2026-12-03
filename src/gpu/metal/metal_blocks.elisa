@@ -122,8 +122,8 @@ module Blocks:
         else a layer at a time.
         """
         def per_sample_forward(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            kernels: Host::BlockPipelines = trainer.pipelines.blocks
-            dispatch(trainer, &recording, kernels.transpose, &call, sizes.networks * BlockBuffer::weight_count(sizes))
+            dispatch(trainer, &recording, trainer.pipelines.blocks.transpose, &call, sizes.networks * BlockBuffer::weight_count(sizes))
+            kernels: Host::PerSamplePipelines = trainer.pipelines.blocks.per_sample
             match Wavefronts::pass_for(sizes, widest(kernels.forward_wavefront)) if plan.feeds_back == 0 and plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime:
                 Wavefronts::Pass.Wavefront(width): dispatch(trainer, &recording, Host::Pipeline{state: kernels.forward_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
                 Wavefronts::Pass.LayerAtATime: dispatch(trainer, &recording, kernels.forward, &call, sizes.networks * sizes.batch * kernels.forward.width)
@@ -135,7 +135,7 @@ module Blocks:
 
         # The reverse with a threadgroup per sample: as a wavefront where the network fits one, else a layer at a time.
         def per_sample_reverse(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            kernels: Host::BlockPipelines = trainer.pipelines.blocks
+            kernels: Host::PerSamplePipelines = trainer.pipelines.blocks.per_sample
             match Wavefronts::pass_for(sizes, widest(kernels.reverse_wavefront)) if plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime:
                 Wavefronts::Pass.Wavefront(width): dispatch(trainer, &recording, Host::Pipeline{state: kernels.reverse_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
                 Wavefronts::Pass.LayerAtATime: dispatch(trainer, &recording, kernels.reverse, &call, sizes.networks * sizes.batch * kernels.reverse.width)
@@ -165,7 +165,7 @@ module BlockRun:
         the recorded layer's rates at every step.
         """
         def run(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, inputs: uintptr, signals: uintptr, losses: mutable f32&, trajectory: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            return Message::fail(message, "block learning needs the block kernels, which were not compiled") if trainer.pipelines.blocks.forward.state == 0
+            return Message::fail(message, "block learning needs the block kernels, which were not compiled") if trainer.pipelines.blocks.per_sample.forward.state == 0
             return Message::fail(message, "a block needs at least one step") if plan.length == 0 or shape.steps == 0
             return Message::fail(message, "unable to allocate Metal block workspace") if not reserve(trainer, shape, plan, BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan))
             stage(trainer, layers, shape, plan, inputs, signals)
@@ -192,7 +192,7 @@ module BlockRun:
     private:
         # Whether the forward pass and the reverse of networks of `sizes` both fit a wavefront on the trainer's device.
         def fits_wavefronts(trainer: Host::Trainer&, sizes: BlockHost::Sizes) -> bool:
-            fits_one(Wavefronts::pass_for(sizes, Blocks::widest(trainer.pipelines.blocks.forward_wavefront))) and fits_one(Wavefronts::pass_for(sizes, Blocks::widest(trainer.pipelines.blocks.reverse_wavefront)))
+            fits_one(Wavefronts::pass_for(sizes, Blocks::widest(trainer.pipelines.blocks.per_sample.forward_wavefront))) and fits_one(Wavefronts::pass_for(sizes, Blocks::widest(trainer.pipelines.blocks.per_sample.reverse_wavefront)))
 
         # Whether `way` is a wavefront.
         def fits_one(way: Wavefronts::Pass) -> bool:
