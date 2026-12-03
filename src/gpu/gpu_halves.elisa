@@ -36,6 +36,11 @@ spans of one call, so where a call has no forward span alone does the
 reverse narrow the weights itself. The gradient narrows what neither span
 left it. Every region starts on a boundary of `ALIGNMENT` values so that
 the matrix library may take its fastest paths.
+
+The Gauss-Newton step's products, which come between calls, narrow their
+operands the same way, into two regions at the start of the half buffer
+that the step's operands take in turn: what a call leaves in the half
+buffer is read in that call only. Their scale slots follow every layer's.
 """
 include "./gpu_host.elisa"
 include "./blocks/block_host.elisa"
@@ -69,9 +74,49 @@ module SpanHalves:
                 total <- total + own_values(rows, layers[layer].inputs, layers[layer].outputs)
             shared_values(shared) + networks * each
 
-        # How many values the scales buffer takes for `networks` networks of `layer_count` layers.
+        # How many values the scales buffer takes for `networks` networks of `layer_count` layers, the Gauss-Newton step's slots last.
         def scale_count(networks: u32, layer_count: u32) -> u32:
+            step_slots(networks, layer_count) + STEP_SLOTS
+
+        # The first of the Gauss-Newton step's slots, after every layer's of `networks` networks of `layer_count` layers.
+        def step_slots(networks: u32, layer_count: u32) -> u32:
             HalfLayout::Slots::FIRST_OPERAND + SLOTS_PER_LAYER * networks * layer_count
+
+        # How many half values the Gauss-Newton step's two regions take for a layer whose matrices have at most `widest` rows and columns.
+        def step_values(widest: u32) -> u32:
+            2 * aligned(widest * widest)
+
+        """
+        Where one layer's Gauss-Newton step finds its single-precision
+        matrices: the inverted factor over its inputs, the held gradient, the
+        first product, the inverted factor over its neurons, and where the
+        step goes.
+        """
+        struct StepMatrices:
+            right_inverse: uintptr
+            held: uintptr
+            product: uintptr
+            left_inverse: uintptr
+            worked: uintptr
+
+        """
+        One layer's Gauss-Newton step with half-precision operands: the
+        inverted factor over its `inputs` rows, the biases' among them, times
+        its held gradient, then that product times the inverted factor over
+        its `outputs` neurons. Each operand is narrowed by a power of two of
+        its own into one of the step's two regions, its power into the step's
+        slots from `first_slot` on, and each product sums in single precision.
+        """
+        def step_products(trainer: Host::Trainer&, matrices: StepMatrices, inputs: u32, outputs: u32, first_slot: u32) -> i32 can[Unsafe.PointerCast]:
+            second: u32 = step_values(larger(inputs, outputs)) / 2
+            status: mutable i32 = narrow(trainer, matrices.right_inverse, inputs * inputs, first_slot + RIGHT_INVERSE, 0, nothing_found())
+            status <- narrow(trainer, matrices.held, inputs * outputs, first_slot + HELD, second, nothing_found()) if status == 0
+            status <- pair(trainer, first_slot + RIGHT_INVERSE, first_slot + HELD) if status == 0
+            status <- halves_product(trainer, Form{left: Driver::Operation.Keep, rows: inputs, columns: outputs, inner: inputs}, Driver::Operation.Keep, Factors{left: Matrix{at: 0, stride: inputs}, right: Matrix{at: second, stride: inputs}}, matrices.product) if status == 0
+            status <- narrow(trainer, matrices.product, inputs * outputs, first_slot + PRODUCT, second, nothing_found()) if status == 0
+            status <- narrow(trainer, matrices.left_inverse, outputs * outputs, first_slot + LEFT_INVERSE, 0, nothing_found()) if status == 0
+            status <- pair(trainer, first_slot + PRODUCT, first_slot + LEFT_INVERSE) if status == 0
+            halves_product(trainer, Form{left: Driver::Operation.Keep, rows: inputs, columns: outputs, inner: outputs}, Driver::Operation.Keep, Factors{left: Matrix{at: second, stride: inputs}, right: Matrix{at: 0, stride: outputs}}, matrices.worked) if status == 0 else status
 
         """
         Where layer `layer` of network `network` keeps its narrowed operands,
@@ -175,6 +220,13 @@ module SpanHalves:
         const CREDITS: u32 = 2
         const WEIGHTS: u32 = 4
         const SLOTS_PER_LAYER: u32 = 6
+
+        # The Gauss-Newton step's four slots: the inverted factor over the inputs', the held gradient's, the first product's and the inverted factor over the neurons'.
+        const RIGHT_INVERSE: u32 = 0
+        const HELD: u32 = 2
+        const PRODUCT: u32 = 4
+        const LEFT_INVERSE: u32 = 6
+        const STEP_SLOTS: u32 = 8
 
         """
         A product as the matrix library takes it: a left operand of `rows` by

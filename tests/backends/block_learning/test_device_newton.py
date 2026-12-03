@@ -19,6 +19,10 @@ WIDE_WIDTHS = (2, 140, 3)
 SOLVED_WIDTHS = (2, 260, 260, 260, 3)
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 NEWTON = dict(optimizer="gauss_newton", eta=1.0, probe_every=2, boundary="zero")
+# A half-precision operand keeps eleven significant bits, and a step's two products read four narrowed operands, so
+# one step's moves agree with the host's double-precision ones to a few parts in a thousand of the largest move. The
+# check allows one part in a hundred; a misplaced operand or scale would miss by far more.
+HALF_RELATIVE = 1e-2
 
 
 def inputs_of(network=0):
@@ -36,12 +40,12 @@ def parameters(checkpoint):
     return [value for layer in checkpoint["layers"] for name in ("weights", "bias") for value in layer[name]]
 
 
-def trained(on_device, block, widths=WIDTHS, **options):
-    """A network's losses, parameters and curvature after three calls on the same sequence, its Gauss-Newton
+def trained(on_device, block, widths=WIDTHS, calls=3, **options):
+    """A network's losses, parameters and curvature after `calls` calls on the same sequence, its Gauss-Newton
     products taken on the device or by the host."""
     with mock.patch.object(_blocks, "_DEVICE_STEP", on_device):
         model, losses = MultilayerGLE.from_widths(BATCH, widths, seed=0, device=BLOCK_DEVICE), []
-        for _ in range(3):
+        for _ in range(calls):
             model.reset_state()
             losses.append(model.train_blocks(inputs_of(), targets_of(), block=block, **{**NEWTON, **options},
                                              **INTEGRATION))
@@ -74,6 +78,26 @@ class DeviceNewton(unittest.TestCase):
                 expected_losses, expected_weights, _ = trained(False, STEPS, WIDE_WIDTHS, **options)
                 self.assert_close(losses, expected_losses, 5, "losses")
                 self.assert_close(weights, expected_weights, 4, "parameters")
+
+    def test_wide_layers_step_with_half_products_as_the_host_does_to_half_precision(self):
+        """With half-precision products a wide layer's step narrows its operands, so each parameter's move in one
+        call's step agrees with the host's double-precision step to half precision; a damping of one keeps the
+        solver's inverses close to the host's. One call keeps the comparison to the step's own rounding: each later
+        call trains from parameters the step moved, which spreads that rounding through the network."""
+        options = dict(damping=1.0, matrix_precision="half", calls=1)
+        start = parameters(MultilayerGLE.from_widths(BATCH, SOLVED_WIDTHS, seed=0, device=BLOCK_DEVICE).state_dict())
+        losses, weights, _ = trained(True, STEPS, SOLVED_WIDTHS, **options)
+        expected_losses, expected_weights, _ = trained(False, STEPS, SOLVED_WIDTHS, **options)
+        self.assert_relatively_close(losses, expected_losses, "losses")
+        self.assert_relatively_close([end - begun for end, begun in zip(weights, start)],
+                                     [end - begun for end, begun in zip(expected_weights, start)], "moves")
+
+    def assert_relatively_close(self, one, other, message):
+        """Each pair of values within HALF_RELATIVE of the larger of the pair's values and the largest value."""
+        self.assertEqual(len(one), len(other), msg=message)
+        largest = max(abs(value) for value in one + other)
+        for left, right in zip(one, other):
+            self.assertLessEqual(abs(left - right), HALF_RELATIVE * max(abs(left), abs(right), largest), msg=message)
 
     def test_the_device_inverts_as_the_host_does(self):
         """The device's inverses are single precision: a block of threads' for narrow factors, the solver's for wide

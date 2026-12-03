@@ -165,7 +165,7 @@ class BlockLearner:
             self._probe(gpu, chunk, settings, newton["seed"])
         self._blocks += 1
         kept = gpu.raw_state() if trusting else None
-        self._preconditioner.step(gpu)
+        self._preconditioner.step(gpu, settings["products"])
         gpu.run_blocks(*chunk, _plan(settings, _STEP, True))
         if not trusting:
             return before

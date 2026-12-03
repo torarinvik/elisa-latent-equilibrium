@@ -17,8 +17,11 @@ from array import array
 
 # The damping's range under the trust region.
 _LEAST_DAMPING, _MOST_DAMPING = 1e-8, 1e4
-# The moves of the device's Gauss-Newton step, as the backend numbers them.
-_HOLD, _FOLD, _STEP = 0, 1, 2
+# The moves of the device's Gauss-Newton step, as the backend numbers them: a half step takes its wide layers'
+# products with half-precision operands.
+_HOLD, _FOLD, _STEP, _HALF_STEP = 0, 1, 2, 3
+# The step to take for each matrix precision of a span's products, as the block settings number them.
+_STEP_OF_PRECISION = {0: _STEP, 1: _HALF_STEP}
 # The least damping floor under which the device takes the products: its factors are single precision, and a
 # smaller damping would not cover their rounding.
 DEVICE_DAMPING_FLOOR = 1e-3
@@ -119,8 +122,9 @@ class Preconditioner:
         for network, curvature in enumerate(self.curvatures):
             curvature.probe(gpu.gradient(network))
 
-    def step(self, gpu):
-        """Replace every network's gradient on the device by the step of the gradient held."""
+    def step(self, gpu, products=0):
+        """Replace every network's gradient on the device by the step of the gradient held. The host takes the
+        products in double precision whatever `products`, the precision a span's products take."""
         for network, step in enumerate(self.steps(self._held)):
             gpu.set_gradient(step, network)
 
@@ -196,12 +200,12 @@ class DevicePreconditioner(Preconditioner):
             curvature.version += 1
         gpu.newton(_FOLD, self.curvatures[0].decay)
 
-    def step(self, gpu):
+    def step(self, gpu, products=0):
         versions = [each.version for each in self.curvatures]
         if versions != self._versions:
             self._invert(gpu)
             self._versions = versions
-        gpu.newton(_STEP, self.curvatures[0].step_bound or 0.0)
+        gpu.newton(_STEP_OF_PRECISION[products], self.curvatures[0].step_bound or 0.0)
 
     @property
     def stale(self):

@@ -390,8 +390,12 @@ library folds a probe's gradient into a layer's factors in two products
 and takes a layer's step in two more; where no layer has more than 128
 neurons or inputs, kernels take them instead, a thread per value and one
 launch for every layer and network, since the matrix library takes longer
-to be asked for so small a product than the product takes. A kernel sums
-each layer's squared
+to be asked for so small a product than the product takes. With
+`matrix_precision="half"`, a layer with 256 neurons and 256 inputs or more
+takes its step's two products with half-precision operands: each operand
+is narrowed by a power of two of its own, as a span's are, into two regions
+at the start of the half buffer that the operands take in turn, and each
+product sums in single precision. A kernel sums each layer's squared
 step, and another writes the step, bounded, back over the gradient in the
 block buffer, where the block's step phase reads it. After a probe or a
 change of damping the inverses are taken anew, and between those nothing

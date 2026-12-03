@@ -134,8 +134,9 @@ module Session:
         `layer_count` layers each, on the gradients the last block left, as
         `Action` numbers the moves: a hold; a fold, with `amount` what each
         factor keeps of itself; or a step, with `amount` the root mean
-        square each layer's step is bounded to where that is positive.
-        Returns one on success.
+        square each layer's step is bounded to where that is positive, its
+        wide layers' products taking single-precision operands or, for a
+        half step, half-precision ones. Returns one on success.
         """
         def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
@@ -143,7 +144,8 @@ module Session:
             match action.Action():
                 Action.Hold: taken(trainer, network_count, layer_count, Newton::Move.Hold, message)
                 Action.Fold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount), message)
-                Action.Step: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount), message)
+                Action.Step: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Single), message)
+                Action.HalfStep: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Half), message)
                 _: Message::fail(message, "unknown move of the Gauss-Newton step")
 
         """
@@ -194,6 +196,7 @@ module Session:
             Hold = 0
             Fold = 1
             Step = 2
+            HalfStep = 3
 
         # What an inversion on the device came to, as a caller reads it: a failure with a message; inverses fit for a step; or a damped factor the solver found not positive definite in single precision, which leaves the inverses unfit.
         const enum Inversion of i32:
