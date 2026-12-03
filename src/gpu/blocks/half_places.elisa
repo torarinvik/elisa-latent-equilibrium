@@ -1,0 +1,115 @@
+"""
+Where half-precision span products keep their narrowed operands, which
+every GPU host of block learning lays out the same way: the regions of the
+half buffer each layer of each network reads, and the slots of the scales
+buffer that hold each operand's power of two.
+
+The half buffer first holds what the products share, since they run one
+after another, each with room for the largest layer: a layer's inputs'
+joined halves over a block, and the high halves of its credits over a
+block, which the reverse span narrows as it carries them down and the
+layer's gradient, following the carry at once, reads too. Then it holds,
+network by network and layer by layer, what is read after the whole
+forward span: the high halves of a layer's inputs over a block (the
+chunk's frames for the first layer, else the rates of the layer below),
+which the forward span's split keeps for the gradient, and the joined
+halves of its weights, which the forward span narrows and the reverse
+span reads again, the high halves alone. Every region starts on a
+boundary of `ALIGNMENT` values so that the matrix library may take its
+fastest paths.
+"""
+include "./block_layout.elisa"
+include "./half_layout.elisa"
+
+module HalfPlaces:
+    public:
+        # Where one split operand lies in the half buffer: its high halves, and its high halves joined with its low halves.
+        struct Operand:
+            high: u32
+            joined: u32
+
+        # Where one layer of one network finds its split inputs, its narrowed credits and its weights' joined halves, and the first of its three scale slots.
+        struct Place:
+            inputs: Operand
+            credits: u32
+            weights: u32
+            slot: u32
+
+        # A product's shape: the layer's outputs and inputs, and the rows of steps and samples it spans.
+        struct Shape:
+            outputs: u32
+            inputs: u32
+            rows: u32
+
+        # Where a reverse scan left each of its blocks of threads' largest magnitude of the credits it taped in the scales: `blocks` of them from slot `first` on, or none.
+        struct Found:
+            first: u32
+            blocks: u32
+
+        # A layer's three slots of the scales buffer from its place's `slot` on, two values each: its inputs', its credits' and its weights' power of two and inverse.
+        const module LayerSlots:
+            INPUTS: u32 = 0
+            CREDITS: u32 = 2
+            WEIGHTS: u32 = 4
+            COUNT: u32 = 6
+
+        # Every region of the half buffer starts on a multiple of this many values, 128 bytes.
+        const ALIGNMENT: u32 = 64
+
+        # How many half values every network's narrowed operands take for blocks of `rows` rows of steps and samples.
+        def value_count(layers: Layout::LayerLayout&, networks: u32, layer_count: u32, rows: u32) -> u32:
+            shared: Shared = for layer in 0..<layer_count |room: Shared = Shared{inputs: 0, credits: 0}| -> room:
+                room <- with_layer(room, rows, layers[layer].inputs, layers[layer].outputs)
+            each: u32 = for layer in 0..<layer_count |total: u32 = 0| -> total:
+                total <- total + own_values(rows, layers[layer].inputs, layers[layer].outputs)
+            shared_values(shared) + networks * each
+
+        # The first slot of the scales buffer after every layer's of `networks` networks of `layer_count` layers.
+        def slots_after_layers(networks: u32, layer_count: u32) -> u32:
+            HalfLayout::Slots::FIRST_OPERAND + LayerSlots::COUNT * networks * layer_count
+
+        """
+        Where layer `layer` of network `network` keeps its narrowed operands,
+        for blocks of `rows` rows. `table` holds the entries of one network's
+        layers in one block, layer by layer from entry `first`, which tell
+        each layer's inputs and outputs; every network's are the same.
+        """
+        def place_of(table: BlockLayout::Layer&, first: u32, layer_count: u32, network: u32, layer: u32, rows: u32) -> Place:
+            requires layer < layer_count
+            shared: Shared = for each in 0..<layer_count |room: Shared = Shared{inputs: 0, credits: 0}| -> room:
+                room <- with_layer(room, rows, table[first + each].call.layer.inputs, table[first + each].call.layer.outputs)
+            before: u32 =
+                whole: u32 = for each in 0..<layer_count |total: u32 = 0| -> total:
+                    total <- total + own_values(rows, table[first + each].call.layer.inputs, table[first + each].call.layer.outputs)
+                for each in 0..<layer |total: u32 = shared_values(shared) + network * whole| -> total:
+                    total <- total + own_values(rows, table[first + each].call.layer.inputs, table[first + each].call.layer.outputs)
+            Place{inputs: Operand{high: before, joined: 0}, credits: shared.inputs, weights: before + aligned(rows * table[first + layer].call.layer.inputs), slot: HalfLayout::Slots::FIRST_OPERAND + LayerSlots::COUNT * (network * layer_count + layer)}
+
+        # What a narrowing whose operand no scan searched finds: no blocks' largest magnitudes.
+        def nothing_found() -> Found:
+            Found{first: HalfLayout::Slots::LARGEST, blocks: 0}
+
+        # `count` half values rounded up to a multiple of ALIGNMENT, the room a region of them takes.
+        def aligned(count: u32) -> u32:
+            (count + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT
+
+    private:
+        # The room, aligned, that the products share: for the joined halves of a layer's inputs and for the high halves of its credits.
+        struct Shared:
+            inputs: u32
+            credits: u32
+
+        # `shared` grown to fit a layer of `inputs` inputs and `outputs` outputs over `rows` rows.
+        def with_layer(shared: Shared, rows: u32, inputs: u32, outputs: u32) -> Shared:
+            Shared{inputs: larger(shared.inputs, aligned(2 * rows * inputs)), credits: larger(shared.credits, aligned(rows * outputs))}
+
+        # The half values the shared room takes.
+        def shared_values(shared: Shared) -> u32:
+            shared.inputs + shared.credits
+
+        # The half values one layer of `inputs` inputs and `outputs` outputs keeps of its own over `rows` rows: its inputs' high halves and its weights' joined halves.
+        def own_values(rows: u32, inputs: u32, outputs: u32) -> u32:
+            aligned(rows * inputs) + aligned(2 * outputs * inputs)
+
+        def larger(left: u32, right: u32) -> u32:
+            left if left > right else right

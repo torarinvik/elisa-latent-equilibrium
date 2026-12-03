@@ -280,8 +280,10 @@ the GPU.
 With `matrix_precision="half"` every product of a span reads half-precision
 copies of its operands and sums its terms in single precision into the
 single-precision tapes
-([`src/gpu/gpu_halves.elisa`](../src/gpu/gpu_halves.elisa) and
-[`src/gpu/blocks/block_halves.elisa`](../src/gpu/blocks/block_halves.elisa)).
+([`src/gpu/gpu_halves.elisa`](../src/gpu/gpu_halves.elisa),
+[`src/gpu/blocks/block_halves.elisa`](../src/gpu/blocks/block_halves.elisa),
+and [`src/gpu/blocks/half_places.elisa`](../src/gpu/blocks/half_places.elisa)
+for where the copies go).
 Credits late in training are far smaller than half precision's smallest
 normal value, and probes' credits can be far larger than its largest, so
 each operand is first multiplied by a power of two of its own, taken from

@@ -61,20 +61,20 @@ module SpanMatrices:
             status if status != 0 or full * split.rows == rows else status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Transpose, shape.rows, shape.columns, (rows - full * split.rows).i32(), (&one).cast[uintptr], inputs_of(trainer, layer, below, full * split.rows), shape.rows, credits_of(trainer, layer, full * split.rows), shape.columns, (&zero).cast[uintptr], partials_of(trainer, layer, full * parameters), shape.rows))
 
         # As `drive`, with half-precision operands that layer `place` of the half buffer keeps, the inputs' low halves added where `products` asks for half precision rather than plain half precision.
-        def drive_halves(trainer: Host::Trainer&, place: SpanHalves::Place, layer: BlockLayout::Layer, below: BlockLayout::Layer, rows: u32, products: BlockHost::Products) -> i32 can[Unsafe.PointerCast]:
+        def drive_halves(trainer: Host::Trainer&, place: HalfPlaces::Place, layer: BlockLayout::Layer, below: BlockLayout::Layer, rows: u32, products: BlockHost::Products) -> i32 can[Unsafe.PointerCast]:
             requires BlockHost::in_half_precision(products)
-            shape: SpanHalves::Shape = shape_of(layer, rows)
+            shape: HalfPlaces::Shape = shape_of(layer, rows)
             weights: uintptr = weights_of(trainer, layer)
             inputs: SpanHalves::Inputs = half_inputs(trainer, layer, below)
             rates: uintptr = Buffer::float_at(&trainer.workspace.blocks.values, layer.parts.rates)
             status_of(SpanHalves::drive_plain(trainer, place, shape, weights, inputs, rates) if products == BlockHost::Products.PlainHalf else SpanHalves::drive(trainer, place, shape, weights, inputs, rates))
 
         # As `carry`, with half-precision operands that the upper layer's place `upper` of the half buffer keeps; `narrowed` says whether this call's forward span left its weights narrowed there.
-        def carry_halves(trainer: Host::Trainer&, upper_place: SpanHalves::Place, layer: BlockLayout::Layer, upper: BlockLayout::Layer, rows: u32, narrowed: bool, found: SpanHalves::Found) -> i32 can[Unsafe.PointerCast]:
+        def carry_halves(trainer: Host::Trainer&, upper_place: HalfPlaces::Place, layer: BlockLayout::Layer, upper: BlockLayout::Layer, rows: u32, narrowed: bool, found: HalfPlaces::Found) -> i32 can[Unsafe.PointerCast]:
             status_of(SpanHalves::carry(trainer, upper_place, shape_of(upper, rows), SpanHalves::Weights{values: weights_of(trainer, upper), narrowed: narrowed}, SpanHalves::Credits{values: credits_of(trainer, upper, 0), found: found}, credits_of(trainer, layer, 0)))
 
         # As `partial_gradients`, with half-precision operands; `missing` says which of them this call has not narrowed, and `found` what the reverse scan left of the credits' largest magnitudes.
-        def partial_gradients_halves(trainer: Host::Trainer&, place: SpanHalves::Place, missing: SpanHalves::Missing, found: SpanHalves::Found, layer: BlockLayout::Layer, below: BlockLayout::Layer, split: GradientParts::Split, parameters: u32, rows: u32) -> i32 can[Unsafe.PointerCast]:
+        def partial_gradients_halves(trainer: Host::Trainer&, place: HalfPlaces::Place, missing: SpanHalves::Missing, found: HalfPlaces::Found, layer: BlockLayout::Layer, below: BlockLayout::Layer, split: GradientParts::Split, parameters: u32, rows: u32) -> i32 can[Unsafe.PointerCast]:
             status_of(SpanHalves::partial_gradients(trainer, place, shape_of(layer, rows), SpanHalves::Sources{inputs: half_inputs(trainer, layer, below), credits: SpanHalves::Credits{values: credits_of(trainer, layer, 0), found: found}}, missing, split, parameters, partials_of(trainer, layer, 0)))
 
     private:
@@ -97,8 +97,8 @@ module SpanMatrices:
         def status_of(status: i32) -> i32:
             0 if status == 0 else Message::MATRIX_FAILURE
 
-        def shape_of(layer: BlockLayout::Layer, rows: u32) -> SpanHalves::Shape:
-            SpanHalves::Shape{outputs: layer.call.layer.outputs, inputs: layer.call.layer.inputs, rows: rows}
+        def shape_of(layer: BlockLayout::Layer, rows: u32) -> HalfPlaces::Shape:
+            HalfPlaces::Shape{outputs: layer.call.layer.outputs, inputs: layer.call.layer.inputs, rows: rows}
 
         def weights_of(trainer: Host::Trainer&, layer: BlockLayout::Layer) -> uintptr:
             Buffer::float_at(&trainer.workspace.state, layer.call.layer.weights)
@@ -211,10 +211,10 @@ module SpanLaunch:
             ScanGroups::count(sizes.batch * width(trainer, call, place), ScanBlocks::THREADS, segments)
 
         # Where the reverse scan of the layer `place` places above the block's first left network `network`'s blocks' largest credit magnitudes, if it left them.
-        def scanned(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32, network: u32) -> SpanHalves::Found can[Unsafe.PointerCast]:
+        def scanned(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32, network: u32) -> HalfPlaces::Found can[Unsafe.PointerCast]:
             scan: BlockLayout::Call = reverse_call(trainer, plan, sizes, call, place)
             blocks: u32 = scan_blocks(trainer, sizes, call, place, scan.span.segments)
-            SpanHalves::Found{first: HalfLayout::Slots::SCANNED + network * blocks, blocks: blocks} if scan.span.leaves.largest != 0 else SpanHalves::nothing_found()
+            HalfPlaces::Found{first: HalfLayout::Slots::SCANNED + network * blocks, blocks: blocks} if scan.span.leaves.largest != 0 else HalfPlaces::nothing_found()
 
         # Launches the reverse scan of every network's `lines` lines, which also takes the scales of half-precision products.
         def reverse_scan(trainer: Host::Trainer&, sizes: BlockHost::Sizes, lines: u32, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
@@ -252,11 +252,11 @@ module SpanLaunch:
             match kind:
                 Multiply.Drives: SpanMatrices::drive_halves(trainer, half_place(trainer, sizes, call, network, call.span.layer), entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), rows, plan.products)
                 Multiply.Carries: SpanMatrices::carry_halves(trainer, half_place(trainer, sizes, call, network, call.span.layer + 1), entry_of(trainer, entry), entry_of(trainer, entry + 1), rows, BlockPhases::asks(plan, BlockPhases::TAPES), scanned(trainer, plan, sizes, call, call.span.layer + 1, network))
-                Multiply.Gradients: SpanMatrices::partial_gradients_halves(trainer, half_place(trainer, sizes, call, network, call.span.layer), SpanHalves::Missing{inputs: not BlockPhases::asks(plan, BlockPhases::TAPES), credits: call.span.layer == 0 or not BlockPhases::gradient_in_reverse(plan)}, scanned(trainer, plan, sizes, call, 0, network) if call.span.layer == 0 and BlockPhases::gradient_in_reverse(plan) else SpanHalves::nothing_found(), entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), call.split, call.parameters, rows)
+                Multiply.Gradients: SpanMatrices::partial_gradients_halves(trainer, half_place(trainer, sizes, call, network, call.span.layer), SpanHalves::Missing{inputs: not BlockPhases::asks(plan, BlockPhases::TAPES), credits: call.span.layer == 0 or not BlockPhases::gradient_in_reverse(plan)}, scanned(trainer, plan, sizes, call, 0, network) if call.span.layer == 0 and BlockPhases::gradient_in_reverse(plan) else HalfPlaces::nothing_found(), entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), call.split, call.parameters, rows)
 
         # Where layer `layer` of network `network` keeps its narrowed operands, for blocks as long as the chunk's full ones.
-        def half_place(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Call, network: u32, layer: u32) -> SpanHalves::Place can[Unsafe.PointerCast]:
-            SpanHalves::place_of((trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast), call.first_layer, call.layer_count, network, layer, sizes.steps * sizes.batch)
+        def half_place(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Call, network: u32, layer: u32) -> HalfPlaces::Place can[Unsafe.PointerCast]:
+            HalfPlaces::place_of((trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast), call.first_layer, call.layer_count, network, layer, sizes.steps * sizes.batch)
 
         # The multiply of kind `kind` for the layer at `entry` of the table, whose neighbours lie beside it.
         def multiply(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Call, entry: u32, kind: Multiply) -> i32 can[Unsafe.PointerCast]:
