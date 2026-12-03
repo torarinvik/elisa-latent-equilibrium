@@ -14,8 +14,10 @@ module HalfLayout:
         its largest magnitude was found by and the slot their largest
         magnitudes start at, its power of two where that is known before its
         values are, else zero, how many values each of its rows holds where
-        its halves go joined, else zero (see `Joined`), and how it pads its
-        operand. A narrowing either joins its halves or pads them.
+        its halves go joined, else zero, and how many halves such a row takes
+        in each part of its joined halves, `run` or more (see `Joined`), and
+        how it pads its operand. A narrowing either joins its halves or pads
+        them.
         """
         struct Narrowing:
             count: u32
@@ -24,6 +26,7 @@ module HalfLayout:
             found: u32
             power: f32
             run: u32
+            stride: u32
             padding: Padding
 
         """
@@ -38,9 +41,12 @@ module HalfLayout:
             padded_rows: u32
             padded_columns: u32
 
-        # How many halves a narrowing writes: its padded matrix's where it pads, else one for each of its operand's values.
+        # How many halves a narrowing's threads take: its padded matrix's where it pads, `stride` for each of its rows where it joins its halves, each high half with its partner in the second part, else one for each of its operand's values.
         def written(narrowing: Narrowing) -> u32:
-            narrowing.padding.padded_rows * narrowing.padding.padded_columns if narrowing.padding.rows > 0 else narrowing.count
+            requires narrowing.stride >= narrowing.run
+            requires narrowing.run == 0 or narrowing.count % narrowing.run == 0
+            return narrowing.padding.padded_rows * narrowing.padding.padded_columns if narrowing.padding.rows > 0
+            narrowing.count / narrowing.run * narrowing.stride if narrowing.stride > narrowing.run else narrowing.count
 
         """
         One copy of a product's single-precision result out of a padded
@@ -108,17 +114,23 @@ module HalfLayout:
             LOWER: f32 = 0.00048828125
 
         """
-        Joined halves: each row of `run` values goes as its `run` high halves
-        and then `run` more, the low halves of a split operand or the high
+        Joined halves: each row of `run` values goes as `stride` high halves
+        and then `stride` more, the low halves of a split operand or the high
         halves lowered by `Split::LOWER` of the operand it is multiplied by.
-        One product over rows twice as long then sums both parts.
+        One product over rows of twice `stride` halves then sums both parts.
+        `stride` may be longer than `run`, so that the product's inner
+        dimension is a length the matrix library takes well; the halves past
+        a row's values are then zero in both parts, and so are those of the
+        operand it is multiplied by. A zero term adds exactly nothing at any
+        precision, so the tail of a product's inner sum is exact whatever the
+        matrix library does with it.
         """
         module Joined:
             public:
-                # Where value `index` of an operand of rows of `run` values has its high half among joined halves.
-                def high_at(index: u32, run: u32) -> u32:
-                    requires run > 0
-                    index / run * 2 * run + index % run
+                # Where half `index` of an operand's rows of `stride` halves has its high half among joined halves.
+                def high_at(index: u32, stride: u32) -> u32:
+                    requires stride > 0
+                    index / stride * 2 * stride + index % stride
 
         """
         The power of two that narrows values known to lie within one in

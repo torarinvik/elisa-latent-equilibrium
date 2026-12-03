@@ -370,7 +370,7 @@ module SpanHalves:
             requires power >= 0.0
             requires found.blocks <= HalfLayout::Slots::LARGEST_BLOCKS
             requires rows.run == 0 or rows.padding.rows == 0
-            narrowing: HalfLayout::Narrowing = HalfLayout::Narrowing{count: rows.count, slot: slot, blocks: found.blocks if found.blocks > 0 else smaller(groups(rows.count), HalfLayout::Slots::LARGEST_BLOCKS), found: found.first, power: power, run: rows.run, padding: rows.padding}
+            narrowing: HalfLayout::Narrowing = HalfLayout::Narrowing{count: rows.count, slot: slot, blocks: found.blocks if found.blocks > 0 else smaller(groups(rows.count), HalfLayout::Slots::LARGEST_BLOCKS), found: found.first, power: power, run: rows.run, stride: rows.run, padding: rows.padding}
             status: i32 = 0 if power > 0.0 else found_power(trainer, narrowing, addresses, found.blocks == 0)
             narrowing_launch(trainer, kernel, (HalfLayout::written(narrowing) + HalfLayout::THREADS * rows.each - 1) / (HalfLayout::THREADS * rows.each), narrowing, addresses) if status == 0 else status
 
