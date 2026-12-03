@@ -132,6 +132,9 @@ def gradient_agreement(model, checkpoint, inputs, labels, targets, steps, device
 
 def measure(arguments, width, batch):
     """Median milliseconds per update of every case at one width and batch, and the gradient agreement."""
+    # The networks of every width share the code of their loss, and torch.compile stops recompiling one piece of code
+    # after a few shapes and falls back to running it uncompiled, so each width starts from no compiled code.
+    torch._dynamo.reset()
     rng = np.random.default_rng(arguments.seed)
     model = build(width, arguments.depth, batch, arguments.device, arguments.seed)
     checkpoint = model.state_dict()
