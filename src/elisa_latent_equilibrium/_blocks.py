@@ -55,12 +55,17 @@ def _probe_interval(probe_every):
     return probe_every
 
 
+# Whether block passes take the layers one at a time even where the network fits a wavefront; tests set it to
+# compare the two.
+_LAYER_BY_LAYER = 0
+
+
 def _plan(settings, phases, continues, probing=0, seed=0):
     """A plan for training blocks: the targets are the signals, nothing is recorded, and the hidden layers'
     error neurons hear from above where the calibrated boundary reads them."""
     return BlockPlan(phases=phases, continues=int(continues), probing=probing, seed=seed % _COUNTER_RANGE,
                      feeds_back=int(settings["boundary"] == _BOUNDARIES["calibrated"]), supervised=1,
-                     record_layer=_NOTHING_RECORDED, **settings)
+                     record_layer=_NOTHING_RECORDED, layer_by_layer=_LAYER_BY_LAYER, **settings)
 
 
 def _credit_phases(settings):

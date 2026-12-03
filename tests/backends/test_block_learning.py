@@ -4,9 +4,10 @@ from math import sin
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 import elisa_latent_equilibrium
-from elisa_latent_equilibrium import MultilayerGLE
+from elisa_latent_equilibrium import MultilayerGLE, _blocks
 
 HOST = Path(elisa_latent_equilibrium.__file__).with_name("_metal.dylib")
 KERNELS = HOST.with_name("_metal_sources") / "block_kernels.metal"
@@ -144,6 +145,23 @@ class BlockLearning(unittest.TestCase):
                                **INTEGRATION)
         blocks = 3 * -(-STEPS // 4)
         self.assertEqual(model._block_learner._probes, -(-blocks // 3))
+
+    def test_the_wavefronts_give_the_bits_of_the_passes_a_layer_at_a_time(self):
+        """The zero boundary takes both wavefronts, the calibrated one the reverse's, and a Gauss-Newton probe the
+        reverse's on noise; taking the layers one at a time gives the same losses and parameters."""
+        choices = [dict(boundary="zero", optimizer="adam", eta=.05), dict(boundary="calibrated", optimizer="adam", eta=.05)]
+        if importlib.util.find_spec("numpy") is not None:
+            choices.append(dict(boundary="zero", optimizer="gauss_newton", eta=1.0, probe_every=1))
+        for choice in choices:
+            results = []
+            for layer_by_layer in (0, 1):
+                with mock.patch.object(_blocks, "_LAYER_BY_LAYER", layer_by_layer):
+                    model, losses = network(), []
+                    for _ in range(3):
+                        model.reset_state()
+                        losses.append(model.train_blocks(INPUTS, TARGETS, block=5, **choice, **INTEGRATION))
+                    results.append((losses, parameters(model)))
+            self.assertEqual(results[0], results[1], msg=str(choice))
 
     def test_a_softmax_output_learns_in_blocks(self):
         """Each sample holds its own steady input, and the network learns to name the sample."""

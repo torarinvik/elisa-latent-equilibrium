@@ -33,8 +33,9 @@ phases every block runs, what the reverse starts from, whether it runs a
 probe on noise seeded with `seed`, whether the chunk's first block follows
 the block before it in time, whether the hidden layers' error neurons hear
 from the layers above, whether the signals are targets, which layer's rates
-are recorded (none past the last), how the gains forget, and how credits
-are whitened. Python fills it through the C interface, so every field is
+are recorded (none past the last), whether the forward pass and the reverse
+take the layers one at a time even where the network fits a wavefront,
+how the gains forget, and how credits are whitened. Python fills it through the C interface, so every field is
 32 bits wide.
 """
 struct BlockPlan:
@@ -47,6 +48,7 @@ struct BlockPlan:
     feeds_back: u32
     supervised: u32
     record_layer: u32
+    layer_by_layer: u32
     forgetting: f32
     whitening: Whitening
 
@@ -262,7 +264,7 @@ module Blocks:
                 dispatch(trainer, encoder, kernels.transpose, &call, sizes.networks * BlockBuffer::weight_count(sizes))
                 forward_pass(trainer, encoder, plan, sizes, call)
             if asks(plan, REVERSE_PHASE):
-                reverse_pass(trainer, encoder, sizes, call)
+                reverse_pass(trainer, encoder, plan, sizes, call)
             if asks(plan, CALIBRATE_PHASE):
                 dispatch(trainer, encoder, kernels.calibrate, &call, sizes.networks * sizes.neurons)
             if asks(plan, WHITEN_PHASE):
@@ -276,16 +278,16 @@ module Blocks:
         # The forward pass: as a wavefront where no error neuron hears from the layer above and the network fits one, else a layer at a time.
         def forward_pass(trainer: Trainer&, encoder: uintptr, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: BlockPipelines = trainer.pipelines.blocks
-            width: u32 = wavefront_width(kernels.forward_wavefront, sizes) if plan.feeds_back == 0 else 0
+            width: u32 = wavefront_width(kernels.forward_wavefront, sizes) if plan.feeds_back == 0 and plan.layer_by_layer == 0 else 0
             if width != 0:
                 dispatch(trainer, encoder, Pipeline{state: kernels.forward_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
             else:
                 dispatch(trainer, encoder, kernels.forward, &call, sizes.networks * sizes.batch * kernels.forward.width)
 
         # The reverse: as a wavefront where the network fits one, else a layer at a time.
-        def reverse_pass(trainer: Trainer&, encoder: uintptr, sizes: BlockSizes, call: BlockCall) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def reverse_pass(trainer: Trainer&, encoder: uintptr, plan: BlockPlan, sizes: BlockSizes, call: BlockCall) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: BlockPipelines = trainer.pipelines.blocks
-            width: u32 = wavefront_width(kernels.reverse_wavefront, sizes)
+            width: u32 = wavefront_width(kernels.reverse_wavefront, sizes) if plan.layer_by_layer == 0 else 0
             if width != 0:
                 dispatch(trainer, encoder, Pipeline{state: kernels.reverse_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
             else:
