@@ -77,9 +77,15 @@ module GradientParts:
             (rows + each - 1) / each
 
     private:
-        # About how many rows of a block's steps and samples one part of a span's gradient sums, and the most values the partial gradients of one network may take where that needs more than one part.
+        """
+        About how many rows of a block's steps and samples one part of a
+        span's gradient sums, few enough that a narrow layer's parts give the
+        GPU a block of threads each to keep it busy, and the most values the
+        partial gradients of one network may take where that needs more than
+        one part.
+        """
         const module Sizes:
-            ROWS: u32 = 1024
+            ROWS: u32 = 128
             VALUES: u32 = 4194304
 
 """
