@@ -31,29 +31,29 @@ module NewtonInverse:
         # Writes value `index` of the call's network's factors, damped, where the solver inverts it.
         def damp(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, index: u32) -> void:
             requires call.network < call.networks and index < call.factors
-            factor: NewtonSeats::Factor = NewtonSeats::factor(layers, call, call.network, index)
+            value: NewtonSeats::FactorValue = NewtonSeats::factor_value(layers, call, call.network, index)
             # A layer's two inverses lie one after the other as its two factors do.
-            curvature[factor.parts.left_inverse + factor.local] <- damped(curvature[factor.parts.left + factor.local], curvature[factor.parts.trace], call, entry_of(factor))
+            curvature[value.parts.left_inverse + value.local] <- damped(curvature[value.parts.left + value.local], curvature[value.parts.trace], call, entry_of(value))
 
         # Copies value `index` of the call's network's inverses from the lower triangle, which the solver filled, where it lies above the diagonal.
         def mirror(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, index: u32) -> void:
             requires call.network < call.networks and index < call.factors
-            entry: Entry = entry_of(NewtonSeats::factor(layers, call, call.network, index))
+            entry: Entry = entry_of(NewtonSeats::factor_value(layers, call, call.network, index))
             if entry.place % entry.size < entry.place / entry.size:
                 curvature[entry.inverse + entry.place] <- curvature[entry.inverse + entry.place / entry.size + entry.place % entry.size * entry.size]
 
     private:
-        # One value of one of a layer's two square matrices: where the matrix's inverse starts, how many rows it has, the value's place in it column by column, and whether the matrix is the factor over the layer's neurons.
+        # One value of one of a layer's two square matrices: where the matrix's inverse starts, how many rows it has, the value's place in it column by column, and which of the layer's factors the matrix is.
         struct Entry:
             inverse: u32
             size: u32
             place: u32
-            over_neurons: bool
+            factor: NewtonLayout::Factor
 
-        def entry_of(factor: NewtonSeats::Factor) -> Entry:
-            neurons: u32 = factor.layer.call.layer.outputs
-            return Entry{inverse: factor.parts.left_inverse, size: neurons, place: factor.local, over_neurons: true} if factor.local < neurons * neurons
-            Entry{inverse: factor.parts.right_inverse, size: factor.layer.call.layer.inputs + 1, place: factor.local - neurons * neurons, over_neurons: false}
+        def entry_of(value: NewtonSeats::FactorValue) -> Entry:
+            match value.factor:
+                NewtonLayout::Factor.OverNeurons: Entry{inverse: value.parts.left_inverse, size: value.layer.call.layer.outputs, place: value.place, factor: value.factor}
+                NewtonLayout::Factor.OverInputs: Entry{inverse: value.parts.right_inverse, size: value.layer.call.layer.inputs + 1, place: value.place, factor: value.factor}
 
         # This thread's share of the diagonal of the square matrix of `size` rows at `first`, added in order: the value at the thread's own place and every one a block of threads further on.
         def diagonal(curvature: mutable f32&, first: u32, size: u32, thread: u32) -> f32:
@@ -63,8 +63,9 @@ module NewtonInverse:
         # A factor's value as the solver is given it, with `trace` the trace of the factor over the layer's neurons.
         def damped(value: f32, trace: f32, call: NewtonLayout::Call, entry: Entry) -> f32:
             on_diagonal: f32 = 1.0 if entry.place % (entry.size + 1) == 0 else 0.0
-            return value / trace + on_diagonal * call.damping / entry.size.f32() if entry.over_neurons
-            (value + on_diagonal * call.damping * trace / entry.size.f32()) / call.correction
+            match entry.factor:
+                NewtonLayout::Factor.OverNeurons: value / trace + on_diagonal * call.damping / entry.size.f32()
+                NewtonLayout::Factor.OverInputs: (value + on_diagonal * call.damping * trace / entry.size.f32()) / call.correction
 
 @callconv(gpu_kernel)
 def newton_trace_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&) -> void:

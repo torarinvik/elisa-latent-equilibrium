@@ -14,11 +14,6 @@ each layer's inversions.
 """
 include "../blocks/block_layout.elisa"
 
-# Which of a layer's gradients a launch writes: the one held for the step, or the one a probe is folded from.
-const module NewtonTarget:
-    HELD: u32 = 0
-    WORKED: u32 = 1
-
 # What the solver reports of one layer's inversions, a 32-bit integer each and zero for success: the decomposition and the inversion of the factor over its neurons, then those of the factor over its inputs.
 const module NewtonStatuses:
     EACH: u32 = 2
@@ -26,6 +21,16 @@ const module NewtonStatuses:
 
 module NewtonLayout:
     public:
+        # Which of a layer's gradients a launch writes: the one held for the step, or the one a probe is folded from.
+        const enum Target of u32:
+            Held = 0
+            Worked = 1
+
+        # The two factors of a layer's curvature: the one over its neurons, and the one over its inputs with the biases as one more.
+        enum Factor:
+            OverNeurons
+            OverInputs
+
         """
         Where one layer's matrices start in the curvature buffer: the factor over
         its neurons and that factor's inverse, the factor over its inputs and that
@@ -62,12 +67,18 @@ module NewtonLayout:
             parameters: u32
             factors: u32
             stride: u32
-            target: u32
+            target: Target
             bound: f32
             decay: f32
             network: u32
             damping: f32
             correction: f32
+
+        # Where the gradient that `target` names starts among a layer's matrices.
+        def gradient_of(parts: Parts, target: Target) -> u32:
+            match target:
+                Target.Held: parts.held
+                _: parts.worked
 
         # How many values the two factors of the layers at table places `first` up to, not including, `last` take together.
         def factors_in(layers: BlockLayer&, first: u32, last: u32) -> u32:

@@ -20,11 +20,13 @@ module NewtonSeats:
             local: u32
             seat: u32
 
-        # One value of one network's factors: its layer's entry in the table, where its layer's matrices lie, and its place among the values of its layer's two factors, the factor over the neurons first.
-        struct Factor:
+        # One value of one network's factors: its layer's entry in the table, where its layer's matrices lie, its place among the values of its layer's two factors, the factor over the neurons first, the factor it belongs to and its place in that factor.
+        struct FactorValue:
             layer: BlockLayer
             parts: NewtonLayout::Parts
             local: u32
+            factor: NewtonLayout::Factor
+            place: u32
 
         # Parameter `index` of network `network`.
         def parameter(layers: BlockLayer&, call: NewtonLayout::Call, network: u32, index: u32) -> Parameter:
@@ -35,13 +37,19 @@ module NewtonSeats:
             Parameter{layer: layer, parts: NewtonLayout::parts_of(layers, call, network, position), local: index - layer.first_parameter, seat: NewtonLayout::seat(layer.call.layer.outputs, layer.call.layer.inputs, index - layer.first_parameter)}
 
         # Value `index` of network `network`'s factors.
-        def factor(layers: BlockLayer&, call: NewtonLayout::Call, network: u32, index: u32) -> Factor:
+        def factor_value(layers: BlockLayer&, call: NewtonLayout::Call, network: u32, index: u32) -> FactorValue:
             requires network < call.networks and index < call.factors
             position: u32 = for layer in 0..<call.layer_count |found: u32 = 0| -> found:
                 found <- layer if before(layers, call, network, layer) <= index else found
-            Factor{layer: layers[NewtonLayout::place(call, network, position)], parts: NewtonLayout::parts_of(layers, call, network, position), local: index - before(layers, call, network, position)}
+            valued(layers[NewtonLayout::place(call, network, position)], NewtonLayout::parts_of(layers, call, network, position), index - before(layers, call, network, position))
 
     private:
+        # The value at place `local` among the values of a layer's two factors: one of the factor over its neurons, or one of the factor over its inputs, which lies after it.
+        def valued(layer: BlockLayer, parts: NewtonLayout::Parts, local: u32) -> FactorValue:
+            neurons_squared: u32 = layer.call.layer.outputs * layer.call.layer.outputs
+            return FactorValue{layer: layer, parts: parts, local: local, factor: NewtonLayout::Factor.OverNeurons, place: local} if local < neurons_squared
+            FactorValue{layer: layer, parts: parts, local: local, factor: NewtonLayout::Factor.OverInputs, place: local - neurons_squared}
+
         # How many values the factors of network `network`'s layers before layer `layer` take.
         def before(layers: BlockLayer&, call: NewtonLayout::Call, network: u32, layer: u32) -> u32:
             NewtonLayout::factors_in(layers, NewtonLayout::place(call, network, 0), NewtonLayout::place(call, network, layer))
@@ -64,7 +72,7 @@ module NewtonGradient:
         def lift(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, tape: mutable f32&, network: u32, index: u32) -> void:
             requires network < call.networks and index < call.parameters
             seat: NewtonSeats::Parameter = NewtonSeats::parameter(layers, call, network, index)
-            curvature[(seat.parts.held if call.target == NewtonTarget::HELD else seat.parts.worked) + seat.seat] <- tape[seat.layer.parts.gradient + seat.local]
+            curvature[NewtonLayout::gradient_of(seat.parts, call.target) + seat.seat] <- tape[seat.layer.parts.gradient + seat.local]
 
         """
         Leaves one layer's summed squared step where the step's bound reads
@@ -125,23 +133,20 @@ module NewtonProducts:
         """
         def fold(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayer&, network: u32, index: u32) -> void:
             requires network < call.networks and index < call.factors
-            factor: NewtonSeats::Factor = NewtonSeats::factor(layers, call, network, index)
+            value: NewtonSeats::FactorValue = NewtonSeats::factor_value(layers, call, network, index)
             # A layer's two factors lie one after the other, so a value's place among them is its place from the first one's start.
-            curvature[factor.parts.left + factor.local] <- call.decay * curvature[factor.parts.left + factor.local] + (1.0 - call.decay) * folded(curvature, factor)
+            curvature[value.parts.left + value.local] <- call.decay * curvature[value.parts.left + value.local] + (1.0 - call.decay) * folded(curvature, value)
 
     private:
         # How many rows a layer's gradient has as a matrix: its inputs and one more for the biases.
         def rows(layer: BlockLayer) -> u32:
             layer.call.layer.inputs + 1
 
-        # How many values the factor over a layer's neurons has.
-        def neurons_squared(layer: BlockLayer) -> u32:
-            layer.call.layer.outputs * layer.call.layer.outputs
-
         # What the worked gradient gives one value of a layer's factors: two neurons' columns multiplied over the rows, or two inputs' rows multiplied over the neurons.
-        def folded(curvature: mutable f32&, factor: NewtonSeats::Factor) -> f32:
-            return dot(curvature, factor.parts.worked + factor.local % factor.layer.call.layer.outputs * rows(factor.layer), 1, factor.parts.worked + factor.local / factor.layer.call.layer.outputs * rows(factor.layer), 1, rows(factor.layer)) if factor.local < neurons_squared(factor.layer)
-            dot(curvature, factor.parts.worked + (factor.local - neurons_squared(factor.layer)) % rows(factor.layer), rows(factor.layer), factor.parts.worked + (factor.local - neurons_squared(factor.layer)) / rows(factor.layer), rows(factor.layer), factor.layer.call.layer.outputs)
+        def folded(curvature: mutable f32&, value: NewtonSeats::FactorValue) -> f32:
+            match value.factor:
+                NewtonLayout::Factor.OverNeurons: dot(curvature, value.parts.worked + value.place % value.layer.call.layer.outputs * rows(value.layer), 1, value.parts.worked + value.place / value.layer.call.layer.outputs * rows(value.layer), 1, rows(value.layer))
+                NewtonLayout::Factor.OverInputs: dot(curvature, value.parts.worked + value.place % rows(value.layer), rows(value.layer), value.parts.worked + value.place / rows(value.layer), rows(value.layer), value.layer.call.layer.outputs)
 
         # The sum of `count` products of the values `left_apart` apart from `left` on with the values `right_apart` apart from `right` on.
         def dot(curvature: mutable f32&, left: u32, left_apart: u32, right: u32, right_apart: u32, count: u32) -> f32:

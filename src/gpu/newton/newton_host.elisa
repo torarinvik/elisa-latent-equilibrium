@@ -39,7 +39,7 @@ module Newton:
         def call_for(trainer: Trainer&, networks: u32, layer_count: u32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
             requires ready(trainer, networks, layer_count)
             table: BlockLayer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayer&] can Unsafe.PointerCast)
-            NewtonLayout::Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(table, layer_count), factors: NewtonLayout::factors_in(table, 0, layer_count), stride: NewtonLayout::stride_of(table, 0, layer_count), target: NewtonTarget::HELD, bound: 0.0, decay: 0.0, network: 0, damping: 0.0, correction: 1.0}
+            NewtonLayout::Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(table, layer_count), factors: NewtonLayout::factors_in(table, 0, layer_count), stride: NewtonLayout::stride_of(table, 0, layer_count), target: NewtonLayout::Target.Held, bound: 0.0, decay: 0.0, network: 0, damping: 0.0, correction: 1.0}
 
         # What the kernels are told for the inversion of network `network`'s factors under `damping`, their running means at `correction` of their final weight.
         def inversion_for(trainer: Trainer&, networks: u32, layer_count: u32, network: u32, damping: f32, correction: f32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
@@ -66,11 +66,6 @@ module Newton:
             status
 
     private:
-        # The two factors of a layer's curvature: the one over its neurons, and the one over its inputs with the biases as one more.
-        enum Factor:
-            OverNeurons
-            OverInputs
-
         # Makes the curvature buffer hold every network's matrices; a new buffer starts as zeroes and takes over what the one before held.
         def reserve(trainer: mutable Trainer&, call: NewtonLayout::Call) -> i32:
             BlockStore::reserve(&trainer.workspace.blocks.curvature, trainer.stream, (call.networks * call.stride).usize(), trainer.workspace.blocks.curvature.count)
@@ -79,7 +74,7 @@ module Newton:
         def taken(trainer: Trainer&, shared: NewtonLayout::Call, action: Move) -> i32 can[Unsafe.PointerCast]:
             match action:
                 Move.Hold: lift(trainer, shared)
-                Move.Fold(decay): fold(trainer, NewtonLayout::Call{..shared, target: NewtonTarget::WORKED, decay: decay})
+                Move.Fold(decay): fold(trainer, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Worked, decay: decay})
                 Move.Step(bound): step(trainer, NewtonLayout::Call{..shared, bound: bound})
 
         """
@@ -90,7 +85,7 @@ module Newton:
         library takes them a layer at a time.
         """
         def fold(trainer: Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
-            requires call.target == NewtonTarget::WORKED
+            requires call.target == NewtonLayout::Target.Worked
             lifted: i32 = lift(trainer, call)
             return launch(trainer, trainer.kernels.blocks.newton.fold, Launch::groups(call.networks * call.factors), GROUP_THREADS, call) if lifted == 0 and narrow(trainer, call)
             for member in 0..<call.networks * call.layer_count |status: i32 = lifted| -> status:
@@ -180,31 +175,31 @@ module Newton:
         # The most values of work the solver needs for one of the matrices of the call's network, or zero where it cannot say.
         def solver_work(trainer: Trainer&, call: NewtonLayout::Call) -> u32 can[Unsafe.PointerCast]:
             for layer in 0..<call.layer_count |most: u32 = 1| -> most:
-                most <- larger(most, larger(work_for(trainer, shape_of(trainer, call, call.network, layer), Factor.OverNeurons), work_for(trainer, shape_of(trainer, call, call.network, layer), Factor.OverInputs)))
+                most <- larger(most, larger(work_for(trainer, shape_of(trainer, call, call.network, layer), NewtonLayout::Factor.OverNeurons), work_for(trainer, shape_of(trainer, call, call.network, layer), NewtonLayout::Factor.OverInputs)))
 
         def larger(one: u32, other: u32) -> u32:
             one if one > other else other
 
         # How many rows `factor` of a layer of `shape` has.
-        def rows_of(shape: Shape, factor: Factor) -> i32:
+        def rows_of(shape: Shape, factor: NewtonLayout::Factor) -> i32:
             match factor:
-                Factor.OverNeurons: shape.outputs
-                Factor.OverInputs: shape.inputs
+                NewtonLayout::Factor.OverNeurons: shape.outputs
+                NewtonLayout::Factor.OverInputs: shape.inputs
 
         # Where the curvature buffer holds the inverse of `factor` of a layer of `shape`.
-        def inverse_of(shape: Shape, factor: Factor) -> u32:
+        def inverse_of(shape: Shape, factor: NewtonLayout::Factor) -> u32:
             match factor:
-                Factor.OverNeurons: shape.parts.left_inverse
-                Factor.OverInputs: shape.parts.right_inverse
+                NewtonLayout::Factor.OverNeurons: shape.parts.left_inverse
+                NewtonLayout::Factor.OverInputs: shape.parts.right_inverse
 
         # How far into a layer's reports the solver's two for `factor` lie.
-        def reports_of(factor: Factor) -> u32:
+        def reports_of(factor: NewtonLayout::Factor) -> u32:
             match factor:
-                Factor.OverNeurons: 0
-                Factor.OverInputs: NewtonStatuses::EACH
+                NewtonLayout::Factor.OverNeurons: 0
+                NewtonLayout::Factor.OverInputs: NewtonStatuses::EACH
 
         # How many values of work the solver needs for `factor` of a layer: the more of what its decomposition and its inversion take.
-        def work_for(trainer: Trainer&, shape: Shape, factor: Factor) -> u32:
+        def work_for(trainer: Trainer&, shape: Shape, factor: NewtonLayout::Factor) -> u32:
             larger(decomposition_values(trainer, rows_of(shape, factor), at(trainer, inverse_of(shape, factor))), inversion_values(trainer, rows_of(shape, factor), at(trainer, inverse_of(shape, factor))))
 
         def decomposition_values(trainer: Trainer&, size: i32, matrix: uintptr) -> u32:
@@ -217,11 +212,11 @@ module Newton:
 
         # The solver inverts a layer's damped factor over its neurons and the one over its inputs in place.
         def invert_layer(trainer: Trainer&, call: NewtonLayout::Call, layer: u32) -> i32 can[Unsafe.PointerCast]:
-            over_neurons: i32 = invert_factor(trainer, shape_of(trainer, call, call.network, layer), Factor.OverNeurons, NewtonLayout::statuses(call, call.network, layer))
-            invert_factor(trainer, shape_of(trainer, call, call.network, layer), Factor.OverInputs, NewtonLayout::statuses(call, call.network, layer)) if over_neurons == 0 else over_neurons
+            over_neurons: i32 = invert_factor(trainer, shape_of(trainer, call, call.network, layer), NewtonLayout::Factor.OverNeurons, NewtonLayout::statuses(call, call.network, layer))
+            invert_factor(trainer, shape_of(trainer, call, call.network, layer), NewtonLayout::Factor.OverInputs, NewtonLayout::statuses(call, call.network, layer)) if over_neurons == 0 else over_neurons
 
         # The solver inverts `factor` of a layer of `shape` in place, its damped copy; `statuses` is where the layer's reports lie.
-        def invert_factor(trainer: Trainer&, shape: Shape, factor: Factor, statuses: u32) -> i32:
+        def invert_factor(trainer: Trainer&, shape: Shape, factor: NewtonLayout::Factor, statuses: u32) -> i32:
             status_of(Driver::invert(trainer.solver, rows_of(shape, factor), at(trainer, inverse_of(shape, factor)), trainer.workspace.blocks.solver_work.address, trainer.workspace.blocks.solver_work.count.i32(), at(trainer, statuses + reports_of(factor))))
 
         # A layer's step: the inverted factor over its inputs times its held gradient, times the inverted factor over its neurons, left as the worked gradient.
