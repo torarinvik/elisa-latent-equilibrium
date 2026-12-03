@@ -110,6 +110,15 @@ module BlockPhases:
         def spans(plan: BlockHost::Plan) -> bool:
             plan.passes == BlockHost::Passes.Spans
 
+        """
+        Whether a settled plan's spans take each layer's gradient inside the
+        reverse, as soon as the layer above has carried its credits down:
+        where the plan asks for both and nothing between them changes the
+        credits.
+        """
+        def gradient_in_reverse(plan: BlockHost::Plan) -> bool:
+            spans(plan) and asks(plan, REVERSE) and asks(plan, GRADIENT) and not asks(plan, CALIBRATE) and not asks(plan, WHITEN)
+
     private:
         # How `plan`'s passes run on a host where its blocks may, or may not, run as spans.
         def settled_passes(plan: BlockHost::Plan, may_span: bool) -> BlockHost::Passes:

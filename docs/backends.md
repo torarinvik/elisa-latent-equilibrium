@@ -210,7 +210,10 @@ layer above's credits through its weights and a scan joining them with
 what each membrane is owed. The gradient is one batched multiply per
 layer, of each part of the block's inputs with its credits, and a launch
 that sums the biases' share; a thread per parameter adds the parts in
-order as it adds a tile's eight.
+order as it adds a tile's eight. Unless the credits are whitened between
+the reverse and the gradient, each layer's multiply runs inside the
+reverse, right after the multiply that carries its credits down, so the
+two read the layer's credits while they are fresh.
 
 A scan's recurrences are linear, so a neuron's steps need not run in one
 go. Where a layer has too few neurons and samples to keep the GPU busy,
@@ -257,8 +260,14 @@ alone, at a third of the cost.
 
 The forward pass splits each layer's inputs, the reverse narrows the
 credits it carries down, and the gradient narrows only what neither left
-it; every product narrows or splits the weights it reads. Each copy starts on a boundary of 64
-values, as do the tapes, so the matrix library takes its fastest paths.
+it; every product narrows or splits the weights it reads. Only the high
+halves of each layer's inputs are kept from the forward pass to the
+gradient. The low halves of the inputs, the credits and the weights each
+take one region, with room for the largest layer, that every layer and
+network uses in turn, since the products run one after another and the
+gradient reads a layer's credits right after the carry narrows them.
+Each copy starts on a boundary of 64 values, as do the tapes, so the
+matrix library takes its fastest paths.
 
 Spans take a few launches per layer whatever the block's length, where a
 wavefront's rounds of barriers grow with it. Shorter blocks, and blocks

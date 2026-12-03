@@ -127,20 +127,32 @@ module SpanLaunch:
         the output layer a multiply per network carries the layer above's
         credits through its weights to where this layer's credits go, and a
         launch scans each neuron of each sample through the steps from the
-        last to the first.
+        last to the first. Where the plan takes the gradient inside the
+        reverse, each layer's weights' partial gradients follow the carry of
+        its credits, and the first layer's follow the last scan, so that a
+        layer's narrowed credits serve both products at once.
         """
         def reverse(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
-            for below_last in 0..<call.layer_count |status: i32 = 0| -> status:
+            inside: bool = BlockPhases::gradient_in_reverse(plan)
+            reversed: i32 = for below_last in 0..<call.layer_count |status: i32 = 0| -> status:
                 status <- multiplied(trainer, plan, sizes, spanned_call(trainer, sizes, call, call.layer_count - 1 - below_last), Multiply.Carries) if status == 0 and below_last > 0
+                status <- weight_gradients(trainer, plan, sizes, call, call.layer_count - below_last) if status == 0 and below_last > 0 and inside
                 status <- scan(trainer, trainer.kernels.blocks.spans.reverse, sizes, sizes.batch * width(trainer, call, call.layer_count - 1 - below_last), spanned_call(trainer, sizes, call, call.layer_count - 1 - below_last)) if status == 0
+            weight_gradients(trainer, plan, sizes, call, 0) if reversed == 0 and inside else reversed
 
-        # Every layer's partial gradients for every network: a batched multiply per layer for the weights, then a thread per part and neuron for the biases.
+        # Every layer's partial gradients for every network: a batched multiply per layer for the weights, unless the reverse took them, then a thread per part and neuron for the biases.
         def gradient(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
-            summed: i32 = for place in 0..<call.layer_count |status: i32 = 0| -> status:
-                status <- multiplied(trainer, plan, sizes, BlockLayout::Block{..call, span: ScanGroups::Span{layer: place, segments: 1}}, Multiply.Gradients) if status == 0
+            summed: i32 =
+                remaining: u32 = 0 if BlockPhases::gradient_in_reverse(plan) else call.layer_count
+                for place in 0..<remaining |status: i32 = 0| -> status:
+                    status <- weight_gradients(trainer, plan, sizes, call, place) if status == 0
             BlockStart::spread(trainer, trainer.kernels.blocks.spans.bias, sizes.networks * call.split.parts * sizes.neurons, call) if summed == 0 else summed
 
     private:
+        # The partial gradients of the weights of the layer `place` places above the block's first, for every network.
+        def weight_gradients(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block, place: u32) -> i32 can[Unsafe.PointerCast]:
+            multiplied(trainer, plan, sizes, BlockLayout::Block{..call, span: ScanGroups::Span{layer: place, segments: 1}}, Multiply.Gradients)
+
         # The multiplies a span asks of the matrix library for one layer.
         enum Multiply:
             Drives
@@ -194,8 +206,9 @@ module SpanLaunch:
         inputs and the reverse span the credits of each layer it carries
         down from, so a gradient narrows only what neither did for this
         call: every input where the call has no forward pass, the first
-        layer's credits, and every layer's credits where the call has no
-        reverse or whitens the credits after it.
+        layer's credits, and every layer's credits where the gradient does
+        not follow the carry at once, since the narrowed credits of every
+        layer share one region.
         """
         def multiply_halves(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block, network: u32, kind: Multiply) -> i32 can[Unsafe.PointerCast]:
             entry: u32 = call.first_layer + network * call.layer_count + call.span.layer
@@ -203,7 +216,7 @@ module SpanLaunch:
             match kind:
                 Multiply.Drives: SpanMatrices::drive_halves(trainer, half_place(trainer, sizes, call, network, call.span.layer), entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), rows)
                 Multiply.Carries: SpanMatrices::carry_halves(trainer, half_place(trainer, sizes, call, network, call.span.layer + 1), entry_of(trainer, entry), entry_of(trainer, entry + 1), rows)
-                Multiply.Gradients: SpanMatrices::partial_gradients_halves(trainer, half_place(trainer, sizes, call, network, call.span.layer), SpanHalves::Missing{inputs: not BlockPhases::asks(plan, BlockPhases::TAPES), credits: call.span.layer == 0 or not BlockPhases::asks(plan, BlockPhases::REVERSE) or BlockPhases::asks(plan, BlockPhases::WHITEN)}, entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), call.split, call.parameters, rows)
+                Multiply.Gradients: SpanMatrices::partial_gradients_halves(trainer, half_place(trainer, sizes, call, network, call.span.layer), SpanHalves::Missing{inputs: not BlockPhases::asks(plan, BlockPhases::TAPES), credits: call.span.layer == 0 or not BlockPhases::gradient_in_reverse(plan)}, entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), call.split, call.parameters, rows)
 
         # Where layer `layer` of network `network` keeps its narrowed operands, for blocks as long as the chunk's full ones.
         def half_place(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Block, network: u32, layer: u32) -> SpanHalves::Place can[Unsafe.PointerCast]:
