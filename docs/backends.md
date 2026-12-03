@@ -264,25 +264,29 @@ tells what it does by how far it stays from its bound, of which a half
 keeps only a few bits, so the forward pass's products split each layer's
 inputs in two: high halves, the narrowed copy, and low halves that hold
 what the high halves missed, multiplied by 2,048 so that they keep all of
-a half's bits. Each such product is two products of the matrix library
-summed into one result: the weights' halves times the inputs' low halves,
-at the scale divided by 2,048, then times their high halves. The inputs
-thus reach the next layer as closely as single precision keeps them,
-while the matrix units take every term. A weight's last bits carry no
-such meaning, so the weights are narrowed to high halves alone, as are
-the operands of the reverse's and the gradient's products, whose credits
-and sums learning tolerates rounding in, at half the cost.
+a half's bits. Each such product sums the weights' halves times the
+inputs' high halves and times their low halves, divided by 2,048. The
+matrix library takes both in one product over rows twice as long: each
+row of the inputs' high halves is followed by its low halves, and each row
+of the weights' halves by the same halves divided by 2,048, so the result
+is read and written once. The inputs thus reach the next layer as closely
+as single precision keeps them, while the matrix units take every term. A
+weight's last bits carry no such meaning, so the weights are narrowed to
+high halves alone, as are the operands of the reverse's and the
+gradient's products, whose credits and sums learning tolerates rounding
+in.
 
 The forward pass splits each layer's inputs and narrows its weights, the
 reverse narrows the credits it carries down, and the gradient narrows
 only what neither left it. Each layer keeps the high halves of its inputs
-and of its weights from the forward pass on, so the gradient reads the
-one and the reverse the other without narrowing them again; no step comes
-between the passes of one call, so only a reverse without a forward pass
-narrows the weights itself. The low halves of the inputs and the credits
-each take one region, with room for the largest layer, that every layer
-and network uses in turn, since the products run one after another and
-the gradient reads a layer's credits right after the carry narrows them.
+and the joined halves of its weights from the forward pass on, so the
+gradient reads the one and the reverse the other without narrowing them
+again; no step comes between the passes of one call, so only a reverse
+without a forward pass narrows the weights itself. The inputs' joined
+halves and the credits each take one region, with room for the largest
+layer, that every layer and network uses in turn, since the products run
+one after another and the gradient reads a layer's credits right after
+the carry narrows them.
 Each copy starts on a boundary of 64 values, as do the tapes, so the
 matrix library takes its fastest paths.
 

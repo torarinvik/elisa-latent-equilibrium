@@ -11,8 +11,9 @@ module HalfLayout:
         One narrowing: how many values its operand has, the slot of the scales
         buffer its power of two and inverse go to, how many blocks of threads
         its largest magnitude was found by and the slot their largest
-        magnitudes start at, and its power of two where that is known before
-        its values are, else zero.
+        magnitudes start at, its power of two where that is known before its
+        values are, else zero, and how many values each of its rows holds
+        where its halves go joined, else zero (see `Joined`).
         """
         struct Narrowing:
             count: u32
@@ -20,6 +21,7 @@ module HalfLayout:
             blocks: u32
             found: u32
             power: f32
+            run: u32
 
         # Two operands' slots, whose inverses' product a product's scales are made from.
         struct Pairing:
@@ -31,9 +33,8 @@ module HalfLayout:
         magnitude as a narrowing finds them; from `SCANNED` on, each block of
         threads' largest magnitude among the credits a reverse scan tapes,
         network by network; each region holds `LARGEST_BLOCKS` of them. Then
-        the product's scale, a zero and a one that a product multiplies what
-        it keeps of its result by, and the scale of a product that reads low
-        halves; then two values for each operand's slot.
+        the product's scale and a zero, which a product multiplies what it
+        keeps of its result by; then two values for each operand's slot.
         """
         const module Slots:
             LARGEST: u32 = 0
@@ -41,19 +42,30 @@ module HalfLayout:
             SCANNED: u32 = 1024
             PRODUCT_SCALE: u32 = 2048
             ZERO: u32 = 2049
-            ONE: u32 = 2050
-            LOW_SCALE: u32 = 2051
-            FIRST_OPERAND: u32 = 2052
+            FIRST_OPERAND: u32 = 2050
 
         """
         A split operand's low half holds what its high half misses, raised by
-        `RAISE` so that it keeps all of half precision's digits; a product
-        that reads low halves lowers its sum by `LOWER`, the inverse. Both are
+        `RAISE` so that it keeps all of half precision's digits; the operand
+        it is multiplied by meets it lowered by `LOWER`, the inverse. Both are
         powers of two, so raising and lowering are exact.
         """
         const module Split:
             RAISE: f32 = 2048.0
             LOWER: f32 = 0.00048828125
+
+        """
+        Joined halves: each row of `run` values goes as its `run` high halves
+        and then `run` more, the low halves of a split operand or the high
+        halves lowered by `Split::LOWER` of the operand it is multiplied by.
+        One product over rows twice as long then sums both parts.
+        """
+        module Joined:
+            public:
+                # Where value `index` of an operand of rows of `run` values has its high half among joined halves.
+                def high_at(index: u32, run: u32) -> u32:
+                    requires run > 0
+                    index / run * 2 * run + index % run
 
         """
         The power of two that narrows values known to lie within one in
