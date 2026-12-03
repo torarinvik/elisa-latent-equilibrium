@@ -148,16 +148,46 @@ extend DenseLayer:
         def groups_samples(work: LayerStep&) -> bool:
             work.transposed.len != 0 or reassociates(work.rule.vectorized, work.width) or (work.feeds_back and work.model.backward.len == 0 and work.width >= NARROWEST_BLOCK)
 
-        # Advances samples `sample` to `sample + 3` of a plain layer and sends their errors to its inputs.
+        # Advances samples `sample` to `sample + 3` of a plain layer, from drives written into their rates first, and sends their errors to its inputs.
         def forward_four_plain_samples(work: LayerStep&, sample: usize) -> void:
             if work.transposed.len != 0:
                 take_four_drives(work, sample)
-            elif reassociates(work.rule.vectorized, work.width) and not projects_reassociated(work):
-                project_four_reassociated(work, sample)
-            for member in sample..<sample + BLOCK_RUNS |drives_written: bool = work.transposed.len != 0 or reassociates(work.rule.vectorized, work.width)|:
-                advance_plain_neurons(work, member, drives_written)
+            elif reassociates(work.rule.vectorized, work.width):
+                if not projects_reassociated(work):
+                    project_four_reassociated(work, sample)
+            else:
+                project_four_in_order(work, sample)
+            for member in sample..<sample + BLOCK_RUNS:
+                advance_plain_neurons(work, member, true)
             if work.feeds_back:
                 feed_back_through_weights(work, sample)
+
+        """
+        Writes the drives of samples `sample` to `sample + 3` of a layer that
+        sums each over its own row in order into their rates. The four
+        samples' sums run side by side, so each addition waits only on the
+        one before it in its own sum rather than on a whole sum before it.
+        """
+        def project_four_in_order(work: LayerStep&, sample: usize) -> void:
+            write_four_drives_in_order(work.layer.weights, work.layer.bias, work.inputs, work.layer.rates, sample, work.width, work.outputs)
+
+        # `project_four_in_order` on the layer's buffers.
+        def write_four_drives_in_order(weights: view[f32], bias: view[f32], inputs: view[f32], rates: mutable view[f32], sample: usize, width: usize, output_count: usize) -> void:
+            requires bias.len == output_count and output_count * width <= weights.len
+            requires (sample + BLOCK_RUNS) * width <= inputs.len and (sample + BLOCK_RUNS) * output_count <= rates.len
+            for output in 0..<output_count:
+                drives: f32[4] = four_sums_in_order(weights, inputs, bias[output], output * width, sample * width, width)
+                for member in 0..<BLOCK_RUNS:
+                    rates[(sample + member) * output_count + output] <- drives[member]
+
+        # Each of four samples' drives over one row of the weights, from `bias`, as `project` sums it: every product is rounded, then added in order.
+        def four_sums_in_order(weights: view[f32], inputs: view[f32], bias: f32, weight_offset: usize, input_offset: usize, width: usize) -> f32[4]:
+            requires weight_offset + width <= weights.len and input_offset + BLOCK_RUNS * width <= inputs.len
+            for feature in 0..<width |totals: f32[4] = [bias, bias, bias, bias]| -> totals:
+                weight: f32 = weights[weight_offset + feature]
+                for member in 0..<BLOCK_RUNS:
+                    product: f32 = weight * inputs[input_offset + member * width + feature]
+                    totals[member] <- totals[member] + product
 
         """
         Advances samples `sample` to `sample + 3` of a layer with an activation

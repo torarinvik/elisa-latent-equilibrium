@@ -37,10 +37,10 @@ def sample_rows(values, sample, width):
 
 
 class BlockedSampleTests(unittest.TestCase):
-    def check_each_sample_runs_as_it_would_alone(self, supervised, activations):
+    def check_each_sample_runs_as_it_would_alone(self, supervised, activations, widths=WIDTHS):
         random = Random(3 + supervised)
-        shared = parameters(random)
-        inputs, signals = frames(random, BATCH, WIDTHS[0]), frames(random, BATCH, WIDTHS[-1])
+        shared = parameters(random, widths)
+        inputs, signals = frames(random, BATCH, widths[0]), frames(random, BATCH, widths[-1])
         together = network(shared, BATCH, activations)
         call = together.train if supervised else together.run
         call(inputs, signals, eta=0., **SETTINGS)
@@ -61,6 +61,13 @@ class BlockedSampleTests(unittest.TestCase):
     def test_trained_samples_match_one_by_one(self):
         self.check_each_sample_runs_as_it_would_alone(True, ACTIVATIONS)
         self.check_each_sample_runs_as_it_would_alone(True, ("relu", "linear", "elu", "linear", "softmax"))
+
+    def test_narrow_layers_summed_in_order_four_samples_at_a_time_match_one_by_one(self):
+        """Plain layers too narrow for a transposed copy sum four samples' drives side by side, each in order."""
+        widths = (3, 8, 8, 9, 10)
+        for supervised in (False, True):
+            with self.subTest(supervised=supervised):
+                self.check_each_sample_runs_as_it_would_alone(supervised, ("linear",) * 4, widths)
 
 
 class BlockedOutputTests(unittest.TestCase):

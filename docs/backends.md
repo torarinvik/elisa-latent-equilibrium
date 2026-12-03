@@ -46,7 +46,10 @@ four inputs at a time, from the panel's errors copied side by side. Such a
 layer fuses each product into its sum.
 
 A narrower layer rounds each product before adding it. With fewer than
-64 inputs it sums each drive over its own row of the weights. With more,
+64 inputs it sums each drive over its own row of the weights, four
+samples' sums side by side, so each addition waits only on the one
+before it in its own sum, and writes the four samples' drives before
+advancing their neurons. With more,
 each of those sums would be one long chain of additions, each waiting on
 the one before, so the layer keeps a single panel and each run of four
 samples sums its own drives by input, which gives the same bits.
