@@ -56,6 +56,6 @@ module Queue:
             result
 
     private:
-        # The work, once the stream has run it.
+        # The work, once the stream has run it. A transition takes its function's own parameter as it is, so the wait's status is recorded before it, in `waited`.
         def arrived(work: Work[Queued]) -> Work[Arrived]:
             transition[Arrived](move work)

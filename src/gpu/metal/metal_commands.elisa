@@ -66,12 +66,12 @@ module Commands:
         def commit(buffer: Buffer[Recording]) -> Buffer[Committed]:
             _ = Objc::call(buffer.encoder, "endEncoding")
             _ = Objc::call(buffer.commands, "commit")
-            committed(move buffer)
+            transition[Committed](move buffer)
 
         # Returns once the device has run the committed buffer.
         def wait(buffer: Buffer[Committed]) -> Buffer[Completed]:
             _ = Objc::call(buffer.commands, "waitUntilCompleted")
-            completed_state(move buffer)
+            transition[Completed](move buffer)
 
         # Whether the buffer had an encoder to record into.
         def encoded(buffer: Buffer[Completed]&) -> bool:
@@ -109,14 +109,6 @@ module Commands:
             Objc::send_for_seconds(commands, Objc::selector("GPUEndTime")) - Objc::send_for_seconds(commands, Objc::selector("GPUStartTime"))
 
     private:
-        # The buffer, once its commands are committed.
-        def committed(buffer: Buffer[Recording]) -> Buffer[Committed]:
-            transition[Committed](move buffer)
-
-        # The buffer, once the device has run it.
-        def completed_state(buffer: Buffer[Committed]) -> Buffer[Completed]:
-            transition[Completed](move buffer)
-
         # Metal's MTLSize.
         struct Extent:
             width: usize
