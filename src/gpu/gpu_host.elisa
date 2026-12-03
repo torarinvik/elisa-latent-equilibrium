@@ -13,6 +13,7 @@ runs on the same state with kernels of its own.
 """
 include "./layout.elisa"
 include "./blocks/block_layout.elisa"
+include "./host_views.elisa"
 
 extern malloc(size: usize) -> uintptr
 extern free(address: uintptr) -> void
@@ -232,13 +233,6 @@ module Pinned:
             requires index.usize() < buffer.count
             (buffer.address.cast[f32&] can Unsafe.PointerCast)[index]
 
-module Views:
-    public:
-        # The host address of the first of `values`, zero where there are none, for a copy that reads `values.len` of them.
-        def address[Element](values: view[Element]) -> uintptr can[Unsafe.PointerCast]:
-            return 0 if values.len == 0
-            (&values[0]).cast[uintptr] can Unsafe.PointerCast
-
 module Message:
     public:
         # The status this host reports when a matrix multiply, whose library has its own status codes, fails.
@@ -257,6 +251,11 @@ module Message:
         def fail(message: mutable u8&, text: sview) -> i32:
             finish(message, append(message, append(message, append(message, 0, Driver::name()), ": "), text))
             0
+
+        # One, an entry point's success, where `status` is success; else zero with `message` describing the failure.
+        def reported(message: mutable u8&, status: i32) -> i32 can[Unsafe.PointerCast]:
+            describe(message, status) if status != 0
+            1 if status == 0 else 0
 
     private:
         # The size of the caller's error message buffer.

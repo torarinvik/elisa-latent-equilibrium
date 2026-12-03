@@ -1,0 +1,99 @@
+"""
+The C interface's copies between the caller's memory and a trainer's device
+buffers: the packed model state, the block buffer and the curvature buffer.
+Every host buffer arrives as a view that carries its length, and each copy
+is checked against that length and against the device buffer before it
+runs, so a buffer that does not fit is refused with a message rather than
+read or written past its end. The backend's entry file includes its
+`Driver` before this file.
+"""
+include "./gpu_host.elisa"
+
+module Copies:
+    public:
+        # Copies the packed model state to `destination`, which has room for exactly all of it. Returns one on success.
+        def read(handle: uintptr, destination: mutable Views::Destination&, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "the room given must hold the whole model state") if destination.values.len != trainer.state_count.usize()
+            Message::reported(message, read_state(trainer, Views::address(destination.values), destination.values.len))
+
+        """
+        Zeroes runs of the packed state behind the work queued before.
+        `ranges` holds each run's first value and its length, in turn.
+        Returns one on success.
+        """
+        def zero(handle: uintptr, ranges: Views::Ranges&, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "the ranges to zero must come in pairs, each inside the model state") if not Views::ranges_fit(ranges.values, trainer.state_count)
+            Message::reported(message, zero_ranges(trainer, ranges.values))
+
+        # Copies `source` over the packed model state from value `first` on. Returns one on success.
+        def write(handle: uintptr, source: Views::Source&, first: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
+            copied_over(trainer, &trainer.workspace.state, first, source, "the model state holds fewer values than given", message)
+
+        # Fills `destination` from the block buffer, from value `first` on. Returns one on success.
+        def read_blocks(handle: uintptr, destination: mutable Views::Destination&, first: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
+            filled_from(trainer, &trainer.workspace.blocks.values, first, destination, "the block buffer holds fewer values than asked for", message)
+
+        # Copies `source` over the block buffer from value `first` on. Returns one on success.
+        def write_blocks(handle: uintptr, source: Views::Source&, first: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
+            copied_over(trainer, &trainer.workspace.blocks.values, first, source, "the block buffer holds fewer values than given", message)
+
+        # Fills `destination` from the curvature buffer, from value `first` on. Returns one on success.
+        def read_curvature(handle: uintptr, destination: mutable Views::Destination&, first: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
+            filled_from(trainer, &trainer.workspace.blocks.curvature, first, destination, "the curvature buffer holds fewer values than asked for", message)
+
+        # Copies `source` over the curvature buffer from value `first` on. Returns one on success.
+        def write_curvature(handle: uintptr, source: Views::Source&, first: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
+            copied_over(trainer, &trainer.workspace.blocks.curvature, first, source, "the curvature buffer holds fewer values than given", message)
+
+        # Copies `count` values from host memory `source` to device address `destination` behind the work queued before, and waits for the copy.
+        def copied_in(trainer: Host::Trainer&, destination: uintptr, source: uintptr, count: usize) -> i32:
+            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+            status <- Driver::copy_to_device_async(destination, source, count * size_of(f32), trainer.stream) if status == 0
+            status <- Driver::synchronize_stream(trainer.stream) if status == 0
+            status
+
+        # Copies `count` values from device address `source` to host memory `destination` behind the work queued before, and waits for the copy.
+        def copied_out(trainer: Host::Trainer&, destination: uintptr, source: uintptr, count: usize) -> i32:
+            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+            status <- Driver::copy_to_host_async(destination, source, count * size_of(f32), trainer.stream) if status == 0
+            status <- Driver::synchronize_stream(trainer.stream) if status == 0
+            status
+
+    private:
+        # Copies `source` over `buffer` from value `first` on where it fits there, else refuses with `refusal`. Returns one on success.
+        def copied_over(trainer: Host::Trainer&, buffer: Buffers::Device[f32]&, first: u32, source: Views::Source&, refusal: sview, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            return Message::fail(message, refusal) if not Views::run_fits(first, source.values.len, buffer.count)
+            Message::reported(message, copied_in(trainer, Buffer::float_at(buffer, first), Views::address(source.values), source.values.len))
+
+        # Fills `destination` from `buffer`, from value `first` on, where the buffer holds that many, else refuses with `refusal`. Returns one on success.
+        def filled_from(trainer: Host::Trainer&, buffer: Buffers::Device[f32]&, first: u32, destination: mutable Views::Destination&, refusal: sview, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            return Message::fail(message, refusal) if not Views::run_fits(first, destination.values.len, buffer.count)
+            Message::reported(message, copied_out(trainer, Views::address(destination.values), Buffer::float_at(buffer, first), destination.values.len))
+
+        # Queues the zeroing of each run `ranges` names, in order with the chunks around them.
+        def zero_ranges(trainer: Host::Trainer&, ranges: view[u32]) -> i32:
+            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+            for pair in 0..<ranges.len / 2 |status|:
+                status <- Driver::zero_async(Buffer::float_at(&trainer.workspace.state, ranges[2 * pair]), ranges[2 * pair + 1].usize() * size_of(f32), trainer.stream) if status == 0
+            status
+
+        # Copies the first `count` values of the packed state to host memory `destination`.
+        def read_state(trainer: Host::Trainer&, destination: uintptr, count: usize) -> i32:
+            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+            status <- Driver::copy_to_host(destination, trainer.workspace.state.address, count * size_of(f32)) if status == 0
+            status
+
+export fn elisa_gpu_read(handle: uintptr, destination: mutable Views::Destination&, message: mutable u8&) -> i32 = Copies::read
+export fn elisa_gpu_zero(handle: uintptr, ranges: Views::Ranges&, message: mutable u8&) -> i32 = Copies::zero
+export fn elisa_gpu_write(handle: uintptr, source: Views::Source&, first: u32, message: mutable u8&) -> i32 = Copies::write
+export fn elisa_gpu_read_blocks(handle: uintptr, destination: mutable Views::Destination&, first: u32, message: mutable u8&) -> i32 = Copies::read_blocks
+export fn elisa_gpu_write_blocks(handle: uintptr, source: Views::Source&, first: u32, message: mutable u8&) -> i32 = Copies::write_blocks
+export fn elisa_gpu_read_curvature(handle: uintptr, destination: mutable Views::Destination&, first: u32, message: mutable u8&) -> i32 = Copies::read_curvature
+export fn elisa_gpu_write_curvature(handle: uintptr, source: Views::Source&, first: u32, message: mutable u8&) -> i32 = Copies::write_curvature

@@ -279,6 +279,14 @@ learning rate and room for its losses, each zeroed range lies inside the
 model state, and each example number names a kept example. A buffer that
 does not fit is refused with a message rather than read past its end.
 
+The same holds for every other host buffer on every GPU backend: the
+initial model state a trainer is created from, a kept copy of frames, and
+each read, write and zeroing of the model state, the block buffer and the
+curvature buffer. Each arrives as a view, which
+[`src/gpu/host_views.elisa`](../src/gpu/host_views.elisa) defines, and
+the host checks it against both its own length and the device buffer
+before the copy runs.
+
 With kept examples (`train_examples()`) the call's chunk is not copied
 from the host. The host copies only the example numbers of each
 sequence's batch, and one kernel
@@ -363,7 +371,8 @@ them.
 
 The CUDA and ROCm backends are written in Elisa and share their host and
 kernels. The host
-([`src/gpu/gpu_session.elisa`](../src/gpu/gpu_session.elisa) and
+([`src/gpu/gpu_session.elisa`](../src/gpu/gpu_session.elisa),
+[`src/gpu/gpu_copies.elisa`](../src/gpu/gpu_copies.elisa) and
 [`src/gpu/gpu_host.elisa`](../src/gpu/gpu_host.elisa)) reaches the GPU
 through a `Driver` module: the CUDA driver API, cuBLAS and cuSOLVER
 ([`src/gpu/cuda_driver.elisa`](../src/gpu/cuda_driver.elisa)) for NVIDIA

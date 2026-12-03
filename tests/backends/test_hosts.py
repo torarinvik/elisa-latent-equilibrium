@@ -1,0 +1,126 @@
+"""The GPU hosts refuse host memory that does not fit a copy, the Metal host reports why a trainer could not be
+created, and Metal trainers share the compiled kernels safely."""
+from array import array
+from ctypes import CDLL, byref, c_char_p, c_float, c_uint, c_void_p, create_string_buffer
+from pathlib import Path
+import sys
+import unittest
+
+from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
+import elisa_latent_equilibrium
+from elisa_latent_equilibrium import MultilayerGLE, _gpu
+
+HOST = Path(elisa_latent_equilibrium.__file__).with_name("_metal.dylib")
+# A first value so near the end of 32 bits that adding a few values to it wraps.
+NEAR_THE_END = 2**32 - 2
+
+
+@unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
+class HostCopies(unittest.TestCase):
+    """Every copy between the host and the device is checked against the length the host's view carries, so one
+    that does not fit is refused with a message rather than run past either buffer."""
+
+    def setUp(self):
+        self.gpu = MultilayerGLE.from_widths(2, (3, 4, 2), seed=0, device=BLOCK_DEVICE)._gpu
+
+    def assert_refused(self, entry, values, first, words):
+        with self.assertRaisesRegex(RuntimeError, words):
+            self.gpu._copy(entry, values, first)
+
+    def test_a_write_past_the_model_state_is_refused(self):
+        library, count = self.gpu._library, self.gpu._count
+        self.assert_refused(library.elisa_gpu_write, array("f", [0.]) * 2, count - 1, "fewer values than given")
+        self.assert_refused(library.elisa_gpu_write, array("f", [0.]) * 4, NEAR_THE_END, "fewer values than given")
+
+    def test_a_read_needs_room_for_the_whole_model_state(self):
+        library, count = self.gpu._library, self.gpu._count
+        self.assert_refused(library.elisa_gpu_read, array("f", [0.]) * (count - 1), None, "whole model state")
+        self.assert_refused(library.elisa_gpu_read, array("f", [0.]) * (count + 1), None, "whole model state")
+
+    def test_a_copy_past_the_block_buffer_is_refused(self):
+        library = self.gpu._library
+        self.assert_refused(library.elisa_gpu_read_blocks, array("f", [0.]) * 4, NEAR_THE_END, "fewer values")
+        self.assert_refused(library.elisa_gpu_write_blocks, array("f", [0.]) * 4, NEAR_THE_END, "fewer values")
+
+    def test_zeroing_refuses_a_run_outside_the_model_state(self):
+        for ranges in ((self.gpu._count, 1), (0, self.gpu._count + 1), (NEAR_THE_END, 4), (0,)):
+            with self.subTest(ranges=ranges):
+                values, message = (c_uint * len(ranges))(*ranges), create_string_buffer(1024)
+                lent = _gpu._View(_gpu._address(values), len(values))
+                self.assertFalse(self.gpu._library.elisa_gpu_zero(self.gpu._handle, byref(lent), message))
+                self.assertIn("ranges to zero", message.value.decode(errors="replace"))
+
+    def test_copies_that_fit_still_run(self):
+        state = self.gpu.raw_state()
+        self.gpu.set_raw_state(state)
+        self.gpu.reset()
+        self.assertEqual(len(self.gpu.raw_state()), self.gpu._count)
+
+
+@unittest.skipUnless(sys.platform == "darwin" and HOST.exists(), "needs the Metal host; build it with `make metal`")
+class MetalHostFailures(unittest.TestCase):
+    def create(self, source, values=(0., 0., 0., 0.)):
+        host = CDLL(str(HOST))
+        host.elisa_gpu_create.argtypes = [c_char_p, c_void_p, c_void_p]
+        host.elisa_gpu_create.restype = c_void_p
+        message, initial = create_string_buffer(1024), (c_float * len(values))(*values)
+        handle = host.elisa_gpu_create(source, byref(_gpu._View(_gpu._address(initial), len(initial))), message)
+        return handle, message.value.decode(errors="replace")
+
+    def test_source_that_does_not_compile_reports_the_compiler(self):
+        handle, message = self.create(b"this is not a shader")
+        self.assertIsNone(handle)
+        self.assertIn("error", message)
+
+    def test_source_without_the_kernels_is_refused(self):
+        handle, message = self.create(b"kernel void unrelated() {}")
+        self.assertIsNone(handle)
+        self.assertTrue(message)
+
+    def test_an_empty_model_state_is_refused(self):
+        handle, message = self.create(b"kernel void unrelated() {}", ())
+        self.assertIsNone(handle)
+        self.assertIn("at least one value", message)
+
+    def test_kernels_that_do_not_compile_report_the_compiler(self):
+        host = CDLL(str(HOST))
+        host.elisa_gpu_compile.argtypes = [c_char_p, c_void_p]
+        host.elisa_gpu_compile.restype = c_void_p
+        message = create_string_buffer(1024)
+        self.assertIsNone(host.elisa_gpu_compile(b"this is not a shader", message))
+        self.assertIn("error", message.value.decode(errors="replace"))
+
+
+SETTINGS = dict(dt=.1, tau_m=.4, tau_r=.3, eta=.05)
+INPUTS = [[[.5, -.25, 1.]] * 2] * 3
+TARGETS = [[[.25, -.5]] * 2] * 3
+
+
+@unittest.skipUnless(sys.platform == "darwin" and HOST.exists(), "needs the Metal host; build it with `make metal`")
+class SharedKernels(unittest.TestCase):
+    def test_every_trainer_of_the_process_shares_one_compiled_set(self):
+        first = MultilayerGLE.from_widths(2, (3, 4, 2), device="metal")
+        _, _, compiled = _gpu._backend("metal")
+        self.assertIsNotNone(compiled)
+        first.copy()
+        self.assertIs(_gpu._backend("metal")[2], compiled)
+
+    def test_a_trainer_outlives_the_compiled_set_it_was_made_from(self):
+        native, library, shared = _gpu._backend("metal")
+        message = create_string_buffer(1024)
+        own = native.elisa_gpu_compile(_gpu._kernel_source("metal", library), message)
+        self.assertTrue(own, message.value)
+        _gpu._BACKENDS["metal"] = (native, library, own)
+        try:
+            kept = MultilayerGLE.from_widths(2, (3, 4, 2), device="metal")
+        finally:
+            _gpu._BACKENDS["metal"] = (native, library, shared)
+        # The trainer holds its own references, so it trains on after the set is released.
+        native.elisa_gpu_release_compiled(own)
+        reference = MultilayerGLE.from_widths(2, (3, 4, 2), device="metal")
+        self.assertEqual(kept.train(INPUTS, TARGETS, **SETTINGS), reference.train(INPUTS, TARGETS, **SETTINGS))
+        self.assertEqual(kept.state_dict(), reference.state_dict())
+
+
+if __name__ == "__main__":
+    unittest.main()

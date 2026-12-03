@@ -141,10 +141,11 @@ module Kernels:
 
 module Session:
     public:
-        # Returns a trainer handle, or zero with `message` describing the failure.
-        def create(source: cstr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        # A trainer of the model state `initial` holds, or zero with `message` describing the failure.
+        def create(source: cstr, initial: Views::Source&, message: mutable u8&) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return refused(message) if not Views::countable(initial.values)
             pool: uintptr = objc_autoreleasePoolPush()
-            Objc::drained[uintptr](pool, adopt(calloc(1, size_of(Host::Trainer)), source, initial_state, count, message))
+            Objc::drained[uintptr](pool, adopt(calloc(1, size_of(Host::Trainer)), source, initial, message))
 
         """
         Compiles the kernels once for trainers to share. Returns a handle for
@@ -155,9 +156,10 @@ module Session:
             Objc::drained[uintptr](pool, compiled_in(calloc(1, size_of(Host::Compiled)), source, message))
 
         # As `create`, with the device and kernels `compiled` holds; the trainer keeps its own hold on them.
-        def create_compiled(compiled: uintptr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def create_compiled(compiled: uintptr, initial: Views::Source&, message: mutable u8&) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return refused(message) if not Views::countable(initial.values)
             pool: uintptr = objc_autoreleasePoolPush()
-            Objc::drained[uintptr](pool, adopt_compiled(calloc(1, size_of(Host::Trainer)), compiled, initial_state, count, message))
+            Objc::drained[uintptr](pool, adopt_compiled(calloc(1, size_of(Host::Trainer)), compiled, initial, message))
 
         """
         Compiles the block kernels for the trainers later made from
@@ -178,27 +180,29 @@ module Session:
                 close(handle.cast[Host::Trainer&] can Unsafe.PointerCast)
                 free(handle)
 
-        # Copies the packed model state to `destination`. Returns one on success.
-        def read(handle: uintptr, destination: uintptr, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
-            _ = memcpy(destination, Objc::call((handle.cast[Host::Trainer&] can Unsafe.PointerCast).state, "contents"), count.usize() * size_of(f32))
-            1
+        # Copies the packed model state to `destination`, which has room for exactly all of it. Returns one, or zero where it has not.
+        def read(handle: uintptr, destination: mutable Views::Destination&, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "the room given must hold the whole model state") if destination.values.len != trainer.state_count.usize()
+            copied(Views::address(destination.values), Objc::call(trainer.state, "contents"), destination.values.len)
 
-        # Copies `count` values from `source` over the packed model state from value `first` on. Returns one.
-        def write(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
-            _ = memcpy(Objc::call((handle.cast[Host::Trainer&] can Unsafe.PointerCast).state, "contents") + first.usize() * size_of(f32), source, count.usize() * size_of(f32))
-            1
+        # Copies `source` over the packed model state from value `first` on. Returns one, or zero where the state is shorter.
+        def write(handle: uintptr, source: Views::Source&, first: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "the model state holds fewer values than given") if not Views::run_fits(first, source.values.len, trainer.state_count.usize())
+            copied(value_at(trainer.state, first), Views::address(source.values), source.values.len)
 
-        # Copies `count` values of the block buffer, from value `first` on, to `destination`. Returns one, or zero where the buffer is shorter.
-        def read_blocks(handle: uintptr, destination: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+        # Fills `destination` from the block buffer, from value `first` on. Returns one, or zero where the buffer is shorter.
+        def read_blocks(handle: uintptr, destination: mutable Views::Destination&, first: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
             buffer: uintptr = (handle.cast[Host::Trainer&] can Unsafe.PointerCast).blocks
-            return Message::fail(message, "the block buffer holds fewer values than asked for") if Objc::call(buffer, "length") < (first + count).usize() * size_of(f32)
-            copied(destination, Objc::call(buffer, "contents") + first.usize() * size_of(f32), count)
+            return Message::fail(message, "the block buffer holds fewer values than asked for") if not Views::run_fits(first, destination.values.len, value_count(buffer))
+            copied(Views::address(destination.values), value_at(buffer, first), destination.values.len)
 
-        # Copies `count` values from `source` over the block buffer from value `first` on. Returns one, or zero where the buffer is shorter.
-        def write_blocks(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+        # Copies `source` over the block buffer from value `first` on. Returns one, or zero where the buffer is shorter.
+        def write_blocks(handle: uintptr, source: Views::Source&, first: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
             buffer: uintptr = (handle.cast[Host::Trainer&] can Unsafe.PointerCast).blocks
-            return Message::fail(message, "the block buffer holds fewer values than given") if Objc::call(buffer, "length") < (first + count).usize() * size_of(f32)
-            copied(Objc::call(buffer, "contents") + first.usize() * size_of(f32), source, count)
+            return Message::fail(message, "the block buffer holds fewer values than given") if not Views::run_fits(first, source.values.len, value_count(buffer))
+            copied(value_at(buffer, first), Views::address(source.values), source.values.len)
 
         """
         Runs the phases `plan` asks of every block of one chunk of each of
@@ -212,13 +216,15 @@ module Session:
             Objc::drained[i32](pool, BlockRun::run(trainer, layers, Shape::build(layers, layer_count, network_count, trainer.state_count, batch, steps, plan[0].record_layer, plan[0].supervised, Shape::Integration{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: 0.0, weight_keep: weight_keep, alignment: Layout::AlignmentPlan{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0}}), BlockPhases::settled(plan[0], false), inputs, signals, losses, trajectory, message))
 
         """
-        Zeroes `range_count` runs of the packed state. `ranges` holds each
-        run's first value and its length, in turn. Returns one.
+        Zeroes runs of the packed state. `ranges` holds each run's first
+        value and its length, in turn. Returns one, or zero where a run
+        does not lie inside the state.
         """
-        def zero(handle: uintptr, ranges: u32&, range_count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
-            contents: uintptr = Objc::call((handle.cast[Host::Trainer&] can Unsafe.PointerCast).state, "contents")
-            for index in 0..<range_count |status: i32 = 1| -> status:
-                _ = memset(contents + ranges[2 * index].usize() * size_of(f32), 0, ranges[2 * index + 1].usize() * size_of(f32))
+        def zero(handle: uintptr, ranges: Views::Ranges&, message: mutable u8&) -> i32 can[Unsafe.PointerCast]:
+            trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "the ranges to zero must come in pairs, each inside the model state") if not Views::ranges_fit(ranges.values, trainer.state_count)
+            for pair in 0..<ranges.values.len / 2 |status: i32 = 1| -> status:
+                _ = memset(value_at(trainer.state, ranges.values[2 * pair]), 0, ranges.values[2 * pair + 1].usize() * size_of(f32))
 
         """
         Trains `network_count` networks of one shape on one chunk each.
@@ -237,44 +243,58 @@ module Session:
 
     private:
         # Copies `count` values from `source` to `destination`. Returns one.
-        def copied(destination: uintptr, source: uintptr, count: u32) -> i32:
-            _ = memcpy(destination, source, count.usize() * size_of(f32))
+        def copied(destination: uintptr, source: uintptr, count: usize) -> i32:
+            _ = memcpy(destination, source, count * size_of(f32))
             1
 
-        def adopt(handle: uintptr, source: cstr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        # The host address of value `index` of the shared Metal buffer `buffer`.
+        def value_at(buffer: uintptr, index: u32) -> uintptr:
+            Objc::call(buffer, "contents") + index.usize() * size_of(f32)
+
+        # How many values the shared Metal buffer `buffer` holds; none where there is no buffer.
+        def value_count(buffer: uintptr) -> usize:
+            Objc::call(buffer, "length") / size_of(f32)
+
+        # Zero, a creation that failed, with `message` saying why.
+        def refused(message: mutable u8&) -> uintptr:
+            _ = Message::fail(message, "a model state holds at least one value and fewer than 2^32")
+            0
+
+        def adopt(handle: uintptr, source: cstr, initial: Views::Source&, message: mutable u8&) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             if handle == 0:
                 _ = Message::fail(message, "unable to allocate Metal training resources")
                 return 0
-            return handle if open((handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast), source, initial_state, count, message) != 0
+            return handle if open((handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast), source, initial, message) != 0
             destroy(handle)
             0
 
         # `adopt` for a trainer opened with the device and kernels `compiled` holds.
-        def adopt_compiled(handle: uintptr, compiled: uintptr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def adopt_compiled(handle: uintptr, compiled: uintptr, initial: Views::Source&, message: mutable u8&) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             if handle == 0:
                 _ = Message::fail(message, "unable to allocate Metal training resources")
                 return 0
-            return handle if open_compiled((handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast), (compiled.cast[Host::Compiled&] can Unsafe.PointerCast), initial_state, count, message) != 0
+            return handle if open_compiled((handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast), (compiled.cast[Host::Compiled&] can Unsafe.PointerCast), initial, message) != 0
             destroy(handle)
             0
 
-        def open(trainer: mutable Host::Trainer&, source: cstr, initial_state: uintptr, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def open(trainer: mutable Host::Trainer&, source: cstr, initial: Views::Source&, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             trainer.device <- MTLCreateSystemDefaultDevice()
             return Message::fail(message, "no Metal compute device is available") if trainer.device == 0
             failure: mutable uintptr = 0
             trainer.pipelines <- Kernels::load(trainer.device, source, &failure)
-            open_state(trainer, initial_state, count, failure, message)
+            open_state(trainer, initial, failure, message)
 
-        def open_compiled(trainer: mutable Host::Trainer&, compiled: Host::Compiled&, initial_state: uintptr, count: u32, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def open_compiled(trainer: mutable Host::Trainer&, compiled: Host::Compiled&, initial: Views::Source&, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             trainer.device <- Objc::retained(compiled.device)
             trainer.pipelines <- Kernels::retained(compiled.pipelines)
-            open_state(trainer, initial_state, count, 0, message)
+            open_state(trainer, initial, 0, message)
 
-        # Gives a trainer with a device and kernels its queue and state. `failure` explains kernels that did not build.
-        def open_state(trainer: mutable Host::Trainer&, initial_state: uintptr, count: u32, failure: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        # Gives a trainer with a device and kernels its queue and the state `initial` holds. `failure` explains kernels that did not build.
+        def open_state(trainer: mutable Host::Trainer&, initial: Views::Source&, failure: uintptr, message: mutable u8&) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Views::countable(initial.values)
             trainer.queue <- Objc::call(trainer.device, "newCommandQueue")
-            trainer.state <- Objc::send_three(trainer.device, Objc::selector("newBufferWithBytes:length:options:"), initial_state, count.usize() * size_of(f32), MetalNames::STORAGE_SHARED)
-            trainer.state_count <- count
+            trainer.state <- Objc::send_three(trainer.device, Objc::selector("newBufferWithBytes:length:options:"), Views::address(initial.values), initial.values.len * size_of(f32), MetalNames::STORAGE_SHARED)
+            trainer.state_count <- initial.values.len.u32()
             trainer.selectors <- Encoder::selectors()
             1 if is_complete(trainer) else Message::fail_with(message, failure, "unable to allocate Metal training resources")
 
@@ -427,17 +447,17 @@ module Chunk:
             if shape.capture_stride != 0:
                 _ = memcpy(trajectory, float_at(staging, shape.capture_offset), Shape::capture_count(shape).usize() * size_of(f32))
 
-export fn elisa_gpu_create(source: cstr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr = Session::create
+export fn elisa_gpu_create(source: cstr, initial: Views::Source&, message: mutable u8&) -> uintptr = Session::create
 export fn elisa_gpu_destroy(handle: uintptr) -> void = Session::destroy
 export fn elisa_gpu_compile(source: cstr, message: mutable u8&) -> uintptr = Session::compile
-export fn elisa_gpu_create_compiled(compiled: uintptr, initial_state: uintptr, count: u32, message: mutable u8&) -> uintptr = Session::create_compiled
+export fn elisa_gpu_create_compiled(compiled: uintptr, initial: Views::Source&, message: mutable u8&) -> uintptr = Session::create_compiled
 export fn elisa_gpu_release_compiled(compiled: uintptr) -> void = Session::release_compiled
 export fn elisa_gpu_compile_blocks(compiled: uintptr, source: cstr, message: mutable u8&) -> i32 = Session::compile_blocks
-export fn elisa_gpu_write(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::write
-export fn elisa_gpu_read_blocks(handle: uintptr, destination: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::read_blocks
-export fn elisa_gpu_write_blocks(handle: uintptr, source: uintptr, first: u32, count: u32, message: mutable u8&) -> i32 = Session::write_blocks
+export fn elisa_gpu_write(handle: uintptr, source: Views::Source&, first: u32, message: mutable u8&) -> i32 = Session::write
+export fn elisa_gpu_read_blocks(handle: uintptr, destination: mutable Views::Destination&, first: u32, message: mutable u8&) -> i32 = Session::read_blocks
+export fn elisa_gpu_write_blocks(handle: uintptr, source: Views::Source&, first: u32, message: mutable u8&) -> i32 = Session::write_blocks
 export fn elisa_gpu_run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, message: mutable u8&) -> i32 = Session::run_blocks
-export fn elisa_gpu_read(handle: uintptr, destination: uintptr, count: u32, message: mutable u8&) -> i32 = Session::read
-export fn elisa_gpu_zero(handle: uintptr, ranges: u32&, range_count: u32, message: mutable u8&) -> i32 = Session::zero
+export fn elisa_gpu_read(handle: uintptr, destination: mutable Views::Destination&, message: mutable u8&) -> i32 = Session::read
+export fn elisa_gpu_zero(handle: uintptr, ranges: Views::Ranges&, message: mutable u8&) -> i32 = Session::zero
 export fn elisa_gpu_run(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run_one
 export fn elisa_gpu_run_networks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable u8&) -> i32 = Session::run

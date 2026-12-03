@@ -1,0 +1,42 @@
+"""
+Host memory that a caller lends a GPU host, as views that carry their
+length. Each record holds one view, laid out as C lays out a pointer and a
+size_t, so a caller passes a record by reference and the host never reads
+or writes past what was lent. Every GPU host includes this file.
+"""
+
+module Views:
+    public:
+        # Values the caller lends a call to read.
+        struct Source:
+            values: view[f32]
+
+        # Room the caller lends a call to fill.
+        struct Destination:
+            values: mutable view[f32]
+
+        # Runs of a model state the caller names, as pairs of first value and count.
+        struct Ranges:
+            values: view[u32]
+
+        # The most values a model state or a kept copy holds, since the hosts count them in 32 bits.
+        const MOST_VALUES: usize = 4294967295
+
+        # Whether `values` holds a model state or a kept copy: at least one value, and no more than the hosts count.
+        def countable(values: view[f32]) -> bool:
+            values.len != 0 and values.len <= MOST_VALUES
+
+        # The host address of the first of `values`, zero where there are none, for a copy that reads or fills `values.len` of them.
+        def address[Element](values: view[Element]) -> uintptr can[Unsafe.PointerCast]:
+            return 0 if values.len == 0
+            (&values[0]).cast[uintptr] can Unsafe.PointerCast
+
+        # Whether `ranges` holds pairs of first value and count, each inside a model state of `state_count` values.
+        def ranges_fit(ranges: view[u32], state_count: u32) -> bool:
+            return false if ranges.len % 2 != 0
+            for pair in 0..<ranges.len / 2 |fits: bool = true| -> fits:
+                fits <- fits and ranges[2 * pair].u64() + ranges[2 * pair + 1].u64() <= state_count.u64()
+
+        # Whether `count` values from value `first` on lie inside a buffer of `capacity` values.
+        def run_fits(first: u32, count: usize, capacity: usize) -> bool:
+            count <= capacity and first.usize() <= capacity - count

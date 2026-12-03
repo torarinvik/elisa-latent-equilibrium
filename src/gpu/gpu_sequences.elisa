@@ -318,16 +318,10 @@ module SequenceChecks:
             return "each sequence needs its share of the learning rate" if given.shares.len != blocks
             return "each network needs its damping" if given.dampings.len < chunk.network_count.usize()
             return "each sequence needs room for each network's loss" if loss_count < blocks * chunk.network_count.usize()
-            return "the ranges a fresh state zeroes must come in pairs, each inside the model state" if not ranges_fit(given.ranges, state_count)
+            return "the ranges a fresh state zeroes must come in pairs, each inside the model state" if not Views::ranges_fit(given.ranges, state_count)
             return kept_misfit(given.kept, blocks * chunk.batch.usize(), chunk.network_count) if given.kept.batches.len != 0
             return "the frames and signals must fill the chunk" if given.inputs.len != Plan::frame_count(chunk) or given.signals.len != Plan::signal_count(chunk)
             ""
-
-        # Whether `ranges` holds pairs of first value and count, each inside a model state of `state_count` values.
-        def ranges_fit(ranges: view[u32], state_count: u32) -> bool:
-            return false if ranges.len % 2 != 0
-            for pair in 0..<ranges.len / 2 |fits: bool = true| -> fits:
-                fits <- fits and ranges[2 * pair].u64() + ranges[2 * pair + 1].u64() <= state_count.u64()
 
         # What is wrong with kept examples for `samples` samples of one network's sequences; empty where nothing is.
         def kept_misfit(kept: Sequences::Kept, samples: usize, networks: u32) -> sview:
@@ -356,7 +350,7 @@ module SequenceSession:
             return Message::fail(message, "block learning needs the block kernels, which were not loaded") if trainer.kernels.blocks.loaded == 0
             chunk: Layout::ChunkPlan = Plan::build(layers, layer_count, network_count, trainer.state_count, batch, steps, plan[0].record_layer, plan[0].supervised, time[0].dt, time[0].tau_m, time[0].tau_r, time[0].eta, 0.0, time[0].weight_keep, Layout::AlignmentPlan{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0})
             misfit: sview = SequenceChecks::misfit(given[0], found[0].losses.len, chunk, plan[0].length, trainer.state_count)
-            Message::fail(message, misfit) if misfit.len != 0 else reported(message, SequenceRun::run(trainer, layers, chunk, BlockPhases::settled(plan[0], true), given[0], schedule[0], found))
+            Message::fail(message, misfit) if misfit.len != 0 else Message::reported(message, SequenceRun::run(trainer, layers, chunk, BlockPhases::settled(plan[0], true), given[0], schedule[0], found))
 
         # A call's step and time constants, its learning rate before each block's share, and what an update multiplies the weights by first.
         struct Time:
@@ -365,11 +359,5 @@ module SequenceSession:
             tau_r: f32
             eta: f32
             weight_keep: f32
-
-    private:
-        # One where `status` is success, else zero with `message` describing the failure.
-        def reported(message: mutable u8&, status: i32) -> i32 can[Unsafe.PointerCast]:
-            Message::describe(message, status) if status != 0
-            1 if status == 0 else 0
 
 export fn elisa_gpu_train_sequences(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: SequenceSession::Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable u8&) -> i32 = SequenceSession::train

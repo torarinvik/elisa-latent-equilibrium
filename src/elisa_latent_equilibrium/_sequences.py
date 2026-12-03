@@ -11,25 +11,20 @@ each sequence is a call of its own, which ends the same way. The sequences
 come from the host, or the device gathers them from examples it keeps.
 """
 from array import array
-from ctypes import Structure, addressof, byref, c_char_p, c_float, c_size_t, c_uint, c_void_p, cast, create_string_buffer
+from ctypes import Structure, addressof, byref, c_float, c_uint, c_void_p, create_string_buffer
 from numbers import Real
 
 from ._arguments import _finite_fp32, _step_parameters, _weight_keep
 from ._blocks import _STEP, _borrowed, _bounds, _credit_phases, _layer_shapes, _plan, _probe_interval, _settings
 from ._curvature import DevicePreconditioner
 from ._descent import _QUIET_ADAM, _descent, _wanted_moments
-from ._gpu import _pointer
+from ._gpu import _View, _view
 
 
 class _Time(Structure):
     """A call's step and time constants, its learning rate before each sequence's share, and what an update
     multiplies the weights by first, as the backend's `SequenceSession::Time` lays them out."""
     _fields_ = [("dt", c_float), ("tau_m", c_float), ("tau_r", c_float), ("eta", c_float), ("weight_keep", c_float)]
-
-
-class _View(Structure):
-    """Host memory the backend reads or writes, with how many values it holds, as an Elisa `view` lays them out."""
-    _fields_ = [("data", c_void_p), ("len", c_size_t)]
 
 
 class _Kept(Structure):
@@ -303,10 +298,10 @@ def _device_call(gpu, chunk, plan, newton, descent):
     source, batch, steps, time = chunk
     shares, schedule, dampings = newton
     (frames, wanted), kept = source.given()
-    buffers = (frames, wanted, shares, gpu._dynamic, dampings)
-    owners = [None if values is None else _pointer(values) for values in buffers]
-    views = [_View(_address(owner), 0 if values is None else len(values)) for owner, values in zip(owners, buffers)]
-    given = _Given(*views, _Kept() if kept is None else _Kept(*kept[:3], _View(addressof(kept[3]), len(kept[3]))))
+    # Each view with the ctypes object that owns its memory, which stays alive through the call.
+    lent = [_view(values) for values in (frames, wanted, shares, gpu._dynamic, dampings)]
+    given = _Given(*(view for view, _owner in lent),
+                   _Kept() if kept is None else _Kept(*kept[:3], _View(addressof(kept[3]), len(kept[3]))))
     losses = (c_float * (steps // plan.length * gpu.networks))()
     found, error = _Found(_View(addressof(losses), len(losses))), create_string_buffer(1024)
     with gpu._lock:
@@ -319,10 +314,3 @@ def _device_call(gpu, chunk, plan, newton, descent):
             gpu._failed = True
             raise RuntimeError(error.value.decode(errors="replace"))
     return list(losses), found.outcome
-
-
-def _address(owner):
-    """The address of the memory a ctypes object from `_pointer` reads, or zero for none."""
-    if owner is None:
-        return 0
-    return cast(owner, c_void_p).value if isinstance(owner, c_char_p) else addressof(owner)

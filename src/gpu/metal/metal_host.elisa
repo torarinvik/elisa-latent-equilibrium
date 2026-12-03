@@ -7,6 +7,7 @@ a chunk and reading results back are plain copies. This file needs no Elisa
 runtime: it allocates with the C allocator only.
 """
 include "../layout.elisa"
+include "../host_views.elisa"
 include "./objc_runtime.elisa"
 
 extern MTLCreateSystemDefaultDevice() -> uintptr
