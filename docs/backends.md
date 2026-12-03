@@ -357,7 +357,8 @@ each layer. Metal does not tell a host how many threads its device runs at
 once, so a scan's segments are sized for a fixed room of 16,384 threads,
 and each of its threadgroups is as wide as the largest power of two the
 kernel allows, up to 512. The Metal host takes every product in single
-precision.
+precision, so `matrix_precision="half"` and `"plain_half"` run there as
+`"single"` does.
 
 Each call that runs blocks reports the passes it settled on, spans,
 wavefronts or a layer at a time, through an output of its own, which it

@@ -3,9 +3,11 @@ the forward pass's products, which split each layer's inputs in two halves, keep
 plain half precision they read the inputs rounded alone."""
 from math import frexp, ldexp, sin
 import unittest
+from unittest import mock
 
 from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
 from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
+from elisa_latent_equilibrium._gpu_training import _blocks
 
 # Eighty steps make a whole-sequence block long enough to run as a span where the host has spans.
 BATCH, WIDTHS, STEPS = 4, (3, 48, 32, 5), 80
@@ -129,6 +131,16 @@ class MatrixPrecision(unittest.TestCase):
                                              matrix_precision=matrix_precision, **INTEGRATION)
             results.append(list(losses))
         self.assert_close(*results, "losses")
+
+    @unittest.skipUnless(BLOCK_DEVICE == "metal", "only Metal takes every precision as single")
+    def test_metal_spans_take_every_precision_as_single(self):
+        """Spans on Metal take their products in single precision, so half and plain half precision learn exactly as
+        single precision does."""
+        with mock.patch.object(_blocks, "_PASSES", _blocks._SPAN_PASSES):
+            expected = trained("single", optimizer="sgd", eta=.02)
+            for precision in ("half", "plain_half"):
+                with self.subTest(precision=precision):
+                    self.assertEqual(trained(precision, optimizer="sgd", eta=.02), expected)
 
     def test_an_unknown_precision_is_refused(self):
         model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
