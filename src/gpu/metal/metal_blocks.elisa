@@ -112,7 +112,7 @@ module Blocks:
 
         # The forward pass: as a span where the settled plan says so, else a pass with a threadgroup per sample.
         def forward_pass(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            SpanPasses::forward(trainer, move recording, sizes, call) if BlockPhases::spans(plan) else per_sample_forward(trainer, move recording, plan, sizes, call)
+            SpanPasses::forward(trainer, move recording, plan, sizes, call) if BlockPhases::spans(plan) else per_sample_forward(trainer, move recording, plan, sizes, call)
 
         """
         The forward pass with a threadgroup per sample, after a thread per
@@ -162,7 +162,7 @@ module BlockRun:
         def run(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, inputs: uintptr, signals: uintptr, losses: mutable f32&, trajectory: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             return Message::fail(message, "block learning needs the block kernels, which were not compiled") if trainer.pipelines.blocks.per_sample.forward.state == 0
             return Message::fail(message, "a block needs at least one step") if plan.length == 0 or shape.steps == 0
-            return Message::fail(message, "unable to allocate Metal block workspace") if not reserve(trainer, shape, plan, BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan))
+            return Message::fail(message, "unable to allocate Metal block workspace") if not reserve(trainer, layers, shape, plan, BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan))
             stage(trainer, layers, shape, plan, inputs, signals)
             completed: Commands::Buffer[Completed] =
                 committed: Commands::Buffer[Committed] =
@@ -179,11 +179,14 @@ module BlockRun:
         takes the wavefronts where the plan leaves the choice to the host,
         since a wavefront takes each pass of a block in one launch, with no
         matrix products and no pause of the command buffer; a wider one
-        takes spans for long blocks.
+        takes spans for long blocks. A span's products read half-precision
+        operands where the plan asks for that and the device has the
+        kernels that narrow them, else single-precision ones.
         """
         def settled(trainer: Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan) -> BlockHost::Plan:
             fits: bool = plan.passes == BlockHost::Passes.Fastest and fits_wavefronts(trainer, BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan))
-            BlockPhases::settled(BlockHost::Plan{..plan, passes: BlockHost::Passes.Wavefronts if fits else plan.passes}, Kernels::spans_are_built(trainer.device, trainer.pipelines.blocks.spans))
+            products: BlockHost::Products = plan.products if Kernels::halves_are_built(trainer.pipelines.blocks.spans.halves) else BlockHost::Products.Single
+            BlockPhases::settled(BlockHost::Plan{..plan, passes: BlockHost::Passes.Wavefronts if fits else plan.passes, products: products}, Kernels::spans_are_built(trainer.device, trainer.pipelines.blocks.spans))
 
     private:
         # Whether the forward pass and the reverse of networks of `sizes` both fit a wavefront on the trainer's device.
@@ -196,15 +199,28 @@ module BlockRun:
                 Wavefronts::Pass.Wavefront(_): true
                 Wavefronts::Pass.LayerAtATime: false
 
-        # Makes the chunk buffer, the table and the block buffer at least as long as the chunk needs. False if the device has no room.
-        def reserve(trainer: mutable Host::Trainer&, shape: Shape::ChunkShape, plan: BlockHost::Plan, sizes: BlockHost::Sizes) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        # Makes the chunk buffer, the table, the block buffer and a span's scales and halves at least as long as the chunk needs. False if the device has no room.
+        def reserve(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, sizes: BlockHost::Sizes) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             trainer.chunk <- with_room(trainer, trainer.chunk, Shape::byte_count(shape), 0)
             trainer.schedule <- with_room(trainer, trainer.schedule, Blocks::table_bytes(shape, plan), 0)
             # A longer block buffer keeps the tapes as well, so that a call asking for more tapes than the one before, as a reverse after a call that only tapes does, reads what that call taped.
             trainer.blocks <- with_room(trainer, trainer.blocks, BlockBuffer::value_count(sizes).usize() * size_of(f32), BlockBuffer::value_count(sizes).usize() * size_of(f32))
-            trainer.spans.scales <- with_room(trainer, trainer.spans.scales, size_of(f32) if BlockPhases::spans(plan) else 0, 0)
+            spans: SpanRoom = span_room(layers, shape, plan, sizes)
+            trainer.spans.scales <- with_room(trainer, trainer.spans.scales, spans.scales, 0)
+            trainer.spans.halves <- with_room(trainer, trainer.spans.halves, spans.halves, 0)
             reserved: bool = Objc::call(trainer.chunk, "length") >= Shape::byte_count(shape) and Objc::call(trainer.schedule, "length") >= Blocks::table_bytes(shape, plan) and Objc::call(trainer.blocks, "length") >= BlockBuffer::value_count(sizes).usize() * size_of(f32)
-            reserved and (trainer.spans.scales != 0 or not BlockPhases::spans(plan))
+            reserved and Objc::call(trainer.spans.scales, "length") >= spans.scales and Objc::call(trainer.spans.halves, "length") >= spans.halves
+
+        # The bytes a chunk's spans need for their scales and for their halves.
+        struct SpanRoom:
+            scales: usize
+            halves: usize
+
+        # What a chunk of `plan`'s blocks needs for its spans: none without spans, a value of scales for spans in single precision, else the scales of every layer's operands and the halves of every network's narrowed operands, each row of inputs padded.
+        def span_room(layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, sizes: BlockHost::Sizes) -> SpanRoom:
+            return SpanRoom{scales: 0, halves: 0} if not BlockPhases::spans(plan)
+            return SpanRoom{scales: size_of(f32), halves: 0} if not BlockHost::in_half_precision(plan.products)
+            SpanRoom{scales: HalfPlaces::slots_after_layers(sizes.networks, shape.layer_count).usize() * size_of(f32), halves: HalfPlaces::value_count(layers, sizes.networks, shape.layer_count, sizes.steps * sizes.batch, HalfPlaces::InputRows.Padded).usize() * size_of(u16)}
 
         """
         `buffer`, or a new buffer of `bytes` in its place where it is shorter

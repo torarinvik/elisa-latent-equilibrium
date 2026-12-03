@@ -2,27 +2,33 @@
 Matrix products on Metal, which Metal Performance Shaders takes.
 
 Metal Performance Shaders reads a matrix row by row from a Metal buffer:
-its rows and columns, where it starts in the buffer, and how far apart its
-rows start. This module describes the matrices and makes the objects a
-product needs; `Commands::multiply` encodes the product into a command
-buffer between compute encoders, the one place that reaches the command
-buffer itself.
+its rows and columns, where it starts in the buffer, how far apart its rows
+start, and whether it holds single-precision values or halves. A product
+of halves sums in single precision into a single-precision result. This
+module describes the matrices and makes the objects a product needs;
+`Commands::multiply` encodes the product into a command buffer between
+compute encoders, the one place that reaches the command buffer itself.
 """
 include "./objc_runtime.elisa"
 
 extern MPSSupportsMTLDevice(device: uintptr) -> bool
 
-# Metal Performance Shaders' name for this is MPSDataTypeFloat32.
+# Metal Performance Shaders' names for these are MPSDataTypeFloat32 and MPSDataTypeFloat16.
 const module MatrixNames:
     SINGLE: usize = 0x10000020
+    HALF: usize = 0x10000010
 
 module Matrices:
     public:
+        # What a matrix's values are: single-precision values or halves.
+        enum Element:
+            Single
+            Half
+
         """
-        A matrix of single-precision values in the Metal buffer `buffer`:
-        `rows` rows of `columns` values each, the first row `first` values
-        into the buffer and each later row `stride` values after the one
-        before it.
+        A matrix of `element` values in the Metal buffer `buffer`: `rows`
+        rows of `columns` values each, the first row `first` values into the
+        buffer and each later row `stride` values after the one before it.
         """
         struct Matrix:
             buffer: uintptr
@@ -30,6 +36,7 @@ module Matrices:
             rows: u32
             columns: u32
             stride: u32
+            element: Element
 
         # How a product reads one of its two factors: `matrix` as it stands, or its transpose where `transposed`.
         struct Factor:
@@ -48,9 +55,10 @@ module Matrices:
         def transposed(matrix: Matrix) -> Factor:
             Factor{matrix: matrix, transposed: true}
 
-        # Whether `left` times `right` has the shape of `result`, and each matrix's rows end before the next row starts.
+        # Whether `left` times `right` has the shape of `result`, each matrix's rows end before the next row starts, and both factors hold values of one kind while the result holds single-precision values.
         def multipliable(left: Factor, right: Factor, result: Matrix) -> bool:
-            rows_of(left) == result.rows and columns_of(right) == result.columns and columns_of(left) == rows_of(right) and fits(left.matrix) and fits(right.matrix) and fits(result)
+            shaped: bool = rows_of(left) == result.rows and columns_of(right) == result.columns and columns_of(left) == rows_of(right)
+            shaped and fits(left.matrix) and fits(right.matrix) and fits(result) and halves(left.matrix.element) == halves(right.matrix.element) and not halves(result.element)
 
         # A new Metal Performance Shaders kernel that writes `left` times `right` over `result` on `device`, or zero where none could be made; the caller lets go of it.
         def product(device: uintptr, left: Factor, right: Factor, result: Matrix) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -60,8 +68,8 @@ module Matrices:
         # A new Metal Performance Shaders matrix that reads `matrix` from its buffer, or zero where none could be made; the caller lets go of it.
         def described(matrix: Matrix) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires fits(matrix)
-            descriptor: uintptr = Objc::send_four(Objc::class_named("MPSMatrixDescriptor"), Objc::selector("matrixDescriptorWithRows:columns:rowBytes:dataType:"), matrix.rows.usize(), matrix.columns.usize(), matrix.stride.usize() * size_of(f32), MatrixNames::SINGLE)
-            Objc::send_three(Objc::call(Objc::class_named("MPSMatrix"), "alloc"), Objc::selector("initWithBuffer:offset:descriptor:"), matrix.buffer, matrix.first.usize() * size_of(f32), descriptor)
+            descriptor: uintptr = Objc::send_four(Objc::class_named("MPSMatrixDescriptor"), Objc::selector("matrixDescriptorWithRows:columns:rowBytes:dataType:"), matrix.rows.usize(), matrix.columns.usize(), matrix.stride.usize() * bytes_of(matrix.element), name_of(matrix.element))
+            Objc::send_three(Objc::call(Objc::class_named("MPSMatrix"), "alloc"), Objc::selector("initWithBuffer:offset:descriptor:"), matrix.buffer, matrix.first.usize() * bytes_of(matrix.element), descriptor)
 
     private:
         # How many rows a product reads `factor` as having.
@@ -75,3 +83,21 @@ module Matrices:
         # Whether each of the matrix's rows ends before the next one starts.
         def fits(matrix: Matrix) -> bool:
             matrix.rows > 0 and matrix.columns > 0 and matrix.columns <= matrix.stride
+
+        # Whether `element` is a half.
+        def halves(element: Element) -> bool:
+            match element:
+                Element.Single: false
+                Element.Half: true
+
+        # How many bytes one value of `element` takes.
+        def bytes_of(element: Element) -> usize:
+            match element:
+                Element.Single: size_of(f32)
+                Element.Half: size_of(u16)
+
+        # Metal Performance Shaders' name for `element`.
+        def name_of(element: Element) -> usize:
+            match element:
+                Element.Single: MatrixNames::SINGLE
+                Element.Half: MatrixNames::HALF

@@ -127,11 +127,38 @@ module Commands:
         def dispatch(selectors: Host::EncoderSelectors, buffer: Buffer[Recording]&, pipeline: Host::Pipeline, settings: uintptr, bytes: usize, count: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             _ = Objc::send_one(buffer.encoder, selectors.set_pipeline, pipeline.state)
             _ = Objc::send_three(buffer.encoder, selectors.set_bytes, settings, bytes, ArgumentSlots::SETTINGS)
-            _ =
-                threads: Extent = Extent{width: count.usize(), height: 1, depth: 1}
-                group: Extent = Extent{width: (count if count < pipeline.width else pipeline.width).usize(), height: 1, depth: 1}
-                Objc::send_two(buffer.encoder, selectors.dispatch, address_of_extent(&threads), address_of_extent(&group))
-            _ = Objc::send_one(buffer.encoder, selectors.barrier, MetalNames::BARRIER_BUFFERS)
+            ran(selectors, buffer.encoder, pipeline, count)
+
+        # Where a kernel finds one of its buffers: Metal buffer `buffer`, none where it is zero, from `offset` bytes into it on.
+        struct Place:
+            buffer: uintptr
+            offset: usize
+
+        # A kernel's settings: `bytes` bytes at `address`, which it finds at argument `index`.
+        struct Settings:
+            address: uintptr
+            bytes: usize
+            index: usize
+
+        """
+        Records a run of `pipeline` over `count` threads of a kernel whose
+        arguments are not the trainer's buffers: place `index` of `places`
+        at argument `index`, where it has a buffer, and its settings where
+        `settings` says. It then makes its writes visible to the next
+        dispatch and binds the trainer's buffers again where every other
+        kernel finds them.
+        """
+        def launch(trainer: Host::Trainer&, buffer: Buffer[Recording]&, pipeline: Host::Pipeline, places: Place[ARGUMENTS], settings: Settings, count: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            _ = Objc::send_one(buffer.encoder, trainer.selectors.set_pipeline, pipeline.state)
+            for index in 0..<ARGUMENTS:
+                if places[index].buffer != 0:
+                    _ = Objc::send_three(buffer.encoder, trainer.selectors.set_buffer, places[index].buffer, places[index].offset, index.usize())
+            _ = Objc::send_three(buffer.encoder, trainer.selectors.set_bytes, settings.address, settings.bytes, settings.index)
+            ran(trainer.selectors, buffer.encoder, pipeline, count)
+            _ = bound(trainer, buffer.encoder)
+
+        # How many of a kernel's arguments `launch` may bind buffers at.
+        const ARGUMENTS: u32 = 5
 
         # Ends the buffer's encoder and commits the buffer, which the device runs after every buffer committed to the queue before it.
         def commit(buffer: Buffer[Recording]) -> Buffer[Committed]:
@@ -252,6 +279,14 @@ module Commands:
             _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.blocks, 0, ArgumentSlots::BLOCKS)
             _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.spans.scales, 0, ArgumentSlots::SCALES)
             encoder
+
+        # Records a run of `pipeline`, whose arguments are bound, over `count` threads through compute encoder `encoder`, then makes its writes visible to the next dispatch.
+        def ran(selectors: Host::EncoderSelectors, encoder: uintptr, pipeline: Host::Pipeline, count: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            _ =
+                threads: Extent = Extent{width: count.usize(), height: 1, depth: 1}
+                group: Extent = Extent{width: (count if count < pipeline.width else pipeline.width).usize(), height: 1, depth: 1}
+                Objc::send_two(encoder, selectors.dispatch, address_of_extent(&threads), address_of_extent(&group))
+            _ = Objc::send_one(encoder, selectors.barrier, MetalNames::BARRIER_BUFFERS)
 
         # Metal's MTLSize.
         struct Extent:

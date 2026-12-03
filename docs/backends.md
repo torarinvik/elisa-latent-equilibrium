@@ -360,9 +360,22 @@ gradients do not, so the gradient takes one product for each part of
 each layer. Metal does not tell a host how many threads its device runs at
 once, so a scan's segments are sized for a fixed room of 16,384 threads,
 and each of its threadgroups is as wide as the largest power of two the
-kernel allows, up to 512. The Metal host takes every product in single
-precision, so `matrix_precision="half"` and `"plain_half"` run there as
-`"single"` does.
+kernel allows, up to 512.
+
+With `matrix_precision="half"` or `"plain_half"` Metal's spans narrow
+their operands with the same kernels, into the same places, as CUDA's
+([`src/gpu/metal/metal_halves.elisa`](../src/gpu/metal/metal_halves.elisa)).
+Metal Performance Shaders fixes a product's scale when the product is
+encoded, before the device has found the operands' powers of two, so each
+product sums at a scale of one and a dispatch then multiplies its result
+by the two inverse powers. Every network's products share the half
+buffer's first regions, so each network's come one after another. Each
+row of a layer's narrowed inputs, and each part of a row of its weights'
+joined halves, is padded with zeros to a multiple of eight halves, which
+the reported memory counts, so that every forward product sums over a
+multiple of eight terms; the zeros add exactly nothing, whatever the
+matrix library does with the tail of a sum. A device that does not allow
+the narrowing kernels 512 threads a threadgroup keeps single precision.
 
 Each call that runs blocks reports the passes it settled on, spans,
 wavefronts or a layer at a time, through an output of its own, which it

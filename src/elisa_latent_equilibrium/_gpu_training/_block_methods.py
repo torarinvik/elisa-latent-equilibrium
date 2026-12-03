@@ -54,7 +54,7 @@ class BlockMethods:
         its width cubed. Zero, the default, keeps every factor whole.
 
         matrix_precision="half" lets the matrix products of blocks that run
-        as spans on CUDA and ROCm read their operands rounded to half
+        as spans on CUDA, ROCm and Metal read their operands rounded to half
         precision and sum their terms in single precision, so that the
         matrix library may take them on a GPU's half-precision matrix units.
         Each operand is first scaled by a power of two that brings its
@@ -66,8 +66,9 @@ class BlockMethods:
         operand rounded alone, as PyTorch's automatic mixed precision does,
         so its forward products take half as long. The tapes, the scans
         along time and the step stay in single precision. "single" keeps
-        every product in single precision; the other backends take "half"
-        and "plain_half" as "single".
+        every product in single precision. Blocks that run as wavefronts or
+        a layer at a time take no matrix products, so the precision does not
+        change them.
         """
         return train_blocks(self, inputs, targets, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta,
                             boundary=boundary, forgetting=forgetting, whiten=whiten, whiten_cut=whiten_cut,

@@ -15,9 +15,13 @@ pauses the buffer for each layer's products, one for each network, and
 resumes it for the scan that reads them; the device runs everything in the
 order it was encoded. A product reads a tape, and the chunk's frames, as a
 matrix with a row for each step and sample, and a layer's weights as one
-with a row for each of its neurons.
+with a row for each of its neurons. Where a plan asks for half-precision
+products, each network's product reads narrowed copies of its operands
+instead (`metal_halves.elisa`), one network after another; the tapes and
+the scans stay in single precision.
 """
 include "./metal_commands.elisa"
+include "./metal_halves.elisa"
 include "../blocks/block_host.elisa"
 include "../blocks/span_plan.elisa"
 
@@ -69,20 +73,20 @@ module SpanProducts:
             requires split.rows > 0 and split.parts == GradientParts::used(rows, split.rows)
             for part in 0..<split.parts |parted: Commands::Buffer[Between] = move between| -> parted:
                 taken: u32 = split.rows if (part + 1) * split.rows <= rows else rows - part * split.rows
-                parted <- Commands::multiply(trainer.device, move parted, Matrices::transposed(on_tape(trainer, layer.parts.credits + part * split.rows * layer.call.layer.outputs, taken, layer.call.layer.outputs)), Matrices::plain(inputs_of(trainer, layer, below, part * split.rows, taken)), Matrices::Matrix{buffer: trainer.blocks, first: layer.parts.partials + part * parameters, rows: layer.call.layer.outputs, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs})
+                parted <- Commands::multiply(trainer.device, move parted, Matrices::transposed(on_tape(trainer, layer.parts.credits + part * split.rows * layer.call.layer.outputs, taken, layer.call.layer.outputs)), Matrices::plain(inputs_of(trainer, layer, below, part * split.rows, taken)), Matrices::Matrix{buffer: trainer.blocks, first: layer.parts.partials + part * parameters, rows: layer.call.layer.outputs, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs, element: Matrices::Element.Single})
 
     private:
         # A layer's weights, a row of its inputs' weights for each of its neurons.
         def weights_of(trainer: Host::Trainer&, layer: BlockLayout::Layer) -> Matrices::Matrix:
-            Matrices::Matrix{buffer: trainer.state, first: layer.call.layer.weights, rows: layer.call.layer.outputs, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs}
+            Matrices::Matrix{buffer: trainer.state, first: layer.call.layer.weights, rows: layer.call.layer.outputs, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs, element: Matrices::Element.Single}
 
         # A layer's inputs over `rows` rows from row `row` of the block on: the chunk's frames in the first layer, else the taped rates of the layer below.
         def inputs_of(trainer: Host::Trainer&, layer: BlockLayout::Layer, below: BlockLayout::Layer, row: u32, rows: u32) -> Matrices::Matrix:
-            Matrices::Matrix{buffer: trainer.chunk, first: layer.call.input + row * layer.call.layer.inputs, rows: rows, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs} if layer.call.external_input != 0 else on_tape(trainer, below.parts.rates + row * layer.call.layer.inputs, rows, layer.call.layer.inputs)
+            Matrices::Matrix{buffer: trainer.chunk, first: layer.call.input + row * layer.call.layer.inputs, rows: rows, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs, element: Matrices::Element.Single} if layer.call.external_input != 0 else on_tape(trainer, below.parts.rates + row * layer.call.layer.inputs, rows, layer.call.layer.inputs)
 
         # `rows` rows of `columns` values each on the block buffer's tapes, from value `first` on.
         def on_tape(trainer: Host::Trainer&, first: u32, rows: u32, columns: u32) -> Matrices::Matrix:
-            Matrices::Matrix{buffer: trainer.blocks, first: first, rows: rows, columns: columns, stride: columns}
+            Matrices::Matrix{buffer: trainer.blocks, first: first, rows: rows, columns: columns, stride: columns, element: Matrices::Element.Single}
 
 module SpanPasses:
     public:
@@ -94,11 +98,11 @@ module SpanPasses:
         each sample then finishes the output layer, and a scan of the
         samples adds up their losses.
         """
-        def forward(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def forward(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             # The finish writes each step's squared failures on the output layer's tape of credits.
             requires sizes.tapes >= 2 and call.layer_count > 0
             spanned: Commands::Buffer[Recording] = for place in 0..<call.layer_count |layered: Commands::Buffer[Recording] = move recording| -> layered:
-                layered <- multiplied(trainer, move layered, sizes, call, place, Multiply.Drives)
+                layered <- multiplied(trainer, move layered, plan, sizes, call, place, Multiply.Drives)
                 scan(trainer, &layered, trainer.pipelines.blocks.spans.forward, sizes, sizes.batch * width(trainer, call, place), spanned_call(trainer, trainer.pipelines.blocks.spans.forward, sizes, call, place, SpanPlan::ScanKind.Forward))
             BlockLaunch::dispatch(trainer, &spanned, trainer.pipelines.blocks.spans.finish, &call, sizes.networks * call.steps * sizes.batch)
             scan(trainer, &spanned, trainer.pipelines.blocks.spans.loss, sizes, sizes.batch, SpanPlan::with_segments(call, call.layer_count - 1, sizes.networks * sizes.batch, trainer.pipelines.blocks.spans.loss.width, ScanRoom::THREADS, SpanPlan::ScanKind.Loss))
@@ -118,9 +122,9 @@ module SpanPasses:
             requires call.layer_count > 0
             reversed: Commands::Buffer[Recording] = for below_last in 0..<call.layer_count |layered: Commands::Buffer[Recording] = move recording| -> layered:
                 if below_last > 0:
-                    layered <- carried(trainer, move layered, sizes, call, call.layer_count - 1 - below_last, BlockPhases::gradient_in_reverse(plan))
+                    layered <- carried(trainer, move layered, plan, sizes, call, call.layer_count - 1 - below_last)
                 scan(trainer, &layered, trainer.pipelines.blocks.spans.reverse, sizes, sizes.batch * width(trainer, call, call.layer_count - 1 - below_last), reverse_call(trainer, plan, sizes, call, call.layer_count - 1 - below_last))
-            multiplied(trainer, move reversed, sizes, call, 0, Multiply.Gradients) if BlockPhases::gradient_in_reverse(plan) else move reversed
+            multiplied(trainer, move reversed, plan, sizes, call, 0, Multiply.Gradients) if BlockPhases::gradient_in_reverse(plan) else move reversed
 
         """
         Every layer's partial gradients for every network: unless the
@@ -129,7 +133,7 @@ module SpanPasses:
         biases, from the sums the reverse left where it took the weights'.
         """
         def gradient(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            summed: Commands::Buffer[Recording] = move recording if BlockPhases::gradient_in_reverse(plan) else every_gradient(trainer, move recording, sizes, call)
+            summed: Commands::Buffer[Recording] = move recording if BlockPhases::gradient_in_reverse(plan) else every_gradient(trainer, move recording, plan, sizes, call)
             _ =
                 biases: BlockLayout::Call = BlockLayout::Call{..call, span: ScanGroups::Span{..call.span, leaves: ScanGroups::leaving(false, BlockPhases::gradient_in_reverse(plan))}}
                 BlockLaunch::dispatch(trainer, &summed, trainer.pipelines.blocks.spans.bias, &biases, sizes.networks * call.split.parts * sizes.neurons)
@@ -142,27 +146,84 @@ module SpanPasses:
             Carries
             Gradients
 
-        # Pauses the buffer for the products of kind `kind` of every network's layer `place` places above the block's first, and resumes it.
-        def multiplied(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32, kind: Multiply) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        # The products of kind `kind` of every network's layer `place` places above the block's first: in half precision where the plan asks for that, else in single precision between one pause of the buffer and its resumption.
+        def multiplied(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32, kind: Multiply) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            halved(trainer, move recording, plan, sizes, call, place, kind) if BlockHost::in_half_precision(plan.products) else single(trainer, move recording, sizes, call, place, kind)
+
+        # Pauses the buffer for the single-precision products of kind `kind` of every network's layer `place` places above the block's first, and resumes it.
+        def single(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32, kind: Multiply) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             products: Commands::Buffer[Between] = for network in 0..<sizes.networks |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
                 between <- multiply(trainer, move between, call.steps * sizes.batch, call, network, place, kind)
             Commands::resume(trainer, move products)
 
-        # Pauses the buffer for the carry of every network's credits down to the layer `place` places above the block's first and, where `with_gradients`, the partial gradients of the layer above it, whose credits are final; then resumes it.
-        def carried(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32, with_gradients: bool) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        # The half-precision products of kind `kind` of every network's layer `place` places above the block's first, one network after another.
+        def halved(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32, kind: Multiply) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            for network in 0..<sizes.networks |layered: Commands::Buffer[Recording] = move recording| -> layered:
+                layered <- multiply_halves(trainer, move layered, plan, sizes, call, network, place, kind)
+
+        """
+        The carry of every network's credits down to the layer `place` places
+        above the block's first and, where the gradient follows the reverse,
+        the partial gradients of the layer above it, whose credits are final:
+        in half precision where the plan asks for that, one network after
+        another, else between one pause of the buffer and its resumption.
+        """
+        def carried(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires place + 1 < call.layer_count
+            carried_halves(trainer, move recording, plan, sizes, call, place) if BlockHost::in_half_precision(plan.products) else carried_singles(trainer, move recording, sizes, call, place, BlockPhases::gradient_in_reverse(plan))
+
+        # As `carried`, in single precision between one pause of the buffer and its resumption, with the gradients where `with_gradients`.
+        def carried_singles(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32, with_gradients: bool) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             products: Commands::Buffer[Between] = for network in 0..<sizes.networks |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
                 between <- multiply(trainer, move between, call.steps * sizes.batch, call, network, place, Multiply.Carries)
                 if with_gradients:
                     between <- multiply(trainer, move between, call.steps * sizes.batch, call, network, place + 1, Multiply.Gradients)
             Commands::resume(trainer, move products)
 
-        # Pauses the buffer for the partial gradients of every layer of every network, layer by layer, and resumes it.
-        def every_gradient(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        # As `carried`, in half precision, one network after another.
+        def carried_halves(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            for network in 0..<sizes.networks |layered: Commands::Buffer[Recording] = move recording| -> layered:
+                layered <- multiply_halves(trainer, move layered, plan, sizes, call, network, place, Multiply.Carries)
+                if BlockPhases::gradient_in_reverse(plan):
+                    layered <- multiply_halves(trainer, move layered, plan, sizes, call, network, place + 1, Multiply.Gradients)
+
+        # The partial gradients of every layer of every network, layer by layer: in half precision where the plan asks for that, one network after another, else between one pause of the buffer and its resumption.
+        def every_gradient(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires sizes.networks > 0
+            every_gradient_halves(trainer, move recording, plan, sizes, call) if BlockHost::in_half_precision(plan.products) else every_gradient_single(trainer, move recording, sizes, call)
+
+        # As `every_gradient`, in single precision.
+        def every_gradient_single(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             products: Commands::Buffer[Between] = for index in 0..<call.layer_count * sizes.networks |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
                 between <- multiply(trainer, move between, call.steps * sizes.batch, call, index % sizes.networks, index / sizes.networks, Multiply.Gradients)
             Commands::resume(trainer, move products)
+
+        # As `every_gradient`, in half precision.
+        def every_gradient_halves(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            for index in 0..<call.layer_count * sizes.networks |layered: Commands::Buffer[Recording] = move recording| -> layered:
+                layered <- multiply_halves(trainer, move layered, plan, sizes, call, index % sizes.networks, index / sizes.networks, Multiply.Gradients)
+
+        """
+        The half-precision product of kind `kind` for network `network`'s
+        layer `place` places above the block's first. The forward span
+        narrows each layer's inputs and weights, and the reverse span the
+        credits of each layer it carries down from, so the reverse narrows
+        the weights only where the call has no forward pass, and a gradient
+        narrows only what neither did for this call: every input where the
+        call has no forward pass, the first layer's credits, and every
+        layer's credits where the gradient does not follow the carry at
+        once, since the narrowed credits of every layer share one region.
+        """
+        def multiply_halves(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, network: u32, place: u32, kind: Multiply) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            rows: u32 = call.steps * sizes.batch
+            match kind:
+                Multiply.Drives: HalfProducts::drive(trainer, move recording, half_place(trainer, sizes, call, network, place), entry_of(trainer, call, network, place), entry_of(trainer, call, network, place - 1 if place > 0 else place), rows, plan.products)
+                Multiply.Carries: HalfProducts::carry(trainer, move recording, half_place(trainer, sizes, call, network, place + 1), entry_of(trainer, call, network, place), entry_of(trainer, call, network, place + 1), rows, BlockPhases::asks(plan, BlockPhases::TAPES), scanned(trainer, plan, sizes, call, place + 1, network))
+                Multiply.Gradients: HalfProducts::partial_gradients(trainer, move recording, half_place(trainer, sizes, call, network, place), entry_of(trainer, call, network, place), entry_of(trainer, call, network, place - 1 if place > 0 else place), rows, call.split, call.parameters, HalfProducts::Missing{inputs: not BlockPhases::asks(plan, BlockPhases::TAPES), credits: place == 0 or not BlockPhases::gradient_in_reverse(plan)}, scanned(trainer, plan, sizes, call, 0, network) if place == 0 and BlockPhases::gradient_in_reverse(plan) else HalfPlaces::nothing_found())
+
+        # Where network `network`'s layer `layer` places above the block's first keeps its narrowed operands, for blocks as long as the chunk's full ones, each row of its inputs padded.
+        def half_place(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Call, network: u32, layer: u32) -> HalfPlaces::Place can[Unsafe.PointerCast]:
+            HalfPlaces::place_of((Objc::call(trainer.schedule, "contents").cast[BlockLayout::Layer&] can Unsafe.PointerCast), call.first_layer, call.layer_count, network, layer, sizes.steps * sizes.batch, HalfPlaces::InputRows.Padded)
 
         # The product of kind `kind` of `rows` rows for network `network`'s layer `place` places above the block's first, whose neighbours lie beside it in the table.
         def multiply(trainer: Host::Trainer&, between: Commands::Buffer[Between], rows: u32, call: BlockLayout::Call, network: u32, place: u32, kind: Multiply) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -173,14 +234,26 @@ module SpanPasses:
 
         """
         The call of the reverse scan of the layer `place` places above the
-        block's first, which leaves each neuron's credits summed over the
-        steps where the gradient follows the reverse in the same call, for
-        the biases'. The Metal host takes its products in single precision,
-        so the scan leaves no largest magnitudes for a narrowing.
+        block's first. Where the products are in half precision and the
+        scales have room for every network's threadgroups, the scan leaves
+        each threadgroup's largest credit magnitude for the narrowing of the
+        credits that follows it; and where the gradient follows the reverse
+        in the same call, each neuron's credits summed over the steps for
+        the biases'.
         """
         def reverse_call(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32) -> BlockLayout::Call can[Unsafe.PointerCast]:
             spanned: BlockLayout::Call = spanned_call(trainer, trainer.pipelines.blocks.spans.reverse, sizes, call, place, SpanPlan::ScanKind.Reverse)
-            BlockLayout::Call{..spanned, span: ScanGroups::Span{..spanned.span, leaves: ScanGroups::leaving(false, BlockPhases::gradient_in_reverse(plan))}}
+            BlockLayout::Call{..spanned, span: ScanGroups::Span{..spanned.span, leaves: ScanGroups::leaving(BlockHost::in_half_precision(plan.products) and sizes.networks * scan_groups(trainer, sizes, call, place, spanned.span.segments) <= HalfLayout::Slots::LARGEST_BLOCKS, BlockPhases::gradient_in_reverse(plan))}}
+
+        # How many threadgroups one network's reverse scan of the layer `place` places above the block's first takes, in `segments` segments.
+        def scan_groups(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32, segments: u32) -> u32 can[Unsafe.PointerCast]:
+            ScanGroups::count(sizes.batch * width(trainer, call, place), trainer.pipelines.blocks.spans.reverse.width, segments)
+
+        # Where the reverse scan of the layer `place` places above the block's first left network `network`'s threadgroups' largest credit magnitudes, if it left them.
+        def scanned(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, place: u32, network: u32) -> HalfPlaces::Found can[Unsafe.PointerCast]:
+            scan: BlockLayout::Call = reverse_call(trainer, plan, sizes, call, place)
+            groups: u32 = scan_groups(trainer, sizes, call, place, scan.span.segments)
+            HalfPlaces::Found{first: HalfLayout::Slots::SCANNED + network * groups, blocks: groups} if scan.span.leaves.largest != 0 else HalfPlaces::nothing_found()
 
         # The table's entry for network `network`'s layer `place` places above the block's first: the host's own, which shares its memory with the device.
         def entry_of(trainer: Host::Trainer&, call: BlockLayout::Call, network: u32, place: u32) -> BlockLayout::Layer can[Unsafe.PointerCast]:

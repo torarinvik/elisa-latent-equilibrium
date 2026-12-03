@@ -1,6 +1,7 @@
 """Half-precision matrix products in block learning: they learn as single-precision ones do, to half precision, and
 the forward pass's products, which split each layer's inputs in two halves, keep the inputs to single precision; in
-plain half precision they read the inputs rounded alone."""
+plain half precision they read the inputs rounded alone. Only spans take matrix products, so every test here asks for
+spans and checks that the backend took them."""
 from math import frexp, ldexp, sin
 import unittest
 from unittest import mock
@@ -9,7 +10,7 @@ from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
 from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
 from elisa_latent_equilibrium._gpu_training import _blocks
 
-# Eighty steps make a whole-sequence block long enough to run as a span where the host has spans.
+# Eighty steps make a whole-sequence block long enough to run as a span.
 BATCH, WIDTHS, STEPS = 4, (3, 48, 32, 5), 80
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 # A half-precision operand keeps eleven significant bits, so sums of products agree to about one part in a thousand.
@@ -19,17 +20,19 @@ RELATIVE = 5e-3
 SPLIT_RELATIVE = 2e-6
 # The significant bits of a half.
 HALF_BITS = 11
-# Whether the device takes half-precision products; Metal takes every precision as single.
-HALF_PRODUCTS = BLOCK_DEVICE in ("cuda", "rocm")
+# Narrow layers over a short span: a layer of at most sixteen outputs, inputs that are no multiple of four, and a
+# block of eighty rows of steps and samples. Each product's inner sum then has a tail of a few terms past the last
+# multiple of four.
+NARROW_WIDTHS, SHORT_STEPS = (5, 7, 3), 20
 
 
 # Operands this small are subnormal in half precision, where only a few bits remain, unless scaled up first.
 TINY = 1e-6
 
 
-def inputs_of(network=0, size=1.):
-    return [[[size * sin(.7 * step + sample + feature + network) for feature in range(WIDTHS[0])]
-             for sample in range(BATCH)] for step in range(STEPS)]
+def inputs_of(network=0, size=1., steps=STEPS, width=WIDTHS[0]):
+    return [[[size * sin(.7 * step + sample + feature + network) for feature in range(width)]
+             for sample in range(BATCH)] for step in range(steps)]
 
 
 def targets_of(network=0, size=1.):
@@ -52,6 +55,13 @@ def held_by_halves(checkpoint):
                                      for layer in checkpoint["layers"]]}
 
 
+def spanned(gpu):
+    """Fails unless the backend's last call ran its blocks as spans, so that no test here passes on passes that
+    take no matrix products."""
+    if gpu.settled_passes != _blocks._SPAN_PASSES:
+        raise AssertionError(f"asked for spans, the backend took passes {gpu.settled_passes}")
+
+
 def trained(matrix_precision, size=1., **choice):
     """A network's losses and parameters after three whole-sequence updates with products in `matrix_precision`,
     on inputs and targets `size` times the usual."""
@@ -60,11 +70,28 @@ def trained(matrix_precision, size=1., **choice):
         model.reset_state()
         losses.append(model.train_blocks(inputs_of(size=size), targets_of(size=size), block=STEPS, boundary="zero",
                                          matrix_precision=matrix_precision, **choice, **INTEGRATION))
+        spanned(model._gpu)
     return losses, parameters(model.state_dict())
+
+
+def recorded(checkpoint, matrix_precision, layer, size=1., steps=STEPS):
+    """Layer `layer`'s rates over one block of a forward pass from `checkpoint` with products in
+    `matrix_precision`, on inputs `size` times the usual over `steps` steps."""
+    model = MultilayerGLE.from_state_dict(checkpoint, device=BLOCK_DEVICE)
+    width = len(checkpoint["layers"][0]["weights"]) // len(checkpoint["layers"][0]["bias"])
+    rates = model.run_blocks(inputs_of(size=size, steps=steps, width=width), block=steps, record_layer=layer,
+                             matrix_precision=matrix_precision, **INTEGRATION)
+    spanned(model._gpu)
+    return [value for step in rates.tolist() for sample in step for value in sample]
 
 
 @unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
 class MatrixPrecision(unittest.TestCase):
+    def setUp(self):
+        patched = mock.patch.object(_blocks, "_PASSES", _blocks._SPAN_PASSES)
+        patched.start()
+        self.addCleanup(patched.stop)
+
     def assert_close(self, one, other, message, relative=RELATIVE):
         """Each pair of values within `relative` of the larger of the pair's values and the largest value."""
         self.assertEqual(len(one), len(other), msg=message)
@@ -83,6 +110,14 @@ class MatrixPrecision(unittest.TestCase):
                 self.assert_close(losses, expected_losses, "losses")
                 self.assert_close(weights, expected_weights, "parameters")
 
+    def test_half_products_round_their_operands(self):
+        """Half and plain half precision each read rounded operands, so neither learns exactly as single precision
+        does: a backend that took them as single precision would."""
+        expected = trained("single", optimizer="sgd", eta=.02)
+        for precision in ("half", "plain_half"):
+            with self.subTest(precision=precision):
+                self.assertNotEqual(trained(precision, optimizer="sgd", eta=.02)[1], expected[1])
+
     def test_tiny_operands_keep_their_digits(self):
         """Each operand is scaled by a power of two before it is narrowed, so tiny rates and credits keep as many
         bits as larger ones. The gradients are products of two tiny factors, so the learning rate grows by the
@@ -98,29 +133,31 @@ class MatrixPrecision(unittest.TestCase):
         agree far more closely than the eleven bits of one half would allow, for tiny inputs as for usual ones."""
         checkpoint = held_by_halves(MultilayerGLE.from_widths(BATCH, WIDTHS, seed=1).state_dict())
         for size, layer in ((1., 1), (1., 2), (TINY, 2)):
-            recorded = []
-            for matrix_precision in ("half", "single"):
-                model = MultilayerGLE.from_state_dict(checkpoint, device=BLOCK_DEVICE)
-                rates = model.run_blocks(inputs_of(size=size), block=STEPS, record_layer=layer,
-                                         matrix_precision=matrix_precision, **INTEGRATION)
-                recorded.append([value for step in rates.tolist() for sample in step for value in sample])
             with self.subTest(size=size, layer=layer):
-                self.assert_close(*recorded, "rates", SPLIT_RELATIVE)
+                self.assert_close(recorded(checkpoint, "half", layer, size), recorded(checkpoint, "single", layer, size),
+                                  "rates", SPLIT_RELATIVE)
 
-    @unittest.skipUnless(HALF_PRODUCTS, "only CUDA and ROCm take half-precision products")
     def test_a_forward_pass_in_plain_half_precision_records_rates_rounded_to_half_precision(self):
         """Plain half precision reads each layer's inputs rounded to one half, so the rates agree with single
         precision's to half precision, but not to the split inputs' twenty-two bits."""
         checkpoint = held_by_halves(MultilayerGLE.from_widths(BATCH, WIDTHS, seed=1).state_dict())
-        recorded = []
-        for matrix_precision in ("plain_half", "single"):
-            model = MultilayerGLE.from_state_dict(checkpoint, device=BLOCK_DEVICE)
-            rates = model.run_blocks(inputs_of(), block=STEPS, record_layer=2, matrix_precision=matrix_precision,
-                                     **INTEGRATION)
-            recorded.append([value for step in rates.tolist() for sample in step for value in sample])
-        self.assert_close(*recorded, "rates")
-        largest = max(abs(value) for value in recorded[0] + recorded[1])
-        self.assertGreater(max(abs(left - right) for left, right in zip(*recorded)), SPLIT_RELATIVE * largest)
+        plain, single = recorded(checkpoint, "plain_half", 2), recorded(checkpoint, "single", 2)
+        self.assert_close(plain, single, "rates")
+        largest = max(abs(value) for value in plain + single)
+        self.assertGreater(max(abs(left - right) for left, right in zip(plain, single)), SPLIT_RELATIVE * largest)
+
+    def test_narrow_layers_over_a_short_span_sum_every_term(self):
+        """Narrowing scales each operand so that its largest magnitude lies just below a half's largest value, so
+        that the terms of a forward product reach about a billion, far past what a half holds, and the sum must
+        take every one in single precision. Layers of few outputs over a short span, whose inputs are no multiple
+        of four, leave a few terms past the last multiple of four in each sum; each must come out finite and as
+        close to single precision's as the precision allows."""
+        checkpoint = held_by_halves(MultilayerGLE.from_widths(BATCH, NARROW_WIDTHS, seed=3).state_dict())
+        for precision, relative in (("half", SPLIT_RELATIVE), ("plain_half", RELATIVE)):
+            for layer in range(len(NARROW_WIDTHS) - 1):
+                with self.subTest(precision=precision, layer=layer):
+                    self.assert_close(recorded(checkpoint, precision, layer, steps=SHORT_STEPS),
+                                      recorded(checkpoint, "single", layer, steps=SHORT_STEPS), "rates", relative)
 
     def test_each_network_of_a_population_takes_the_precision_it_is_given(self):
         results = []
@@ -129,18 +166,9 @@ class MatrixPrecision(unittest.TestCase):
             losses = population.train_blocks([inputs_of(0), inputs_of(1)], [targets_of(0), targets_of(1)], block=STEPS,
                                              boundary="zero", optimizer="sgd", eta=.02,
                                              matrix_precision=matrix_precision, **INTEGRATION)
+            spanned(population._gpu)
             results.append(list(losses))
         self.assert_close(*results, "losses")
-
-    @unittest.skipUnless(BLOCK_DEVICE == "metal", "only Metal takes every precision as single")
-    def test_metal_spans_take_every_precision_as_single(self):
-        """Spans on Metal take their products in single precision, so half and plain half precision learn exactly as
-        single precision does."""
-        with mock.patch.object(_blocks, "_PASSES", _blocks._SPAN_PASSES):
-            expected = trained("single", optimizer="sgd", eta=.02)
-            for precision in ("half", "plain_half"):
-                with self.subTest(precision=precision):
-                    self.assertEqual(trained(precision, optimizer="sgd", eta=.02), expected)
 
     def test_an_unknown_precision_is_refused(self):
         model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)

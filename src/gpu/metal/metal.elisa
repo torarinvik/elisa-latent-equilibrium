@@ -204,6 +204,7 @@ module Session:
             trainer.queue != 0 and trainer.state != 0 and Kernels::are_built(trainer.pipelines)
 
         def close(trainer: Host::Trainer&) -> void:
+            Objc::release(trainer.spans.halves)
             Objc::release(trainer.spans.scales)
             Objc::release(trainer.blocks)
             Objc::release(trainer.schedule)
@@ -311,7 +312,7 @@ module Chunk:
                 return Message::fail(message, "Metal phase profiling failed") if not Profile::collect(timed, shape, (phase_seconds.cast[mutable f64&] can Unsafe.PointerCast), completed)
             copy_results(Objc::call(trainer.chunk, "contents"), shape, losses, trajectory)
             gpu_seconds[0] <- Commands::seconds_on_device(completed)
-            memory_bytes[0] <- (Objc::call(trainer.state, "length") + Objc::call(trainer.chunk, "length") + Objc::call(trainer.schedule, "length") + Objc::call(trainer.blocks, "length") + Objc::call(trainer.spans.scales, "length")).u64()
+            memory_bytes[0] <- (Objc::call(trainer.state, "length") + Objc::call(trainer.chunk, "length") + Objc::call(trainer.schedule, "length") + Objc::call(trainer.blocks, "length") + Objc::call(trainer.spans.scales, "length") + Objc::call(trainer.spans.halves, "length")).u64()
             1
 
         # Copies each network's loss and recorded rates out of the chunk buffer.

@@ -32,8 +32,7 @@ module BlockHost:
         products also add what rounding each layer's inputs left out, so
         that the rates come close to those of single precision; with
         `PlainHalf` they read the rounded inputs alone, as every other
-        product does, in one product half as long. The Metal host takes all
-        three in single precision.
+        product does, in one product half as long.
         """
         const enum Products of u32:
             Single = 0

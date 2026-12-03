@@ -48,8 +48,9 @@ module Host:
         """
         The pipelines of a block's passes as spans: each layer's scan
         forward, the output layer's finish of every step and its scan of the
-        losses, each layer's scan in reverse, and the biases' share of the
-        gradient. A scan's `width` is the width of each of its threadgroups.
+        losses, each layer's scan in reverse, the biases' share of the
+        gradient, and the narrowings of half-precision products. A scan's
+        `width` is the width of each of its threadgroups.
         """
         struct SpanPipelines:
             forward: mutable Pipeline
@@ -57,6 +58,22 @@ module Host:
             loss: mutable Pipeline
             reverse: mutable Pipeline
             bias: mutable Pipeline
+            halves: mutable HalfPipelines
+
+        """
+        The pipelines of half-precision products' operands and results, the
+        kernels of `blocks/block_halves.elisa`: finding an operand's largest
+        magnitudes, folding them into its power of two, narrowing it,
+        splitting it, and multiplying a result by its operands' inverses.
+        Each one's `width` is HalfLayout::THREADS, which their threadgroups
+        take, or zero where the device does not allow that many.
+        """
+        struct HalfPipelines:
+            largest: mutable Pipeline
+            scale: mutable Pipeline
+            narrow: mutable Pipeline
+            split: mutable Pipeline
+            unscale: mutable Pipeline
 
         """
         The pipelines of a block's forward pass and its reverse with a
@@ -119,11 +136,14 @@ module Host:
         """
         What a block's spans need besides the trainer's other buffers: the
         scales of half-precision products, where a reverse scan may leave
-        its largest credits. The scan is handed them whatever it leaves, so
-        they exist, a value long, from a trainer's first span on.
+        its largest credits, and the halves those products read. The scan is
+        handed the scales whatever it leaves, so they exist, a value long,
+        from a trainer's first span on; the halves exist from its first span
+        with half-precision products on.
         """
         struct SpanBuffers:
             scales: mutable uintptr
+            halves: mutable uintptr
 
         # One model on the device: its queue, the buffers the CPU and GPU share, and the kernels' pipelines.
         struct Trainer:
