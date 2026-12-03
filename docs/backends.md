@@ -123,10 +123,12 @@ and a thread finds its network from its place in the launch.
    ([`src/gpu/blocks/block_wavefront.elisa`](../src/gpu/blocks/block_wavefront.elisa)):
    a thread per neuron, and every layer advances at once, each a step
    behind the layer below. Each tick every layer reads the rates the layer
-   below left in the threadgroup's memory on the tick before, and after a
-   barrier leaves its own in their place, one value per neuron. A block of
-   S steps through L layers then takes S + L − 1 rounds of barriers rather
-   than S × L.
+   below left in the threadgroup's memory on the tick before. Where two
+   ticks' rates of every neuron fit there, the ticks take turns and each
+   neuron leaves its rate as it computes it; a network of more than 512
+   neurons keeps one rate per neuron, which each neuron leaves after the
+   tick's first barrier. A block of S steps through L layers then takes
+   S + L − 1 rounds of barriers rather than S × L.
    Otherwise its threads share out each layer's neurons and meet at a
    barrier before the next layer reads what they wrote, the layer's rates
    passing up through the threadgroup's memory too; a layer wider than 256
