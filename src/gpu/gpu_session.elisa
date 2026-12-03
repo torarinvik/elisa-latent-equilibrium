@@ -352,6 +352,7 @@ module Session:
             status <- Driver::find_kernel(&blocks.newton.fold, blocks.loaded, "newton_fold") if status == 0
             status <- Driver::find_kernel(&blocks.inverse.trace, blocks.loaded, "newton_trace") if status == 0
             status <- Driver::find_kernel(&blocks.inverse.damp, blocks.loaded, "newton_damp") if status == 0
+            status <- Driver::find_kernel(&blocks.inverse.invert, blocks.loaded, "newton_invert") if status == 0
             status <- Driver::find_kernel(&blocks.inverse.mirror, blocks.loaded, "newton_mirror") if status == 0
             status <- Driver::find_kernel(&blocks.calibrate, blocks.loaded, "block_calibrate") if status == 0
             status <- Driver::find_kernel(&blocks.whiten, blocks.loaded, "block_whiten") if status == 0

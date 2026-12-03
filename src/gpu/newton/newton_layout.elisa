@@ -19,6 +19,16 @@ const module NewtonStatuses:
     EACH: u32 = 2
     A_LAYER: u32 = 4
 
+"""
+Who inverts a damped factor: one with fewer than SOLVED_FROM rows a block of
+THREADS threads of the Gauss-Newton kernels, at least one thread a row; a
+larger one the device's solver library, which takes longer to be asked for
+a small inversion than the inversion takes.
+"""
+const module NewtonInversion:
+    SOLVED_FROM: u32 = 256
+    THREADS: u32 = 256
+
 module NewtonLayout:
     public:
         # Which of a layer's gradients a launch writes: the one held for the step, or the one a probe is folded from.

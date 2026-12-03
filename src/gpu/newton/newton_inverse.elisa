@@ -5,8 +5,11 @@ the damping and both factors divided by the share of their final weight
 that their running means have reached. The first inverse with its s is the
 inverse of L over its trace plus d/n on the diagonal, whatever that share
 is, so that is what the solver is given; the second is the share times the
-inverse of R plus d s/m on the diagonal. The solver leaves an inverse in
-the lower triangle, which a kernel then mirrors.
+inverse of R plus d s/m on the diagonal. A factor with fewer than
+NewtonInversion::SOLVED_FROM rows is inverted by a block of threads of its
+own, every narrow factor of a network in one launch; the solver takes each
+larger one and leaves its inverse in the lower triangle, which a kernel then
+mirrors.
 """
 include "std:gpu.elisa"
 include "./newton_kernels.elisa"
@@ -42,7 +45,73 @@ module NewtonInverse:
             if entry.place % entry.size < entry.place / entry.size:
                 curvature[entry.inverse + entry.place] <- curvature[entry.inverse + entry.place / entry.size + entry.place % entry.size * entry.size]
 
+        """
+        Inverts one of the call's network's damped factors in place, where
+        `damp` left it, by Gauss-Jordan elimination, where it has fewer than
+        NewtonInversion::SOLVED_FROM rows. `matrix` counts through the
+        layers, each layer's factor over its neurons first, and a block of
+        threads takes the matrix. Every pivot of a damped factor is
+        positive; where one is not, the factor's first report says so, as
+        the solver's would, so the host inverts the network's factors
+        instead.
+        """
+        def invert(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, matrix: u32) -> void can[Global.Read, Global.Write]:
+            requires call.network < call.networks and matrix < 2 * call.layer_count and Gpu::threads_per_block() >= NewtonInversion::SOLVED_FROM
+            square: Square = square_of(layers, call, matrix)
+            if square.size < NewtonInversion::SOLVED_FROM:
+                positive: bool = for pivot in 0..<square.size |positive: bool = true| -> positive:
+                    can Global{Read, Write}:
+                        positive <- eliminated(curvature, square, pivot) and positive
+                if Gpu::thread_in_block() == 0:
+                    curvature[square.reports] <- 0.0 if positive else 1.0
+                    curvature[square.reports + 1] <- 0.0
+
     private:
+        # One of a layer's damped factors as `invert` takes it: where it starts, how many rows it has, and where its two reports lie.
+        struct Square:
+            start: u32
+            size: u32
+            reports: u32
+
+        # Where shared memory keeps the pivot's row during a round of the elimination, after its column.
+        const ROW: u32 = 512
+
+        def square_of(layers: BlockLayout::Layer&, call: NewtonLayout::Call, matrix: u32) -> Square:
+            parts: NewtonLayout::Parts = NewtonLayout::parts_of(layers, call, call.network, matrix / 2)
+            layer: BlockLayout::Layer = layers[NewtonLayout::place(call, call.network, matrix / 2)]
+            statuses: u32 = NewtonLayout::statuses(call, call.network, matrix / 2)
+            Square{start: parts.left_inverse, size: layer.call.layer.outputs, reports: statuses} if matrix % 2 == 0 else Square{start: parts.right_inverse, size: layer.call.layer.inputs + 1, reports: statuses + NewtonStatuses::EACH}
+
+        """
+        One round of the elimination about the diagonal place `pivot`, the
+        matrix's values column by column: the pivot's column and row are
+        kept in shared memory first, then every thread updates its values.
+        Returns whether the pivot was positive.
+        """
+        def eliminated(curvature: mutable f32&, square: Square, pivot: u32) -> bool can[Global.Read, Global.Write]:
+            requires pivot < square.size and square.size < ROW
+            if Gpu::thread_in_block() < square.size:
+                can Global.Write:
+                    BlockScratch::write(Gpu::thread_in_block(), curvature[square.start + Gpu::thread_in_block() + pivot * square.size])
+                    BlockScratch::write(ROW + Gpu::thread_in_block(), curvature[square.start + pivot + Gpu::thread_in_block() * square.size])
+            Gpu::block_barrier()
+            held: f32 = (BlockScratch::read(pivot) can Global.Read)
+            for taken in 0..<NewtonSums::share(square.size * square.size, Gpu::thread_in_block()) |curvature|:
+                place: u32 = Gpu::thread_in_block() + taken * Gpu::threads_per_block()
+                can Global.Read:
+                    curvature[square.start + place] <- swept(curvature[square.start + place], BlockScratch::read(place % square.size), BlockScratch::read(ROW + place / square.size), held, Sweep{on_row: place % square.size == pivot, on_column: place / square.size == pivot})
+            Gpu::block_barrier()
+            held > 0.0
+
+        # Whether a value lies on the pivot's row, and on its column.
+        struct Sweep:
+            on_row: bool
+            on_column: bool
+
+        # A value after a round about a pivot of `held`, from its own `value`, the value of its row in the pivot's column, `column`, and the value of its column in the pivot's row, `row`.
+        def swept(value: f32, column: f32, row: f32, held: f32, sweep: Sweep) -> f32:
+            1.0 / held if sweep.on_row and sweep.on_column else row / held if sweep.on_row else -column / held if sweep.on_column else value - column * row / held
+
         # One value of one of a layer's two square matrices: where the matrix's inverse starts, how many rows it has, the value's place in it column by column, and which of the layer's factors the matrix is.
         struct Entry:
             inverse: u32
@@ -82,6 +151,12 @@ def newton_mirror_entry(curvature: mutable f32&, call: NewtonLayout::Call, layer
     if Gpu::thread_in_grid() < call.factors:
         NewtonInverse::mirror(curvature, call, layers, Gpu::thread_in_grid())
 
+@callconv(gpu_kernel)
+def newton_invert_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
+    can Global{Read, Write}:
+        NewtonInverse::invert(curvature, call, layers, Gpu::block_in_grid())
+
 export fn newton_trace(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = newton_trace_entry
 export fn newton_damp(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = newton_damp_entry
 export fn newton_mirror(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = newton_mirror_entry
+export fn newton_invert(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = newton_invert_entry

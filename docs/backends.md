@@ -280,16 +280,19 @@ each layer's squared
 step, and another writes the step, bounded, back over the gradient in the
 block buffer, where the block's step phase reads it. After a probe or a
 change of damping the inverses are taken anew, and between those nothing
-of the step crosses to the host. For networks of narrower layers the host
-reads the factors, inverts them damped in double precision, and writes the
-inverses back. Once a layer has 256 neurons or inputs, the device's solver
-library inverts them where they lie: a kernel sums the trace of each
-factor over a layer's neurons, another writes the damped factors where the
-inverses go, the solver takes each one's Cholesky decomposition and its
-inverse in the lower triangle, and a kernel mirrors that triangle. The
-solver's reports stay in the curvature buffer; where one says a damped
-factor was not positive definite in single precision, the host inverts
-that network's factors instead. `learner.curvature` reads the factors from
+of the step crosses to the host. The device inverts the factors where they
+lie ([`src/gpu/newton/newton_inverse.elisa`](../src/gpu/newton/newton_inverse.elisa)):
+a kernel sums the trace of each factor over a layer's neurons, and another
+writes the damped factors where the inverses go. One launch then inverts
+every factor of fewer than 256 rows, a block of threads each, by
+Gauss-Jordan elimination, which needs no pivoting since a damped factor is
+positive definite; asking the solver library for so small an inversion
+takes longer than the inversion. The solver takes each larger factor's
+Cholesky decomposition and its inverse in the lower triangle, and a kernel
+mirrors that triangle. Each inversion's reports stay in the curvature
+buffer; where one says a damped factor was not positive definite in single
+precision, the host reads that network's factors, inverts them damped in
+double precision, and writes the inverses back. `learner.curvature` reads the factors from
 the device when it is asked for them.
 
 ## CUDA and ROCm

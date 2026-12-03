@@ -44,9 +44,8 @@ therefore moves the neurons of a wider one further: when the layers grow
 `k` times wider, divide the bound by the root of `k`.
 
 On CUDA and ROCm the curvature and the step's products stay on the device
-while `damping_floor` is at least 0.001. After a probe or a change of
-damping the host inverts the factors, or, for layers of 256 neurons or
-inputs and more, the device's solver library does; [the backends'
+while `damping_floor` is at least 0.001, and after a probe or a change of
+damping the device inverts the factors too; [the backends'
 notes](backends.md#block-learning) say how.
 
 ## A forward pass in blocks

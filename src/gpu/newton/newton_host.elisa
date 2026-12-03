@@ -49,17 +49,18 @@ module Newton:
 
         """
         Inverts the damped factors of the call's network where the step
-        reads them, with the solver: the trace of each factor over a
-        layer's neurons, the damped factors' copy, the two inversions of
-        every layer, and the inverses' mirroring. What the solver reports
-        of each inversion stays in the curvature buffer.
+        reads them: the trace of each factor over a layer's neurons, the
+        damped factors' copy, one launch that inverts every factor of fewer
+        than NewtonInversion::SOLVED_FROM rows, the solver's inversion of
+        each larger one, and the mirroring of the solver's inverses. What
+        each inversion reports stays in the curvature buffer.
         """
         def invert(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
             requires call.network < call.networks and call.correction > 0.0
-            status: mutable i32 = solving(trainer)
-            status <- BlockStore::reserve(&trainer.workspace.blocks.solver_work, trainer.stream, solver_work(trainer, call).usize(), 0) if status == 0
+            status: mutable i32 = prepared_solver(trainer, call)
             status <- launch(trainer, trainer.kernels.blocks.inverse.trace, call.layer_count, Measure::THREADS, call) if status == 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.damp, Launch::groups(call.factors), KernelThreads::GROUP, call) if status == 0
+            status <- launch(trainer, trainer.kernels.blocks.inverse.invert, 2 * call.layer_count, NewtonInversion::THREADS, call) if status == 0
             for layer in 0..<call.layer_count |status|:
                 status <- invert_layer(trainer, call, layer) if status == 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.mirror, Launch::groups(call.factors), KernelThreads::GROUP, call) if status == 0
@@ -166,6 +167,12 @@ module Newton:
             status: i32 = status_of(Driver::multiply(trainer.matrices, Driver::Operation.Transpose, Driver::Operation.Keep, shape.outputs, shape.outputs, shape.inputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs, at(trainer, shape.parts.worked), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.left), shape.outputs))
             status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Transpose, shape.inputs, shape.inputs, shape.outputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs, at(trainer, shape.parts.worked), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.right), shape.inputs)) if status == 0 else status
 
+        # Zero once the trainer has a solver on its stream with room for its work, where a factor of the call's network is wide enough for the solver.
+        def prepared_solver(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
+            return 0 if widest(trainer, call) < NewtonInversion::SOLVED_FROM
+            status: i32 = solving(trainer)
+            BlockStore::reserve(&trainer.workspace.blocks.solver_work, trainer.stream, solver_work(trainer, call).usize(), 0) if status == 0 else status
+
         # Zero once the trainer has a solver on its stream, made now where it had none.
         def solving(trainer: mutable Host::Trainer&) -> i32:
             return 0 if trainer.solver != 0
@@ -210,14 +217,20 @@ module Newton:
             count: mutable i32 = 0
             count.u32() if Driver::inversion_work(trainer.solver, size, matrix, &count) == 0 and count > 0 else 0
 
-        # The solver inverts a layer's damped factor over its neurons and the one over its inputs in place.
+        # The solver inverts those of a layer's damped factors, over its neurons and over its inputs, that have NewtonInversion::SOLVED_FROM rows or more, in place.
         def invert_layer(trainer: Host::Trainer&, call: NewtonLayout::Call, layer: u32) -> i32 can[Unsafe.PointerCast]:
             over_neurons: i32 = invert_factor(trainer, shape_of(trainer, call, call.network, layer), NewtonLayout::Factor.OverNeurons, NewtonLayout::statuses(call, call.network, layer))
             invert_factor(trainer, shape_of(trainer, call, call.network, layer), NewtonLayout::Factor.OverInputs, NewtonLayout::statuses(call, call.network, layer)) if over_neurons == 0 else over_neurons
 
-        # The solver inverts `factor` of a layer of `shape` in place, its damped copy; `statuses` is where the layer's reports lie.
+        # The solver inverts `factor` of a layer of `shape` in place, its damped copy, where it has NewtonInversion::SOLVED_FROM rows or more; `statuses` is where the layer's reports lie.
         def invert_factor(trainer: Host::Trainer&, shape: Shape, factor: NewtonLayout::Factor, statuses: u32) -> i32:
+            return 0 if rows_of(shape, factor) < NewtonInversion::SOLVED_FROM.i32()
             status_of(Driver::invert(trainer.solver, rows_of(shape, factor), at(trainer, inverse_of(shape, factor)), trainer.workspace.blocks.solver_work.address, trainer.workspace.blocks.solver_work.count.i32(), at(trainer, statuses + reports_of(factor))))
+
+        # The most rows a factor of the call's network has: a layer's neurons, or its inputs with one more for the biases.
+        def widest(trainer: Host::Trainer&, call: NewtonLayout::Call) -> u32 can[Unsafe.PointerCast]:
+            for layer in 0..<call.layer_count |most: u32 = 0| -> most:
+                most <- larger(most, larger(shape_of(trainer, call, call.network, layer).outputs.u32(), shape_of(trainer, call, call.network, layer).inputs.u32()))
 
         # A layer's step: the inverted factor over its inputs times its held gradient, times the inverted factor over its neurons, left as the worked gradient.
         def step_layer(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:

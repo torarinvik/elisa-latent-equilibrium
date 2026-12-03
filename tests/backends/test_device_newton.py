@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 
 from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
-from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE, _blocks, _curvature
+from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE, _blocks
 from elisa_latent_equilibrium._gpu import GPUTraining
 
 ON_DEVICE = BLOCK_DEVICE in ("cuda", "rocm") and importlib.util.find_spec("numpy") is not None
@@ -71,24 +71,25 @@ class DeviceNewton(unittest.TestCase):
                 self.assert_close(weights, expected_weights, 4, "parameters")
 
     def test_the_device_inverts_as_the_host_does(self):
-        """With every width counted as wide enough for the device's solver, whose inverses are single precision."""
+        """The device's inverses are single precision: a block of threads' for narrow factors, the solver's for wide
+        ones."""
         for widths in (WIDTHS, WIDE_WIDTHS):
             for options in ({}, dict(trust=True)):
                 with self.subTest(widths=widths, **options):
-                    with mock.patch.object(_curvature, "DEVICE_INVERSE_WIDTH", 1):
-                        losses, weights, curvature = trained(True, STEPS, widths, **options)
+                    losses, weights, curvature = trained(True, STEPS, widths, **options)
                     expected_losses, expected_weights, expected = trained(False, STEPS, widths, **options)
                     self.assert_close(losses, expected_losses, 5, "losses")
                     self.assert_close(weights, expected_weights, 4, "parameters")
                     for kept, known in zip(curvature.left + curvature.right, expected.left + expected.right):
                         self.assertLess(float(abs(kept - known).max()), 1e-4 * float(abs(known).max()))
 
-    def test_the_host_inverts_what_the_solver_refuses(self):
-        with mock.patch.object(_curvature, "DEVICE_INVERSE_WIDTH", 1), \
-                mock.patch.object(GPUTraining, "invert_curvature", return_value=False) as refused:
-            results = trained(True, STEPS)[:2]
+    def test_the_host_inverts_what_the_device_refuses(self):
+        with mock.patch.object(GPUTraining, "invert_curvature", return_value=False) as refused:
+            losses, weights, _ = trained(True, STEPS)
         self.assertTrue(refused.called)
-        self.assertEqual(results, trained(True, STEPS)[:2])
+        expected_losses, expected_weights, _ = trained(False, STEPS)
+        self.assert_close(losses, expected_losses, 5, "losses")
+        self.assert_close(weights, expected_weights, 4, "parameters")
 
     def test_the_curvature_shows_the_factors_the_device_keeps(self):
         for widths in (WIDTHS, WIDE_WIDTHS):

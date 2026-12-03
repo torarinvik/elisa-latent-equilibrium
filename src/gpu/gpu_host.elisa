@@ -53,10 +53,11 @@ module KernelSets:
             second: mutable uintptr
             fold: mutable uintptr
 
-        # The kernels around the solver's inversion of a network's damped factors: the trace of each factor over a layer's neurons, the damped factors' copy, and the inverses' mirroring.
+        # The kernels of the inversion of a network's damped factors: the trace of each factor over a layer's neurons, the damped factors' copy, the narrow factors' inversion, and the mirroring of the solver's inverses.
         struct Inverse:
             trace: mutable uintptr
             damp: mutable uintptr
+            invert: mutable uintptr
             mirror: mutable uintptr
 
         """
