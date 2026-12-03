@@ -44,21 +44,27 @@ module Blocks:
         Encodes the phases `plan` asks of every block of the chunk, in
         order. A pass a layer at a time and a wavefront record the recorded
         layer's rates in the chunk buffer step by step; a span leaves them on
-        its tape of rates, from where they are copied after each block.
+        its tape of rates, from where they are copied after each block. Each
+        block has an autorelease pool of its own, so that what Metal and
+        Metal Performance Shaders hand out for one block is let go of before
+        the next.
         """
         def encode(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            chunk: Layout::ChunkPlan = plan_of(shape)
-            sizes: BlockHost::Sizes = BlockBuffer::sizes(layers, chunk, plan)
-            for block in 0..<BlockTable::count(chunk, plan) |encoded: Commands::Buffer[Recording] = move recording| -> encoded:
-                encoded <- encode_block(trainer, move encoded, plan, sizes, BlockTable::call_for(chunk, plan, sizes, block))
-                if records_from_tapes(shape, plan):
-                    encoded <- kept_taped_rates(trainer, move encoded, layers, shape, sizes, BlockTable::call_for(chunk, plan, sizes, block), block)
+            sizes: BlockHost::Sizes = BlockBuffer::sizes(layers, plan_of(shape), plan)
+            for block in 0..<BlockTable::count(plan_of(shape), plan) |encoded: Commands::Buffer[Recording] = move recording| -> encoded:
+                encoded <- Objc::drained[Commands::Buffer[Recording]](objc_autoreleasePoolPush(), with_block(trainer, move encoded, layers, shape, plan, sizes, block))
 
         # The most threads a threadgroup of a wavefront's `pipeline` may have: none where the device has no such pipeline.
         def widest(pipeline: Host::Pipeline) -> u32:
             pipeline.width if pipeline.state != 0 else 0
 
     private:
+        # Encodes block `block`'s phases, then copies its recorded rates where a span left them on its tape.
+        def with_block(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, sizes: BlockHost::Sizes, block: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            call: BlockLayout::Block = BlockTable::call_for(plan_of(shape), plan, sizes, block)
+            encoded: Commands::Buffer[Recording] = encode_block(trainer, move recording, plan, sizes, call)
+            kept_taped_rates(trainer, move encoded, layers, shape, sizes, call, block) if records_from_tapes(shape, plan) else move encoded
+
         # Whether the recorded layer's rates are taken from the tapes: a span tapes them and writes nothing to the chunk buffer.
         def records_from_tapes(shape: Shape::ChunkShape, plan: BlockHost::Plan) -> bool:
             shape.capture_stride != 0 and shape.record_layer < shape.layer_count and BlockPhases::spans(plan) and BlockPhases::asks(plan, BlockPhases::TAPES)
