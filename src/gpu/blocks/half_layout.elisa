@@ -85,6 +85,20 @@ module HalfLayout:
             kept: f32
 
         """
+        One unscaling of a product's single-precision result that was summed
+        at a scale of one: the slots of its two operands, by whose inverses'
+        product each of its values is multiplied, and where its `count`
+        values lie, in runs of `run` values, each run starting `stride`
+        values after the one before.
+        """
+        struct Unscaling:
+            first: u32
+            second: u32
+            count: u32
+            run: u32
+            stride: u32
+
+        """
         The scales buffer: from `LARGEST` on, each block of threads' largest
         magnitude as a narrowing finds them; from `SCANNED` on, each block of
         threads' largest magnitude among the credits a reverse scan tapes,

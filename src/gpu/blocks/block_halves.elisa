@@ -30,7 +30,10 @@ known before its values are, as for values within one in magnitude, takes
 inverse in the slot. `alpha` multiplies two operands' inverses, and the
 share of their product a result takes, into the scale a product reads, and
 leaves the share of itself a result keeps where a product that adds to it
-reads it.
+reads it. A host whose matrix library takes a product's scale only as a
+number fixed when the product is recorded multiplies at a scale of one
+instead, and `unscale` then multiplies the result by the two operands'
+inverses.
 
 A matrix's narrowing may pad it (`HalfLayout::Padding`), so that a product
 of padded operands has dimensions the matrix library takes fastest; such a
@@ -175,6 +178,12 @@ module HalfKernels:
             scales[HalfLayout::Slots::PRODUCT_SCALE] <- scales[pairing.first + 1] * scales[pairing.second + 1] * pairing.taken
             scales[HalfLayout::Slots::KEPT] <- pairing.kept
 
+        # Multiplies value `index` of the result `unscaling` describes, summed at a scale of one, by its two operands' inverses.
+        def unscale(scales: f32&, unscaling: HalfLayout::Unscaling, values: mutable f32&, index: u32) -> void can[Global.Read, Global.Write]:
+            requires index < unscaling.count and unscaling.run > 0 and unscaling.stride >= unscaling.run
+            at: u32 = index / unscaling.run * unscaling.stride + index % unscaling.run
+            values[at] <- values[at] * (scales[unscaling.first + 1] * scales[unscaling.second + 1])
+
     private:
         # Which of the operand's values half `index` of its joined rows of `stride` halves holds, `narrowing.count` for one past a row's values.
         def joined_source(narrowing: HalfLayout::Narrowing, index: u32) -> u32:
@@ -231,9 +240,16 @@ def block_half_alpha_entry(scales: mutable f32&, pairing: HalfLayout::Pairing) -
         can Global{Read, Write}:
             HalfKernels::alpha(scales, pairing)
 
+@callconv(gpu_kernel)
+def block_half_unscale_entry(scales: f32&, unscaling: HalfLayout::Unscaling, values: mutable f32&) -> void:
+    if Gpu::thread_in_grid() < unscaling.count:
+        can Global{Read, Write}:
+            HalfKernels::unscale(scales, unscaling, values, Gpu::thread_in_grid())
+
 export fn block_half_largest(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void = block_half_largest_entry
 export fn block_half_scale(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void = block_half_scale_entry
 export fn block_half_narrow(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void = block_half_narrow_entry
 export fn block_half_split(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, joined: mutable f16&) -> void = block_half_split_entry
 export fn block_half_unpad(source: f32&, unpadding: HalfLayout::Unpadding, destination: mutable f32&) -> void = block_half_unpad_entry
 export fn block_half_alpha(scales: mutable f32&, pairing: HalfLayout::Pairing) -> void = block_half_alpha_entry
+export fn block_half_unscale(scales: f32&, unscaling: HalfLayout::Unscaling, values: mutable f32&) -> void = block_half_unscale_entry
