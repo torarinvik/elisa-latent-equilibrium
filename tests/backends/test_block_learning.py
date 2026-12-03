@@ -122,10 +122,10 @@ class BlockLearning(unittest.TestCase):
         try:
             import numpy  # noqa: F401
             whole = dict(optimizer="gauss_newton", eta=1.0, block=STEPS)
-            trusting = dict(whole, trust=True, damping=1.0, damping_floor=0.0, probe_every=1)
+            trusting = dict(whole, trust=True, damping=1.0, damping_floor=0.0, probe_every=1, step_bound=None)
             choices.extend([trusting, dict(trusting, damping_floor=.01, step_bound=.5),
                             dict(trusting, damping_floor=.01, step_bound=.5, probe_every=3),
-                            dict(whole, step_bound=.05, probe_every=1), dict(whole, step_bound=.05)])
+                            dict(whole, step_bound=.05, probe_every=1), dict(whole, eta=10.0)])
         except ImportError:
             pass
         for choice in choices:
