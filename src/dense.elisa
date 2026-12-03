@@ -2,6 +2,7 @@ include "std:elisacore_runtime_concurrency.elisa"
 include "std:elisacore_runtime_prelude.elisa"
 include "std:collections.elisa"
 include "std:elisacore_runtime_strings.elisa"
+include "std:elisacore_math.elisa"
 
 include "./noise.elisa"
 include "./adam.elisa"

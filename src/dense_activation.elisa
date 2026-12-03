@@ -2,9 +2,8 @@
 How a neuron's prospective potential becomes its rate.
 """
 
+# The standard math module binds `expf` and `logf` but not the hyperbolic tangent of an f32.
 extern tanhf(value: f32) -> f32
-extern expf(value: f32) -> f32
-extern logf(value: f32) -> f32
 
 module Activation:
     public:

@@ -5,10 +5,10 @@ learning loop is compiled once for each so that none tests the way per
 weight: plainly along the gradient, through velocities that momentum
 carries from step to step, or by Adam, which divides each parameter's first
 moment by the root of its second. The learning loops take the way as their
-`Carries` argument: zero, one or two.
+`Carries` argument: zero, one or two. Adam's root is the standard math
+module's `sqrtf`, which compiles to the processor's square root and so lets
+a row of weights take their roots together.
 """
-
-extern sqrtf(value: f32) -> f32
 
 # Where a layer keeps what carries its steps from one to the next. Each is empty where the layer keeps none.
 struct Moments:

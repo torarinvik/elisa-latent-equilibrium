@@ -1,8 +1,9 @@
 """Adam: every forward weight and bias moves by its averaged gradient over the root of its averaged square."""
-from math import isclose
+from math import isclose, sqrt
 import os
 from pathlib import Path
 from random import Random
+import struct
 import tempfile
 import unittest
 
@@ -16,6 +17,20 @@ DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
 BETAS = (.8, .99)
 ADAM = dict(optimizer="adam", betas=BETAS, epsilon=1e-6)
 LEARNING = dict(OPTIONS, eta=.01)
+
+
+def f32(value):
+    """`value` rounded to the nearest f32; one rounding after an exact f64 sum, product, quotient or root is the f32 result."""
+    return struct.unpack("f", struct.pack("f", value))[0]
+
+
+def corrected(decay, steps):
+    """Adam's bias correction as the library works it out in f32: the decay's power by repeated squaring."""
+    power, square = 1., f32(decay)
+    for bit in range(32):
+        power = f32(power * square) if steps >> bit & 1 else power
+        square = f32(square * square)
+    return f32(1. / f32(1. - power))
 
 
 class AdamTests(unittest.TestCase):
@@ -121,6 +136,32 @@ class AdamTests(unittest.TestCase):
                     states.append(network.state_dict())
                 self.assertEqual(states[1], states[0])
                 self.assertEqual(states[2], states[0])
+
+    def test_a_cpu_step_takes_adam_roots_and_quotients_rounded_once(self):
+        # Rows of 37 features learn in two pieces of sixteen and an overlapping last piece, whose roots and quotients
+        # the processor takes side by side; the layer of five outputs learns four together and the fifth alone. Each
+        # root and quotient is the f32 nearest the exact one. The step is added to the parameter rounded or fused into
+        # one multiply-add, as Elisa lets a product written in a sum fuse.
+        random = Random(99)
+        widths = (37, 20, 5)
+        layers = [DenseGLE(BATCH, inputs, outputs, [random.uniform(-.5, .5) for _ in range(inputs * outputs)])
+                  for inputs, outputs in zip(widths, widths[1:])]
+        network = MultilayerGLE(layers, device="cpu")
+        inputs, targets = frames(100, widths[0])[:2], frames(101, widths[-1], .5)[:2]
+        # The second step, by which the hidden layer has errors too, moves each parameter by the moments it stores.
+        network.train(inputs[:1], targets[:1], **ADAM, **LEARNING)
+        before = network.state_dict()["layers"]
+        network.train(inputs[1:], targets[1:], **ADAM, **LEARNING)
+        eta, epsilon = f32(LEARNING["eta"]), f32(ADAM["epsilon"])
+        first_correction, second_correction = (corrected(decay, 2) for decay in BETAS)
+        for position, (old, new) in enumerate(zip(before, network.state_dict()["layers"])):
+            self.assertTrue(any(new["velocity"]), position)
+            moments = zip(old["weights"] + old["bias"], new["velocity"], new["second_moment"], new["weights"] + new["bias"])
+            for index, (parameter, first, second, moved) in enumerate(moments):
+                root = f32(sqrt(f32(second * second_correction)))
+                quotient = f32(f32(first * first_correction) / f32(root + epsilon))
+                self.assertIn(moved, (f32(parameter + f32(eta * quotient)), f32(parameter + eta * quotient)),
+                              (position, index))
 
     def test_adam_learns_a_linear_teacher(self):
         random = Random(95)
