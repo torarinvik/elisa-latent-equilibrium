@@ -2,255 +2,258 @@
 The records the dense CPU backend passes between its functions and threads.
 """
 
-law Positive(self: usize) = self > 0
-type Dimension = usize is Positive
+extend DenseLayer:
+    public:
+        struct LayerBuffers:
+            weights: mutable view[f32]
+            bias: mutable view[f32]
+            soma: mutable view[f32]
+            error_state: mutable view[f32]
+            rates: mutable view[f32]
+            errors: mutable view[f32]
+            feedback: mutable view[f32]
+            # What the layer multiplies the network's learning rate and weight decay by; one leaves them as they are, zero freezes the layer.
+            eta_scale: f32
+            # Each forward weight's velocity and then each bias's, which momentum carries from step to step; empty where the layer keeps none.
+            velocity: mutable view[f32]
+            # Each forward weight's and then each bias's average squared gradient, which Adam keeps; empty where the layer keeps none.
+            second_moment: mutable view[f32]
 
-struct LayerBuffers:
-    weights: mutable view[f32]
-    bias: mutable view[f32]
-    soma: mutable view[f32]
-    error_state: mutable view[f32]
-    rates: mutable view[f32]
-    errors: mutable view[f32]
-    feedback: mutable view[f32]
-    # What the layer multiplies the network's learning rate and weight decay by; one leaves them as they are, zero freezes the layer.
-    eta_scale: f32
-    # Each forward weight's velocity and then each bias's, which momentum carries from step to step; empty where the layer keeps none.
-    velocity: mutable view[f32]
-    # Each forward weight's and then each bias's average squared gradient, which Adam keeps; empty where the layer keeps none.
-    second_moment: mutable view[f32]
+        """
+        What sets a layer apart from the plain one: linear neurons, the same time
+        constants throughout the network, and feedback through the transposed
+        forward weights. An empty view keeps the plain behaviour for its part.
+        """
+        struct LayerModel:
+            # One of the kinds `Activation` names.
+            activation: usize
+            # Membrane and prospective time constants, one per neuron.
+            tau_m: view[f32]
+            tau_r: view[f32]
+            # Weights that carry errors to the layer's inputs, stored with inputs as rows.
+            backward: mutable view[f32]
+            # Each error potential's slope at the previous step, one per sample and neuron.
+            error_slope: mutable view[f32]
+            # Weights that Phaseless Alignment Learning aligns to the forward weights, shaped as `backward`.
+            aligned: mutable view[f32]
 
-"""
-What sets a layer apart from the plain one: linear neurons, the same time
-constants throughout the network, and feedback through the transposed
-forward weights. An empty view keeps the plain behaviour for its part.
-"""
-struct LayerModel:
-    # One of the kinds `Activation` names.
-    activation: usize
-    # Membrane and prospective time constants, one per neuron.
-    tau_m: view[f32]
-    tau_r: view[f32]
-    # Weights that carry errors to the layer's inputs, stored with inputs as rows.
-    backward: mutable view[f32]
-    # Each error potential's slope at the previous step, one per sample and neuron.
-    error_slope: mutable view[f32]
-    # Weights that Phaseless Alignment Learning aligns to the forward weights, shaped as `backward`.
-    aligned: mutable view[f32]
+        """
+        How Phaseless Alignment Learning runs. Neurons below a layer with backward
+        weights receive noise of standard deviation `deviation`, and zero turns
+        learning by noise off. The layer's aligned weights learn at `rate` and decay
+        by `decay`. `seed` and `first_step` pick the noise.
+        """
+        struct Alignment:
+            deviation: f32
+            rate: f32
+            decay: f32
+            seed: u32
+            first_step: u32
 
-"""
-Per-step values that learning the backward weights needs. `corrected_m`
-and `corrected_r` hold each neuron's error potential with its second
-difference scaled out by the membrane and by the prospective time constant.
-`pull` holds, per input, how far the backward weights are from carrying the
-error the forward weights imply. `rate_change` holds each neuron's rate less
-its rate at the previous step, and `input_noise` the noise each input's
-neuron received at this step.
-"""
-struct BackwardScratch:
-    corrected_m: mutable view[f32]
-    corrected_r: mutable view[f32]
-    pull: mutable view[f32]
-    rate_change: mutable view[f32]
-    input_noise: mutable view[f32]
+        """
+        How a chunk runs Adam, where `stepping` says it does. Each parameter's first
+        moment decays by the rule's momentum and its second moment by
+        `second_decay`; `epsilon` keeps a step finite where the second moment is
+        zero; and the network took `first_step` Adam steps before the chunk.
+        """
+        struct AdamRule:
+            stepping: bool
+            second_decay: f32
+            epsilon: f32
+            first_step: u32
 
-"""
-How Phaseless Alignment Learning runs. Neurons below a layer with backward
-weights receive noise of standard deviation `deviation`, and zero turns
-learning by noise off. The layer's aligned weights learn at `rate` and decay
-by `decay`. `seed` and `first_step` pick the noise.
-"""
-struct Alignment:
-    deviation: f32
-    rate: f32
-    decay: f32
-    seed: u32
-    first_step: u32
+    private:
+        law Positive(self: usize) = self > 0
+        type Dimension = usize is Positive
 
-"""
-How a chunk runs Adam, where `stepping` says it does. Each parameter's first
-moment decays by the rule's momentum and its second moment by
-`second_decay`; `epsilon` keeps a step finite where the second moment is
-zero; and the network took `first_step` Adam steps before the chunk.
-"""
-struct AdamRule:
-    stepping: bool
-    second_decay: f32
-    epsilon: f32
-    first_step: u32
+        """
+        Per-step values that learning the backward weights needs. `corrected_m`
+        and `corrected_r` hold each neuron's error potential with its second
+        difference scaled out by the membrane and by the prospective time constant.
+        `pull` holds, per input, how far the backward weights are from carrying the
+        error the forward weights imply. `rate_change` holds each neuron's rate less
+        its rate at the previous step, and `input_noise` the noise each input's
+        neuron received at this step.
+        """
+        struct BackwardScratch:
+            corrected_m: mutable view[f32]
+            corrected_r: mutable view[f32]
+            pull: mutable view[f32]
+            rate_change: mutable view[f32]
+            input_noise: mutable view[f32]
 
-# Adam's settings at one step: the rule's, and the bias corrections of that step.
-struct AdamStep:
-    second_decay: f32
-    epsilon: f32
-    first_correction: f32
-    second_correction: f32
+        # Adam's settings at one step: the rule's, and the bias corrections of that step.
+        struct AdamStep:
+            second_decay: f32
+            epsilon: f32
+            first_correction: f32
+            second_correction: f32
 
-"""
-How a step moves each weight: scaled by `keep` first, which is one without
-weight decay, then along its gradient at `learning_rate`. Where the layer
-keeps velocities, the gradient adds to the weight's velocity, which
-`momentum` carries on from the step before, and the weight moves along that,
-or with `nesterov` along the velocity times momentum plus the gradient.
-Where the chunk runs Adam, the velocity is the gradient's first moment, and
-`adam` says how it and the second moment become the step.
-"""
-struct Descent:
-    learning_rate: f32
-    keep: f32
-    momentum: f32
-    nesterov: bool
-    adam: AdamStep
+        """
+        How a step moves each weight: scaled by `keep` first, which is one without
+        weight decay, then along its gradient at `learning_rate`. Where the layer
+        keeps velocities, the gradient adds to the weight's velocity, which
+        `momentum` carries on from the step before, and the weight moves along that,
+        or with `nesterov` along the velocity times momentum plus the gradient.
+        Where the chunk runs Adam, the velocity is the gradient's first moment, and
+        `adam` says how it and the second moment become the step.
+        """
+        struct Descent:
+            learning_rate: f32
+            keep: f32
+            momentum: f32
+            nesterov: bool
+            adam: AdamStep
 
-# How a chunk integrates and learns.
-struct Rule:
-    dt: f32
-    tau_m: f32
-    tau_r: f32
-    eta: f32
-    # The learning rate of the backward weights.
-    eta_backward: f32
-    # What each step multiplies the forward weights by before adding their gradient: one less
-    # eta times the weight decay, so exactly one without decay.
-    weight_keep: f32
-    # What each velocity is multiplied by before a step's gradient is added to it, in layers that keep velocities.
-    momentum: f32
-    # Whether a step moves along the velocity times momentum plus the gradient, which looks one step ahead.
-    nesterov: bool
-    adam: AdamRule
-    vectorized: bool
-    # Whether the last layer is trained on targets instead of driven by error signals.
-    supervised: bool
-    alignment: Alignment
+        # How a chunk integrates and learns.
+        struct Rule:
+            dt: f32
+            tau_m: f32
+            tau_r: f32
+            eta: f32
+            # The learning rate of the backward weights.
+            eta_backward: f32
+            # What each step multiplies the forward weights by before adding their gradient: one less
+            # eta times the weight decay, so exactly one without decay.
+            weight_keep: f32
+            # What each velocity is multiplied by before a step's gradient is added to it, in layers that keep velocities.
+            momentum: f32
+            # Whether a step moves along the velocity times momentum plus the gradient, which looks one step ahead.
+            nesterov: bool
+            adam: AdamRule
+            vectorized: bool
+            # Whether the last layer is trained on targets instead of driven by error signals.
+            supervised: bool
+            alignment: Alignment
 
-"""
-A chunk of frames: one step's inputs and signals after another, the rates
-of layer `record_layer` to record after each step, or none past the last
-layer, and how the network integrates and learns.
-"""
-struct Chunk:
-    inputs: view[f32]
-    signals: view[f32]
-    trajectory: mutable view[f32]
-    record_layer: usize
-    batch: Dimension
-    steps: Dimension
-    rule: Rule
+        """
+        A chunk of frames: one step's inputs and signals after another, the rates
+        of layer `record_layer` to record after each step, or none past the last
+        layer, and how the network integrates and learns.
+        """
+        struct Chunk:
+            inputs: view[f32]
+            signals: view[f32]
+            trajectory: mutable view[f32]
+            record_layer: usize
+            batch: Dimension
+            steps: Dimension
+            rule: Rule
 
-# One step's share of a chunk: which step it is, and whether it is the chunk's last.
-struct Frame:
-    inputs: view[f32]
-    signals: view[f32]
-    step: usize
-    final_step: bool
+        # One step's share of a chunk: which step it is, and whether it is the chunk's last.
+        struct Frame:
+            inputs: view[f32]
+            signals: view[f32]
+            step: usize
+            final_step: bool
 
-# The memory a network's steps work in besides its layers, made once per chunk.
-struct StepMemory:
-    transposed: mutable view[f32]
-    drives: mutable view[f32]
-    backward: BackwardScratch
-    # One entry per sample, filled when the last layer is trained on targets.
-    squared_errors: mutable view[f64]
-    # Whether the workers sweep the whole network in each phase, which gives every layer drive memory of its own.
-    sweeps: bool
+        # The memory a network's steps work in besides its layers, made once per chunk.
+        struct StepMemory:
+            transposed: mutable view[f32]
+            drives: mutable view[f32]
+            backward: BackwardScratch
+            # One entry per sample, filled when the last layer is trained on targets.
+            squared_errors: mutable view[f64]
+            # Whether the workers sweep the whole network in each phase, which gives every layer drive memory of its own.
+            sweeps: bool
 
-"""
-What one layer's step needs of Phaseless Alignment Learning. `scale` is the
-noise one count of a drawn integer is worth, or zero where learning by noise
-is off. The layer's own neurons receive noise from stream `key` when `noisy`,
-which they do below a layer with backward weights. `input_key` is the stream
-of the layer below, whose neurons are the layer's inputs.
-"""
-struct AlignmentStep:
-    scale: f32
-    rate: f32
-    decay: f32
-    noisy: bool
-    key: u32
-    input_key: u32
-    # False for the first layer, whose inputs are data and receive no noise.
-    inputs_noisy: bool
+        """
+        What one layer's step needs of Phaseless Alignment Learning. `scale` is the
+        noise one count of a drawn integer is worth, or zero where learning by noise
+        is off. The layer's own neurons receive noise from stream `key` when `noisy`,
+        which they do below a layer with backward weights. `input_key` is the stream
+        of the layer below, whose neurons are the layer's inputs.
+        """
+        struct AlignmentStep:
+            scale: f32
+            rate: f32
+            decay: f32
+            noisy: bool
+            key: u32
+            input_key: u32
+            # False for the first layer, whose inputs are data and receive no noise.
+            inputs_noisy: bool
 
-# Everything one step of one layer reads and writes.
-struct LayerStep:
-    layer: LayerBuffers
-    model: LayerModel
-    scratch: BackwardScratch
-    transposed: mutable view[f32]
-    # Where a layer that keeps transposed weights writes its drives ahead of its neurons, else empty.
-    drives: mutable view[f32]
-    inputs: view[f32]
-    signals: view[f32]
-    # One entry per sample, filled when the layer is trained on targets.
-    squared_errors: mutable view[f64]
-    batch: Dimension
-    width: usize
-    outputs: usize
-    rule: Rule
-    # How the step moves the layer's forward weights and biases.
-    descent: Descent
-    # Whether this layer is trained on targets, which only the last layer of a supervised chunk is.
-    supervised: bool
-    # False where nothing reads the layer's feedback before the next step overwrites it.
-    feeds_back: bool
-    # Whether the workers sweep the whole network, so the layer sums its drives with each run of samples, not in a phase of its own.
-    sweeps: bool
-    alignment: AlignmentStep
+        # Everything one step of one layer reads and writes.
+        struct LayerStep:
+            layer: LayerBuffers
+            model: LayerModel
+            scratch: BackwardScratch
+            transposed: mutable view[f32]
+            # Where a layer that keeps transposed weights writes its drives ahead of its neurons, else empty.
+            drives: mutable view[f32]
+            inputs: view[f32]
+            signals: view[f32]
+            # One entry per sample, filled when the layer is trained on targets.
+            squared_errors: mutable view[f64]
+            batch: Dimension
+            width: usize
+            outputs: usize
+            rule: Rule
+            # How the step moves the layer's forward weights and biases.
+            descent: Descent
+            # Whether this layer is trained on targets, which only the last layer of a supervised chunk is.
+            supervised: bool
+            # False where nothing reads the layer's feedback before the next step overwrites it.
+            feeds_back: bool
+            # Whether the workers sweep the whole network, so the layer sums its drives with each run of samples, not in a phase of its own.
+            sweeps: bool
+            alignment: AlignmentStep
 
-"""
-The items `0` up to `stop` of one phase, in runs of `length`. `taken` is
-the address of the count of runs workers have taken so far.
-"""
-struct Runs:
-    taken: uintptr
-    length: usize
-    stop: usize
+        """
+        The items `0` up to `stop` of one phase, in runs of `length`. `taken` is
+        the address of the count of runs workers have taken so far.
+        """
+        struct Runs:
+            taken: uintptr
+            length: usize
+            stop: usize
 
-"""
-A chunk that `thread_count` workers step together. `layers` and `models` are
-the addresses of the network's LayerBuffers and LayerModel arrays, and
-`even_taken` and `odd_taken` those of the run counters that even and odd
-phases take runs from. The workers meet at `barrier` between phases, and
-the first leaves the chunk's summed squared error in `total`.
-"""
-struct ChunkWork:
-    layers: uintptr
-    models: uintptr
-    memory: StepMemory
-    chunk: Chunk
-    thread_count: usize
-    barrier: Barrier
-    even_taken: uintptr
-    odd_taken: uintptr
-    total: mutable view[f64]
+        """
+        A chunk that `thread_count` workers step together. `layers` and `models` are
+        the addresses of the network's LayerBuffers and LayerModel arrays, and
+        `even_taken` and `odd_taken` those of the run counters that even and odd
+        phases take runs from. The workers meet at `barrier` between phases, and
+        the first leaves the chunk's summed squared error in `total`.
+        """
+        struct ChunkWork:
+            layers: uintptr
+            models: uintptr
+            memory: StepMemory
+            chunk: Chunk
+            thread_count: usize
+            barrier: Barrier
+            even_taken: uintptr
+            odd_taken: uintptr
+            total: mutable view[f64]
 
-# Worker number `worker` of the ChunkWork at address `work`.
-struct ChunkWorker:
-    work: uintptr
-    worker: usize
+        # Worker number `worker` of the ChunkWork at address `work`.
+        struct ChunkWorker:
+            work: uintptr
+            worker: usize
 
-# How far a worker has come through a chunk: the phases it has passed and the squared error it has summed.
-struct Walk:
-    phase: usize
-    total: f64
+        # How far a worker has come through a chunk: the phases it has passed and the squared error it has summed.
+        struct Walk:
+            phase: usize
+            total: f64
 
-# Eight neurons' trace after one step: their prospective values and their state.
-struct MovedLanes:
-    prospective: f32[8]
-    state: f32[8]
+        # Eight neurons' trace after one step: their prospective values and their state.
+        struct MovedLanes:
+            prospective: f32[8]
+            state: f32[8]
 
-"""
-Networks of one shape, each with its own chunk. `layers` and `models` are
-the addresses of their LayerBuffers and LayerModel arrays.
-"""
-struct PopulationRun:
-    layers: uintptr
-    models: uintptr
-    layer_count: usize
-    network_count: Dimension
-    inputs: view[f32]
-    targets: view[f32]
-    losses: mutable view[f64]
-    batch: usize
-    steps: usize
-    rule: Rule
+        """
+        Networks of one shape, each with its own chunk. `layers` and `models` are
+        the addresses of their LayerBuffers and LayerModel arrays.
+        """
+        struct PopulationRun:
+            layers: uintptr
+            models: uintptr
+            layer_count: usize
+            network_count: Dimension
+            inputs: view[f32]
+            targets: view[f32]
+            losses: mutable view[f64]
+            batch: usize
+            steps: usize
+            rule: Rule

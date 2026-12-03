@@ -7,36 +7,36 @@ registers until the last row is in. Each total still adds its rows one by
 one in order, so the bits match the one-at-a-time path.
 """
 
-# Where four runs of totals, the rows added to them and the rows' factors sit.
-struct FourTotals:
-    # From the start of one run of totals to the next.
-    total_stride: usize
-    # From the start of one row to the next.
-    row_stride: usize
-    row_count: usize
-    # From the first factor of one run to the first factor of the next.
-    scale_stride: usize
-    # From one row's factor to the next row's, within a run.
-    scale_step: usize
-
-# Neighbouring outputs whose weights learn together, four or a panel of sixteen, and what they learn from.
-struct OutputGroup:
-    weights: mutable view[f32]
-    # Empty where the layer keeps no transposed copy of its weights.
-    transposed: mutable view[f32]
-    # What carries the steps of the layer's weights, empty where it keeps nothing.
-    moments: Moments
-    errors: view[f32]
-    inputs: view[f32]
-    batch_size: Dimension
-    input_count: usize
-    output_count: usize
-    # The first of the group.
-    output: usize
-    descent: Descent
-
 extend DenseLayer:
     private:
+        # Where four runs of totals, the rows added to them and the rows' factors sit.
+        struct FourTotals:
+            # From the start of one run of totals to the next.
+            total_stride: usize
+            # From the start of one row to the next.
+            row_stride: usize
+            row_count: usize
+            # From the first factor of one run to the first factor of the next.
+            scale_stride: usize
+            # From one row's factor to the next row's, within a run.
+            scale_step: usize
+
+        # Neighbouring outputs whose weights learn together, four or a panel of sixteen, and what they learn from.
+        struct OutputGroup:
+            weights: mutable view[f32]
+            # Empty where the layer keeps no transposed copy of its weights.
+            transposed: mutable view[f32]
+            # What carries the steps of the layer's weights, empty where it keeps nothing.
+            moments: Moments
+            errors: view[f32]
+            inputs: view[f32]
+            batch_size: Dimension
+            input_count: usize
+            output_count: usize
+            # The first of the group.
+            output: usize
+            descent: Descent
+
         # The most positions of each run the kernel keeps in registers.
         const BLOCK_LANES: usize = 16
         # How many runs share each row.

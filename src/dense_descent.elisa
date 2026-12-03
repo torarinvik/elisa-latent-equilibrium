@@ -10,15 +10,15 @@ module's `sqrtf`, which compiles to the processor's square root and so lets
 a row of weights take their roots together.
 """
 
-# Where a layer keeps what carries its steps from one to the next. Each is empty where the layer keeps none.
-struct Moments:
-    # The velocities, which are the gradients' first moments under Adam.
-    velocity: mutable view[f32]
-    # Adam's average squared gradients.
-    second: mutable view[f32]
-
 extend DenseLayer:
     private:
+        # Where a layer keeps what carries its steps from one to the next. Each is empty where the layer keeps none.
+        struct Moments:
+            # The velocities, which are the gradients' first moments under Adam.
+            velocity: mutable view[f32]
+            # Adam's average squared gradients.
+            second: mutable view[f32]
+
         const PLAIN_DESCENT: usize = 0
         const MOMENTUM_DESCENT: usize = 1
         const ADAM_DESCENT: usize = 2

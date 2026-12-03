@@ -10,20 +10,20 @@ its network has summed so far, so every network adds its errors in the order
 it would alone, and who stepped which piece never changes the bits.
 """
 
-# A population's networks, cut into pieces that workers claim one at a time.
-struct PieceWork:
-    # The address of the PopulationRun.
-    run: uintptr
-    # Two counts per network: whether a worker holds it, and how many of its pieces are done.
-    progress: mutable darray[i64]
-    # Each network's squared error so far.
-    totals: mutable view[f64]
-    piece_steps: Dimension
-    # How many pieces each network's chunk has.
-    piece_count: usize
-
 extend DenseLayer:
     private:
+        # A population's networks, cut into pieces that workers claim one at a time.
+        struct PieceWork:
+            # The address of the PopulationRun.
+            run: uintptr
+            # Two counts per network: whether a worker holds it, and how many of its pieces are done.
+            progress: mutable darray[i64]
+            # Each network's squared error so far.
+            totals: mutable view[f64]
+            piece_steps: Dimension
+            # How many pieces each network's chunk has.
+            piece_count: usize
+
         # How many steps one piece of a network's chunk covers.
         const PIECE_STEPS: usize = 4
 
