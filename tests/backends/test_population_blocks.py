@@ -83,7 +83,13 @@ class PopulationBlocks(unittest.TestCase):
     def test_each_network_takes_gauss_newton_steps_as_it_would_alone(self):
         """Each network probes with its own noise, keeps its own curvature, and the trust region judges it alone,
         whether the population's sequences come as lists or as one packed buffer."""
-        setting = dict(block=4, eta=1.0, optimizer="gauss_newton", damping_floor=.01, step_bound=.5, probe_seed=3)
+        trusting = dict(block=4, eta=1.0, optimizer="gauss_newton", trust=True, damping=1.0, step_bound=.5,
+                        probe_seed=3)
+        for setting in (trusting, dict(block=4, eta=1.0, optimizer="gauss_newton", step_bound=.5, probe_seed=3)):
+            with self.subTest(trust=setting.get("trust", False)):
+                self.assert_networks_step_as_alone(setting)
+
+    def assert_networks_step_as_alone(self, setting):
         population, from_buffers = GLEPopulation(members(), device="metal"), GLEPopulation(members(), device="metal")
         alone = [MultilayerGLE.from_state_dict(member.state_dict(), device="metal") for member in members()]
         inputs, targets = [inputs_of(n) for n in range(NETWORKS)], [targets_of(n) for n in range(NETWORKS)]
@@ -102,7 +108,6 @@ class PopulationBlocks(unittest.TestCase):
         learners = [model._block_learner for model in alone]
         self.assertEqual(population._block_learner.accepted, sum(learner.accepted for learner in learners))
         self.assertEqual(population._block_learner.rejected, sum(learner.rejected for learner in learners))
-
 
 if __name__ == "__main__":
     unittest.main()

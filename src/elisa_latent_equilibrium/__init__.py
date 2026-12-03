@@ -380,8 +380,8 @@ class MultilayerGLE(NetworkWorkflow):
 
     def train_blocks(self, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary="calibrated", forgetting=0.99,
                      whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
-                     nesterov=False, betas=None, epsilon=None, damping=1.0, curvature_decay=0.95, trust=True,
-                     probe_seed=0, probe_every=1, damping_floor=0.0, step_bound=None):
+                     nesterov=False, betas=None, epsilon=None, damping=0.01, curvature_decay=0.95, trust=False,
+                     probe_seed=0, probe_every=4, damping_floor=0.01, step_bound=None):
         """Train on targets with exact credit over blocks of `block` steps, on a GPU. Returns mean squared error.
 
         The weights stay still while a block is taped. The exact reverse of
@@ -407,12 +407,15 @@ class MultilayerGLE(NetworkWorkflow):
         optimizer="gauss_newton" divides each layer's gradient by a
         Kronecker-factored Gauss-Newton matrix, estimated from one probe
         every probe_every blocks with running means that decay by
-        curvature_decay, and damped by damping. With trust, a step is kept only where it lowers
-        its block's loss; the damping halves after a kept step, down to
-        damping_floor, and quadruples after a refused one. Where the root
-        mean square of a layer's step, before eta, exceeds step_bound, the
-        step is scaled down to it. It needs NumPy. The layers must have no
-        backward weights.
+        curvature_decay, and damped by damping, relative to the mean
+        curvature and never below damping_floor. With trust, each block is
+        replayed and its step kept only where it lowers the block's loss;
+        the damping halves after a kept step, down to damping_floor, and
+        quadruples after a refused one. Without trust the damping stays as
+        it starts. Where the root mean square of a layer's step, before
+        eta, exceeds step_bound, the step is scaled down to it, so that eta
+        times step_bound is the most a layer moves per block. It needs
+        NumPy. The layers must have no backward weights.
         """
         return train_blocks(self, inputs, targets, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta,
                             boundary=boundary, forgetting=forgetting, whiten=whiten, whiten_cut=whiten_cut,

@@ -357,10 +357,9 @@ model = MultilayerGLE.from_widths(32, (1, 53, 53, 10), output_activation="softma
 model.reset_state()
 loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=0.05, eta=0.002,
                           optimizer="adam")
-# Gauss-Newton steps without the replay, probing every fourth block.
+# Gauss-Newton steps, each layer's step bounded, the curvature probed every fourth block.
 loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=0.05, eta=1.0,
-                          optimizer="gauss_newton", damping=0.01, damping_floor=0.01,
-                          step_bound=0.005, trust=False, probe_every=4)
+                          optimizer="gauss_newton", step_bound=0.005)
 ```
 
 [Block learning](docs/block_learning.md) describes every setting: the
