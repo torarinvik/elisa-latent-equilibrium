@@ -54,6 +54,10 @@ module Blocks:
                 if records_from_tapes(shape, plan):
                     encoded <- kept_taped_rates(trainer, move encoded, layers, shape, sizes, BlockTable::call_for(chunk, plan, sizes, block), block)
 
+        # The most threads a threadgroup of a wavefront's `pipeline` may have: none where the device has no such pipeline.
+        def widest(pipeline: Host::Pipeline) -> u32:
+            pipeline.width if pipeline.state != 0 else 0
+
     private:
         # Whether the recorded layer's rates are taken from the tapes: a span tapes them and writes nothing to the chunk buffer.
         def records_from_tapes(shape: Shape::ChunkShape, plan: BlockHost::Plan) -> bool:
@@ -140,10 +144,6 @@ module Blocks:
             dispatch(trainer, &recording, trainer.pipelines.blocks.gradient, &call, sizes.networks * sizes.tiles * GradientTiles::PARTS * trainer.pipelines.blocks.gradient.width)
             (move recording)
 
-        # The most threads a threadgroup of a wavefront's `pipeline` may have: none where the device has no such pipeline.
-        def widest(pipeline: Host::Pipeline) -> u32:
-            pipeline.width if pipeline.state != 0 else 0
-
         # Launches whole threadgroups, as many as hold `threads` threads.
         def dispatch(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, call: BlockLayout::Block&, threads: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             BlockLaunch::dispatch(trainer, recording, pipeline, call, threads)
@@ -172,14 +172,28 @@ module BlockRun:
             Commands::finished(move completed, status)
 
         """
-        `plan` with its passes settled for the trainer: as spans only where
-        the plan asks for them, the trainer has their kernels and Metal
-        Performance Shaders takes products on its device.
+        `plan` with its passes settled for the trainer and the chunk
+        `shape` of networks of `layers`. Spans need their kernels and Metal
+        Performance Shaders on the device. A network that fits a wavefront
+        takes the wavefronts where the plan leaves the choice to the host,
+        since they beat spans at such widths; a wider one takes spans for
+        long blocks.
         """
-        def settled(trainer: Host::Trainer&, plan: BlockHost::Plan) -> BlockHost::Plan:
-            BlockPhases::settled(plan, plan.passes == BlockHost::Passes.Spans and Kernels::spans_are_built(trainer.device, trainer.pipelines.blocks.spans))
+        def settled(trainer: Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan) -> BlockHost::Plan:
+            fits: bool = plan.passes == BlockHost::Passes.Fastest and fits_wavefronts(trainer, BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan))
+            BlockPhases::settled(BlockHost::Plan{..plan, passes: BlockHost::Passes.Wavefronts if fits else plan.passes}, Kernels::spans_are_built(trainer.device, trainer.pipelines.blocks.spans))
 
     private:
+        # Whether the forward pass and the reverse of networks of `sizes` both fit a wavefront on the trainer's device.
+        def fits_wavefronts(trainer: Host::Trainer&, sizes: BlockHost::Sizes) -> bool:
+            fits_one(Wavefronts::pass_for(sizes, Blocks::widest(trainer.pipelines.blocks.forward_wavefront))) and fits_one(Wavefronts::pass_for(sizes, Blocks::widest(trainer.pipelines.blocks.reverse_wavefront)))
+
+        # Whether `way` is a wavefront.
+        def fits_one(way: Wavefronts::Pass) -> bool:
+            match way:
+                Wavefronts::Pass.Wavefront(_): true
+                Wavefronts::Pass.LayerAtATime: false
+
         # Makes the chunk buffer, the table and the block buffer at least as long as the chunk needs. False if the device has no room.
         def reserve(trainer: mutable Host::Trainer&, shape: Shape::ChunkShape, plan: BlockHost::Plan, sizes: BlockHost::Sizes) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             trainer.chunk <- with_room(trainer, trainer.chunk, Shape::byte_count(shape), 0)

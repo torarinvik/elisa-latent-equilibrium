@@ -222,7 +222,8 @@ On CUDA and ROCm a block of 64 steps or more with the zero boundary takes
 its forward pass, its reverse and its gradient as spans
 ([`src/gpu/blocks/block_span.elisa`](../src/gpu/blocks/block_span.elisa) and
 [`src/gpu/gpu_spans.elisa`](../src/gpu/gpu_spans.elisa)), and on Metal
-such a block does where the passes are set to spans
+such a block does where the network has too many neurons for a wavefront
+or the passes are set to spans
 ([`src/gpu/metal/metal_spans.elisa`](../src/gpu/metal/metal_spans.elisa)):
 each layer in turn is taken over the whole span of the block's steps. The
 weights stay still over a block and a layer hears only from the layer
@@ -341,17 +342,20 @@ whose error neurons hear from the layer above, keep the passes above. The
 sums of a product are not taken in the order of a pass a layer at a time,
 so spans agree with the other passes to rounding and not to the bit.
 
-On Metal a block keeps the passes above unless told to span. A product
-goes into the command buffer between compute encoders, so for each layer
-the host pauses the buffer, encodes one product for each network, and
-resumes the buffer for the scan. Metal Performance Shaders batches
-products only where each matrix of a batch starts a whole number of rows
-after the one before, which the partial gradients do not, so the gradient
-takes one product for each part of each layer. Metal does not tell a host
-how many threads its device runs at once, so a scan's segments are sized
-for a fixed room of 16,384 threads, and each of its threadgroups is as
-wide as the largest power of two the kernel allows, up to 512. The Metal
-host takes every product in single precision.
+On Metal a network that fits a wavefront keeps the wavefronts for long
+blocks too, since there they beat spans; only a network too big for a
+wavefront, which would otherwise take its passes a layer at a time,
+takes spans. A product goes into the command buffer between compute
+encoders, so for each layer the host pauses the buffer, encodes one
+product for each network, and resumes the buffer for the scan. Metal
+Performance Shaders batches products only where each matrix of a batch
+starts a whole number of rows after the one before, which the partial
+gradients do not, so the gradient takes one product for each part of
+each layer. Metal does not tell a host how many threads its device runs at
+once, so a scan's segments are sized for a fixed room of 16,384 threads,
+and each of its threadgroups is as wide as the largest power of two the
+kernel allows, up to 512. The Metal host takes every product in single
+precision.
 
 `run_blocks()` asks for the forward pass alone with a layer recorded. A
 pass a layer at a time and a wavefront write that layer's rates to the

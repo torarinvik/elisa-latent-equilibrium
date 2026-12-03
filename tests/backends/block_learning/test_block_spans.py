@@ -10,10 +10,12 @@ from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
 from elisa_latent_equilibrium._gpu_training import _blocks
 
 HAS_SPANS = BLOCK_DEVICE in ("cuda", "rocm", "metal")
-# Metal takes spans only where told to.
-SPANS_LEFT_TO_THE_HOST = BLOCK_DEVICE in ("cuda", "rocm")
+# Left to itself, Metal takes the wavefronts wherever the network fits them, since they beat its spans at such widths.
+SPANS_PAST_WAVEFRONTS = BLOCK_DEVICE == "metal"
 # Forty steps are enough for a scan to share a neuron's steps out among four segments.
 NETWORKS, BATCH, WIDTHS, STEPS = 2, 3, (2, 7, 5, 3), 40
+# A network of more neurons than a wavefront holds, with the same inputs and outputs.
+WIDE = (2, 600, 500, 3)
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 CHOICES = [dict(optimizer="sgd", eta=.05, momentum=.5), dict(optimizer="adam", eta=.01),
            dict(optimizer="sgd", eta=.05, whiten=1.0, whiten_cut=.2, whiten_band=.2)]
@@ -146,10 +148,17 @@ class BlockSpans(unittest.TestCase):
                                                        **INTEGRATION), parameters(model.state_dict())))
             self.assertEqual(results[0], results[1], msg=f"block {block}")
 
-    @unittest.skipUnless(SPANS_LEFT_TO_THE_HOST, "spans need the CUDA or ROCm host to take them unasked")
+    @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
     def test_long_blocks_span_unless_told_otherwise(self):
-        """Left to the backend, a block of SPAN_STEPS steps or more takes spans and a shorter one the wavefronts."""
-        self.assert_fastest_is(WIDTHS, ((80, _blocks._SPAN_PASSES), (40, _blocks._WAVEFRONT_PASSES)))
+        """Left to the backend, a block of SPAN_STEPS steps or more takes spans and a shorter one the wavefronts; on
+        Metal a network that fits a wavefront takes the wavefronts for long blocks too."""
+        long_passes = _blocks._WAVEFRONT_PASSES if SPANS_PAST_WAVEFRONTS else _blocks._SPAN_PASSES
+        self.assert_fastest_is(WIDTHS, ((80, long_passes), (40, _blocks._WAVEFRONT_PASSES)))
+
+    @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
+    def test_a_network_too_wide_for_a_wavefront_spans_its_long_blocks(self):
+        """Its shorter blocks take the passes a layer at a time that the wavefronts give way to."""
+        self.assert_fastest_is(WIDE, ((80, _blocks._SPAN_PASSES), (40, _blocks._LAYER_PASSES)))
 
     @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
     def test_each_network_of_a_population_spans_as_it_would_alone(self):
