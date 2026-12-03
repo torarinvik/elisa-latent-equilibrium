@@ -1,0 +1,63 @@
+"""
+How every GPU host of block learning asks the kernels of
+`block_halves.elisa` to narrow one of a span's operands to half precision:
+how many values a narrowing reads and how it lays out their rows, the
+settings its kernels take, and how many blocks of threads each launch
+takes. The hosts launch the kernels each in its own way; what they launch
+them with is described here once.
+"""
+include "./half_layout.elisa"
+include "./half_places.elisa"
+
+module HalfNarrowings:
+    public:
+        """
+        The values one narrowing reads and how it writes their halves: it
+        reads `count` values; where it joins each row's halves, a row holds
+        `run` values and takes `stride` halves in each of its two parts,
+        else both are zero; each thread of its last launch takes `each`
+        halves; and `padding` says how it pads them.
+        """
+        struct Rows:
+            count: u32
+            run: u32
+            stride: u32
+            each: u32
+            padding: HalfLayout::Padding
+
+        # Which of a gradient's operands no product of this call has narrowed yet.
+        struct Missing:
+            inputs: bool
+            credits: bool
+
+        """
+        The settings a narrowing's kernels take to narrow `rows` with the
+        power of two `power` where it is known before the values are, else
+        zero, kept in `slot`. Where `found` holds the largest magnitudes a
+        scan left, the power is folded from those; else from as many
+        blocks of threads as cover the values, up to
+        HalfLayout::Slots::LARGEST_BLOCKS.
+        """
+        def narrowing_of(rows: Rows, slot: u32, power: f32, found: HalfPlaces::Found) -> HalfLayout::Narrowing:
+            requires rows.count > 0 and rows.each > 0 and power >= 0.0
+            requires found.blocks <= HalfLayout::Slots::LARGEST_BLOCKS
+            requires rows.run == 0 or rows.padding.rows == 0
+            requires rows.stride >= rows.run and (rows.run > 0 or rows.stride == 0)
+            HalfLayout::Narrowing{count: rows.count, slot: slot, blocks: found.blocks if found.blocks > 0 else smaller(groups(rows.count), HalfLayout::Slots::LARGEST_BLOCKS), found: found.first, power: power, run: rows.run, stride: rows.stride, padding: rows.padding}
+
+        # How many blocks of HalfLayout::THREADS threads the kernel that writes `narrowing`'s halves takes, each thread writing `each` of them.
+        def writing_groups(narrowing: HalfLayout::Narrowing, each: u32) -> u32:
+            requires each > 0
+            (HalfLayout::written(narrowing) + HalfLayout::THREADS * each - 1) / (HalfLayout::THREADS * each)
+
+        # A narrowing that pads nothing.
+        def unpadded() -> HalfLayout::Padding:
+            HalfLayout::Padding{rows: 0, padded_rows: 0, padded_columns: 0}
+
+        # How many blocks of HalfLayout::THREADS threads cover `count` values.
+        def groups(count: u32) -> u32:
+            (count + HalfLayout::THREADS - 1) / HalfLayout::THREADS
+
+    private:
+        def smaller(left: u32, right: u32) -> u32:
+            left if left < right else right

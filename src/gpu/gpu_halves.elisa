@@ -4,7 +4,8 @@ each operand the product reads is narrowed to half precision by a power of
 two of its own, into the block workspace's half buffer. The matrix library
 then multiplies the narrowed copies, summing in single precision into the
 single-precision tapes, with the inverse powers' product as its scale. The
-kernels are those of `blocks/block_halves.elisa`.
+kernels are those of `blocks/block_halves.elisa`, launched with the
+settings `blocks/half_narrowings.elisa` describes.
 
 The forward span splits each layer's inputs in two: high halves, and low
 halves that hold what the high halves miss. Its products add the weights'
@@ -52,6 +53,7 @@ include "./gpu_host.elisa"
 include "./blocks/block_host.elisa"
 include "./blocks/half_layout.elisa"
 include "./blocks/half_places.elisa"
+include "./blocks/half_narrowings.elisa"
 
 module SpanHalves:
     public:
@@ -214,7 +216,7 @@ module SpanHalves:
         operands are narrowed where `missing` says this call has not split
         them yet.
         """
-        def partial_gradients(trainer: Host::Trainer&, place: HalfPlaces::Place, shape: HalfPlaces::Shape, sources: Sources, missing: Missing, split: GradientParts::Split, parameters: u32, result: uintptr) -> i32 can[Unsafe.PointerCast]:
+        def partial_gradients(trainer: Host::Trainer&, place: HalfPlaces::Place, shape: HalfPlaces::Shape, sources: Sources, missing: HalfNarrowings::Missing, split: GradientParts::Split, parameters: u32, result: uintptr) -> i32 can[Unsafe.PointerCast]:
             requires split.rows > 0
             requires place.stride == shape.inputs
             full: u32 = shape.rows / split.rows
@@ -230,11 +232,6 @@ module SpanHalves:
         struct Sources:
             inputs: Inputs
             credits: Credits
-
-        # Which of a gradient's operands no product of this call has split.
-        struct Missing:
-            inputs: bool
-            credits: bool
 
     private:
         # The Gauss-Newton moves' three slots: the step's held gradient's and first product's, and the fold's worked gradient's.
@@ -273,17 +270,6 @@ module SpanHalves:
             left: Matrix
             right: Matrix
 
-        # How many values a narrowing reads, how many each row holds where it joins its halves, else zero, how many each thread of its last launch takes, and how it pads them.
-        struct Rows:
-            count: u32
-            run: u32
-            each: u32
-            padding: HalfLayout::Padding
-
-        # A narrowing that pads nothing.
-        def unpadded() -> HalfLayout::Padding:
-            HalfLayout::Padding{rows: 0, padded_rows: 0, padded_columns: 0}
-
         # A matrix's size: its rows, along which its values are packed, and its columns.
         struct Grid:
             rows: u32
@@ -291,7 +277,7 @@ module SpanHalves:
 
         # How a narrowing pads a matrix of `grid`'s size: to multiples of HalfLayout::Padded::MULTIPLE, or not at all where its sizes are such multiples already.
         def padding_of(grid: Grid) -> HalfLayout::Padding:
-            return unpadded() if HalfLayout::padded(grid.rows) == grid.rows and HalfLayout::padded(grid.columns) == grid.columns
+            return HalfNarrowings::unpadded() if HalfLayout::padded(grid.rows) == grid.rows and HalfLayout::padded(grid.columns) == grid.columns
             HalfLayout::Padding{rows: grid.rows, padded_rows: HalfLayout::padded(grid.rows), padded_columns: HalfLayout::padded(grid.columns)}
 
         # Where a Gauss-Newton move's operands lie in the half buffer: a gradient's or a product's halves, and a padded single-precision result over two regions.
@@ -330,7 +316,7 @@ module SpanHalves:
             lent_padded: mutable uintptr = padded
             lent: mutable HalfLayout::Unpadding = unpadding
             lent_matrix: mutable uintptr = matrix
-            Launch::start(trainer, trainer.kernels.blocks.halves.unpad, groups(unpadding.rows * unpadding.columns), HalfLayout::THREADS, (&lent_padded).cast[uintptr], (&lent).cast[uintptr], (&lent_matrix).cast[uintptr], 0, 0)
+            Launch::start(trainer, trainer.kernels.blocks.halves.unpad, HalfNarrowings::groups(unpadding.rows * unpadding.columns), HalfLayout::THREADS, (&lent_padded).cast[uintptr], (&lent).cast[uintptr], (&lent_matrix).cast[uintptr], 0, 0)
 
         # One product of the halves `factors` names, at the product's scale, its right operand kept or transposed as `right` says, into `result`, which it replaces.
         def halves_product(trainer: Host::Trainer&, form: Form, right: Driver::Operation, factors: Factors, result: uintptr) -> i32:
@@ -342,23 +328,23 @@ module SpanHalves:
 
         # Narrows `count` single-precision values at `source` into high halves from value `destination` of the half buffer on, with the largest magnitudes a scan left as `found` says.
         def narrow(trainer: Host::Trainer&, source: uintptr, count: u32, slot: u32, destination: u32, found: HalfPlaces::Found) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: source, power: 0.0}, Rows{count: count, run: 0, each: HalfLayout::LOADS, padding: unpadded()}, slot, HalfPlaces::Operand{high: destination, joined: destination}, found)
+            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: source, power: 0.0}, HalfNarrowings::Rows{count: count, run: 0, stride: 0, each: HalfLayout::LOADS, padding: HalfNarrowings::unpadded()}, slot, HalfPlaces::Operand{high: destination, joined: destination}, found)
 
         # Narrows the matrix of `grid`'s size at `source` into halves padded as `padding_of` says, at device address `destination`.
         def narrow_padded(trainer: Host::Trainer&, source: uintptr, grid: Grid, slot: u32, destination: uintptr) -> i32 can[Unsafe.PointerCast]:
-            narrowed_into(trainer, trainer.kernels.blocks.halves.narrow, 0.0, Rows{count: grid.rows * grid.columns, run: 0, each: HalfLayout::LOADS, padding: padding_of(grid)}, slot, Addresses{source: source, high: destination, joined: destination}, HalfPlaces::nothing_found())
+            narrowed_into(trainer, trainer.kernels.blocks.halves.narrow, 0.0, HalfNarrowings::Rows{count: grid.rows * grid.columns, run: 0, stride: 0, each: HalfLayout::LOADS, padding: padding_of(grid)}, slot, Addresses{source: source, high: destination, joined: destination}, HalfPlaces::nothing_found())
 
         # Narrows a layer's weights of shape `shape` into joined halves at `destination`: each output's weights' high halves, then those lowered.
         def join(trainer: Host::Trainer&, weights: uintptr, shape: HalfPlaces::Shape, slot: u32, destination: u32) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: weights, power: 0.0}, Rows{count: shape.outputs * shape.inputs, run: shape.inputs, each: HalfLayout::LOADS, padding: unpadded()}, slot, HalfPlaces::Operand{high: destination, joined: destination}, HalfPlaces::nothing_found())
+            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: weights, power: 0.0}, HalfNarrowings::Rows{count: shape.outputs * shape.inputs, run: shape.inputs, stride: shape.inputs, each: HalfLayout::LOADS, padding: HalfNarrowings::unpadded()}, slot, HalfPlaces::Operand{high: destination, joined: destination}, HalfPlaces::nothing_found())
 
         # Narrows a layer's inputs over `shape.rows` rows into the high halves of its place, by their power where it is known.
         def narrow_inputs(trainer: Host::Trainer&, inputs: Inputs, shape: HalfPlaces::Shape, place: HalfPlaces::Place) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.narrow, inputs, Rows{count: shape.rows * shape.inputs, run: 0, each: HalfLayout::LOADS, padding: unpadded()}, place.slot + HalfPlaces::LayerSlots::INPUTS, HalfPlaces::Operand{high: place.inputs.high, joined: place.inputs.high}, HalfPlaces::nothing_found())
+            narrowed(trainer, trainer.kernels.blocks.halves.narrow, inputs, HalfNarrowings::Rows{count: shape.rows * shape.inputs, run: 0, stride: 0, each: HalfLayout::LOADS, padding: HalfNarrowings::unpadded()}, place.slot + HalfPlaces::LayerSlots::INPUTS, HalfPlaces::Operand{high: place.inputs.high, joined: place.inputs.high}, HalfPlaces::nothing_found())
 
         # Splits a layer's inputs over `shape.rows` rows into the high halves and the joined halves of `destination`, by their power where it is known.
         def split(trainer: Host::Trainer&, inputs: Inputs, shape: HalfPlaces::Shape, slot: u32, destination: HalfPlaces::Operand) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.split, inputs, Rows{count: shape.rows * shape.inputs, run: shape.inputs, each: 1, padding: unpadded()}, slot, destination, HalfPlaces::nothing_found())
+            narrowed(trainer, trainer.kernels.blocks.halves.split, inputs, HalfNarrowings::Rows{count: shape.rows * shape.inputs, run: shape.inputs, stride: shape.inputs, each: 1, padding: HalfNarrowings::unpadded()}, slot, destination, HalfPlaces::nothing_found())
 
         """
         Narrows `rows.count` single-precision values into the half buffer with
@@ -367,18 +353,18 @@ module SpanHalves:
         those a scan left where `found` holds any, else those `largest`
         finds first.
         """
-        def narrowed(trainer: Host::Trainer&, kernel: uintptr, source: Inputs, rows: Rows, slot: u32, destination: HalfPlaces::Operand, found: HalfPlaces::Found) -> i32 can[Unsafe.PointerCast]:
+        def narrowed(trainer: Host::Trainer&, kernel: uintptr, source: Inputs, rows: HalfNarrowings::Rows, slot: u32, destination: HalfPlaces::Operand, found: HalfPlaces::Found) -> i32 can[Unsafe.PointerCast]:
             narrowed_into(trainer, kernel, source.power, rows, slot, Addresses{source: source.values, high: half_at(trainer, destination.high), joined: half_at(trainer, destination.joined)}, found)
 
         # As `narrowed`, from and to the device addresses `addresses` holds, by `power` where it is known, else zero.
-        def narrowed_into(trainer: Host::Trainer&, kernel: uintptr, power: f32, rows: Rows, slot: u32, addresses: Addresses, found: HalfPlaces::Found) -> i32 can[Unsafe.PointerCast]:
+        def narrowed_into(trainer: Host::Trainer&, kernel: uintptr, power: f32, rows: HalfNarrowings::Rows, slot: u32, addresses: Addresses, found: HalfPlaces::Found) -> i32 can[Unsafe.PointerCast]:
             requires rows.count > 0
             requires power >= 0.0
             requires found.blocks <= HalfLayout::Slots::LARGEST_BLOCKS
             requires rows.run == 0 or rows.padding.rows == 0
-            narrowing: HalfLayout::Narrowing = HalfLayout::Narrowing{count: rows.count, slot: slot, blocks: found.blocks if found.blocks > 0 else smaller(groups(rows.count), HalfLayout::Slots::LARGEST_BLOCKS), found: found.first, power: power, run: rows.run, stride: rows.run, padding: rows.padding}
+            narrowing: HalfLayout::Narrowing = HalfNarrowings::narrowing_of(rows, slot, power, found)
             status: i32 = 0 if power > 0.0 else found_power(trainer, narrowing, addresses, found.blocks == 0)
-            narrowing_launch(trainer, kernel, (HalfLayout::written(narrowing) + HalfLayout::THREADS * rows.each - 1) / (HalfLayout::THREADS * rows.each), narrowing, addresses) if status == 0 else status
+            narrowing_launch(trainer, kernel, HalfNarrowings::writing_groups(narrowing, rows.each), narrowing, addresses) if status == 0 else status
 
         # Folds a narrowing's blocks' largest magnitudes into its power of two and keeps it and its inverse in its slot, where `search` says, finding those magnitudes first.
         def found_power(trainer: Host::Trainer&, narrowing: HalfLayout::Narrowing, addresses: Addresses, search: bool) -> i32 can[Unsafe.PointerCast]:
@@ -413,13 +399,6 @@ module SpanHalves:
         # The device address of slot `slot` of the scales buffer.
         def slot_at(trainer: Host::Trainer&, slot: u32) -> uintptr:
             Buffer::float_at(&trainer.workspace.blocks.scales, slot)
-
-        # How many blocks of HalfLayout::THREADS threads cover `count` values.
-        def groups(count: u32) -> u32:
-            (count + HalfLayout::THREADS - 1) / HalfLayout::THREADS
-
-        def smaller(left: u32, right: u32) -> u32:
-            left if left < right else right
 
         def larger(left: u32, right: u32) -> u32:
             left if left > right else right
