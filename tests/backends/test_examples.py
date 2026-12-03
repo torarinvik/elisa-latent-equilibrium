@@ -1,4 +1,5 @@
 """Training on sequences gathered from kept examples: the same, value for value, as training on those sequences."""
+from array import array
 from contextlib import nullcontext
 import importlib.util
 from math import sin
@@ -6,7 +7,7 @@ import unittest
 from unittest import mock
 
 from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
-from elisa_latent_equilibrium import DeviceExamples, MultilayerGLE, _sequences
+from elisa_latent_equilibrium import DeviceExamples, MultilayerGLE, _examples, _sequences
 from elisa_latent_equilibrium._curvature import Curvature
 
 EXAMPLES, SEQUENCES, BATCH, WIDTHS = 7, 5, 3, (2, 7, 5, 3)
@@ -115,6 +116,16 @@ class KeptExamples(unittest.TestCase):
                 model.train_examples(kept, batches, eta=.01, **INTEGRATION)
         with self.assertRaises(TypeError):
             model.train_examples(kept, [[0, 1.5, 2]], eta=.01, **INTEGRATION)
+
+    @unittest.skipIf(BLOCK_DEVICE == "metal", "Metal gathers the sequences on the host")
+    def test_the_device_refuses_a_number_past_the_kept_examples(self):
+        model = network()
+        kept = model.keep_examples(examples_of(30, WIDTHS[0], .7), examples_of(30, WIDTHS[-1], -.4))
+
+        def forged(batches, examples, batch):
+            return array("I", [EXAMPLES]) * (SEQUENCES * BATCH)
+        with mock.patch.object(_examples, "_numbers", forged), self.assertRaisesRegex(RuntimeError, "kept example"):
+            model.train_examples(kept, BATCHES, eta=.01, **INTEGRATION)
 
     def test_mismatched_examples_are_refused(self):
         model = network()

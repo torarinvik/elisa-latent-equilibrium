@@ -11,7 +11,7 @@ each sequence is a call of its own, which ends the same way. The sequences
 come from the host, or the device gathers them from examples it keeps.
 """
 from array import array
-from ctypes import Structure, addressof, byref, c_char_p, c_float, c_uint, c_void_p, cast, create_string_buffer
+from ctypes import Structure, addressof, byref, c_char_p, c_float, c_size_t, c_uint, c_void_p, cast, create_string_buffer
 from numbers import Real
 
 from ._arguments import _finite_fp32, _step_parameters, _weight_keep
@@ -27,16 +27,21 @@ class _Time(Structure):
     _fields_ = [("dt", c_float), ("tau_m", c_float), ("tau_r", c_float), ("eta", c_float), ("weight_keep", c_float)]
 
 
+class _View(Structure):
+    """Host memory the backend reads or writes, with how many values it holds, as an Elisa `view` lays them out."""
+    _fields_ = [("data", c_void_p), ("len", c_size_t)]
+
+
 class _Kept(Structure):
     """The kept examples a call gathers its sequences from, as the backend's `Sequences::Kept` lays them out: none
-    where `inputs` is zero."""
-    _fields_ = [("inputs", c_void_p), ("targets", c_void_p), ("batches", c_void_p)]
+    where `batches` is empty."""
+    _fields_ = [("inputs", c_void_p), ("targets", c_void_p), ("examples", c_uint), ("batches", _View)]
 
 
 class _Given(Structure):
-    """Where the host keeps what a call reads, as the backend's `Sequences::Given` lays it out."""
-    _fields_ = [("inputs", c_void_p), ("signals", c_void_p), ("shares", c_void_p), ("ranges", c_void_p),
-                ("range_count", c_uint), ("dampings", c_void_p), ("kept", _Kept)]
+    """What the host hands a call, as the backend's `Sequences::Given` lays it out."""
+    _fields_ = [("inputs", _View), ("signals", _View), ("shares", _View), ("ranges", _View), ("dampings", _View),
+                ("kept", _Kept)]
 
 
 class Packed:
@@ -68,6 +73,11 @@ class _Schedule(Structure):
 class _Outcome(Structure):
     """What a call came to, as the backend's `Sequences::Outcome` lays it out."""
     _fields_ = [("blocks", c_uint), ("probes", c_uint), ("refused", c_uint)]
+
+
+class _Found(Structure):
+    """What a call hands back, as the backend's `Sequences::Found` lays it out."""
+    _fields_ = [("losses", _View), ("outcome", _Outcome)]
 
 
 def train_sequences(model, inputs, targets, *, dt, tau_m, tau_r, eta, whiten, whiten_cut, whiten_band, weight_decay,
@@ -293,21 +303,22 @@ def _device_call(gpu, chunk, plan, newton, descent):
     source, batch, steps, time = chunk
     shares, schedule, dampings = newton
     (frames, wanted), kept = source.given()
-    owners = [None if values is None else _pointer(values) for values in (frames, wanted, shares, dampings)]
-    given = _Given(*(_address(owner) for owner in owners[:3]), addressof(gpu._dynamic), len(gpu._dynamic) // 2,
-                   _address(owners[3]), _Kept() if kept is None else _Kept(kept[0], kept[1], _address(kept[2])))
+    buffers = (frames, wanted, shares, gpu._dynamic, dampings)
+    owners = [None if values is None else _pointer(values) for values in buffers]
+    views = [_View(_address(owner), 0 if values is None else len(values)) for owner, values in zip(owners, buffers)]
+    given = _Given(*views, _Kept() if kept is None else _Kept(*kept[:3], _View(addressof(kept[3]), len(kept[3]))))
     losses = (c_float * (steps // plan.length * gpu.networks))()
-    outcome, error = _Outcome(), create_string_buffer(1024)
+    found, error = _Found(_View(addressof(losses), len(losses))), create_string_buffer(1024)
     with gpu._lock:
         gpu._check_state()
         gpu._hold_blocks()
         gpu._set_descent(*descent)
         if not gpu._library.elisa_gpu_train_sequences(gpu._handle, gpu._layout, gpu._layer_count, gpu.networks, batch,
                                                       steps, byref(time), byref(plan), byref(given), byref(schedule),
-                                                      losses, byref(outcome), error):
+                                                      byref(found), error):
             gpu._failed = True
             raise RuntimeError(error.value.decode(errors="replace"))
-    return list(losses), outcome
+    return list(losses), found.outcome
 
 
 def _address(owner):

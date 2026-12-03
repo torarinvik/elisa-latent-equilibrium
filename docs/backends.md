@@ -253,6 +253,13 @@ factor reported, and where one was not positive definite it stops before
 that block's step and says so, for Python to invert that network's
 factors and call again from the step.
 
+Every buffer Python hands the call arrives with its length, as a view,
+and the host checks each against the call before it reads any of them:
+the frames and signals fill the chunk, each sequence has its share of the
+learning rate and room for its losses, each zeroed range lies inside the
+model state, and each example number names a kept example. A buffer that
+does not fit is refused with a message rather than read past its end.
+
 With kept examples (`train_examples()`) the call's chunk is not copied
 from the host. The host copies only the example numbers of each
 sequence's batch, and one kernel

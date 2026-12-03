@@ -1,4 +1,5 @@
 """Training on many independent sequences in one call: the same, to rounding, as a call per sequence."""
+from array import array
 from contextlib import nullcontext
 import importlib.util
 from math import sin
@@ -135,6 +136,17 @@ class Sequences(unittest.TestCase):
                     self.assert_close(one, other, 5, "losses of a call per sequence")
                 for one, other in zip(weights, fallback_weights):
                     self.assert_close(one, other, 5, "parameters of a call per sequence")
+
+    @unittest.skipIf(BLOCK_DEVICE == "metal", "Metal takes each sequence in a call of its own")
+    def test_the_device_refuses_a_buffer_that_does_not_fit_the_call(self):
+        model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
+        inputs, targets = sequences_of(30, WIDTHS[0], .7), sequences_of(30, WIDTHS[-1], -.4)
+
+        def short(eta, sequences):
+            return eta, array("f", [1.0]) * (sequences - 1)
+        with mock.patch.object(_sequences, "_rates", short), \
+                self.assertRaisesRegex(RuntimeError, "share of the learning rate"):
+            model.train_sequences(inputs, targets, eta=.01, **INTEGRATION)
 
     def test_mismatched_sequences_are_refused(self):
         model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)

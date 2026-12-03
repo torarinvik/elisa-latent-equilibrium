@@ -53,7 +53,8 @@ class _Gathered:
         if self.examples._kept is None:
             return self.packed().given()
         frames, targets = self.examples._kept
-        return (None, None), (frames.address, targets.address, (c_uint * len(self.numbers)).from_buffer(self.numbers))
+        return (None, None), (frames.address, targets.address, len(self.examples),
+                              (c_uint * len(self.numbers)).from_buffer(self.numbers))
 
     def rest(self, first):
         """The sequences from sequence `first` on."""
