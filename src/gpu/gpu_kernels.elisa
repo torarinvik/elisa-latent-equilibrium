@@ -458,17 +458,26 @@ module Matrices:
                 Training::learn_element(state, chunk, call, call.layer.inputs * call.layer.outputs + output)
 
         """
-        Adds one step's squared errors to the running total in `total[0]`.
-        Runs as a single block whose threads leave their shares in `partials`,
-        which needs one slot per thread.
+        Sums the squared errors of one step for each block of the grid: block
+        `b` takes step `b`'s `count` values from `squares[b * count]`. Each of
+        its threads adds every `threads`-th value from its own on and leaves
+        its share in `partials[b * threads + thread]`, and the first thread
+        adds the shares in order into `step_sums[b]`.
         """
-        def add_squares(squares: f32&, count: u32, total: mutable f64&, partials: mutable f64&) -> void:
+        def sum_step_squares(squares: f32&, count: u32, step_sums: mutable f64&, partials: mutable f64&) -> void:
             thread: u32 = Gpu::thread_in_block()
             threads: u32 = Gpu::threads_per_block()
-            partials[thread] <- strided_sum(squares, count, thread, threads)
+            step: u32 = Gpu::block_in_grid()
+            partials[step * threads + thread] <- strided_sum(&squares[step * count], count, thread, threads)
             Gpu::block_barrier()
             if thread == 0:
-                total[0] <- total[0] + Chunk::sum(partials, threads)
+                step_sums[step] <- Chunk::sum(&partials[step * threads], threads)
+
+        # Adds the `steps` sums in `step_sums` to the running total in `total[0]`, step after step.
+        def add_step_sums(step_sums: f64&, steps: u32, total: mutable f64&) -> void:
+            if Gpu::thread_in_grid() == 0:
+                total[0] <- for step in 0..<steps |running: f64 = total[0]| -> running:
+                    running <- running + step_sums[step]
 
     private:
         # Adds every `stride`-th value of `values` starting at `first`.
@@ -497,11 +506,16 @@ def step_weights_entry(state: mutable f32&, gradients: f32&, call: Dispatch) -> 
     Matrices::step_weights(state, gradients, call)
 
 @callconv(gpu_kernel)
-def add_squares_entry(squares: f32&, count: u32, total: mutable f64&, partials: mutable f64&) -> void:
-    Matrices::add_squares(squares, count, total, partials)
+def sum_step_squares_entry(squares: f32&, count: u32, step_sums: mutable f64&, partials: mutable f64&) -> void:
+    Matrices::sum_step_squares(squares, count, step_sums, partials)
+
+@callconv(gpu_kernel)
+def add_step_sums_entry(step_sums: f64&, steps: u32, total: mutable f64&) -> void:
+    Matrices::add_step_sums(step_sums, steps, total)
 
 export fn train_chunk(state: mutable f32&, chunk: mutable f32&, layers: LayerLayout&, plan: ChunkPlan, element_sums: mutable f64&, network_sums: mutable f64&, arrivals: mutable AtomicCell[i64]&) -> void = train_chunk_entry
 export fn advance_layer(state: mutable f32&, chunk: mutable f32&, sums: f32&, squares: mutable f32&, call: Dispatch) -> void = advance_layer_entry
 export fn learn_bias(state: mutable f32&, chunk: mutable f32&, call: Dispatch) -> void = learn_bias_entry
 export fn step_weights(state: mutable f32&, gradients: f32&, call: Dispatch) -> void = step_weights_entry
-export fn add_squares(squares: f32&, count: u32, total: mutable f64&, partials: mutable f64&) -> void = add_squares_entry
+export fn sum_step_squares(squares: f32&, count: u32, step_sums: mutable f64&, partials: mutable f64&) -> void = sum_step_squares_entry
+export fn add_step_sums(step_sums: f64&, steps: u32, total: mutable f64&) -> void = add_step_sums_entry

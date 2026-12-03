@@ -159,7 +159,10 @@ multiply, whose
 summation order can differ from the CPU's in the last bits. Phase timing uses
 the matrix path, so it covers those networks. A layer that keeps moments for
 momentum or Adam has its summed weight gradients written by one multiply, and
-a kernel then moves each weight through its moments.
+a kernel then moves each weight through its moments. The matrix path keeps
+each step's squared errors apart and adds up the loss once the chunk's steps
+have run: one block per step sums that step's errors, all steps side by side,
+and one thread then adds the steps' sums in order.
 
 Each chunk's inputs and targets are copied to the device ahead of its
 kernels, on the same stream. A population's `to_device()` copies them once

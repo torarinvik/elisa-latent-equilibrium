@@ -172,7 +172,8 @@ module Session:
             status <- Driver::find_kernel(&kernels.advance_layer, kernels.loaded, "advance_layer") if status == 0
             status <- Driver::find_kernel(&kernels.learn_bias, kernels.loaded, "learn_bias") if status == 0
             status <- Driver::find_kernel(&kernels.step_weights, kernels.loaded, "step_weights") if status == 0
-            status <- Driver::find_kernel(&kernels.add_squares, kernels.loaded, "add_squares") if status == 0
+            status <- Driver::find_kernel(&kernels.sum_step_squares, kernels.loaded, "sum_step_squares") if status == 0
+            status <- Driver::find_kernel(&kernels.add_step_sums, kernels.loaded, "add_step_sums") if status == 0
             status
 
         # The grid-wide barrier grows too costly beyond one block per multiprocessor or compute unit.
