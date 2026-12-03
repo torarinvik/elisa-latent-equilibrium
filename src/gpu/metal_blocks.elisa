@@ -73,30 +73,20 @@ module Blocks:
         # The forward pass: as a wavefront where no error neuron hears from the layer above and the network fits one, else a layer at a time.
         def forward_pass(trainer: Host::Trainer&, encoder: uintptr, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: Host::BlockPipelines = trainer.pipelines.blocks
-            width: u32 = wavefront_width(kernels.forward_wavefront, sizes) if plan.feeds_back == 0 and plan.passes == BlockHost::Passes.Wavefronts else 0
-            if width != 0:
-                dispatch(trainer, encoder, Host::Pipeline{state: kernels.forward_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
-            else:
-                dispatch(trainer, encoder, kernels.forward, &call, sizes.networks * sizes.batch * kernels.forward.width)
+            match Wavefronts::pass_for(sizes, widest(kernels.forward_wavefront)) if plan.feeds_back == 0 and plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime:
+                Wavefronts::Pass.Wavefront(width): dispatch(trainer, encoder, Host::Pipeline{state: kernels.forward_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
+                Wavefronts::Pass.LayerAtATime: dispatch(trainer, encoder, kernels.forward, &call, sizes.networks * sizes.batch * kernels.forward.width)
 
         # The reverse: as a wavefront where the network fits one, else a layer at a time.
         def reverse_pass(trainer: Host::Trainer&, encoder: uintptr, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             kernels: Host::BlockPipelines = trainer.pipelines.blocks
-            width: u32 = wavefront_width(kernels.reverse_wavefront, sizes) if plan.passes == BlockHost::Passes.Wavefronts else 0
-            if width != 0:
-                dispatch(trainer, encoder, Host::Pipeline{state: kernels.reverse_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
-            else:
-                dispatch(trainer, encoder, kernels.reverse, &call, sizes.networks * sizes.batch * kernels.reverse.width)
+            match Wavefronts::pass_for(sizes, widest(kernels.reverse_wavefront)) if plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime:
+                Wavefronts::Pass.Wavefront(width): dispatch(trainer, encoder, Host::Pipeline{state: kernels.reverse_wavefront.state, width: width}, &call, sizes.networks * sizes.batch * width)
+                Wavefronts::Pass.LayerAtATime: dispatch(trainer, encoder, kernels.reverse, &call, sizes.networks * sizes.batch * kernels.reverse.width)
 
-        """
-        How many threads a sample's threadgroup takes in a wavefront: one
-        per neuron, in whole SIMD groups. Zero where the network does not
-        fit one: where a value of every neuron does not fit in shared
-        memory, or where the device allows fewer threads in a threadgroup.
-        """
-        def wavefront_width(pipeline: Host::Pipeline, sizes: BlockHost::Sizes) -> u32:
-            width: u32 = (sizes.neurons + WavefrontSizes::GROUP - 1) / WavefrontSizes::GROUP * WavefrontSizes::GROUP
-            width if pipeline.state != 0 and sizes.neurons <= WavefrontSizes::NEURONS and width <= pipeline.width else 0
+        # The most threads a threadgroup of a wavefront's `pipeline` may have: none where the device has no such pipeline.
+        def widest(pipeline: Host::Pipeline) -> u32:
+            pipeline.width if pipeline.state != 0 else 0
 
         """
         Launches whole threadgroups, as many as hold `threads` threads. A

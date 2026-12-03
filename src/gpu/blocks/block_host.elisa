@@ -1,7 +1,7 @@
 """
 What every host of block learning shares: the plan a caller passes, the
-layout of the block buffer, and the table of every block's layers that the
-block kernels read. Each host describes its chunk with the `Layout::ChunkPlan` of
+layout of the block buffer, how a sample's block of threads takes a pass,
+and the table of every block's layers that the block kernels read. Each host describes its chunk with the `Layout::ChunkPlan` of
 `layout.elisa`, and tells the table where its chunk buffer keeps the
 supervised layer's squared failures.
 
@@ -106,6 +106,24 @@ module BlockPhases:
         # The fewest steps of a block that the fastest passes take as a span: a span's launches cost the same whatever the block's length, a wavefront's work grows with it.
         const module FastestSpan:
             STEPS: u32 = 64
+
+module Wavefronts:
+    public:
+        # How a block of threads takes a sample through a forward pass or a reverse that is no span: every layer at once, as a wavefront `width` threads wide, or a layer at a time.
+        enum Pass:
+            Wavefront(width: u32)
+            LayerAtATime
+
+        """
+        How a pass runs for networks of `sizes` on a host whose wavefront
+        kernel may have `limit` threads in a block of threads: as a
+        wavefront of one thread per neuron, in whole groups, where a value
+        of every neuron fits in shared memory and the threads are within
+        the limit; else a layer at a time.
+        """
+        def pass_for(sizes: BlockHost::Sizes, limit: u32) -> Pass:
+            width: u32 = (sizes.neurons + WavefrontSizes::GROUP - 1) / WavefrontSizes::GROUP * WavefrontSizes::GROUP
+            Pass.Wavefront(width) if width != 0 and sizes.neurons <= WavefrontSizes::NEURONS and width <= limit else Pass.LayerAtATime
 
 module BlockBuffer:
     public:
