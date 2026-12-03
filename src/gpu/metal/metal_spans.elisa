@@ -1,0 +1,112 @@
+"""
+Block learning's spans on Metal. A span takes a block's layers one at a
+time over all of the block's steps: Metal Performance Shaders multiplies a
+layer's weights with every step's and sample's rates at once, which leaves
+every neuron's weighted inputs where its rates go, and a dispatch then
+scans each neuron of each sample through the steps. The kernels are those
+of `blocks/block_span.elisa`, which the CUDA and ROCm host launches the
+same way (`gpu_spans.elisa`), and a scan shares each line's steps out in
+segments by the rule of `blocks/span_plan.elisa`.
+
+A product goes into the command buffer between compute encoders, so a span
+pauses the buffer for each layer's products, one for each network, and
+resumes it for the scan that reads them; the device runs everything in the
+order it was encoded. A product reads a tape, and the chunk's frames, as a
+matrix with a row for each step and sample, and a layer's weights as one
+with a row for each of its neurons.
+"""
+include "./metal_matrices.elisa"
+include "../blocks/block_host.elisa"
+include "../blocks/span_plan.elisa"
+
+"""
+How many of a scan's threads the device is taken to run at once, which
+decides how many segments a scan shares each line's steps out in. Metal
+tells a host neither how many cores its device has nor how many
+threadgroups of a kernel each core runs together, so this is a fixed count
+of the order a GPU with a few thousand lanes keeps under way.
+"""
+const module ScanRoom:
+    THREADS: u32 = 16384
+
+module BlockLaunch:
+    public:
+        """
+        Launches whole threadgroups, as many as hold `threads` threads. A
+        kernel finds its thread's place in the launch from its threadgroup's
+        place and width, which holds only where every threadgroup is full;
+        each kernel leaves the threads past its last element idle.
+        """
+        def dispatch(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, call: BlockLayout::Block&, threads: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires pipeline.width > 0
+            Commands::dispatch(trainer.selectors, recording, pipeline, call.cast[uintptr], size_of(BlockLayout::Block), (threads + pipeline.width - 1) / pipeline.width * pipeline.width)
+
+module SpanProducts:
+    public:
+        """
+        Leaves a layer's weighted inputs for `rows` rows, one per step and
+        sample of a block, where the layer's rates go on the tape: the
+        chunk's frames in the first layer, else the taped rates of the layer
+        below, times the layer's weights transposed.
+        """
+        def drive(trainer: Host::Trainer&, between: Commands::Buffer[Between]&, layer: BlockLayout::Layer, below: BlockLayout::Layer, rows: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            Matrices::multiply(trainer.device, between, Matrices::plain(inputs_of(trainer, layer, below, rows)), Matrices::transposed(weights_of(trainer, layer)), on_tape(trainer, layer.parts.rates, rows, layer.call.layer.outputs))
+
+    private:
+        # A layer's weights, a row of its inputs' weights for each of its neurons.
+        def weights_of(trainer: Host::Trainer&, layer: BlockLayout::Layer) -> Matrices::Matrix:
+            Matrices::Matrix{buffer: trainer.state, first: layer.call.layer.weights, rows: layer.call.layer.outputs, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs}
+
+        # A layer's inputs over `rows` rows: the chunk's frames in the first layer, else the taped rates of the layer below.
+        def inputs_of(trainer: Host::Trainer&, layer: BlockLayout::Layer, below: BlockLayout::Layer, rows: u32) -> Matrices::Matrix:
+            return Matrices::Matrix{buffer: trainer.chunk, first: layer.call.input, rows: rows, columns: layer.call.layer.inputs, stride: layer.call.layer.inputs} if layer.call.external_input != 0
+            on_tape(trainer, below.parts.rates, rows, layer.call.layer.inputs)
+
+        # `rows` rows of `columns` values each on the block buffer's tapes, from value `first` on.
+        def on_tape(trainer: Host::Trainer&, first: u32, rows: u32, columns: u32) -> Matrices::Matrix:
+            Matrices::Matrix{buffer: trainer.blocks, first: first, rows: rows, columns: columns, stride: columns}
+
+module SpanPasses:
+    public:
+        """
+        The forward pass as a span, layer by layer from the first up: a
+        product per network leaves every neuron's weighted inputs at every
+        step of every sample where its rates go, and a dispatch scans each
+        neuron of each sample through the steps. A thread for each step of
+        each sample then finishes the output layer, and a scan of the
+        samples adds up their losses.
+        """
+        def forward(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Block) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            # The finish writes each step's squared failures on the output layer's tape of credits.
+            requires sizes.tapes >= 2 and call.layer_count > 0
+            spanned: Commands::Buffer[Recording] = for place in 0..<call.layer_count |layered: Commands::Buffer[Recording] = move recording| -> layered:
+                layered <- driven(trainer, move layered, sizes, call, place)
+                scan(trainer, &layered, trainer.pipelines.blocks.spans.forward, sizes, sizes.batch * width(trainer, call, place), spanned_call(trainer, trainer.pipelines.blocks.spans.forward, sizes, call, place, SpanPlan::ScanKind.Forward))
+            BlockLaunch::dispatch(trainer, &spanned, trainer.pipelines.blocks.spans.finish, &call, sizes.networks * call.steps * sizes.batch)
+            scan(trainer, &spanned, trainer.pipelines.blocks.spans.loss, sizes, sizes.batch, SpanPlan::with_segments(call, call.layer_count - 1, sizes.networks * sizes.batch, trainer.pipelines.blocks.spans.loss.width, ScanRoom::THREADS, SpanPlan::ScanKind.Loss))
+            (move spanned)
+
+    private:
+        # Pauses the buffer for the products that leave every network's weighted inputs of the layer `place` places above the block's first, and resumes it.
+        def driven(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], sizes: BlockHost::Sizes, call: BlockLayout::Block, place: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            between: Commands::Buffer[Between] = Commands::pause(move recording)
+            for network in 0..<sizes.networks:
+                SpanProducts::drive(trainer, &between, entry_of(trainer, call, network, place), entry_of(trainer, call, network, place - 1 if place > 0 else place), call.steps * sizes.batch)
+            Commands::resume(trainer, move between)
+
+        # The table's entry for network `network`'s layer `place` places above the block's first.
+        def entry_of(trainer: Host::Trainer&, call: BlockLayout::Block, network: u32, place: u32) -> BlockLayout::Layer can[Unsafe.PointerCast]:
+            requires place < call.layer_count
+            (Objc::call(trainer.schedule, "contents").cast[BlockLayout::Layer&] can Unsafe.PointerCast)[call.first_layer + network * call.layer_count + place]
+
+        # How many neurons the layer `place` places above the block's first has.
+        def width(trainer: Host::Trainer&, call: BlockLayout::Block, place: u32) -> u32 can[Unsafe.PointerCast]:
+            entry_of(trainer, call, 0, place).call.layer.outputs
+
+        # The block's call for a scan of kind `kind` by `pipeline` of every network's lines of the layer `place` places above its first.
+        def spanned_call(trainer: Host::Trainer&, pipeline: Host::Pipeline, sizes: BlockHost::Sizes, call: BlockLayout::Block, place: u32, kind: SpanPlan::ScanKind) -> BlockLayout::Block can[Unsafe.PointerCast]:
+            SpanPlan::with_segments(call, place, sizes.networks * sizes.batch * width(trainer, call, place), pipeline.width, ScanRoom::THREADS, kind)
+
+        # Dispatches a scan by `pipeline` of every network's `lines` lines.
+        def scan(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, sizes: BlockHost::Sizes, lines: u32, call: BlockLayout::Block) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            BlockLaunch::dispatch(trainer, recording, pipeline, &call, sizes.networks * ScanGroups::count(lines, pipeline.width, call.span.segments) * pipeline.width)

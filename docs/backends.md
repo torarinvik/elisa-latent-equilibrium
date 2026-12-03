@@ -335,9 +335,21 @@ matrix library takes its fastest paths.
 Spans take a few launches per layer whatever the block's length, where a
 wavefront's rounds of barriers grow with it. Shorter blocks, and blocks
 whose error neurons hear from the layer above, keep the passes above, as
-every block does on Metal. The sums of a product are not taken in the
-order of a pass a layer at a time, so spans agree with the other passes to
-rounding and not to the bit.
+every block does on Metal unless told otherwise. The sums of a product are
+not taken in the order of a pass a layer at a time, so spans agree with
+the other passes to rounding and not to the bit.
+
+The Metal host has the forward span so far
+([`src/gpu/metal/metal_spans.elisa`](../src/gpu/metal/metal_spans.elisa)),
+which it takes only where the passes are set to spans and a block asks
+for nothing but its forward pass. Metal Performance Shaders takes the
+products. A product goes into the command buffer between compute
+encoders, so for each layer the host pauses the buffer, encodes one
+product for each network, and resumes the buffer for the scan. Metal does
+not tell a host how many threads its device runs at once, so a scan's
+segments are sized for a fixed room of 16,384 threads, and each of its
+threadgroups is as wide as the largest power of two the kernel allows, up
+to 512.
 
 `run_blocks()` asks for the forward pass alone with a layer recorded. A
 pass a layer at a time and a wavefront write that layer's rates to the

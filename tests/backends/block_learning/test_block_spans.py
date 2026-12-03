@@ -1,4 +1,4 @@
-"""Block passes as spans on CUDA and ROCm: each layer over all of a block's steps, to rounding as a layer at a time."""
+"""Block passes as spans: each layer over all of a block's steps, to rounding as a layer at a time."""
 import importlib.util
 from math import sin
 import unittest
@@ -9,6 +9,8 @@ from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
 from elisa_latent_equilibrium._gpu_training import _blocks
 
 HAS_SPANS = BLOCK_DEVICE in ("cuda", "rocm")
+# Metal takes a block's forward pass as a span where the block asks for nothing more.
+HAS_FORWARD_SPANS = HAS_SPANS or BLOCK_DEVICE == "metal"
 # Forty steps are enough for a scan to share a neuron's steps out among four segments.
 NETWORKS, BATCH, WIDTHS, STEPS = 2, 3, (2, 7, 5, 3), 40
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
@@ -33,6 +35,16 @@ def parameters(checkpoint):
     return [value for layer in checkpoint["layers"] for name in ("weights", "bias") for value in layer[name]]
 
 
+def recorded(passes, block, record_layer, **options):
+    """A layer's rates over two calls of forward passes in blocks, the second going on from where the first ended,
+    with the passes run as `passes`."""
+    with mock.patch.object(_blocks, "_PASSES", passes):
+        model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE, **options)
+        return [value for call in range(2) for step in model.run_blocks(inputs_of(call), block=block,
+                                                                        record_layer=record_layer, **INTEGRATION).tolist()
+                for sample in step for value in sample]
+
+
 def trained(passes, block, choice, **options):
     """A network's losses and parameters after three calls on the same sequence with its block passes run as `passes`."""
     with mock.patch.object(_blocks, "_PASSES", passes):
@@ -50,6 +62,17 @@ class BlockSpans(unittest.TestCase):
         self.assertEqual(len(one), len(other), msg=message)
         for left, right in zip(one, other):
             self.assertAlmostEqual(left, right, places=places, msg=message)
+
+    @unittest.skipUnless(HAS_FORWARD_SPANS, "forward spans need the Metal, CUDA or ROCm host")
+    def test_a_forward_span_runs_as_the_pass_a_layer_at_a_time(self):
+        """One block of four segments, blocks of two segments with a short last one, and blocks of one segment, a
+        softmax output among them: every layer's rates, and where a second call takes the state on from."""
+        for block in (STEPS, 17, 5):
+            for options in ({}, dict(output_activation="softmax")):
+                for record_layer in range(len(WIDTHS) - 1):
+                    with self.subTest(block=block, record_layer=record_layer, **options):
+                        self.assert_close(recorded(_blocks._SPAN_PASSES, block, record_layer, **options),
+                                          recorded(_blocks._LAYER_PASSES, block, record_layer, **options), 5, "rates")
 
     @unittest.skipUnless(HAS_SPANS, "spans need the CUDA or ROCm host")
     def test_spans_learn_as_the_passes_a_layer_at_a_time(self):

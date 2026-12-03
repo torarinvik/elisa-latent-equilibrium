@@ -27,7 +27,8 @@ const module MetalNames:
 """
 Where the kernel's argument table holds each buffer: the model state, the
 chunk, one dispatch's settings, the chunk's schedule or its table of block
-layers, and the block buffer, which only the block kernels read.
+layers, the block buffer, which only the block kernels read, and the scales
+that only the reverse scan of a span is handed.
 """
 const module ArgumentSlots:
     STATE: usize = 0
@@ -35,6 +36,7 @@ const module ArgumentSlots:
     SETTINGS: usize = 2
     SCHEDULE: usize = 3
     BLOCKS: usize = 4
+    SCALES: usize = 5
 
 module Host:
     public:
@@ -44,11 +46,24 @@ module Host:
             width: mutable u32
 
         """
+        The pipelines of a block's passes as spans: each layer's scan
+        forward, the output layer's finish of every step and its scan of the
+        losses, each layer's scan in reverse, and the biases' share of the
+        gradient. A scan's `width` is the width of each of its threadgroups.
+        """
+        struct SpanPipelines:
+            forward: mutable Pipeline
+            finish: mutable Pipeline
+            loss: mutable Pipeline
+            reverse: mutable Pipeline
+            bias: mutable Pipeline
+
+        """
         One pipeline for each phase of a block. The forward pass and the reverse
         take a threadgroup per sample, whose `width` is their pipeline's; as
         wavefronts they take as wide a threadgroup as the network needs, up to
-        their pipeline's `width`. Each state is zero until the block kernels are
-        compiled.
+        their pipeline's `width`; as spans they take the pipelines `spans`
+        holds. Each state is zero until the block kernels are compiled.
         """
         struct BlockPipelines:
             transpose: mutable Pipeline
@@ -56,6 +71,7 @@ module Host:
             forward_wavefront: mutable Pipeline
             reverse: mutable Pipeline
             reverse_wavefront: mutable Pipeline
+            spans: mutable SpanPipelines
             calibrate: mutable Pipeline
             whiten: mutable Pipeline
             gradient: mutable Pipeline
@@ -92,6 +108,15 @@ module Host:
             device: mutable uintptr
             pipelines: mutable Pipelines
 
+        """
+        What a block's spans need besides the trainer's other buffers: the
+        scales of half-precision products, where a reverse scan may leave
+        its largest credits. The scan is handed them whatever it leaves, so
+        they exist, a value long, from a trainer's first span on.
+        """
+        struct SpanBuffers:
+            scales: mutable uintptr
+
         # One model on the device: its queue, the buffers the CPU and GPU share, and the kernels' pipelines.
         struct Trainer:
             device: mutable uintptr
@@ -104,6 +129,7 @@ module Host:
             schedule: mutable uintptr
             # What block learning keeps from call to call, and its tapes.
             blocks: mutable uintptr
+            spans: mutable SpanBuffers
             pipelines: mutable Pipelines
             selectors: mutable EncoderSelectors
 
