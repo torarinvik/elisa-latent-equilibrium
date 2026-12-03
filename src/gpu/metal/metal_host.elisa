@@ -6,7 +6,7 @@ Model state and each chunk live in buffers the CPU and GPU share, so staging
 a chunk and reading results back are plain copies. This file needs no Elisa
 runtime: it allocates with the C allocator only.
 """
-include "./layout.elisa"
+include "../layout.elisa"
 include "./objc_runtime.elisa"
 
 extern MTLCreateSystemDefaultDevice() -> uintptr

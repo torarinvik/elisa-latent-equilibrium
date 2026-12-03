@@ -81,9 +81,9 @@ loss-only call returns one scalar. Requesting a trajectory also reads
 back the recorded rates.
 
 The Metal host is written in Elisa
-([`src/gpu/metal.elisa`](../src/gpu/metal.elisa)). It calls Metal through the
+([`src/gpu/metal/metal.elisa`](../src/gpu/metal/metal.elisa)). It calls Metal through the
 Objective-C runtime
-([`src/gpu/objc_runtime.elisa`](../src/gpu/objc_runtime.elisa)). The kernels
+([`src/gpu/metal/objc_runtime.elisa`](../src/gpu/metal/objc_runtime.elisa)). The kernels
 ([`src/gpu/kernels.h`](../src/gpu/kernels.h)) and the work they share
 ([`src/gpu/training.h`](../src/gpu/training.h)) are Metal Shading Language,
 which the device compiles when the first Metal model of a process is
@@ -93,7 +93,7 @@ usable however long it outlives the others.
 
 A chunk's work on Metal is a list of segments: each layer's forward pass,
 feedback and updates, step after step. The host
-([`src/gpu/metal_schedule.elisa`](../src/gpu/metal_schedule.elisa)) puts every
+([`src/gpu/metal/metal_schedule.elisa`](../src/gpu/metal/metal_schedule.elisa)) puts every
 segment in the earliest dispatch that follows all earlier segments it shares
 written state with. Segments in one dispatch therefore run side by side, the
 later layers of one step beside the first layers of the next, and the result
@@ -135,7 +135,7 @@ trainer loads the first time it learns in blocks, so that a network that
 never does loads only the other kernels. They share the
 neurons' arithmetic with the CUDA and ROCm kernels
 ([`src/gpu/training.elisa`](../src/gpu/training.elisa)). The Metal host
-([`src/gpu/metal_blocks.elisa`](../src/gpu/metal_blocks.elisa)) encodes a
+([`src/gpu/metal/metal_blocks.elisa`](../src/gpu/metal/metal_blocks.elisa)) encodes a
 whole chunk in one command buffer; the CUDA and ROCm host
 ([`src/gpu/gpu_blocks.elisa`](../src/gpu/gpu_blocks.elisa)) queues the
 same launches on its stream and waits once, after the chunk's last block.
