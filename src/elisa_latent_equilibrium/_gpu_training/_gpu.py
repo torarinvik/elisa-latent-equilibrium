@@ -154,7 +154,8 @@ def _declare_blocks(native):
         for name in ("elisa_gpu_read_curvature", "elisa_gpu_write_curvature"):
             getattr(native, name).argtypes = [c_void_p, *_VIEW, c_uint, *_VIEW]
         # The layer count and the network count, then the network, its damping and its factors' correction.
-        native.elisa_gpu_invert_curvature.argtypes = [c_void_p, c_uint, c_uint, c_uint, c_float, c_float, *_VIEW]
+        native.elisa_gpu_invert_curvature.argtypes = [c_void_p, c_uint, c_uint, c_uint, c_float, c_float, c_uint,
+                                                      *_VIEW]
     if hasattr(native, "elisa_gpu_train_sequences"):
         # The layer and network counts, the batch and the steps of every sequence together, then the call's time,
         # plan, inputs and Gauss-Newton schedule, the losses, the outcome and the message.
@@ -528,10 +529,11 @@ class GPUTraining:
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))
 
-    def invert_curvature(self, network, damping, correction):
+    def invert_curvature(self, network, damping, correction, block=0):
         """Invert a network's damped factors on the device, where its Gauss-Newton step reads them: `damping` is
         relative to the mean curvature, and `correction` the share of their final weight that the factors' running
-        means have reached. Where the device's solver finds a damped factor not positive definite, the device
+        means have reached, and `block` the rows of each diagonal block of a factor kept block-diagonal, zero for
+        whole factors. Where the device's solver finds a damped factor not positive definite, the device
         inverts the factors anew with every diagonal value raised by a share of itself that covers single
         precision's rounding over the factor's rows. Returns whether the last inversion found them positive
         definite; where it did not, the inverses it left are unfit for a step."""
@@ -539,7 +541,7 @@ class GPUTraining:
         with self._lock:
             self._check_state()
             outcome = self._library.elisa_gpu_invert_curvature(self._handle, self._layer_count, self._networks, network,
-                                                               damping, correction, error, len(error))
+                                                               damping, correction, block, error, len(error))
             if not outcome:
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))

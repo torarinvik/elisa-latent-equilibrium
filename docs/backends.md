@@ -509,10 +509,15 @@ keeps only part of a GPU busy, so on CUDA six solvers take the factors,
 each on a stream of its own: the factors over the layers' neurons start at
 the first and those over their inputs at the fourth, and each run's
 factors go round the solvers in turn.
+With `curvature_block` the damped copy keeps only each factor's diagonal
+blocks and zeroes the rest, so Gauss-Jordan elimination inverts it block by
+block on its own; the solver library takes one call for each diagonal
+block of a run's factors, reading the block where it lies inside its
+factor, and the blocks go round the solvers in turn too.
 Every solver starts after the work queued before the inversion, and the
 trainer's stream waits for all of them before the inverses are used. Each
 inversion's reports stay in the curvature buffer, a run of layers' reports
-side by side. Where one says a damped factor was not positive definite in
+side by side, one such run for each of up to 16 diagonal blocks. Where one says a damped factor was not positive definite in
 single precision, the device inverts that network's factors anew with
 every diagonal value raised by a small share of itself: 2^-21 (about
 4.8e-7) times the factor's rows. A single-precision Cholesky decomposition

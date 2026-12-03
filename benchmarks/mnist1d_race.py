@@ -10,8 +10,9 @@ rates averaged over its steps.
 The network is that of benchmarks/compare_backprop.py. The arms:
 
 - newton: the library's whole-sequence Gauss-Newton rule (EVLE-N), a probe
-  every fourth update unless --probe-every says otherwise, its step bound
-  0.02 * sqrt(53 / width);
+  every fourth update unless --probe-every says otherwise, each Kronecker
+  factor whole unless --curvature-block names the rows of its diagonal
+  blocks, its step bound 0.02 * sqrt(53 / width);
 - adam: the library's whole-sequence credit with Adam;
 - torch: backpropagation through time in PyTorch with a fused Adam step,
   compiled, in half precision where --half is given.
@@ -75,7 +76,8 @@ class LibraryArm:
         if self.newton:
             return self.model.train_examples(self.examples, np.stack(batches), optimizer="gauss_newton",
                                              eta=list(shares), damping=0.01, damping_floor=0.01,
-                                             step_bound=self.bound, probe_every=self.arguments.probe_every, **options)
+                                             step_bound=self.bound, probe_every=self.arguments.probe_every,
+                                             curvature_block=self.arguments.curvature_block, **options)
         return self.model.train_examples(self.examples, np.stack(batches), optimizer="adam",
                                          eta=[self.arguments.rate * share for share in shares], **options)
 
@@ -182,6 +184,8 @@ def main():
                         help="the library's span products")
     parser.add_argument("--probe-every", type=int, default=4,
                         help="Gauss-Newton's updates from one probe and inversion of the curvature to the next")
+    parser.add_argument("--curvature-block", type=int, default=0,
+                        help="the rows of each diagonal block Gauss-Newton keeps of a factor, or 0 for whole factors")
     parser.add_argument("--evaluations", type=int, default=4)
     parser.add_argument("--seconds", type=float, default=280.0, help="training seconds after which a seed stops")
     parser.add_argument("--seeds", default="0-0", help="a range such as 0-2")

@@ -100,11 +100,12 @@ module Driver:
             right: i64
             result: i64
 
-        # The matrices one call of `invert_alike` inverts: `count` of them of `size` rows each, each starting `apart` values after the one before.
+        # The matrices one call of `invert_alike` inverts: `count` of them of `size` rows each, each starting `apart` values after the one before, a column `stride` values after the one before it, which is more than `size` for a diagonal block of a larger matrix.
         struct Alike:
             size: i32
             count: i32
             apart: i64
+            stride: i32
 
         # How many solvers invert the Gauss-Newton step's factors at once, each on a stream of its own: one, since the solver takes a run's decompositions in one call.
         const SOLVER_LANES: u32 = 1
@@ -295,7 +296,7 @@ module Driver:
             solver_room: usize = work.each - triangles_room(alike)
             decomposed: i32 =
                 lent: i32 = rocblas_set_workspace(solvers[lane], share, solver_room)
-                rocsolver_spotrf_strided_batched(solvers[lane], Triangle::LOWER, alike.size, first, alike.size, alike.apart, decompositions, alike.count) if lent == 0 else lent
+                rocsolver_spotrf_strided_batched(solvers[lane], Triangle::LOWER, alike.size, first, alike.stride, alike.apart, decompositions, alike.count) if lent == 0 else lent
             inverted(solvers[lane], alike, first, share + solver_room, inversions) if decomposed == 0 else decomposed
 
         """
@@ -349,14 +350,14 @@ module Driver:
 
         # Asks for the decompositions and one inversion of the matrices `alike` describes while the handle only notes their work; zero where it noted both.
         def asked_for_work(handle: uintptr, alike: Alike, first: uintptr) -> i32:
-            decomposed: i32 = rocsolver_spotrf_strided_batched(handle, Triangle::LOWER, alike.size, first, alike.size, alike.apart, first, alike.count)
+            decomposed: i32 = rocsolver_spotrf_strided_batched(handle, Triangle::LOWER, alike.size, first, alike.stride, alike.apart, first, alike.count)
             0 if noted(decomposed) and noted(asked_for_solve(handle, alike, first)) else WorkQuery::FAILED
 
         # Asks for the solve that inverts the decompositions while the handle only notes its work. The scale is named as device memory, as in the solve itself: the matrix library reads a host scale when it is called, also when it only notes the work.
         def asked_for_solve(handle: uintptr, alike: Alike, first: uintptr) -> i32:
             asked: i32 =
                 status: i32 = rocblas_set_pointer_mode(handle, PointerMode::DEVICE)
-                rocblas_strsm_strided_batched(handle, Triangular::LEFT, Triangle::LOWER, Operation.Keep.i32(), Triangular::NOT_UNIT, alike.size, alike.size, first, first, alike.size, alike.apart, first, alike.size, matrix_values(alike), alike.count) if status == 0 else WorkQuery::FAILED
+                rocblas_strsm_strided_batched(handle, Triangular::LEFT, Triangle::LOWER, Operation.Keep.i32(), Triangular::NOT_UNIT, alike.size, alike.size, first, first, alike.stride, alike.apart, first, alike.size, matrix_values(alike), alike.count) if status == 0 else WorkQuery::FAILED
             restored: i32 = rocblas_set_pointer_mode(handle, PointerMode::HOST)
             asked if restored == 0 else WorkQuery::FAILED
 
@@ -405,8 +406,8 @@ module Driver:
         # Solves L W = I for every decomposition L, over the identities in the room, then writes W transposed times W where each L lay.
         def solved_and_multiplied(handle: uintptr, alike: Alike, first: uintptr, room: uintptr) -> i32:
             zero: uintptr = room + alike.size.usize() * size_of(f32)
-            solved: i32 = rocblas_strsm_strided_batched(handle, Triangular::LEFT, Triangle::LOWER, Operation.Keep.i32(), Triangular::NOT_UNIT, alike.size, alike.size, room, first, alike.size, alike.apart, triangles_at(alike, room), alike.size, matrix_values(alike), alike.count)
-            rocblas_sgemm_strided_batched(handle, Operation.Transpose.i32(), Operation.Keep.i32(), alike.size, alike.size, alike.size, room, triangles_at(alike, room), alike.size, matrix_values(alike), triangles_at(alike, room), alike.size, matrix_values(alike), zero, first, alike.size, alike.apart, alike.count) if solved == 0 else solved
+            solved: i32 = rocblas_strsm_strided_batched(handle, Triangular::LEFT, Triangle::LOWER, Operation.Keep.i32(), Triangular::NOT_UNIT, alike.size, alike.size, room, first, alike.stride, alike.apart, triangles_at(alike, room), alike.size, matrix_values(alike), alike.count)
+            rocblas_sgemm_strided_batched(handle, Operation.Transpose.i32(), Operation.Keep.i32(), alike.size, alike.size, alike.size, room, triangles_at(alike, room), alike.size, matrix_values(alike), triangles_at(alike, room), alike.size, matrix_values(alike), zero, first, alike.stride, alike.apart, alike.count) if solved == 0 else solved
 
         # The matrix library's numbers for a triangular solve with the matrix on the left of the unknown, and for a triangular matrix whose diagonal is stored.
         const module Triangular:

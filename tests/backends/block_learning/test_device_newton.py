@@ -163,6 +163,27 @@ class DeviceNewton(unittest.TestCase):
         for kept, known in zip(curvature.left + curvature.right, expected.left + expected.right):
             self.assertLess(float(abs(kept - known).max()), 1e-4 * float(abs(known).max()))
 
+    def test_the_device_inverts_diagonal_blocks_as_the_host_does(self):
+        """Factors kept as diagonal blocks: narrow ones in blocks of about two rows, the kernels' to invert, and wide
+        ones in two blocks or in sixteen, the most, the solver's to invert, each with a longer last block where the
+        rows do not divide evenly; every inversion has to be the device's own."""
+        inversions, invert = [], GPUTraining.invert_curvature
+
+        def recorded(training, *arguments):
+            inversions.append(invert(training, *arguments))
+            return inversions[-1]
+
+        for widths, block in ((WIDTHS, 2), (SOLVED_WIDTHS, 100), (SOLVED_WIDTHS, 8)):
+            with self.subTest(widths=widths, block=block):
+                inversions.clear()
+                options = dict(damping=1.0, curvature_block=block)
+                with mock.patch.object(GPUTraining, "invert_curvature", recorded):
+                    losses, weights, _ = trained(True, STEPS, widths, **options)
+                self.assertTrue(inversions and all(inversions), msg=f"the device's inversions returned {inversions}")
+                expected_losses, expected_weights, _ = trained(False, STEPS, widths, **options)
+                self.assert_close(losses, expected_losses, 5, "losses")
+                self.assert_close(weights, expected_weights, 4, "parameters")
+
     def test_the_host_inverts_what_the_device_refuses(self):
         with mock.patch.object(GPUTraining, "invert_curvature", return_value=False) as refused:
             losses, weights, _ = trained(True, STEPS)

@@ -6,7 +6,7 @@ try:
 except ImportError:
     numpy = None
 
-from elisa_latent_equilibrium._gpu_training._curvature import Curvature, Preconditioner
+from elisa_latent_equilibrium._gpu_training._curvature import Curvature, Preconditioner, diagonal_blocks
 
 # Two layers, as (outputs, inputs): each gradient holds a layer's weights, then its biases.
 SHAPES = [(3, 2), (2, 3)]
@@ -35,19 +35,52 @@ def probed(**options):
     return curvature
 
 
+def kept_blocks(factor, block):
+    """The factor with every value outside its diagonal blocks zeroed: rows // block blocks, at least one and at most
+    sixteen, each of the rows divided by the count of blocks, the last also the rows left over; zero keeps it whole."""
+    rows = len(factor)
+    count = min(max(rows // block, 1), 16) if block > 0 else 1
+    part = numpy.minimum(numpy.arange(rows) // (rows // count), count - 1)
+    return numpy.where(part[:, None] == part[None, :], factor, 0.0)
+
+
+def kronecker_steps(curvature, matrices, block=0):
+    """Each layer's damped Kronecker step for its part of a gradient, each factor read as its diagonal blocks alone."""
+    correction = 1 - curvature.decay ** curvature.probes
+    for layer, matrix in enumerate(matrices):
+        left, right = curvature.left[layer] / correction, curvature.right[layer] / correction
+        scale = numpy.trace(left)
+        left, right = (factor + curvature.damping * scale / len(factor) * numpy.eye(len(factor))
+                       for factor in (left, right))
+        yield scale * numpy.linalg.inv(kept_blocks(left, block)) @ matrix @ numpy.linalg.inv(kept_blocks(right, block))
+
+
 @unittest.skipUnless(numpy is not None, "the Gauss-Newton step needs NumPy")
 class CurvatureTests(unittest.TestCase):
     def test_the_step_is_the_damped_kronecker_step(self):
         curvature = probed()
         step = curvature.precondition(gradient(7))
-        correction = 1 - .9 ** 3
-        for layer, (got, matrix) in enumerate(zip(layer_steps(step), layer_steps(gradient(7)))):
-            left, right = curvature.left[layer] / correction, curvature.right[layer] / correction
-            scale = numpy.trace(left)
-            left = left + .5 * scale / len(left) * numpy.eye(len(left))
-            right = right + .5 * scale / len(right) * numpy.eye(len(right))
-            want = scale * numpy.linalg.inv(left) @ matrix @ numpy.linalg.inv(right)
+        for got, want in zip(layer_steps(step), kronecker_steps(curvature, layer_steps(gradient(7)))):
             self.assertLess(numpy.abs(got - want).max(), 1e-5 * numpy.abs(want).max())
+
+    def test_a_blocked_step_reads_each_factor_as_its_diagonal_blocks(self):
+        """Blocks of one row keep only the diagonals; blocks of two keep the three-row factors whole and split the
+        four-row one in halves. Either way the step differs from the step of the whole factors."""
+        for block in (1, 2):
+            with self.subTest(block=block):
+                curvature = probed(block=block)
+                step = curvature.precondition(gradient(7))
+                wanted = kronecker_steps(curvature, layer_steps(gradient(7)), block)
+                for got, want in zip(layer_steps(step), wanted):
+                    self.assertLess(numpy.abs(got - want).max(), 1e-5 * numpy.abs(want).max())
+                self.assertGreater(numpy.abs(numpy.asarray(step) - probed().precondition(gradient(7))).max(), 1e-3)
+
+    def test_a_factor_splits_into_at_most_sixteen_blocks_the_last_taking_the_rows_left_over(self):
+        self.assertEqual(diagonal_blocks(10, 3), [(0, 3), (3, 6), (6, 10)])
+        self.assertEqual(diagonal_blocks(5, 8), [(0, 5)])
+        self.assertEqual(diagonal_blocks(5, 0), [(0, 5)])
+        many = diagonal_blocks(100, 2)
+        self.assertEqual((len(many), many[0], many[-1]), (16, (0, 6), (90, 100)))
 
     def test_the_step_follows_each_new_probe_and_damping(self):
         """A curvature that has stepped before takes the step a fresh one with the same probes and damping takes."""

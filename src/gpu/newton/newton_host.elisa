@@ -41,13 +41,13 @@ module Newton:
         def call_for(trainer: Host::Trainer&, networks: u32, layer_count: u32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
             requires ready(trainer, networks, layer_count)
             table: BlockLayout::Layer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast)
-            NewtonLayout::Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(table, layer_count), factors: NewtonLayout::factors_in(table, 0, layer_count), stride: NewtonLayout::stride_of(table, 0, layer_count), target: NewtonLayout::Target.Held, bound: 0.0, decay: 0.0, network: 0, damping: 0.0, correction: 1.0, cover: 0.0}
+            NewtonLayout::Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(table, layer_count), factors: NewtonLayout::factors_in(table, 0, layer_count), stride: NewtonLayout::stride_of(table, 0, layer_count), target: NewtonLayout::Target.Held, bound: 0.0, decay: 0.0, network: 0, damping: 0.0, correction: 1.0, cover: 0.0, block: 0}
 
-        # What the kernels are told for the inversion of network `network`'s factors under `damping`, their running means at `correction` of their final weight.
-        def inversion_for(trainer: Host::Trainer&, networks: u32, layer_count: u32, network: u32, damping: f32, correction: f32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
+        # What the kernels are told for the inversion of network `network`'s factors under `damping`, their running means at `correction` of their final weight, each factor kept as diagonal blocks of about `block` rows, or whole where that is zero.
+        def inversion_for(trainer: Host::Trainer&, networks: u32, layer_count: u32, network: u32, damping: f32, correction: f32, block: u32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
             requires ready(trainer, networks, layer_count) and network < networks
             shared: NewtonLayout::Call = call_for(trainer, networks, layer_count)
-            NewtonLayout::Call{..shared, network: network, damping: damping, correction: correction}
+            NewtonLayout::Call{..shared, network: network, damping: damping, correction: correction, block: block}
 
         """
         Inverts the damped factors of the call's network where the step
@@ -342,11 +342,20 @@ module Newton:
             shape: Shape = shape_of(trainer, call, call.network, layer)
             return 0 if rows_of(shape, factor) < NewtonInversion::SOLVED_FROM.i32()
             bytes: mutable usize = 0
-            ((bytes + size_of(f32) - 1) / size_of(f32)).u32() if Driver::inversion_work(trainer.lanes.solvers[0], alike_of(shape, factor, run_from(trainer, call, layer)), at(trainer, inverse_of(shape, factor)), &bytes) == 0 else 0
+            # The last diagonal block is the largest.
+            last: u32 = NewtonLayout::block_count(rows_of(shape, factor).u32(), call.block) - 1
+            ((bytes + size_of(f32) - 1) / size_of(f32)).u32() if Driver::inversion_work(trainer.lanes.solvers[0], alike_of(shape, factor, Run{count: run_from(trainer, call, layer), block: call.block, part: last}), at(trainer, inverse_of(shape, factor)), &bytes) == 0 else 0
 
-        # `factor` of each of `count` layers in a row of `shape` as the solver takes them: successive layers' matrices lie one layer's two factors apart.
-        def alike_of(shape: Shape, factor: NewtonLayout::Factor, count: u32) -> Driver::Alike:
-            Driver::Alike{size: rows_of(shape, factor), count: count.i32(), apart: (shape.outputs * shape.outputs + shape.inputs * shape.inputs).i64()}
+        # The same diagonal block, `part` of a factor split into blocks of about `block` rows, of each of `count` layers in a row.
+        struct Run:
+            count: u32
+            block: u32
+            part: u32
+
+        # Diagonal block `run.part` of `factor` of each of the run's layers, of `shape`, as the solver takes them: within its factor's rows, successive layers' blocks one layer's two factors apart.
+        def alike_of(shape: Shape, factor: NewtonLayout::Factor, run: Run) -> Driver::Alike:
+            rows: u32 = rows_of(shape, factor).u32()
+            Driver::Alike{size: NewtonLayout::block_rows(rows, run.block, run.part).i32(), count: run.count.i32(), apart: (shape.outputs * shape.outputs + shape.inputs * shape.inputs).i64(), stride: rows.i32()}
 
         # Whether layers `layer` and `other` of the call's network have as many neurons and as many inputs as each other.
         def alike(trainer: Host::Trainer&, call: NewtonLayout::Call, layer: u32, other: u32) -> bool can[Unsafe.PointerCast]:
@@ -370,13 +379,20 @@ module Newton:
             over_neurons: i32 = invert_factors(trainer, call, layer, count, NewtonLayout::Factor.OverNeurons)
             invert_factors(trainer, call, layer, count, NewtonLayout::Factor.OverInputs) if over_neurons == 0 else over_neurons
 
-        # The solvers invert `factor` of each of the `count` layers from `layer` on in place, their damped copies, in one call, where it has NewtonInversion::SOLVED_FROM rows or more; each lane works in its share of the solvers' work.
+        # The solvers invert `factor` of each of the `count` layers from `layer` on in place, their damped copies, a call for each diagonal block, where it has NewtonInversion::SOLVED_FROM rows or more; each lane works in its share of the solvers' work.
         def invert_factors(trainer: Host::Trainer&, call: NewtonLayout::Call, layer: u32, count: u32, factor: NewtonLayout::Factor) -> i32 can[Unsafe.PointerCast]:
             requires count > 0 and layer + count <= call.layer_count
             shape: Shape = shape_of(trainer, call, call.network, layer)
             return 0 if rows_of(shape, factor) < NewtonInversion::SOLVED_FROM.i32()
-            reports: u32 = NewtonLayout::decomposition_report(call, call.network, layer, factor)
-            status_of(Driver::invert_alike(trainer.lanes.solvers, first_lane(layer, factor), Driver::SolverWork{address: trainer.workspace.blocks.solver_work.address, each: trainer.workspace.blocks.solver_work.count / Driver::SOLVER_LANES.usize() * size_of(f32)}, alike_of(shape, factor, count), at(trainer, inverse_of(shape, factor)), at(trainer, reports), at(trainer, reports + call.layer_count)))
+            for part in 0..<NewtonLayout::block_count(rows_of(shape, factor).u32(), call.block) |status: i32 = 0| -> status:
+                status <- invert_blocks(trainer, call, shape, layer, factor, Run{count: count, block: call.block, part: part}) if status == 0
+
+        # The solvers invert diagonal block `run.part` of `factor` of each of the run's layers, which start at `layer` and have `shape`, in one call; the blocks go round the lanes.
+        def invert_blocks(trainer: Host::Trainer&, call: NewtonLayout::Call, shape: Shape, layer: u32, factor: NewtonLayout::Factor, run: Run) -> i32 can[Unsafe.PointerCast]:
+            requires layer + run.count <= call.layer_count
+            reports: u32 = NewtonLayout::decomposition_report(call, call.network, layer, factor) + run.part * call.layer_count
+            first: u32 = inverse_of(shape, factor) + NewtonLayout::block_start(rows_of(shape, factor).u32(), run.block, run.part) * (rows_of(shape, factor).u32() + 1)
+            status_of(Driver::invert_alike(trainer.lanes.solvers, first_lane(layer, factor) + run.part, Driver::SolverWork{address: trainer.workspace.blocks.solver_work.address, each: trainer.workspace.blocks.solver_work.count / Driver::SOLVER_LANES.usize() * size_of(f32)}, alike_of(shape, factor, run), at(trainer, first), at(trainer, reports), at(trainer, reports + NewtonLayout::reports_apart(call))))
 
         # The most rows a factor of the call's network has: a layer's neurons, or its inputs with one more for the biases.
         def widest(trainer: Host::Trainer&, call: NewtonLayout::Call) -> u32 can[Unsafe.PointerCast]:

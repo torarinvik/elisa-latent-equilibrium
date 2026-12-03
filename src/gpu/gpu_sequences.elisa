@@ -69,7 +69,9 @@ module Sequences:
         is bounded to a root mean square of `bound`, zero for none. `stale`
         says the inverses need taking before the first block's step even
         without a probe, and `resumes` that the first block starts at its
-        step, an earlier call having taken its credit and its inverses.
+        step, an earlier call having taken its credit and its inverses. Each
+        factor is kept as diagonal blocks of about `block` rows, or whole
+        where that is zero.
         """
         struct Schedule:
             probe_every: u32
@@ -80,6 +82,7 @@ module Sequences:
             bound: f32
             stale: u32
             resumes: u32
+            block: u32
 
         # What a call came to: the blocks it took to their step, the probes it drew, and whether it stopped before the step of the block after those, where a network's damped factor proved not positive definite.
         struct Outcome:
@@ -157,7 +160,7 @@ module NewtonTurns:
             probes: u32 = outcome.probes + (1 if moves.probing else 0)
             status: mutable i32 = 0 if moves.resumed else credited(trainer, turn, given)
             status <- probed(trainer, turn, schedule, schedule.probes_before + probes) if status == 0 and moves.probing
-            status <- inverted(trainer, turn, given, 1.0 - power(schedule.decay, schedule.probes_before + probes)) if status == 0 and moves.inverting
+            status <- inverted(trainer, turn, given, Inversion{correction: 1.0 - power(schedule.decay, schedule.probes_before + probes), block: schedule.block}) if status == 0 and moves.inverting
             refused: bool = status == 0 and moves.inverting and any_refused(trainer, turn)
             status <- stepped(trainer, turn, schedule) if status == 0 and not refused
             Sequences::Taken{status: status, outcome: Sequences::Outcome{blocks: outcome.blocks + (1 if status == 0 and not refused else 0), probes: probes, refused: 1 if refused else 0}}
@@ -176,16 +179,21 @@ module NewtonTurns:
             status <- Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Fold(decay: schedule.decay, products: turn.plan.products)) if status == 0
             status
 
+        # How a block's inversions take the networks' factors: their running means at `correction` of their final weight, each factor kept as diagonal blocks of about `block` rows, or whole where that is zero.
+        struct Inversion:
+            correction: f32
+            block: u32
+
         """
-        Inverts every network's damped factors, under its own damping, their
-        running means at `correction` of their final weight, and reads what
-        the inversions reported to the host. Where the reports refuse a
-        network's factors, it inverts them anew with their diagonals raised
-        by the cover `Newton::covered` names and reads the reports again.
+        Inverts every network's damped factors, under its own damping, as
+        `inversion` says, and reads what the inversions reported to the
+        host. Where the reports refuse a network's factors, it inverts them
+        anew with their diagonals raised by the cover `Newton::covered`
+        names and reads the reports again.
         """
-        def inverted(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, correction: f32) -> i32 can[Unsafe.PointerCast]:
-            status: mutable i32 = attempted(trainer, turn, given, correction, Attempt.First)
-            status <- attempted(trainer, turn, given, correction, Attempt.Anew) if status == 0 and any_refused(trainer, turn)
+        def inverted(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = attempted(trainer, turn, given, inversion, Attempt.First)
+            status <- attempted(trainer, turn, given, inversion, Attempt.Anew) if status == 0 and any_refused(trainer, turn)
             status
 
         # Which inversion of the block's factors the host takes: every network's first, then anew, covered, each network's the reports refused.
@@ -194,11 +202,11 @@ module NewtonTurns:
             Anew
 
         # Inverts the damped factors of the networks that `attempt` names, then reads every network's reports to the host.
-        def attempted(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, correction: f32, attempt: Attempt) -> i32 can[Unsafe.PointerCast]:
+        def attempted(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion, attempt: Attempt) -> i32 can[Unsafe.PointerCast]:
             inverting: i32 =
                 each: u32 = NewtonStatuses::A_LAYER * turn.chunk.layer_count
                 for network in 0..<turn.sizes.networks |status: i32 = 0| -> status:
-                    call: NewtonLayout::Call = Newton::inversion_for(trainer, turn.sizes.networks, turn.chunk.layer_count, network, given.dampings[network.usize()], correction)
+                    call: NewtonLayout::Call = Newton::inversion_for(trainer, turn.sizes.networks, turn.chunk.layer_count, network, given.dampings[network.usize()], inversion.correction, inversion.block)
                     match attempt:
                         Attempt.First: status <- Newton::invert(trainer, call) if status == 0
                         Attempt.Anew: status <- Newton::invert(trainer, Newton::covered(call)) if status == 0 and Newton::refused(trainer, network * each, each)

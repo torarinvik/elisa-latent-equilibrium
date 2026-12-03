@@ -26,6 +26,29 @@ _STEP_OF_PRECISION = {0: _STEP, 1: _HALF_STEP, 2: _HALF_STEP}
 # The least damping floor under which the device takes the products: its factors are single precision, and a
 # smaller damping would not cover their rounding.
 DEVICE_DAMPING_FLOOR = 1e-3
+# The most diagonal blocks a factor kept block-diagonal splits into, the backend's `NewtonBlocks::MOST`, and the
+# values a layer's solver reports take, its `NewtonStatuses::A_LAYER`: four runs of one report a block.
+_MOST_BLOCKS = 16
+_REPORTS_A_LAYER = 4 * _MOST_BLOCKS
+
+
+def diagonal_blocks(rows, block):
+    """The first and last-plus-one row of each diagonal block of a factor of `rows` rows kept as blocks of about
+    `block` rows, as the backend splits it: rows // block blocks, at least one and at most _MOST_BLOCKS, each of
+    rows divided by the count of blocks, the last also the rows left over. Zero keeps the factor whole."""
+    count = min(max(rows // block, 1), _MOST_BLOCKS) if block > 0 else 1
+    each = rows // count
+    return [(part * each, rows if part == count - 1 else (part + 1) * each) for part in range(count)]
+
+
+def _blockwise_inverse(numpy, matrices):
+    """The inverses of matrices that are block-diagonal, all of one shape, block by block: `matrices` is a pair of
+    the stacked matrices and their factor's diagonal blocks."""
+    stacked, blocks = matrices
+    inverses = numpy.zeros_like(stacked)
+    for first, last in blocks:
+        inverses[:, first:last, first:last] = numpy.linalg.inv(stacked[:, first:last, first:last])
+    return inverses
 
 
 def _layer_matrices(shapes, values):
@@ -55,12 +78,15 @@ class Curvature:
     `damping_floor`, and a layer's step whose root mean square exceeds
     `step_bound` is scaled down to it. `version` counts the changes of the
     factors and the damping, so that inverted factors can be kept between them.
+    With a positive `block`, each factor's step reads it as its diagonal
+    blocks of about that many rows alone, as `diagonal_blocks` splits it;
+    the factors themselves are kept whole.
     """
 
-    def __init__(self, shapes, damping, decay, damping_floor=0.0, step_bound=None):
+    def __init__(self, shapes, damping, decay, damping_floor=0.0, step_bound=None, block=0):
         import numpy
         self._numpy = numpy
-        self.shapes = shapes
+        self.shapes, self.block = shapes, block
         self.damping_floor, self.step_bound = damping_floor, step_bound
         self.damping, self.decay, self.probes, self.version = max(damping, damping_floor), decay, 0, 0
         self.left = [numpy.zeros((outputs, outputs)) for outputs, _ in shapes]
@@ -148,16 +174,20 @@ class Preconditioner:
         return [array("f", row.tobytes()) for row in numpy.concatenate(pieces, axis=1).astype(numpy.float32)]
 
     def _inverted(self):
-        """Each layer's scales, the factors' common traces, and its damped factors inverted, network by network."""
+        """Each layer's scales, the factors' common traces, and its damped factors inverted, network by network, block
+        by block where the curvatures keep the factors block-diagonal."""
         numpy, inverses = self.curvatures[0]._numpy, []
         corrections = numpy.array([1 - each.decay ** each.probes for each in self.curvatures])[:, None, None]
         dampings = numpy.array([each.damping for each in self.curvatures])[:, None, None]
+        block = self.curvatures[0].block
         for layer in range(len(self.curvatures[0].shapes)):
             left = numpy.stack([each.left[layer] for each in self.curvatures]) / corrections
             right = numpy.stack([each.right[layer] for each in self.curvatures]) / corrections
             scale = numpy.trace(left, axis1=1, axis2=2)[:, None, None]
-            inverses.append((scale, numpy.linalg.inv(left + dampings * scale / left.shape[1] * numpy.eye(left.shape[1])),
-                             numpy.linalg.inv(right + dampings * scale / right.shape[1] * numpy.eye(right.shape[1]))))
+            damped = [factor + dampings * scale / factor.shape[1] * numpy.eye(factor.shape[1])
+                      for factor in (left, right)]
+            inverses.append((scale, *(_blockwise_inverse(numpy, (each, diagonal_blocks(each.shape[1], block)))
+                                      for each in damped)))
         return inverses
 
     def _bounded(self, steps, bound):
@@ -190,8 +220,9 @@ class DevicePreconditioner(Preconditioner):
         super().__init__(curvatures)
         shapes = curvatures[0].shapes
         self._factors = sum(outputs * outputs + (inputs + 1) * (inputs + 1) for outputs, inputs in shapes)
-        # A layer's three working matrices, its step's summed squares and a trace, and the solver's four reports.
-        self._stride = 2 * self._factors + sum(3 * (inputs + 1) * outputs + 6 for outputs, inputs in shapes)
+        # A layer's three working matrices, its step's summed squares and a trace, and the solver's reports.
+        self._stride = 2 * self._factors + sum(3 * (inputs + 1) * outputs + 2 + _REPORTS_A_LAYER
+                                               for outputs, inputs in shapes)
         # The curvatures' versions when their factors were last read from the device.
         self._read = None
 
@@ -241,7 +272,7 @@ class DevicePreconditioner(Preconditioner):
         """Leave every network's inverted factors on the device: the device takes them, and the host those of a
         network whose damped factors the device finds not positive definite in single precision."""
         for_host = [network for network, each in enumerate(self.curvatures)
-                    if not gpu.invert_curvature(network, each.damping, 1 - each.decay ** each.probes)]
+                    if not gpu.invert_curvature(network, each.damping, 1 - each.decay ** each.probes, each.block)]
         if for_host:
             self.refresh(gpu)
             self._write_inverses(gpu, self._inverted(), for_host)

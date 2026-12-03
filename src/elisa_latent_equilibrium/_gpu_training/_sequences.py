@@ -15,7 +15,8 @@ from ctypes import Structure, addressof, byref, c_float, c_uint, c_void_p, creat
 from numbers import Real
 
 from .._arguments import _finite_fp32, _step_parameters, _weight_keep
-from ._blocks import _STEP, _borrowed, _bounds, _credit_phases, _layer_shapes, _plan, _probe_interval, _settings
+from ._blocks import (_STEP, _borrowed, _bounds, _credit_phases, _curvature_block, _layer_shapes, _plan,
+                      _probe_interval, _settings)
 from ._curvature import DevicePreconditioner
 from .._descent import _QUIET_ADAM, _descent, _wanted_moments
 from ._gpu import _View, _view
@@ -62,7 +63,7 @@ class Packed:
 class _Schedule(Structure):
     """What a call's Gauss-Newton steps follow, as the backend's `Sequences::Schedule` lays it out."""
     _fields_ = [("probe_every", c_uint), ("blocks_before", c_uint), ("probes_before", c_uint), ("seed", c_uint),
-                ("decay", c_float), ("bound", c_float), ("stale", c_uint), ("resumes", c_uint)]
+                ("decay", c_float), ("bound", c_float), ("stale", c_uint), ("resumes", c_uint), ("block", c_uint)]
 
 
 class _Outcome(Structure):
@@ -77,7 +78,7 @@ class _Found(Structure):
 
 def train_sequences(model, inputs, targets, *, dt, tau_m, tau_r, eta, whiten, whiten_cut, whiten_band, weight_decay,
                     optimizer, momentum, nesterov, betas, epsilon, damping, curvature_decay, probe_seed, probe_every,
-                    damping_floor, step_bound, matrix_precision):
+                    damping_floor, step_bound, matrix_precision, curvature_block):
     """What `train_sequences` does for the network or population it is called on. Returns one loss per sequence,
     or for a population one per network for each sequence."""
     gpu, first, last = model._gpu, model._layers[0], model._layers[-1]
@@ -93,12 +94,12 @@ def train_sequences(model, inputs, targets, *, dt, tau_m, tau_r, eta, whiten, wh
                         weight_decay=weight_decay, optimizer=optimizer, momentum=momentum, nesterov=nesterov,
                         betas=betas, epsilon=epsilon, damping=damping, curvature_decay=curvature_decay,
                         probe_seed=probe_seed, probe_every=probe_every, damping_floor=damping_floor,
-                        step_bound=step_bound, matrix_precision=matrix_precision)
+                        step_bound=step_bound, matrix_precision=matrix_precision, curvature_block=curvature_block)
 
 
 def train_source(model, source, steps, *, dt, tau_m, tau_r, eta, whiten, whiten_cut, whiten_band, weight_decay,
                  optimizer, momentum, nesterov, betas, epsilon, damping, curvature_decay, probe_seed, probe_every,
-                 damping_floor, step_bound, matrix_precision):
+                 damping_floor, step_bound, matrix_precision, curvature_block):
     """Trains on the sequences `source` holds, of `steps` steps each, as `train_sequences` does."""
     gpu, first, sequences = model._gpu, model._layers[0], source.count
     base, shares = _rates(eta, sequences)
@@ -106,7 +107,7 @@ def train_source(model, source, steps, *, dt, tau_m, tau_r, eta, whiten, whiten_
                    weight_decay=weight_decay, optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas,
                    epsilon=epsilon, damping=damping, curvature_decay=curvature_decay, probe_seed=probe_seed,
                    probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
-                   matrix_precision=matrix_precision)
+                   matrix_precision=matrix_precision, curvature_block=curvature_block)
     if not _in_one_call(model, optimizer, options):
         return _one_by_one(model, source.packed(), (first.batch, steps), base, shares, options)
     if gpu.has_backward_weights:
@@ -212,7 +213,7 @@ def _newton_settings(model, options):
     """What the learner's Gauss-Newton steps are made from, as `train_blocks` gives it."""
     return {"damping": options["damping"], "curvature_decay": options["curvature_decay"], "trust": False,
             "seed": options["probe_seed"], "probe_every": _probe_interval(options["probe_every"]),
-            "shapes": _layer_shapes(model),
+            "shapes": _layer_shapes(model), "curvature_block": _curvature_block(options["curvature_block"]),
             **_bounds(options["damping_floor"], options["step_bound"])}
 
 
@@ -261,7 +262,8 @@ def _newton(model, chunk, settings, shares, options):
         schedule = _Schedule(probe_every=_probe_interval(options["probe_every"]), blocks_before=credited - resumes,
                              probes_before=probes_before, seed=options["probe_seed"] % 2**32,
                              decay=options["curvature_decay"], bound=options["step_bound"] or 0.0,
-                             stale=int(preconditioner.stale), resumes=resumes)
+                             stale=int(preconditioner.stale), resumes=resumes,
+                             block=preconditioner.curvatures[0].block)
         dampings = array("f", (each.damping for each in preconditioner.curvatures))
         rest = (source.rest(first), batch, (sequences - first) * length, time)
         found, outcome = _device_call(gpu, rest, plan, (shares[first:], schedule, dampings), (0.0, False, _QUIET_ADAM))

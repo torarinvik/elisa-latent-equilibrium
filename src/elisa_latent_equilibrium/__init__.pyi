@@ -167,7 +167,8 @@ class MultilayerGLE:
                      epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
                      trust: bool = False, probe_seed: SupportsIndex = 0, probe_every: int = 4,
                      damping_floor: float = 0.01, step_bound: float | None = 0.005,
-                     matrix_precision: Literal["single", "half", "plain_half"] = "single") -> float: ...
+                     matrix_precision: Literal["single", "half", "plain_half"] = "single",
+                     curvature_block: int = 0) -> float: ...
     def run_blocks(self, inputs: Iterable[_Matrix] | Buffer, *, block: int, dt: float, tau_m: float, tau_r: float,
                    record_layer: SupportsIndex = -1,
                    matrix_precision: Literal["single", "half", "plain_half"] = "single") -> memoryview: ...
@@ -180,7 +181,8 @@ class MultilayerGLE:
                         epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
                         probe_seed: SupportsIndex = 0, probe_every: int = 4, damping_floor: float = 0.01,
                         step_bound: float | None = 0.005,
-                        matrix_precision: Literal["single", "half", "plain_half"] = "single") -> tuple[float, ...]: ...
+                        matrix_precision: Literal["single", "half", "plain_half"] = "single",
+                        curvature_block: int = 0) -> tuple[float, ...]: ...
     def keep_examples(self, inputs: Iterable[Iterable[Iterable[float]]] | Buffer,
                       targets: Iterable[Iterable[Iterable[float]]] | Buffer) -> DeviceExamples: ...
     def train_examples(self, examples: DeviceExamples, batches: Iterable[Iterable[SupportsIndex]] | Buffer, *,
@@ -191,7 +193,8 @@ class MultilayerGLE:
                        epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
                        probe_seed: SupportsIndex = 0, probe_every: int = 4, damping_floor: float = 0.01,
                        step_bound: float | None = 0.005,
-                       matrix_precision: Literal["single", "half", "plain_half"] = "single") -> tuple[float, ...]: ...
+                       matrix_precision: Literal["single", "half", "plain_half"] = "single",
+                       curvature_block: int = 0) -> tuple[float, ...]: ...
     def state_dict(self) -> _Checkpoint: ...
     @classmethod
     def from_state_dict(cls, checkpoint: _Checkpoint, *, device: _Device = "cpu") -> MultilayerGLE: ...
@@ -269,7 +272,8 @@ class GLEPopulation:
                      epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
                      trust: bool = False, probe_seed: SupportsIndex = 0, probe_every: int = 4,
                      damping_floor: float = 0.01, step_bound: float | None = 0.005,
-                     matrix_precision: Literal["single", "half", "plain_half"] = "single") -> tuple[float, ...]: ...
+                     matrix_precision: Literal["single", "half", "plain_half"] = "single",
+                     curvature_block: int = 0) -> tuple[float, ...]: ...
     def train_sequences(self, inputs: Iterable[Iterable[Iterable[_Matrix] | Buffer] | Buffer] | Buffer,
                         targets: Iterable[Iterable[Iterable[_Matrix] | Buffer] | Buffer] | Buffer, *,
                         dt: float, tau_m: float, tau_r: float, eta: float | Iterable[float],
@@ -279,7 +283,8 @@ class GLEPopulation:
                         epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
                         probe_seed: SupportsIndex = 0, probe_every: int = 4, damping_floor: float = 0.01,
                         step_bound: float | None = 0.005,
-                        matrix_precision: Literal["single", "half", "plain_half"] = "single") -> tuple[tuple[float, ...], ...]: ...
+                        matrix_precision: Literal["single", "half", "plain_half"] = "single",
+                        curvature_block: int = 0) -> tuple[tuple[float, ...], ...]: ...
     def fit(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
             targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, epochs: SupportsIndex, dt: float,
             tau_m: float, tau_r: float, eta: float, chunk_steps: SupportsIndex | None = None,

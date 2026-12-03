@@ -89,11 +89,12 @@ module Driver:
             right: i64
             result: i64
 
-        # The matrices one call of `invert_alike` inverts: `count` of them of `size` rows each, each starting `apart` values after the one before.
+        # The matrices one call of `invert_alike` inverts: `count` of them of `size` rows each, each starting `apart` values after the one before, a column `stride` values after the one before it, which is more than `size` for a diagonal block of a larger matrix.
         struct Alike:
             size: i32
             count: i32
             apart: i64
+            stride: i32
 
         # How many solvers invert the Gauss-Newton step's factors at once, each on a stream of its own: a factorization or inversion of one matrix keeps only part of the device busy.
         const SOLVER_LANES: u32 = 6
@@ -245,8 +246,8 @@ module Driver:
         def inversion_work(handle: uintptr, alike: Alike, first: uintptr, bytes: mutable usize&) -> i32:
             decomposition: mutable i32 = 0
             inversion: mutable i32 = 0
-            asked: i32 = cusolverDnSpotrf_bufferSize(handle, Triangle::LOWER, alike.size, first, alike.size, &decomposition)
-            noted_larger(bytes, decomposition, inversion) if asked == 0 and cusolverDnSpotri_bufferSize(handle, Triangle::LOWER, alike.size, first, alike.size, &inversion) == 0 else Triangle::QUERY_FAILED
+            asked: i32 = cusolverDnSpotrf_bufferSize(handle, Triangle::LOWER, alike.size, first, alike.stride, &decomposition)
+            noted_larger(bytes, decomposition, inversion) if asked == 0 and cusolverDnSpotri_bufferSize(handle, Triangle::LOWER, alike.size, first, alike.stride, &inversion) == 0 else Triangle::QUERY_FAILED
 
         """
         Replaces the lower triangle of each of the symmetric
@@ -262,7 +263,7 @@ module Driver:
             requires alike.count > 0
             for matrix in 0..<alike.count.usize() |status: i32 = 0| -> status:
                 lane: u32 = (first_lane + matrix.u32()) % SOLVER_LANES
-                status <- invert(solvers[lane], alike.size, first + matrix * alike.apart.usize() * size_of(f32), work.address + lane.usize() * work.each, (work.each / size_of(f32)).i32(), decompositions + matrix * size_of(i32), inversions + matrix * size_of(i32)) if status == 0
+                status <- invert(solvers[lane], alike, first + matrix * alike.apart.usize() * size_of(f32), work.address + lane.usize() * work.each, (work.each / size_of(f32)).i32(), decompositions + matrix * size_of(i32), inversions + matrix * size_of(i32)) if status == 0
 
         def destroy_matrices(handle: uintptr) -> i32:
             cublasDestroy_v2(handle)
@@ -306,10 +307,10 @@ module Driver:
             multiplied if multiplied != 0 else restored
 
     private:
-        # Replaces the lower triangle of the device matrix of `size` rows at `matrix` by that of its inverse; `decomposition` and `inversion` are the device addresses of the two reports.
-        def invert(handle: uintptr, size: i32, matrix: uintptr, work: uintptr, work_count: i32, decomposition: uintptr, inversion: uintptr) -> i32:
-            status: i32 = cusolverDnSpotrf(handle, Triangle::LOWER, size, matrix, size, work, work_count, decomposition)
-            cusolverDnSpotri(handle, Triangle::LOWER, size, matrix, size, work, work_count, inversion) if status == 0 else status
+        # Replaces the lower triangle of the device matrix at `matrix`, of the rows and column stride `alike` gives, by that of its inverse; `decomposition` and `inversion` are the device addresses of the two reports.
+        def invert(handle: uintptr, alike: Alike, matrix: uintptr, work: uintptr, work_count: i32, decomposition: uintptr, inversion: uintptr) -> i32:
+            status: i32 = cusolverDnSpotrf(handle, Triangle::LOWER, alike.size, matrix, alike.stride, work, work_count, decomposition)
+            cusolverDnSpotri(handle, Triangle::LOWER, alike.size, matrix, alike.stride, work, work_count, inversion) if status == 0 else status
 
         # Writes to `bytes` the bytes of the larger of two counts of single-precision values; zero.
         def noted_larger(bytes: mutable usize&, one: i32, other: i32) -> i32:

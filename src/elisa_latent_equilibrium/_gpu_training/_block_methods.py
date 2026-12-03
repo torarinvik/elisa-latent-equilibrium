@@ -11,7 +11,8 @@ class BlockMethods:
     def train_blocks(self, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary="calibrated", forgetting=0.99,
                      whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
                      nesterov=False, betas=None, epsilon=None, damping=0.01, curvature_decay=0.95, trust=False,
-                     probe_seed=0, probe_every=4, damping_floor=0.01, step_bound=0.005, matrix_precision="single"):
+                     probe_seed=0, probe_every=4, damping_floor=0.01, step_bound=0.005, matrix_precision="single",
+                     curvature_block=0):
         """Train on targets with exact credit over blocks of `block` steps, on a GPU. Returns mean squared error.
 
         The weights stay still while a block is taped. The exact reverse of
@@ -46,7 +47,11 @@ class BlockMethods:
         eta, exceeds step_bound, the step is scaled down to it, so that eta
         times step_bound is the most a layer moves per block; None leaves
         the step unbounded. It needs NumPy. The layers must have no
-        backward weights.
+        backward weights. curvature_block keeps each Kronecker factor as
+        its diagonal blocks of about that many rows, at most sixteen blocks
+        a factor, inverted one by one; a wide layer's inversion then takes
+        time in proportion to its width times the block's rows squared, not
+        its width cubed. Zero, the default, keeps every factor whole.
 
         matrix_precision="half" lets the matrix products of blocks that run
         as spans on CUDA and ROCm read their operands rounded to half
@@ -70,7 +75,7 @@ class BlockMethods:
                             momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon, damping=damping,
                             curvature_decay=curvature_decay, trust=trust, probe_seed=probe_seed,
                             probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
-                            matrix_precision=matrix_precision)
+                            matrix_precision=matrix_precision, curvature_block=curvature_block)
 
     def run_blocks(self, inputs, *, block, dt, tau_m, tau_r, record_layer=-1, matrix_precision="single"):
         """Advance over inputs in blocks of `block` steps, on a GPU, and return a layer's rates.
@@ -90,7 +95,7 @@ class BlockMethods:
     def train_sequences(self, inputs, targets, *, dt, tau_m, tau_r, eta, whiten=0.0, whiten_cut=None, whiten_band=0.0,
                         weight_decay=0.0, optimizer="sgd", momentum=0.0, nesterov=False, betas=None, epsilon=None,
                         damping=0.01, curvature_decay=0.95, probe_seed=0, probe_every=4, damping_floor=0.01,
-                        step_bound=0.005, matrix_precision="single"):
+                        step_bound=0.005, matrix_precision="single", curvature_block=0):
         """Train on many independent sequences in one call, on a GPU. Returns each sequence's mean squared error.
 
         inputs and targets hold the sequences one after another, with
@@ -114,7 +119,7 @@ class BlockMethods:
                                optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
                                damping=damping, curvature_decay=curvature_decay, probe_seed=probe_seed,
                                probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
-                               matrix_precision=matrix_precision)
+                               matrix_precision=matrix_precision, curvature_block=curvature_block)
 
     def keep_examples(self, inputs, targets):
         """Examples copied to the GPU once, as DeviceExamples for train_examples().
@@ -131,7 +136,7 @@ class BlockMethods:
     def train_examples(self, examples, batches, *, dt, tau_m, tau_r, eta, whiten=0.0, whiten_cut=None,
                        whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0, nesterov=False, betas=None,
                        epsilon=None, damping=0.01, curvature_decay=0.95, probe_seed=0, probe_every=4,
-                       damping_floor=0.01, step_bound=0.005, matrix_precision="single"):
+                       damping_floor=0.01, step_bound=0.005, matrix_precision="single", curvature_block=0):
         """Train on sequences of kept examples in one call, as train_sequences() does. Returns each sequence's mean
         squared error.
 
@@ -148,4 +153,4 @@ class BlockMethods:
                               optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
                               damping=damping, curvature_decay=curvature_decay, probe_seed=probe_seed,
                               probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
-                              matrix_precision=matrix_precision)
+                              matrix_precision=matrix_precision, curvature_block=curvature_block)

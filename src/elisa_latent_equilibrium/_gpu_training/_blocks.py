@@ -44,6 +44,14 @@ def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt, 
             "products": _MATRIX_PRECISIONS[matrix_precision]}
 
 
+def _curvature_block(curvature_block):
+    """The rows of each diagonal block of a Kronecker factor kept block-diagonal, checked; zero keeps factors
+    whole."""
+    if isinstance(curvature_block, bool) or not isinstance(curvature_block, int) or not 0 <= curvature_block < 2**31:
+        raise ValueError("curvature_block must be a whole number of rows from 0 up, zero for whole factors")
+    return curvature_block
+
+
 def _bounds(damping_floor, step_bound):
     """The Gauss-Newton step's damping floor and step bound, checked."""
     floor = _finite_fp32(damping_floor, "damping_floor")
@@ -139,7 +147,8 @@ class BlockLearner:
         if self.curvatures is None:
             gpu = self._model._gpu
             self.curvatures = [Curvature(newton["shapes"], newton["damping"], newton["curvature_decay"],
-                                         newton["damping_floor"], newton["step_bound"]) for _ in range(gpu.networks)]
+                                         newton["damping_floor"], newton["step_bound"], newton["curvature_block"])
+                               for _ in range(gpu.networks)]
             self._preconditioner = preconditioner_for(self.curvatures, gpu, _DEVICE_STEP)
         return self._preconditioner
 
@@ -294,7 +303,8 @@ def train_population_blocks(population, inputs, targets, **options):
 
 def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta, boundary, forgetting, whiten,
            whiten_cut, whiten_band, weight_decay, optimizer, momentum, nesterov, betas, epsilon, damping,
-           curvature_decay, trust, probe_seed, probe_every, damping_floor, step_bound, matrix_precision):
+           curvature_decay, trust, probe_seed, probe_every, damping_floor, step_bound, matrix_precision,
+           curvature_block):
     """Trains a network, or every network of a population, on frames and targets packed network by network."""
     gpu = owner._gpu
     if gpu is None or not gpu.learns_blocks:
@@ -309,7 +319,7 @@ def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta,
     if optimizer == "gauss_newton":
         newton = {"damping": damping, "curvature_decay": curvature_decay, "trust": trust, "seed": probe_seed,
                   "probe_every": _probe_interval(probe_every), "shapes": _layer_shapes(owner),
-                  **_bounds(damping_floor, step_bound)}
+                  "curvature_block": _curvature_block(curvature_block), **_bounds(damping_floor, step_bound)}
         loss = learner.train_gauss_newton(frames, wanted, batch, steps, integration, settings, newton)
     else:
         descent = _descent(optimizer, momentum, nesterov, betas, epsilon, owner._adam_steps)

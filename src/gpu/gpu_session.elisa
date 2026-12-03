@@ -179,16 +179,18 @@ module Session:
         networks of `layer_count` layers each on the device, where the
         Gauss-Newton step reads them: `damping` is relative to the mean
         curvature, and `correction` the share of their final weight that
-        the factors' running means have reached. Where the solver finds a
+        the factors' running means have reached; each factor is kept as
+        diagonal blocks of about `block` rows, or whole where that is zero.
+        Where the solver finds a
         damped factor not positive definite in single precision, it inverts
         the network's factors anew, each diagonal raised by the cover
         `Newton::covered` names. Returns what the last inversion came to as
         `Inversion` numbers it, with `message` describing a failure.
         """
-        def invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+        def invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "an inversion needs the factors a probe of these networks left") if not Newton::ready(trainer, network_count, layer_count) or network >= network_count or correction <= 0.0
-            call: NewtonLayout::Call = Newton::inversion_for(trainer, network_count, layer_count, network, damping, correction)
+            call: NewtonLayout::Call = Newton::inversion_for(trainer, network_count, layer_count, network, damping, correction, block)
             return Message::fail(message, "an inversion needs the factors a probe of these networks left") if trainer.workspace.blocks.curvature.count < (call.networks * call.stride).usize()
             current: i32 = Driver::make_current(trainer.device, trainer.context)
             (covered_where_refused(trainer, call, message) if current == 0 else judged(message, current, false)).i32()
@@ -557,7 +559,7 @@ export fn elisa_gpu_run_networks(handle: uintptr, layers: Layout::LayerLayout&, 
 export fn elisa_gpu_keep(values: view[f32], kept: mutable Session::KeptMemory&, message: mutable view[u8]) -> i32 = Session::keep
 export fn elisa_gpu_release_kept(kept: mutable Session::KeptMemory&) -> void = Session::release_kept
 export fn elisa_gpu_load_blocks(handle: uintptr, compiled: uintptr, message: mutable view[u8]) -> i32 = Session::load_blocks
-export fn elisa_gpu_invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, message: mutable view[u8]) -> i32 = Session::invert_curvature
+export fn elisa_gpu_invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 = Session::invert_curvature
 export fn elisa_gpu_newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable view[u8]) -> i32 = Session::newton
 export fn elisa_gpu_run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, passes_taken: mutable BlockHost::Passes&, message: mutable view[u8]) -> i32 = Session::run_blocks
 export fn elisa_gpu_run_networks_kept(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 = Session::run_kept

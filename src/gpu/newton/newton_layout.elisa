@@ -15,15 +15,28 @@ the layers' inversions.
 include "../blocks/block_layout.elisa"
 
 """
+Block-diagonal curvature: a factor may be kept as its diagonal blocks
+alone, each of about a chosen number of rows, inverted one by one, so that
+an inversion takes time in proportion to the rows times the block's rows
+squared rather than the rows cubed. A factor splits into at most MOST
+blocks; every block has the rows divided by the count of blocks, the last
+also the rows left over.
+"""
+const module NewtonBlocks:
+    MOST: u32 = 16
+
+"""
 What the solver reports of one network's inversions, a 32-bit integer each
-and zero for success, in four runs of one report a layer: the
-decompositions of the factors over the layers' neurons, the inversions of
-those factors, then the same two runs for the factors over the layers'
-inputs. A run keeps its layers' reports side by side, so that one call of
-the solver reports on several layers.
+and zero for success, in four runs: the decompositions of the factors over
+the layers' neurons, the inversions of those factors, then the same two
+runs for the factors over the layers' inputs. A run keeps
+NewtonBlocks::MOST reports a layer, one for each diagonal block: block `b`
+of every layer side by side, `b` times the layer count on, so that one call
+of the solver reports on the same block of several layers. A factor kept
+whole reports as block zero.
 """
 const module NewtonStatuses:
-    A_LAYER: u32 = 4
+    A_LAYER: u32 = 64
 
 """
 Who inverts a damped factor: one with fewer than SOLVED_FROM rows a block of
@@ -102,10 +115,11 @@ module NewtonLayout:
         none, and how much of itself a factor keeps when a probe is folded
         into it. An inversion works on one network: `network`, with its
         damping relative to the mean curvature, the share of their final
-        weight that the factors' running means have reached, and `cover`,
-        zero unless the inversion is taken anew after a failed
-        decomposition: then every diagonal value of a damped factor of n
-        rows is multiplied by one plus `cover` times n.
+        weight that the factors' running means have reached, `cover`, zero
+        unless the inversion is taken anew after a failed decomposition:
+        then every diagonal value of a damped factor of n rows is multiplied
+        by one plus `cover` times n, and `block`, the rows of each diagonal
+        block of a factor kept block-diagonal, zero for factors kept whole.
         """
         struct Call:
             first_layer: u32
@@ -121,6 +135,33 @@ module NewtonLayout:
             damping: f32
             correction: f32
             cover: f32
+            block: u32
+
+        # How many diagonal blocks a factor of `rows` rows splits into where each is to have about `block` rows: one for a factor kept whole, where `block` is zero, and at most NewtonBlocks::MOST.
+        def block_count(rows: u32, block: u32) -> u32:
+            parts: u32 = rows / block if block > 0 else 1
+            1 if parts == 0 else (parts if parts < NewtonBlocks::MOST else NewtonBlocks::MOST)
+
+        # The first row of diagonal block `part` of a factor of `rows` rows split as `block_count` says.
+        def block_start(rows: u32, block: u32, part: u32) -> u32:
+            requires part < block_count(rows, block)
+            part * (rows / block_count(rows, block))
+
+        # How many rows diagonal block `part` of a factor of `rows` rows has: the rows divided by the count of blocks, the last block also those left over.
+        def block_rows(rows: u32, block: u32, part: u32) -> u32:
+            requires part < block_count(rows, block)
+            rows / block_count(rows, block) if part + 1 < block_count(rows, block) else rows - part * (rows / block_count(rows, block))
+
+        # Whether rows `row` and `column` of a factor of `rows` rows lie in the same diagonal block, where it splits as `block_count` says.
+        def same_block(row: u32, column: u32, rows: u32, block: u32) -> bool:
+            requires row < rows and column < rows
+            part_of(row, rows, block) == part_of(column, rows, block)
+
+        # The diagonal block that row `row` of a factor of `rows` rows lies in.
+        def part_of(row: u32, rows: u32, block: u32) -> u32:
+            requires row < rows
+            found: u32 = row / (rows / block_count(rows, block))
+            found if found < block_count(rows, block) else block_count(rows, block) - 1
 
         # Where the gradient that `target` names starts among a layer's matrices.
         def gradient_of(parts: Parts, target: Target) -> u32:
@@ -160,10 +201,14 @@ module NewtonLayout:
             requires network < call.networks
             (network + 1) * call.stride - NewtonStatuses::A_LAYER * call.layer_count
 
-        # Where the curvature buffer holds what the decomposition of `factor` of layer `layer` of network `network` reports; what that factor's inversion reports lies `call.layer_count` reports later.
+        # Where the curvature buffer holds what the decomposition of diagonal block zero of `factor` of layer `layer` of network `network` reports; block `b`'s lies `b` times the layer count later, and what each block's inversion reports one run, `reports_apart`, later.
         def decomposition_report(call: Call, network: u32, layer: u32, factor: Factor) -> u32:
             requires network < call.networks and layer < call.layer_count
-            statuses(call, network) + first_run(factor) * call.layer_count + layer
+            statuses(call, network) + first_run(factor) * reports_apart(call) + layer
+
+        # How many reports one of a network's four runs of reports holds.
+        def reports_apart(call: Call) -> u32:
+            NewtonBlocks::MOST * call.layer_count
 
         # Where the table holds layer `layer` of network `network`.
         def place(call: Call, network: u32, layer: u32) -> u32:
