@@ -50,7 +50,9 @@ factors, then their damped inverses in the same order, then what a step
 works in: each layer's gradient as a matrix with the biases as one more
 input, held for the step, which the step's second product replaces; and a
 product matrix, which holds the gradient a fold takes and then the step's
-first product. CUDA and ROCm queue each move of the step on the trainer's
+first product. Last come the cover the network's last inversion took, as
+[below](#when-a-decomposition-fails) says, and what the solver reported of
+it. CUDA and ROCm queue each move of the step on the trainer's
 stream; the Metal host
 ([`src/gpu/metal/metal_newton.elisa`](../src/gpu/metal/metal_newton.elisa))
 encodes each move into one command buffer and waits for it.
@@ -181,11 +183,19 @@ Each inversion's reports stay in the curvature buffer, a run of layers'
 reports side by side, one such run for each of up to 16 diagonal blocks.
 Where one says a damped factor was not positive definite in single
 precision, the backend inverts that network's factors anew with every
-diagonal value raised by a small share of itself: 2^-21 (about 4.8e-7)
-times the factor's rows. A single-precision Cholesky decomposition fails
-where the factor, scaled to a unit diagonal, has an eigenvalue under a few
-times its rows times the precision's rounding, which happens to wide
+diagonal value raised by a small share of itself, the cover: 2^-21 (about
+4.8e-7) times the factor's rows. A single-precision Cholesky decomposition
+fails where the factor, scaled to a unit diagonal, has an eigenvalue under
+a few times its rows times the precision's rounding, which happens to wide
 factors drawn from few probes; the raise lifts every eigenvalue above
-that. Only where this too fails does the host read the network's factors,
-invert them damped in double precision, and write the inverses back,
-which takes seconds for factors of thousands of rows.
+that. A factor near low rank, as the empirical Fisher's often is, can
+come out of its single-precision sums with eigenvalues further under zero
+than that. So on CUDA and ROCm, where the solver refuses the factors
+again, the backend takes them anew with eight times the cover, and again,
+up to four covers in all, the last 2^-12 times the rows; in a call over
+many sequences only the networks still refused are taken anew. Metal
+takes the first cover alone. The cover each network's last inversion took
+stays in the curvature buffer, zero where none was needed. Only where
+every cover fails does the host read the network's factors, invert them
+damped in double precision, and write the inverses back, which takes
+seconds for factors of thousands of rows.

@@ -242,18 +242,23 @@ class DevicePreconditioner(Preconditioner):
     the device's solver each wide one. Where a damped factor proves not
     positive definite in single precision, the device inverts the network's
     factors anew with every diagonal value raised by a share of itself that
-    covers the rounding over the factor's rows; where that fails too, the
-    host reads the network's factors and writes their inverses instead. The
-    curvatures' factors are the device's as of the last `refresh`.
+    covers the rounding over the factor's rows, and again with eight times
+    that share while the solver still refuses them, a few times at most;
+    where that fails too, the host reads the network's factors and writes
+    their inverses instead. `covers` reads which share each network's last
+    inversion took. The curvatures' factors are the device's as of the last
+    `refresh`.
     """
 
     def __init__(self, curvatures):
         super().__init__(curvatures)
         shapes = curvatures[0].shapes
         self._factors = sum(outputs * outputs + (inputs + 1) * (inputs + 1) for outputs, inputs in shapes)
-        # A layer's two working matrices, its step's summed squares and a trace, and the solver's reports.
-        self._stride = 2 * self._factors + sum(2 * (inputs + 1) * outputs + 2 + _REPORTS_A_LAYER
-                                               for outputs, inputs in shapes)
+        # A layer's two working matrices, its step's summed squares and a trace, and the solver's reports; and the
+        # network's cover, just before its reports.
+        self._reports = _REPORTS_A_LAYER * len(shapes)
+        self._stride = 2 * self._factors + 1 + sum(2 * (inputs + 1) * outputs + 2 + _REPORTS_A_LAYER
+                                                   for outputs, inputs in shapes)
         # The curvatures' versions when their factors were last read from the device.
         self._read = None
 
@@ -289,6 +294,18 @@ class DevicePreconditioner(Preconditioner):
         if versions != self._read:
             self._read_factors(gpu)
             self._read = versions
+
+    def covers(self, gpu):
+        """The share of itself by which every diagonal value of a damped factor of n rows was raised, times n, when
+        the device last inverted each network's factors: zero where the solver took them as they were, and the last
+        share tried where the host inverted them."""
+        numpy = self.curvatures[0]._numpy
+        cover = numpy.empty(1, dtype=numpy.float32)
+        found = []
+        for network in range(len(self.curvatures)):
+            gpu.read_curvature(cover, (network + 1) * self._stride - self._reports - 1)
+            found.append(float(cover[0]))
+        return found
 
     def _invert(self, gpu):
         """Leave every network's inverted factors on the device: the device takes them, and the host those of a

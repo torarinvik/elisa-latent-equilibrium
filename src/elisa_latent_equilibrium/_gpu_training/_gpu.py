@@ -433,8 +433,9 @@ class GPUTraining:
         means have reached, and `block` the rows of each diagonal block of a factor kept block-diagonal, zero for
         whole factors. Where the device's solver finds a damped factor not positive definite, the device
         inverts the factors anew with every diagonal value raised by a share of itself that covers single
-        precision's rounding over the factor's rows. Returns whether the last inversion found them positive
-        definite; where it did not, the inverses it left are unfit for a step. The backend numbers what an inversion
+        precision's rounding over the factor's rows, and again with eight times the share while the solver still
+        refuses them, a few times at most. Returns whether the last inversion found them positive definite; where it
+        did not, the inverses it left are unfit for a step. The backend numbers what an inversion
         came to as its `NewtonLayout::Inversion` does: zero for a failure, one for inverses fit for a step."""
         error = create_string_buffer(1024)
         with self._lock:

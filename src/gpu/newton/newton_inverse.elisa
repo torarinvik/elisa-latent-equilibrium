@@ -32,9 +32,11 @@ module NewtonInverse:
             if Gpu::thread_in_block() == 0:
                 curvature[parts.trace] <- (NewtonSums::gathered(Gpu::threads_per_block()) can Global.Read)
 
-        # Writes value `index` of the call's network's factors, damped, where the solver inverts it.
+        # Writes value `index` of the call's network's factors, damped, where the solver inverts it; the first value's thread also records the call's cover, where the host reads which cover the network's inverses took.
         def damp(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, index: u32) -> void:
             requires call.network < call.networks and index < call.factors
+            if index == 0:
+                curvature[NewtonLayout::cover_record(call, call.network)] <- call.cover
             value: NewtonSeats::FactorValue = NewtonSeats::factor_value(layers, call, call.network, index)
             entry: Entry = entry_of(value)
             # A layer's two inverses lie one after the other as its two factors do; a factor kept block-diagonal keeps zeros outside its diagonal blocks.

@@ -432,7 +432,8 @@ between a block's passes: the hold of the gradient, the probe and its
 fold into the factors, the inversion of every network's damped factors
 and the step's products. After an inversion it waits to read what each
 factor reported. Where one was not positive definite it inverts that
-network's factors anew with their diagonals raised, as [the Gauss-Newton
+network's factors anew with their diagonals raised, and again with a
+larger raise each time, as [the Gauss-Newton
 notes](gauss_newton.md#when-a-decomposition-fails) say, and where
 that fails too it stops before that block's step and says so, for Python
 to invert that network's factors and call again from the step.

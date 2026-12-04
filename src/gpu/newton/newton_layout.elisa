@@ -10,8 +10,9 @@ caller writes in one piece; then each layer's working matrices, which are
 the gradient held for the step, which the step's second product replaces;
 a matrix that holds the gradient a fold takes, then the step's first
 product; the sum of the squared step; and the trace of the factor over the
-layer's neurons; and last what the solver reports of the layers'
-inversions.
+layer's neurons; then the cover the network's last inversion raised its
+damped factors' diagonals by; and last what the solver reports of the
+layers' inversions.
 """
 include "../blocks/block_layout.elisa"
 
@@ -55,11 +56,18 @@ anew after its decomposition failed. A single-precision Cholesky
 decomposition of n rows can fail where the factor, scaled to a unit
 diagonal, has an eigenvalue under a few times n times the precision's unit
 rounding, 2^-24. Taken anew, every diagonal value of a damped factor of n
-rows is multiplied by one plus SHARE times n, which lifts every such
-eigenvalue above eight times n times the unit rounding.
+rows is multiplied by one plus the cover times n, which lifts every
+eigenvalue of the scaled factor by the cover times n. The first cover is
+SHARE, which lifts them above eight times n times the unit rounding. A
+factor whose single-precision sums left eigenvalues further under zero
+than the first cover lifts them, as a factor near low rank can, is refused
+again, and each retry takes GROWTH times the cover before it, RETRIES
+times at most; the last cover lifts the eigenvalues by n times 2^-12.
 """
 const module NewtonCover:
     SHARE: f32 = 0.000000476837158203125
+    GROWTH: f32 = 8.0
+    RETRIES: u32 = 4
 
 module NewtonLayout:
     public:
@@ -202,9 +210,20 @@ module NewtonLayout:
             requires networks > 0 and layer_count > 0
             Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(layers, layer_count), factors: factors_in(layers, 0, layer_count), stride: stride_of(layers, 0, layer_count), target: Target.Held, bound: 0.0, decay: 0.0, network: 0, damping: 0.0, correction: 1.0, cover: 0.0, block: 0}
 
-        # The call taken anew after a failed decomposition: every diagonal value of a damped factor raised by the cover, NewtonCover::SHARE times the factor's rows of itself.
+        # The call taken anew after a failed decomposition: every diagonal value of a damped factor raised by the first cover, NewtonCover::SHARE times the factor's rows of itself.
         def covered(call: Call) -> Call:
-            Call{..call, cover: NewtonCover::SHARE}
+            escalated(call, 0)
+
+        # The call taken anew for retry `retry`, counted from zero, after failed decompositions: every diagonal value of a damped factor raised by the retry's cover times the factor's rows of itself.
+        def escalated(call: Call, retry: u32) -> Call:
+            requires retry < NewtonCover::RETRIES
+            Call{..call, cover: cover_of(retry)}
+
+        # The cover of retry `retry`, counted from zero: NewtonCover::SHARE, NewtonCover::GROWTH times larger with each retry before it.
+        def cover_of(retry: u32) -> f32:
+            requires retry < NewtonCover::RETRIES
+            for _ in 0..<retry |cover: f32 = NewtonCover::SHARE| -> cover:
+                cover <- cover * NewtonCover::GROWTH
 
         # Whether every layer of the call's networks, which share their layers' sizes, is narrow.
         def narrow(layers: BlockLayout::Layer&, call: Call) -> bool:
@@ -245,14 +264,19 @@ module NewtonLayout:
             factors: u32
             work: u32
 
-        # How many values one network's matrices and the solver's reports take together, for layers at table places `first` up to, not including, `last`.
+        # How many values one network's matrices, the cover of its last inversion and the solver's reports take together, for layers at table places `first` up to, not including, `last`.
         def stride_of(layers: BlockLayout::Layer&, first: u32, last: u32) -> u32:
-            2 * factors_in(layers, first, last) + work_in(layers, first, last) + NewtonStatuses::A_LAYER * (last - first)
+            2 * factors_in(layers, first, last) + work_in(layers, first, last) + 1 + NewtonStatuses::A_LAYER * (last - first)
 
         # Where the curvature buffer holds what the solver reports of network `network`'s inversions: at the end of the network's share.
         def statuses(call: Call, network: u32) -> u32:
             requires network < call.networks
             (network + 1) * call.stride - NewtonStatuses::A_LAYER * call.layer_count
+
+        # Where the curvature buffer holds the cover that network `network`'s last inversion raised its damped factors' diagonals by, zero for none: just before its reports.
+        def cover_record(call: Call, network: u32) -> u32:
+            requires network < call.networks
+            statuses(call, network) - 1
 
         # Where the curvature buffer holds what the decomposition of diagonal block zero of `factor` of layer `layer` of network `network` reports; block `b`'s lies `b` times the layer count later, and what each block's inversion reports one run, `reports_apart`, later.
         def decomposition_report(call: Call, network: u32, layer: u32, factor: Factor) -> u32:
