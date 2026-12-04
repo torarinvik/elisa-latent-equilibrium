@@ -149,18 +149,23 @@ module ForwardSpan:
         go, and tapes its rates, a softmax neuron its potentials, which
         `SpanFinish::run` turns into rates. The thread of the last segment
         leaves the soma and the last rate in the model state for the block
-        after. `group` is this block of threads' place in its network's scan.
+        after, in the place of the soma the block starts from. Every thread
+        therefore reads that soma before the threads meet: once they have
+        met, the last segment's thread may have replaced it before another
+        segment's thread reads it. `group` is this block of threads' place
+        in its network's scan.
         """
         def run(state: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, group: u32) -> void can[Global.Read, Global.Write]:
             requires block.span.layer < block.layer_count and block.steps > 0
             layer: BlockLayout::Layer = SpanScan::layer_of(block, layers)
             seat: SpanScan::Seat = SpanScan::of(block, SpanScan::lines(block, layers), group)
+            before: f32 = state[layer.call.layer.soma + seat.index] if seat.taking else 0.0
             if seat.segment.count > 1:
                 if seat.taking:
                     (BlockScratch::write(seat.segment.place * seat.lines + seat.within, advanced(tape, course_of(state, layer, seat), seat.segment, 0.0, false)) can Global.Write)
                 Gpu::block_barrier()
             if seat.taking:
-                (take(state, block, layer, tape, seat) can Global.Read)
+                (take(state, block, layer, tape, seat, before) can Global.Read)
 
     private:
         """
@@ -185,10 +190,10 @@ module ForwardSpan:
             output: u32 = seat.index % call.layer.outputs
             Course{soma: call.layer.soma + seat.index, rate: call.layer.rates + seat.index, taped: layer.parts.rates + seat.index, stride: call.batch * call.layer.outputs, offset: state[call.layer.bias + output] + (Noise::value(call.alignment.key, seat.index, call.alignment.scale) if call.alignment.noisy != 0 else 0.0), membrane_time: Training::time_of(state, call.layer.tau_m, output, call.tau_m), rate_time: Training::time_of(state, call.layer.tau_r, output, call.tau_r), dt: call.dt, activation: call.layer.activation}
 
-        # Takes the seat's segment for good, from where the segments before it leave the soma.
-        def take(state: mutable f32&, block: BlockLayout::Call, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat) -> void can[Global.Read]:
+        # Takes the seat's segment for good, from where the segments before it leave the soma that was `before` at the block's start.
+        def take(state: mutable f32&, block: BlockLayout::Call, layer: BlockLayout::Layer, tape: mutable f32&, seat: SpanScan::Seat, before: f32) -> void can[Global.Read]:
             course: Course = course_of(state, layer, seat)
-            soma: f32 = advanced(tape, course, seat.segment, (start_of(state, course, seat) can Global.Read), true)
+            soma: f32 = advanced(tape, course, seat.segment, (start_of(course, seat, before) can Global.Read), true)
             if seat.segment.place + 1 == seat.segment.count:
                 state[course.soma] <- soma
                 state[course.rate] <- tape[course.taped + (block.steps - 1) * course.stride]
@@ -205,12 +210,12 @@ module ForwardSpan:
                             tape[course.taped + (first + ahead) * course.stride] <- Rates::rate(course.activation, soma + course.rate_time * membrane_slope)
                         soma <- soma + course.dt * membrane_slope
 
-        # The soma before the seat's first step: the block's start decayed over each segment before it, with what that segment alone left.
-        def start_of(state: f32&, course: Course, seat: SpanScan::Seat) -> f32 can[Global.Read]:
+        # The soma before the seat's first step: the block's start, `before`, decayed over each segment before it, with what that segment alone left.
+        def start_of(course: Course, seat: SpanScan::Seat, before: f32) -> f32 can[Global.Read]:
             decay: f32 = SpanSegments::power(1.0 - course.dt / course.membrane_time, seat.segment.length)
             can Global.Read:
-                soma: f32 = for before in 0..<seat.segment.place |carried: f32 = state[course.soma]| -> carried:
-                    carried <- decay * carried + BlockScratch::read(before * seat.lines + seat.within)
+                soma: f32 = for earlier in 0..<seat.segment.place |carried: f32 = before| -> carried:
+                    carried <- decay * carried + BlockScratch::read(earlier * seat.lines + seat.within)
                 return soma
 
 module SpanFinish:

@@ -267,7 +267,11 @@ go. Where a layer has too few neurons and samples to keep the GPU busy,
 each neuron's steps are shared out among up to 64 threads of one block of
 threads. Every thread first finds what its segment alone would leave from
 a start of nothing, the threads meet at a barrier, and each then starts
-from what the segments before it left and takes its own steps for good. A
+from what the segments before it left and takes its own steps for good.
+What a neuron starts the block from is read before the barrier: the last
+segment's thread leaves the block's end in the same place, the forward
+scan in the model state and the reverse on the tape, and after the barrier
+it may do so before another segment's thread has read the start. A
 block of threads takes at least 8 neighbouring neurons, a segment's
 threads side by side, so neighbouring threads read neighbouring values of
 each step. A thread loads its steps in runs of eight: it asks for all
