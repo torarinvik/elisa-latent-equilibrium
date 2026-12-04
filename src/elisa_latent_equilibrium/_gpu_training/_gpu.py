@@ -324,9 +324,11 @@ class GPUTraining:
         `descent` the momentum that carries the velocities of layers that
         keep them, whether steps look ahead by Nesterov's rule, and the
         chunk's Adam settings. Frames and signals are both host buffers, or
-        both `DeviceFrames`.
+        both `DeviceFrames`. Blocks read host frames alone, so a chunk kept
+        on the device runs step by step even where it leaves the weights
+        still.
         """
-        if self._leaves_weights_still(parameters, alignment, descent):
+        if not isinstance(frames, DeviceFrames) and self._leaves_weights_still(parameters, alignment, descent):
             return self._run_forward(frames, signals, trajectory, record_layer, batch, steps, supervised, parameters)
         losses = (c_float * self._networks)()
         seconds = c_double()
