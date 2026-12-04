@@ -118,6 +118,13 @@ class KeptExamples(unittest.TestCase):
         with self.assertRaises(TypeError):
             model.train_examples(kept, [[0, 1.5, 2]], eta=.01, **INTEGRATION)
 
+    def test_the_device_keeps_a_copy_only_where_it_gathers_the_sequences(self):
+        """A device copy is read only by a backend that gathers the sequences on its device; elsewhere the host
+        gathers them from its own copy, and a device copy would only take memory."""
+        model = network()
+        kept = model.keep_examples(examples_of(30, WIDTHS[0], .7), examples_of(30, WIDTHS[-1], -.4))
+        self.assertEqual(kept._kept is not None, model._gpu.trains_sequences)
+
     @unittest.skipIf(BLOCK_DEVICE == "metal", "Metal gathers the sequences on the host")
     def test_the_device_refuses_a_number_past_the_kept_examples(self):
         model = network()

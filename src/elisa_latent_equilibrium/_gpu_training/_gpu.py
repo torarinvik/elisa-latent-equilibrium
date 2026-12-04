@@ -286,6 +286,12 @@ class GPUTraining:
         """Whether `keep_frames` can hold values on this backend's device."""
         return hasattr(self._library, "elisa_gpu_keep")
 
+    @property
+    def trains_sequences(self):
+        """Whether the backend runs every sequence of a call in one call of its own, which gathers sequences from
+        examples kept on the device there."""
+        return hasattr(self._library, "elisa_gpu_train_sequences")
+
     def keep_frames(self, values):
         """`values` in device memory that `run` reads as its frames or signals, uploaded once."""
         return DeviceFrames(self._library, values)

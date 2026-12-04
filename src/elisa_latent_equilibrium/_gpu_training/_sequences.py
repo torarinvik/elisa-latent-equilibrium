@@ -202,7 +202,7 @@ def _rates(eta, sequences):
 def _in_one_call(model, optimizer, options):
     """Whether the device takes every sequence in one call: its backend has the entry, and Gauss-Newton steps keep
     their matrices on the device."""
-    if not hasattr(model._gpu._library, "elisa_gpu_train_sequences"):
+    if not model._gpu.trains_sequences:
         return False
     if optimizer != "gauss_newton":
         return True

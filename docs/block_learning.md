@@ -104,7 +104,8 @@ thousand. Where the device finds a damped curvature factor that is not
 positive definite, it inverts the factors anew with their diagonals raised
 a little, and only where that fails too does Python invert them and the
 device go on from the step it stopped before. On Metal, and where Gauss-Newton's products
-stay on the host, each sequence is a `train_blocks()` call of its own.
+stay on the host, each sequence is a `train_blocks()` call of its own, and
+Metal gathers the sequences of kept examples from the host's copy.
 [The backends' notes](backends.md#block-learning) say how the device runs
 the sequences.
 
