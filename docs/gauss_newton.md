@@ -83,27 +83,37 @@ of the step crosses to the host.
 ## Half-precision products
 
 With `matrix_precision="half"` or `"plain_half"`, a layer with at least
-256 neurons and 256 inputs on CUDA, and 1,024 of each on ROCm, where
-narrowing costs more beside the products, takes its fold's two products
-and its step's two with half-precision operands: each operand is narrowed
-by a power of two of its own, as a span's are, into regions at the start
-of the half buffer that the operands take in turn, and each product sums
-in single precision. A fold narrows the probe's gradient once for both of
-its products, which add to what each factor keeps of itself. A step's
-inverted factors stay the same until the next inversion, so the first step
-after an inversion narrows them into a buffer of their own, and every step
-until the next one reads them there. The biases make a layer's inputs one
-more than its weights' rows, so the matrices' sizes are seldom multiples
-of the eight halves the matrix library's fastest products need: the
-narrowings pad each matrix with zeroes to such multiples, which leaves
-every product's values as they were, and a padded product writes its
-result into a padded region of its own, from where a kernel copies it
+256 neurons and 256 inputs on CUDA, 512 of each on Metal and 1,024 of each
+on ROCm, where narrowing costs more beside the products, takes its fold's
+two products and its step's two with half-precision operands: each operand
+is narrowed by a power of two of its own, as a span's are, into regions at
+the start of the half buffer that the operands take in turn, and each
+product sums in single precision. A fold narrows the gradient it folds
+once for both of its products, which add to what each factor keeps of
+itself. A step's inverted factors stay the same until the next inversion,
+so the first step after an inversion narrows them into a buffer of their
+own, and every step until the next one reads them there. The biases make a
+layer's inputs one more than its weights' rows, so the matrices' sizes are
+seldom multiples of the eight halves the matrix library's fastest products
+need: the narrowings pad each matrix with zeroes to such multiples, which
+leaves every product's values as they were, and a padded product writes
+its result into a padded region of its own, from where a kernel copies it
 into the layer's matrix.
 
-Metal has no half-precision fold or step yet. With `"half"` or
-`"plain_half"` it takes the Gauss-Newton fold and step in single
-precision, as it does with `"single"`, while its spans still take their
-own products with half-precision operands.
+Metal narrows the operands with the same kernels
+([`src/gpu/metal/metal_newton_halves.elisa`](../src/gpu/metal/metal_newton_halves.elisa)),
+but Metal Performance Shaders fixes a product's scale when the product
+is encoded, before the device has found the operands' powers of two, as
+it does for the spans' products. So each product sums at the share of it
+that its result takes, and a dispatch then multiplies the result by the
+operands' inverse powers. That dispatch would scale what a factor keeps
+of itself too, so a fold always writes its products into a padded region
+of its own, which the copying kernel adds to the share of the factor
+that it keeps. A step's products replace what their results held, so
+they go straight into the layer's matrices, padded only along the sums.
+Metal narrows a network's inverted factors into their own buffer as part
+of the inversion itself, right after the inverses are finished, and every
+step until the next inversion reads them there.
 
 ## Inverting the factors
 

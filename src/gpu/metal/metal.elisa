@@ -119,9 +119,11 @@ module Session:
 
         # Copies `source` over the curvature buffer from value `first` on. Returns one, or zero where the buffer is shorter.
         def write_curvature(handle: uintptr, source: view[f32], first: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
-            buffer: uintptr = (handle.cast[Host::Trainer&] can Unsafe.PointerCast).newton.curvature
-            return Message::fail(message, "the curvature buffer holds fewer values than given") if not Views::run_fits(first, source.len, value_count(buffer))
-            copied(value_at(buffer, first), Views::address(source), source.len)
+            trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "the curvature buffer holds fewer values than given") if not Views::run_fits(first, source.len, value_count(trainer.newton.curvature))
+            # What the host writes may be the step's inverses.
+            trainer.newton.steps.current <- false
+            copied(value_at(trainer.newton.curvature, first), Views::address(source), source.len)
 
         """
         One move of the Gauss-Newton step for `network_count` networks of
@@ -131,11 +133,11 @@ module Session:
         the root mean square each layer's step is bounded to where that is
         positive and `block` the rows of each diagonal block of the inverses
         it reads, zero for whole inverses, as `invert_curvature` was told; a
-        fold keeps the same diagonal blocks of the factors alone. Metal has
-        no half-precision fold or step yet, so it takes a half
-        fold or a half step as a fold or a step whose products stay in
-        single precision. Returns one on success, else zero with `message`
-        describing the failure.
+        fold keeps the same diagonal blocks of the factors alone. A half
+        fold and a half step take a wide layer's products with
+        half-precision operands where the device has the kernels that
+        narrow them (`metal_newton_halves.elisa`). Returns one on success,
+        else zero with `message` describing the failure.
         """
         def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
@@ -177,8 +179,9 @@ module Session:
         """
         Trains `network_count` networks of one shape on `steps / plan.length`
         sequences each, laid one after another, as `SequenceRun::run` says,
-        with a half fold or a half step of the Gauss-Newton step taken in
-        single precision, as `newton` takes it. Every buffer `given` and
+        the Gauss-Newton moves' products taking operands of the precision
+        the plan's products do, as `newton` takes a half fold or a half
+        step. Every buffer `given` and
         `found` hold is checked against the chunk first. Returns one on
         success, else zero with `message` describing the failure.
         """
@@ -261,9 +264,15 @@ module Session:
             requires NewtonLaunch::ready(trainer, network_count, layer_count)
             match action.Action():
                 Action.Hold: Newton::take(trainer, network_count, layer_count, Newton::Move.Hold, message)
-                Action.Fold | Action.HalfFold: Newton::take(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, block: block), message)
-                Action.Step | Action.HalfStep: Newton::take(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, block: block), message)
+                Action.Fold: Newton::take(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Single, block: block), message)
+                Action.HalfFold: Newton::take(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: halves_where_built(trainer), block: block), message)
+                Action.Step: Newton::take(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Single, block: block), message)
+                Action.HalfStep: Newton::take(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: halves_where_built(trainer), block: block), message)
                 _: Message::fail(message, "unknown move of the Gauss-Newton step")
+
+        # Half-precision products where the device has the kernels that narrow their operands, else single-precision ones.
+        def halves_where_built(trainer: Host::Trainer&) -> BlockHost::Products:
+            BlockHost::Products.Half if Kernels::halves_are_built(trainer.pipelines.blocks.spans.halves) else BlockHost::Products.Single
 
         # Copies `count` values from `source` to `destination`. Returns one.
         def copied(destination: uintptr, source: uintptr, count: usize) -> i32:
@@ -356,6 +365,7 @@ module Session:
             Objc::release(trainer.sequences.batches)
             Objc::release(trainer.sequences.losses)
             Objc::release(trainer.newton.curvature)
+            Objc::release(trainer.newton.steps.buffer)
             Objc::release(trainer.spans.halves)
             Objc::release(trainer.spans.scales)
             Objc::release(trainer.blocks)
@@ -465,7 +475,7 @@ module Chunk:
 
         # The bytes of the buffers the Gauss-Newton step keeps.
         def newton_bytes(buffers: Host::NewtonBuffers) -> usize:
-            Objc::call(buffers.curvature, "length") + Objc::call(buffers.table, "length")
+            Objc::call(buffers.curvature, "length") + Objc::call(buffers.table, "length") + Objc::call(buffers.steps.buffer, "length")
 
         # Copies each network's loss and recorded rates out of the chunk buffer.
         def copy_results(staging: uintptr, shape: Shape::ChunkShape, losses: mutable f32&, trajectory: uintptr) -> void can[Unsafe.PointerCast]:

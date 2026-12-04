@@ -21,9 +21,9 @@ SOLVED_WIDTHS = (2, 260, 260, 260, 3)
 # of 512 rows (BLOCK in newton/hip_inverse.elisa) and the last of the rest, instead of whole.
 SPLIT_WIDTHS = (2, 2050, 2050, 3)
 # The fewest neurons and inputs of a layer whose fold and step take half-precision products, each driver's
-# NEWTON_HALVED_FROM, and hidden layers wide enough for the layers between them to take such products. Metal has no
-# half-precision fold or step yet and takes them in single precision, so its layers of these widths do too.
-HALVED_FROM = {"cuda": 256, "rocm": 1024}.get(BLOCK_DEVICE, 256)
+# NEWTON_HALVED_FROM and Metal's NewtonHalves::HALVED_FROM, and hidden layers wide enough for the layers between them
+# to take such products.
+HALVED_FROM = {"cuda": 256, "rocm": 1024, "metal": 512}.get(BLOCK_DEVICE, 256)
 HALVED_WIDTHS = (2, HALVED_FROM + 4, HALVED_FROM + 4, HALVED_FROM + 4, 3)
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 NEWTON = dict(optimizer="gauss_newton", eta=1.0, probe_every=2, boundary="zero")
@@ -146,13 +146,17 @@ class DeviceNewton(unittest.TestCase):
         """With half-precision products a wide layer's step narrows its operands, so each parameter's move in one
         call's step agrees with the host's double-precision step to half precision; a damping of one keeps the
         solver's inverses close to the host's. One call keeps the comparison to the step's own rounding: each later
-        call trains from parameters the step moved, which spreads that rounding through the network. Metal's step
-        stays in single precision, which agrees closer still. Inverses kept as two diagonal blocks, the last longer by
-        the rows left over and by the padding, take a product a block on CUDA and ROCm."""
+        call trains from parameters the step moved, which spreads that rounding through the network. Inverses kept as
+        two diagonal blocks, the last longer by the rows left over and by the padding, take a product a block. The
+        empirical Fisher folds the block's own gradient through the same half-precision fold. Its factor of n rows is
+        near the gradient's rank, so its inverse narrowed to half precision loses precision roughly by
+        n / (rank * damping) in the small values the step reads; a damping of four keeps that inside the bound."""
         start = parameters(MultilayerGLE.from_widths(BATCH, HALVED_WIDTHS, seed=0, device=BLOCK_DEVICE).state_dict())
-        for block in (0, HALVED_FROM // 2 + 1):
-            with self.subTest(curvature_block=block):
-                options = dict(damping=1.0, matrix_precision="half", calls=1, curvature_block=block)
+        cases = (dict(damping=1.0, curvature_block=0), dict(damping=1.0, curvature_block=HALVED_FROM // 2 + 1),
+                 dict(damping=4.0, curvature_block=0, optimizer="empirical_fisher"))
+        for case in cases:
+            with self.subTest(**case):
+                options = dict(matrix_precision="half", calls=1, **case)
                 losses, weights, _ = trained(True, STEPS, HALVED_WIDTHS, **options)
                 expected_losses, expected_weights, _ = trained(False, STEPS, HALVED_WIDTHS, **options)
                 self.assert_relatively_close(losses, expected_losses, "losses")
@@ -163,8 +167,8 @@ class DeviceNewton(unittest.TestCase):
         """A wide layer's inverses are narrowed once after each inversion, and every half-precision step until the
         next one reads them. A write to the curvature buffer makes the next step narrow them anew, so writing a
         value back over itself before every step must leave every step as it was. Four blocks a call, a probe every
-        other block, have two steps read inverses an earlier step narrowed. Metal takes each half step as a
-        single-precision one, which narrows nothing, and must leave every step as it was too."""
+        other block, have two steps read inverses an earlier step narrowed. Metal narrows them as it inverts them,
+        and anew at the next half-precision move after a write, which must leave every step as it was too."""
         import numpy
         options, written, newton = dict(damping=1.0, matrix_precision="half", calls=1), [], GPUTraining.newton
 

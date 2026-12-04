@@ -22,6 +22,9 @@ zeros add exactly nothing, whatever the matrix library does with the tail
 of its inner sum. The reverse's and the gradient's products read the
 padded rows without their zeros.
 
+The Gauss-Newton moves narrow, unscale and copy their own operands and
+results through the public helpers here (`metal_newton_halves.elisa`).
+
 The narrowings and the unscaling are dispatches of the command buffer's
 compute encoder, and a product goes between encoders, so each product
 pauses the buffer and resumes it. The products of every network share the

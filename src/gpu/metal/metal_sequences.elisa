@@ -47,7 +47,7 @@ module SequenceTurns:
 
         # The step of the turn's block, whose gradient was held: the Gauss-Newton step's products and their bound, then the block's step.
         def stepped(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, schedule: Sequences::Schedule) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            multiplied: Commands::Buffer[Recording] = Newton::taken(trainer, move recording, shared_of(trainer, turn), Newton::Move.Step(bound: schedule.bound, block: schedule.block))
+            multiplied: Commands::Buffer[Recording] = Newton::taken(trainer, move recording, shared_of(trainer, turn), Newton::Move.Step(bound: schedule.bound, products: turn.plan.products, block: schedule.block))
             encoded(trainer, move multiplied, turn, SequenceMoves::step_plan(turn.plan))
 
         """
@@ -120,7 +120,7 @@ module SequenceTurns:
             gradient: Commands::Buffer[Recording] =
                 probe: BlockHost::Plan = SequenceMoves::probe_plan(turn.plan, schedule, drawn)
                 encoded(trainer, move recording, turn, probe) if SequenceMoves::probes_run(schedule) else move recording
-            Newton::taken(trainer, move gradient, shared_of(trainer, turn), Newton::Move.Fold(decay: schedule.decay, block: schedule.block))
+            Newton::taken(trainer, move gradient, shared_of(trainer, turn), Newton::Move.Fold(decay: schedule.decay, products: turn.plan.products, block: schedule.block))
 
         # The phases `plan` asks of the turn's block, under what a call of its own would tell the kernels of its first block.
         def encoded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, plan: BlockHost::Plan) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -263,7 +263,7 @@ module SequenceRun:
         def prepared(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             return false if not room_made(trainer, layers, shape, turn)
             stage(trainer, layers, shape, turn, given)
-            schedule.probe_every == 0 or NewtonLaunch::reserve(trainer, SequenceTurns::shared_of(trainer, turn))
+            schedule.probe_every == 0 or NewtonLaunch::reserve(trainer, SequenceTurns::shared_of(trainer, turn), turn.plan.products)
 
         # Makes the chunk buffer, the table, the block buffer, a span's scales and halves, and the sequences' loss buffer at least as long as the call needs. False where the device has no room.
         def room_made(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, turn: Sequences::Turn) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:

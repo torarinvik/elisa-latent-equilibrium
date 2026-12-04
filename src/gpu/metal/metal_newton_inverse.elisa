@@ -53,8 +53,10 @@ module Inverses:
         a command buffer with `prepared`'s share has completed: the wide
         factors' diagonal blocks, inverted on the host's CPU, and then the
         mirroring, a thread per value, in a command buffer of its own, which
-        the host waits for. One where it ran, else zero with `message`
-        saying why.
+        the host waits for. Where a step's buffer is laid out for the
+        call's networks, that buffer also narrows the network's wide
+        layers' inverses into it (`metal_newton_halves.elisa`). One where it
+        ran, else zero with `message` saying why.
         """
         def finished(trainer: Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires call.network < call.networks
@@ -63,7 +65,7 @@ module Inverses:
                 committed: Commands::Buffer[Committed] =
                     recording: Commands::Buffer[Recording] = Commands::begin(trainer)
                     NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.inverse.mirror, call.factors, call)
-                    Commands::commit(move recording)
+                    Commands::commit(NewtonHalves::inverses_narrowed(trainer, move recording, call, NewtonLaunch::table_of(trainer)))
                 Commands::wait(move committed)
             ran: i32 = NewtonLaunch::outcome(&completed, "the Metal Gauss-Newton inversion failed", message)
             Commands::finished(move completed, ran)

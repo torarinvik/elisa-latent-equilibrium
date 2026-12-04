@@ -406,6 +406,9 @@ the reported memory counts, so that every forward product sums over a
 multiple of eight terms; the zeros add exactly nothing, whatever the
 matrix library does with the tail of a sum. A device that does not allow
 the narrowing kernels 512 threads a threadgroup keeps single precision.
+Gauss-Newton's fold and step narrow a wide layer's operands the same way
+([`src/gpu/metal/metal_newton_halves.elisa`](../src/gpu/metal/metal_newton_halves.elisa));
+[the Gauss-Newton notes](gauss_newton.md#half-precision-products) say how.
 
 Each call that runs blocks reports the passes it settled on, spans,
 wavefronts or a layer at a time, through an output of its own, which it

@@ -81,7 +81,7 @@ module Kernels:
             built: bool = spans.forward.state != 0 and spans.finish.state != 0 and spans.loss.state != 0 and spans.reverse.state != 0 and spans.bias.state != 0
             built and Matrices::supported(device)
 
-        # Whether a span's products may read half-precision operands: every kernel of their operands and results has a pipeline whose threadgroups take HalfLayout::THREADS threads.
+        # Whether a span's products and the Gauss-Newton moves' may read half-precision operands: every kernel of their operands and results has a pipeline whose threadgroups take HalfLayout::THREADS threads.
         def halves_are_built(halves: Host::HalfPipelines) -> bool:
             built: bool = halves.largest.width != 0 and halves.scale.width != 0 and halves.narrow.width != 0
             built and halves.split.width != 0 and halves.unscale.width != 0 and halves.unpad.width != 0

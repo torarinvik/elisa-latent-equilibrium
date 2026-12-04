@@ -197,11 +197,27 @@ module Host:
         host inverts the wide factors too; and a copy of the table of
         layers the last block call left, which the step reads. A chunk's
         schedule takes the buffer the blocks read their table from, so the
-        step keeps a table of its own that a chunk leaves as it was.
+        step keeps a table of its own that a chunk leaves as it was. A step
+        with half-precision operands keeps them, its inverses narrowed and
+        their powers in a buffer of its own (`metal_newton_halves.elisa`).
         """
         struct NewtonBuffers:
             curvature: mutable uintptr
             table: mutable uintptr
+            steps: mutable StepHalves
+
+        """
+        The buffer of a step's half-precision operands, zero until a move
+        first takes them; how many networks of how many layers it is laid
+        out for; and whether the inverses narrowed in it are those of the
+        inverses the curvature buffer holds, which a new layout and a write
+        to the curvature buffer from the host each end.
+        """
+        struct StepHalves:
+            buffer: mutable uintptr
+            networks: mutable u32
+            layer_count: mutable u32
+            current: mutable bool
 
         # What a call over many sequences keeps besides the block buffer, each zero until a trainer's first call that needs it: each sequence's samples' losses, sequence by sequence and network by network within one, and the number of each sample's example where the call gathers its sequences from kept examples.
         struct SequenceBuffers:

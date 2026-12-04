@@ -1,0 +1,319 @@
+"""
+The Gauss-Newton fold and step of Metal's wide layers with half-precision
+operands. As on CUDA and ROCm (`gpu_halves.elisa`), each product's operands
+are narrowed by powers of two of their own, padded with zeroes to multiples
+of HalfLayout::Padded::MULTIPLE halves, and every product sums in single
+precision. The narrowings are those of `metal_halves.elisa`, and a matrix
+of the curvature buffer is read with a row for each neuron, as
+`metal_newton.elisa` reads it.
+
+Metal Performance Shaders takes a product's scale as a number fixed when
+the product is encoded, while the operands' powers are found as the buffer
+runs. So each product sums at the share of it its result takes, and a
+dispatch then multiplies the result by its operands' inverses. That
+dispatch would also scale what a result keeps of itself, so a fold, whose
+factor keeps a share of itself, writes its products into a padded result
+of its own, which `unpad` then adds to that share. A step's products
+replace what their results held, so they go straight into the layer's
+matrices.
+
+A fold's operands take regions at the start of the spans' half buffer,
+each room for a padded square matrix of halves as wide as the widest layer
+that takes half-precision operands: the gradient's halves, then its padded
+single-precision result over the next two. Its power takes a slot after
+every layer's among the spans' scales.
+
+A step's inverted factors stay the same from one inversion to the next,
+so each inversion narrows the wide layers' inverses of the network it
+inverts once (`inverses_narrowed`), into a buffer of the step's own, where
+every step until the next inversion reads them. Where that buffer is new
+or laid out anew, or the host wrote to the curvature buffer, the next move
+with half-precision operands narrows every network's first. The buffer
+starts with scales, the narrowings' largest magnitudes where
+HalfLayout::Slots keeps them and then the slots of StepSlots, and its
+halves follow: the step's operand, a held gradient's or a first
+product's, then each network's wide layers' narrowed inverses, layer by
+layer, the one over a layer's inputs and then the one over its neurons.
+"""
+include "./metal_commands.elisa"
+include "./metal_halves.elisa"
+include "../blocks/block_host.elisa"
+include "../blocks/half_layout.elisa"
+include "../blocks/half_places.elisa"
+include "../newton/newton_layout.elisa"
+
+module NewtonHalves:
+    public:
+        # The fewest neurons, and inputs with the biases as one more, of a layer whose fold and step take half-precision operands where a move asks for them: from this width on the products save more than narrowing their operands takes.
+        const HALVED_FROM: u32 = 512
+
+        # Whether a layer of `matrices`'s sizes takes its fold's and step's products with half-precision operands where a move asks for products of the precision `products` names.
+        def halved(matrices: NewtonLayout::LayerMatrices, products: BlockHost::Products) -> bool:
+            BlockHost::in_half_precision(products) and matrices.outputs >= HALVED_FROM and matrices.inputs_with_bias >= HALVED_FROM
+
+        # The most rows or columns of a matrix of those of `call`'s layers, in the table of layers `table`, that take half-precision operands where the products are `products`, or zero where none does.
+        def halved_width(table: BlockLayout::Layer&, call: NewtonLayout::Call, products: BlockHost::Products) -> u32:
+            for layer in 0..<call.layer_count |widest: u32 = 0| -> widest:
+                matrices: NewtonLayout::LayerMatrices = NewtonLayout::matrices_of(table, call, 0, layer)
+                widest <- larger(widest, larger(matrices.outputs, matrices.inputs_with_bias)) if halved(matrices, products)
+
+        # How many bytes the moves with half-precision operands take: the fold's in the spans' half buffer and among their scales, and the step's buffer; each zero where no layer takes such operands.
+        struct Room:
+            halves: usize
+            scales: usize
+            steps: usize
+
+        # The room the moves of `call`, from the table of layers `table`, take where their products are `products`.
+        def room_of(table: BlockLayout::Layer&, call: NewtonLayout::Call, products: BlockHost::Products) -> Room:
+            widest: u32 = halved_width(table, call, products)
+            Room{halves: 0, scales: 0, steps: 0} if widest == 0 else Room{halves: (Regions::COUNT * region(widest)).usize() * size_of(u16), scales: (first_slot(call) + Slots::COUNT).usize() * size_of(f32), steps: step_halves(table, call, widest).usize() * size_of(u16)}
+
+        """
+        Makes the spans' half buffer, their scales and the step's buffer
+        hold `room`, the step's buffer laid out for `call`'s networks; a new
+        step's buffer, or one laid out anew, holds no narrowed inverses yet.
+        False where the device has no room.
+        """
+        def reserve(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, room: Room) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires room.halves > 0 and room.scales > 0 and room.steps > 0
+            trainer.spans.halves <- SharedBuffers::with_room(trainer.device, trainer.spans.halves, room.halves, 0)
+            trainer.spans.scales <- SharedBuffers::with_room(trainer.device, trainer.spans.scales, room.scales, 0)
+            trainer.newton.steps <-
+                before: Host::StepHalves = trainer.newton.steps
+                buffer: uintptr = SharedBuffers::with_room(trainer.device, before.buffer, room.steps, 0)
+                kept: bool = buffer == before.buffer and before.networks == call.networks and before.layer_count == call.layer_count
+                Host::StepHalves{buffer: buffer, networks: call.networks, layer_count: call.layer_count, current: before.current and kept}
+            Objc::call(trainer.spans.halves, "length") >= room.halves and Objc::call(trainer.spans.scales, "length") >= room.scales and Objc::call(trainer.newton.steps.buffer, "length") >= room.steps
+
+        # Where one move's layers find their operands: the move's call, how many halves a region of their operands takes, and the first of the fold's slots among the spans' scales.
+        struct Places:
+            call: NewtonLayout::Call
+            region: u32
+            slot: u32
+
+        # Where the move `call` describes, from the table of layers `table`, finds its operands where its products are `products`, which some layer takes in half precision.
+        def places_of(table: BlockLayout::Layer&, call: NewtonLayout::Call, products: BlockHost::Products) -> Places:
+            requires halved_width(table, call, products) > 0
+            Places{call: call, region: region(halved_width(table, call, products)), slot: first_slot(call)}
+
+        """
+        Folds the gradient of a layer of `matrices`, at value `gradient` of
+        the curvature buffer, into its two factors: each keeps the call's
+        decay of itself and takes the rest from the gradient's product with
+        itself, over the inputs for the factor over the neurons and over
+        the neurons for the factor over the inputs, a product for each
+        diagonal block of about the call's block of rows. The gradient is
+        narrowed once, for both.
+        """
+        def fold(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], places: Places, matrices: NewtonLayout::LayerMatrices, gradient: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires places.call.decay >= 0.0 and places.call.decay <= 1.0
+            HalfProducts::narrow_padded(trainer, &recording, curvature_place(trainer, gradient), matrices.outputs, matrices.inputs_with_bias, places.slot + Slots::FOLDED, HalfProducts::span_targets(trainer, 0))
+            over_neurons: Commands::Buffer[Recording] = fold_factor(trainer, move recording, places, matrices, NewtonLayout::Factor.OverNeurons)
+            fold_factor(trainer, move over_neurons, places, matrices, NewtonLayout::Factor.OverInputs)
+
+        # Where a layer's step finds its matrices in the curvature buffer: the held gradient, the first product, and where the step goes.
+        struct StepMatrices:
+            held: u32
+            product: u32
+            stepped: u32
+
+        # Where a wide layer's narrowed inverses lie in the step's buffer: the first half of the one over its inputs and of the one over its neurons, and the first of their slots.
+        struct Cached:
+            right: u32
+            left: u32
+            slot: u32
+
+        # Where layer `layer` of network `network`, a wide one, of the networks `call` takes from the table of layers `table` keeps its narrowed inverses.
+        def cached_of(table: BlockLayout::Layer&, call: NewtonLayout::Call, network: u32, layer: u32) -> Cached:
+            requires network < call.networks and layer < call.layer_count
+            right: u32 = step_operand(call) + region(halved_width(table, call, BlockHost::Products.Half)) + network * narrowed_before(table, call, call.layer_count) + narrowed_before(table, call, layer)
+            Cached{right: right, left: right + region(NewtonLayout::matrices_of(table, call, network, layer).inputs_with_bias), slot: StepSlots::INVERSES + StepSlots::A_LAYER * (network * call.layer_count + layer)}
+
+        """
+        The Gauss-Newton step of a layer of `matrices`, whose narrowed
+        inverses lie where `cached` says: its held gradient times its
+        inverted factor over its inputs, then its inverted factor over its
+        neurons times that product, a product for each diagonal block of the
+        inverse where they are kept as such. The held gradient and the first
+        product are each narrowed, padded, by a power of two of its own.
+        """
+        def step(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], places: Places, matrices: NewtonLayout::LayerMatrices, operands: StepMatrices, cached: Cached) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            first: Commands::Buffer[Recording] = first_product(trainer, move recording, places, matrices, (operands: operands, cached: cached))
+            second_product(trainer, move first, places, matrices, (operands: operands, cached: cached))
+
+        # Narrows the inverses of every wide layer of the call's network into the step's buffer, where it is laid out for the call's networks.
+        def inverses_narrowed(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call, table: BlockLayout::Layer&) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires call.network < call.networks
+            for layer in 0..<(call.layer_count if holds(trainer, table, call) else 0) |narrowed: Commands::Buffer[Recording] = move recording| -> move narrowed:
+                narrowed <- layer_inverses_narrowed(trainer, move narrowed, call, table, layer)
+
+    private:
+        # How many regions a fold's operands take in the spans' half buffer.
+        const module Regions:
+            COUNT: u32 = 3
+
+        # The fold's slot of the gradient's power, after every layer's among the spans' scales.
+        const module Slots:
+            FOLDED: u32 = 0
+            COUNT: u32 = 2
+
+        # Where the step's buffer keeps powers, after the room the narrowings fold their largest magnitudes in: the held gradient's, the first product's, and from INVERSES on each layer's narrowed inverses', network by network, A_LAYER apart, the one over its inputs' and then the one over its neurons'.
+        const module StepSlots:
+            HELD: u32 = HalfLayout::Slots::LARGEST_BLOCKS
+            PRODUCT: u32 = HalfLayout::Slots::LARGEST_BLOCKS + 2
+            INVERSES: u32 = HalfLayout::Slots::LARGEST_BLOCKS + 4
+            RIGHT_INVERSE: u32 = 0
+            LEFT_INVERSE: u32 = 2
+            A_LAYER: u32 = 4
+
+        # How many half values one of a move's regions takes for matrices of up to `widest` rows and columns, padded.
+        def region(widest: u32) -> u32:
+            HalfPlaces::aligned(HalfLayout::padded(widest) * HalfLayout::padded(widest))
+
+        # The first of the fold's slots, after every layer's of `call`'s networks among the spans' scales.
+        def first_slot(call: NewtonLayout::Call) -> u32:
+            HalfPlaces::slots_after_layers(call.networks, call.layer_count)
+
+        # The first half of the step's operand in the step's buffer, after its scales.
+        def step_operand(call: NewtonLayout::Call) -> u32:
+            HalfPlaces::aligned(2 * (StepSlots::INVERSES + StepSlots::A_LAYER * call.networks * call.layer_count))
+
+        # How many halves the step's buffer takes, its scales among them, for the networks `call` takes from the table of layers `table`, whose wide layers' matrices have up to `widest` rows and columns.
+        def step_halves(table: BlockLayout::Layer&, call: NewtonLayout::Call, widest: u32) -> u32:
+            step_operand(call) + region(widest) + call.networks * narrowed_before(table, call, call.layer_count)
+
+        # How many halves the narrowed inverses of one network's wide layers before layer `layer` take.
+        def narrowed_before(table: BlockLayout::Layer&, call: NewtonLayout::Call, layer: u32) -> u32:
+            requires layer <= call.layer_count
+            for other in 0..<layer |total: u32 = 0| -> total:
+                matrices: NewtonLayout::LayerMatrices = NewtonLayout::matrices_of(table, call, 0, other)
+                total <- total + region(matrices.inputs_with_bias) + region(matrices.outputs) if halved(matrices, BlockHost::Products.Half)
+
+        # Whether the step's buffer is laid out for the networks `call` takes from the table of layers `table`, some of whose layers are wide.
+        def holds(trainer: Host::Trainer&, table: BlockLayout::Layer&, call: NewtonLayout::Call) -> bool can[Unsafe.IndirectCall]:
+            laid: bool = trainer.newton.steps.networks == call.networks and trainer.newton.steps.layer_count == call.layer_count and halved_width(table, call, BlockHost::Products.Half) > 0
+            laid and Objc::call(trainer.newton.steps.buffer, "length") >= step_halves(table, call, halved_width(table, call, BlockHost::Products.Half)).usize() * size_of(u16)
+
+        # Narrows layer `layer`'s two inverses, where it is a wide layer of the call's network, into the step's buffer.
+        def layer_inverses_narrowed(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call, table: BlockLayout::Layer&, layer: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            matrices: NewtonLayout::LayerMatrices = NewtonLayout::matrices_of(table, call, call.network, layer)
+            if halved(matrices, BlockHost::Products.Half):
+                cached: Cached = cached_of(table, call, call.network, layer)
+                HalfProducts::narrow_padded(trainer, &recording, curvature_place(trainer, matrices.parts.right_inverse), matrices.inputs_with_bias, matrices.inputs_with_bias, cached.slot + StepSlots::RIGHT_INVERSE, step_targets(trainer, cached.right))
+                HalfProducts::narrow_padded(trainer, &recording, curvature_place(trainer, matrices.parts.left_inverse), matrices.outputs, matrices.outputs, cached.slot + StepSlots::LEFT_INVERSE, step_targets(trainer, cached.left))
+            move recording
+
+        # The step's first product, unscaled, into the first product's matrix: the held gradient narrowed, then times the narrowed inverse over the inputs, a product for each diagonal block.
+        def first_product(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], places: Places, matrices: NewtonLayout::LayerMatrices, layer: (operands: StepMatrices, cached: Cached)) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            inputs: u32 = matrices.inputs_with_bias
+            HalfProducts::narrow_padded(trainer, &recording, curvature_place(trainer, layer.operands.held), matrices.outputs, inputs, StepSlots::HELD, step_targets(trainer, step_operand(places.call)))
+            multiplied: Commands::Buffer[Recording] =
+                products: Commands::Buffer[Between] = for part in 0..<NewtonLayout::block_count(inputs, places.call.block) |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> move between:
+                    between <- times_right_inverse(trainer, move between, places, matrices, layer, padded_block(inputs, places.call.block, part))
+                Commands::resume(trainer, move products)
+            HalfProducts::unscaled(trainer, move multiplied, step_scales(trainer), whole_unscaling(StepSlots::HELD, layer.cached.slot + StepSlots::RIGHT_INVERSE, matrices.outputs * inputs), curvature_place(trainer, layer.operands.product))
+
+        # The step's second product, unscaled, into the step's matrix: the first product narrowed, then the narrowed inverse over the neurons times it, a product for each diagonal block.
+        def second_product(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], places: Places, matrices: NewtonLayout::LayerMatrices, layer: (operands: StepMatrices, cached: Cached)) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            outputs: u32 = matrices.outputs
+            HalfProducts::narrow_padded(trainer, &recording, curvature_place(trainer, layer.operands.product), outputs, matrices.inputs_with_bias, StepSlots::PRODUCT, step_targets(trainer, step_operand(places.call)))
+            multiplied: Commands::Buffer[Recording] =
+                products: Commands::Buffer[Between] = for part in 0..<NewtonLayout::block_count(outputs, places.call.block) |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> move between:
+                    between <- left_inverse_times(trainer, move between, places, matrices, layer, padded_block(outputs, places.call.block, part))
+                Commands::resume(trainer, move products)
+            HalfProducts::unscaled(trainer, move multiplied, step_scales(trainer), whole_unscaling(StepSlots::PRODUCT, layer.cached.slot + StepSlots::LEFT_INVERSE, outputs * matrices.inputs_with_bias), curvature_place(trainer, layer.operands.stepped))
+
+        # The fold of `factor` of a layer of `matrices`, its padded result unscaled and added to the call's decay's share of the factor.
+        def fold_factor(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], places: Places, matrices: NewtonLayout::LayerMatrices, factor: NewtonLayout::Factor) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            rows: u32 = NewtonLayout::rows_of(matrices, factor)
+            size: u32 = HalfLayout::padded(rows)
+            unscaled: Commands::Buffer[Recording] = HalfProducts::unscaled(trainer, fold_products(trainer, move recording, places, matrices, factor), HalfProducts::scales_place(trainer), whole_unscaling(places.slot + Slots::FOLDED, places.slot + Slots::FOLDED, size * size), HalfProducts::half_place(trainer, places.region))
+            HalfProducts::unpadded(trainer, move unscaled, HalfProducts::half_place(trainer, places.region), HalfLayout::Unpadding{rows: rows, columns: rows, padded_rows: size, kept: places.call.decay}, curvature_place(trainer, NewtonLayout::factor_of(matrices, factor)))
+
+        """
+        The fold's products for `factor` of a layer of `matrices`: the
+        narrowed gradient with itself for each diagonal block, into the same
+        block of the padded result, cleared first where there are several
+        blocks so that the factor keeps zeroes outside them.
+        """
+        def fold_products(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], places: Places, matrices: NewtonLayout::LayerMatrices, factor: NewtonLayout::Factor) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            products: Commands::Buffer[Between] =
+                rows: u32 = NewtonLayout::rows_of(matrices, factor)
+                count: u32 = NewtonLayout::block_count(rows, places.call.block)
+                for part in 0..<count |between: Commands::Buffer[Between] = Commands::zero(Commands::pause(move recording), trainer.spans.halves, places.region / 2, HalfLayout::padded(rows) * HalfLayout::padded(rows) if count > 1 else 0)| -> move between:
+                    between <- fold_block(trainer, move between, places, matrices, factor, padded_block(rows, places.call.block, part))
+            Commands::resume(trainer, move products)
+
+        # The fold of diagonal block `stretch` of `factor`, among its padded rows: the narrowed gradient's rows that the block covers times their transpose for the factor over the neurons, the transpose of its columns that the block covers times those columns for the factor over the inputs, at the share of the product the factor takes.
+        def fold_block(trainer: Host::Trainer&, between: Commands::Buffer[Between], places: Places, matrices: NewtonLayout::LayerMatrices, factor: NewtonLayout::Factor, stretch: NewtonLayout::DiagonalBlock) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            result: Matrices::Matrix =
+                size: u32 = HalfLayout::padded(NewtonLayout::rows_of(matrices, factor))
+                Matrices::Matrix{buffer: trainer.spans.halves, first: places.region / 2 + stretch.first * (size + 1), rows: stretch.rows, columns: stretch.rows, stride: size, element: Matrices::Element.Single}
+            covered: Matrices::Matrix =
+                match factor:
+                    NewtonLayout::Factor.OverNeurons: operand_part(Operand{buffer: trainer.spans.halves, first: 0}, matrices, stretch.first, stretch.rows, 0, HalfLayout::padded(matrices.inputs_with_bias))
+                    NewtonLayout::Factor.OverInputs: operand_part(Operand{buffer: trainer.spans.halves, first: 0}, matrices, 0, HalfLayout::padded(matrices.outputs), stretch.first, stretch.rows)
+            across: bool = factor == NewtonLayout::Factor.OverInputs
+            Commands::multiply_into(trainer.device, move between, Matrices::Factor{matrix: covered, transposed: across}, Matrices::Factor{matrix: covered, transposed: not across}, result, Matrices::Shares{taken: 1.0 - places.call.decay, kept: 0.0})
+
+        # The step's first product for diagonal block `stretch` of the inverse over the inputs, among its padded rows: the narrowed held gradient's columns that the block covers times the block, into the same columns of the first product, those of them it has.
+        def times_right_inverse(trainer: Host::Trainer&, between: Commands::Buffer[Between], places: Places, matrices: NewtonLayout::LayerMatrices, layer: (operands: StepMatrices, cached: Cached), stretch: NewtonLayout::DiagonalBlock) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            inputs: u32 = matrices.inputs_with_bias
+            kept: u32 = kept_rows(inputs, stretch)
+            block: Matrices::Matrix = step_halves_of(trainer, layer.cached.right + stretch.first * (HalfLayout::padded(inputs) + 1), stretch.rows, kept, HalfLayout::padded(inputs))
+            Commands::multiply(trainer.device, move between, Matrices::plain(operand_part(step_operand_of(trainer, places), matrices, 0, matrices.outputs, stretch.first, stretch.rows)), Matrices::plain(block), Matrices::Matrix{buffer: trainer.newton.curvature, first: layer.operands.product + stretch.first, rows: matrices.outputs, columns: kept, stride: inputs, element: Matrices::Element.Single})
+
+        # The step's second product for diagonal block `stretch` of the inverse over the neurons, among its padded rows: the block times the narrowed first product's rows that it covers, into the same rows of the step, those of them it has.
+        def left_inverse_times(trainer: Host::Trainer&, between: Commands::Buffer[Between], places: Places, matrices: NewtonLayout::LayerMatrices, layer: (operands: StepMatrices, cached: Cached), stretch: NewtonLayout::DiagonalBlock) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            kept: u32 = kept_rows(matrices.outputs, stretch)
+            block: Matrices::Matrix = step_halves_of(trainer, layer.cached.left + stretch.first * (HalfLayout::padded(matrices.outputs) + 1), kept, stretch.rows, HalfLayout::padded(matrices.outputs))
+            Commands::multiply(trainer.device, move between, Matrices::plain(block), Matrices::plain(operand_part(step_operand_of(trainer, places), matrices, stretch.first, stretch.rows, 0, matrices.inputs_with_bias)), Matrices::Matrix{buffer: trainer.newton.curvature, first: layer.operands.stepped + stretch.first * matrices.inputs_with_bias, rows: kept, columns: matrices.inputs_with_bias, stride: matrices.inputs_with_bias, element: Matrices::Element.Single})
+
+        # Diagonal block `part` of a factor of `rows` rows kept as blocks of about `block` rows, among its padded rows: the last block also takes the padding, whose values are zeroes.
+        def padded_block(rows: u32, block: u32, part: u32) -> NewtonLayout::DiagonalBlock:
+            requires part < NewtonLayout::block_count(rows, block)
+            found: NewtonLayout::DiagonalBlock = NewtonLayout::diagonal_block(rows, block, part)
+            NewtonLayout::DiagonalBlock{first: found.first, rows: HalfLayout::padded(rows) - found.first} if part + 1 == NewtonLayout::block_count(rows, block) else found
+
+        # How many of the padded rows of block `stretch` of a factor of `rows` rows are the factor's own.
+        def kept_rows(rows: u32, stretch: NewtonLayout::DiagonalBlock) -> u32:
+            requires stretch.first < rows
+            stretch.rows if stretch.first + stretch.rows <= rows else rows - stretch.first
+
+        # Where a narrowed gradient or first product lies: its Metal buffer, and its first half there.
+        struct Operand:
+            buffer: uintptr
+            first: u32
+
+        # Where the step's narrowed operand lies, in the step's buffer.
+        def step_operand_of(trainer: Host::Trainer&, places: Places) -> Operand:
+            Operand{buffer: trainer.newton.steps.buffer, first: step_operand(places.call)}
+
+        # The part of a layer of `matrices`'s narrowed gradient or first product at `operand`, padded and read with a row for each neuron, of `rows` rows from row `first_row` on and `columns` columns from column `first_column` on.
+        def operand_part(operand: Operand, matrices: NewtonLayout::LayerMatrices, first_row: u32, rows: u32, first_column: u32, columns: u32) -> Matrices::Matrix:
+            requires first_row + rows <= HalfLayout::padded(matrices.outputs) and first_column + columns <= HalfLayout::padded(matrices.inputs_with_bias)
+            Matrices::Matrix{buffer: operand.buffer, first: operand.first + first_row * HalfLayout::padded(matrices.inputs_with_bias) + first_column, rows: rows, columns: columns, stride: HalfLayout::padded(matrices.inputs_with_bias), element: Matrices::Element.Half}
+
+        # A matrix of halves in the step's buffer: `rows` rows of `columns` halves each, from half `first` on, each row `stride` halves after the one before.
+        def step_halves_of(trainer: Host::Trainer&, first: u32, rows: u32, columns: u32, stride: u32) -> Matrices::Matrix:
+            Matrices::Matrix{buffer: trainer.newton.steps.buffer, first: first, rows: rows, columns: columns, stride: stride, element: Matrices::Element.Half}
+
+        # A narrowing's targets in the step's buffer: its scales, and its halves from half `first` on.
+        def step_targets(trainer: Host::Trainer&, first: u32) -> HalfProducts::Targets:
+            HalfProducts::Targets{scales: step_scales(trainer), halves: Commands::Place{buffer: trainer.newton.steps.buffer, offset: first.usize() * size_of(u16)}}
+
+        # The scales at the start of the step's buffer, where a kernel finds them.
+        def step_scales(trainer: Host::Trainer&) -> Commands::Place:
+            Commands::Place{buffer: trainer.newton.steps.buffer, offset: 0}
+
+        # The unscaling of `count` values in one run by the operands in slots `first` and `second`.
+        def whole_unscaling(first: u32, second: u32, count: u32) -> HalfLayout::Unscaling:
+            requires count > 0
+            HalfLayout::Unscaling{first: first, second: second, count: count, run: count, stride: count}
+
+        # Value `first` of the curvature buffer, where a kernel finds it.
+        def curvature_place(trainer: Host::Trainer&, first: u32) -> Commands::Place:
+            Commands::Place{buffer: trainer.newton.curvature, offset: first.usize() * size_of(f32)}
+
+        def larger(left: u32, right: u32) -> u32:
+            left if left > right else right
