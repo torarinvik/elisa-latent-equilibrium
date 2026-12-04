@@ -12,10 +12,10 @@ module Matrices:
         """
         Runs each layer's forward pass, feedback and parameter update as matrix
         multiplies. Row-major `(rows, columns)` buffers are passed to the matrix
-        library as their column-major transposes, so weights are an `inputs x outputs`
-        matrix and per-sample buffers have one sample per column. `events`
-        holds two events per phase of each layer, or is zero when no phase
-        timing was asked for.
+        library as their column-major transposes, so weights are an
+        `inputs x outputs` matrix and per-sample buffers have one sample per
+        column. `events` holds two events per phase of each layer, or is zero
+        when no phase timing was asked for.
         """
         def run(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan, events: uintptr) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = Buffer::reserve[f32](&trainer.workspace.sums, plan.batch.usize() * Plan::widest_output(layers, plan))

@@ -15,10 +15,11 @@ A call with Gauss-Newton steps runs their moves between a block's phases
 on the device: the block's credit, the hold of its gradient, a probe every
 `probe_every` blocks folded into the factors, the inversion of every
 network's damped factors after the probes the schedule inverts after, the
-step's products, and the block's step. The host waits after an inversion to read what it reported:
-where a network's damped factor proved not positive definite, the call
-stops before that block's step and says so, and the caller inverts that
-network's factors on the host and goes on from the step.
+step's products, and the block's step. The host waits after an inversion
+to read what it reported: where a network's damped factor proved not
+positive definite, the call stops before that block's step and says so,
+and the caller inverts that network's factors on the host and goes on from
+the step.
 """
 include "./gpu_blocks.elisa"
 include "./newton/newton_host.elisa"

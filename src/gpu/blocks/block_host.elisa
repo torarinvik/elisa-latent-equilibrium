@@ -1,9 +1,10 @@
 """
 What every host of block learning shares: the plan a caller passes, the
 layout of the block buffer, how a sample's block of threads takes a pass,
-and the table of every block's layers that the block kernels read. Each host describes its chunk with the `Layout::ChunkPlan` of
-`layout.elisa`, and tells the table where its chunk buffer keeps the
-supervised layer's squared failures.
+and the table of every block's layers that the block kernels read. Each
+host describes its chunk with the `Layout::ChunkPlan` of `layout.elisa`,
+and tells the table where its chunk buffer keeps the supervised layer's
+squared failures.
 
 The block buffer starts with what each network keeps from call to call,
 network by network: every parameter's gradient, then every neuron's sum of

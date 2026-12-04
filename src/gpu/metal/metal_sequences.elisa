@@ -14,13 +14,14 @@ inverts the factors. Such a buffer takes the step of the block whose
 factors the buffer before it inverted, the whole turn of every later block
 up to the next block that inverts them, with the probes the schedule draws
 at those blocks, and that block's credit, its probe where the schedule
-draws one, and the inversion of every network's damped factors. The host waits for each buffer and reads what the inversions
-reported. Where a report refuses a network's factors, a buffer of its own
-inverts them anew, covered, and where a report still refuses them the call
-stops before that block's step and says so, as on CUDA. So the host's work
-grows with the inversions, not with the sequences. A call over kept
-examples first gathers its sequences from them on the device, in a buffer
-of its own, as `metal_examples.elisa` says.
+draws one, and the inversion of every network's damped factors. The host
+waits for each buffer and reads what the inversions reported. Where a
+report refuses a network's factors, a buffer of its own inverts them anew,
+covered, and where a report still refuses them the call stops before that
+block's step and says so, as on CUDA. So the host's work grows with the
+inversions, not with the sequences. A call over kept examples first
+gathers its sequences from them on the device, in a buffer of its own, as
+`metal_examples.elisa` says.
 """
 include "./metal_newton_inverse.elisa"
 include "./metal_examples.elisa"
