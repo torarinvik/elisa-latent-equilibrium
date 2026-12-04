@@ -162,7 +162,7 @@ module Newton:
 
         # Every layer's fold of every network through Metal Performance Shaders, between one pause of the buffer and its resumption.
         def fold_products(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            products: Commands::Buffer[Between] = for member in 0..<call.networks * call.layer_count |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
+            products: Commands::Buffer[Between] = for member in 0..<call.networks * call.layer_count |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> move between:
                 between <- fold_layer(trainer, move between, call, NewtonLaunch::matrices_of(trainer, call, member / call.layer_count, member % call.layer_count))
             Commands::resume(trainer, move products)
 
@@ -200,7 +200,7 @@ module Newton:
 
         # Every layer's two step products of every network through Metal Performance Shaders, between one pause of the buffer and its resumption.
         def step_products(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            products: Commands::Buffer[Between] = for member in 0..<call.networks * call.layer_count |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
+            products: Commands::Buffer[Between] = for member in 0..<call.networks * call.layer_count |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> move between:
                 between <- step_layer(trainer, move between, NewtonLaunch::matrices_of(trainer, call, member / call.layer_count, member % call.layer_count))
             Commands::resume(trainer, move products)
 

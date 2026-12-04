@@ -51,7 +51,7 @@ module Blocks:
         """
         def encode(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             sizes: BlockHost::Sizes = BlockBuffer::sizes(layers, plan_of(shape), plan)
-            for block in 0..<BlockTable::count(plan_of(shape), plan) |encoded: Commands::Buffer[Recording] = move recording| -> encoded:
+            for block in 0..<BlockTable::count(plan_of(shape), plan) |encoded: Commands::Buffer[Recording] = move recording| -> move encoded:
                 encoded <- Objc::drained[Commands::Buffer[Recording]](objc_autoreleasePoolPush(), with_block(trainer, move encoded, layers, shape, plan, sizes, block))
 
         # The most threads a threadgroup of a wavefront's `pipeline` may have: none where the device has no such pipeline.
@@ -102,7 +102,7 @@ module Blocks:
         """
         def kept_taped_rates(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], layers: Layout::LayerLayout&, shape: Shape::ChunkShape, sizes: BlockHost::Sizes, call: BlockLayout::Call, block: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires shape.record_layer < shape.layer_count
-            copies: Commands::Buffer[Between] = for network in 0..<sizes.networks |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
+            copies: Commands::Buffer[Between] = for network in 0..<sizes.networks |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> move between:
                 between <- Commands::copy(move between, trainer.blocks, bytes_of(BlockBuffer::parts_of(layers, sizes, shape.record_layer, network).rates), trainer.chunk, bytes_of(shape.capture_offset + (network * shape.steps + block * sizes.steps) * shape.capture_stride), bytes_of(call.steps * shape.capture_stride))
             Commands::resume(trainer, move copies)
 

@@ -72,7 +72,7 @@ module SequenceTurns:
         those that the reports the last inversion left refused.
         """
         def inverted(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion, attempt: Attempt) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            for network in 0..<turn.sizes.networks |encoded: Commands::Buffer[Recording] = move recording| -> encoded:
+            for network in 0..<turn.sizes.networks |encoded: Commands::Buffer[Recording] = move recording| -> move encoded:
                 encoded <- Inverses::inverted(trainer, move encoded, attempted(inversion_of(trainer, turn, given, inversion, network), attempt)) if taken_by(trainer, inversion_of(trainer, turn, given, inversion, network), attempt) else move encoded
 
         # Whether a report of a network's inversions, as the last inversion left them, refused its damped factors.
@@ -100,7 +100,7 @@ module SequenceTurns:
 
         # Copies each network's samples' losses over the turn's block from the block buffer to the sequences' loss buffer, and zeroes them in the block buffer for the next block.
         def kept_losses(trainer: Host::Trainer&, between: Commands::Buffer[Between], turn: Sequences::Turn) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            for network in 0..<turn.sizes.networks |kept: Commands::Buffer[Between] = move between| -> kept:
+            for network in 0..<turn.sizes.networks |kept: Commands::Buffer[Between] = move between| -> move kept:
                 copied: Commands::Buffer[Between] = Commands::copy(move kept, trainer.blocks, bytes_of(BlockBuffer::losses(turn.sizes, network)), trainer.sequences.losses, bytes_of((turn.block * turn.sizes.networks + network) * turn.sizes.batch), bytes_of(turn.sizes.batch))
                 kept <- Commands::zero(move copied, trainer.blocks, BlockBuffer::losses(turn.sizes, network), turn.sizes.batch)
 
@@ -221,7 +221,7 @@ module SequenceSegments:
         def encoded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule, reach: Reach, inversion: SequenceTurns::Inversion) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             turns: Commands::Buffer[Recording] =
                 resumed: Commands::Buffer[Recording] = Objc::drained[Commands::Buffer[Recording]](objc_autoreleasePoolPush(), SequenceTurns::stepped(trainer, move recording, Sequences::Turn{..turn, block: reach.from}, schedule)) if reach.from_stepping else move recording
-                for block in reach.first..<reach.stop |whole: Commands::Buffer[Recording] = move resumed| -> whole:
+                for block in reach.first..<reach.stop |whole: Commands::Buffer[Recording] = move resumed| -> move whole:
                     whole <- Objc::drained[Commands::Buffer[Recording]](objc_autoreleasePoolPush(), SequenceTurns::whole(trainer, move whole, Sequences::Turn{..turn, block: block}, given, schedule))
             Objc::drained[Commands::Buffer[Recording]](objc_autoreleasePoolPush(), SequenceTurns::inverting(trainer, move turns, Sequences::Turn{..turn, block: reach.stop}, given, schedule, (probing: reach.probing, drawn: schedule.probes_before + reach.probes), inversion)) if reach.inverts else move turns
 

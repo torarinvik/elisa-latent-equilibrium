@@ -98,7 +98,7 @@ module Inverses:
 
         # Metal Performance Shaders' inversion of every diagonal block of every factor of the call's network with NewtonInversion::SOLVED_FROM rows or more, factor by factor, between one pause of the buffer and its resumption.
         def solved_blocks(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            factors: Commands::Buffer[Between] = for member in 0..<2 * call.layer_count |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
+            factors: Commands::Buffer[Between] = for member in 0..<2 * call.layer_count |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> move between:
                 between <- solved_factor(trainer, move between, call, member / 2, NewtonLayout::factor_at(member % 2))
             Commands::resume(trainer, move factors)
 
@@ -108,7 +108,7 @@ module Inverses:
             matrices: NewtonLayout::LayerMatrices = NewtonLaunch::matrices_of(trainer, call, call.network, layer)
             rows: u32 = NewtonLayout::rows_of(matrices, factor)
             parts: u32 = NewtonLayout::block_count(rows, call.block) if rows >= NewtonInversion::SOLVED_FROM else 0
-            for part in 0..<parts |blocks: Commands::Buffer[Between] = move between| -> blocks:
+            for part in 0..<parts |blocks: Commands::Buffer[Between] = move between| -> move blocks:
                 blocks <- solved_block(trainer, move blocks, call, Block{inverse: NewtonLayout::inverse_of(matrices, factor), factor_rows: rows, start: NewtonLayout::block_start(rows, call.block, part), rows: NewtonLayout::block_rows(rows, call.block, part), report: NewtonLayout::decomposition_report(call, call.network, layer, factor) + part * call.layer_count})
 
         """

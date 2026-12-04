@@ -95,7 +95,7 @@ module HalfProducts:
             outputs: u32 = layer.call.layer.outputs
             inputs: u32 = layer.call.layer.inputs
             multiplied: Commands::Buffer[Recording] =
-                parted: Commands::Buffer[Between] = for part in 0..<split.parts |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
+                parted: Commands::Buffer[Between] = for part in 0..<split.parts |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> move between:
                     taken: u32 = split.rows if (part + 1) * split.rows <= rows else rows - part * split.rows
                     between <- Commands::multiply(trainer.device, move between, Matrices::transposed(halves_of(trainer, place.credits + part * split.rows * outputs, taken, outputs, outputs)), Matrices::plain(halves_of(trainer, place.inputs.high + part * split.rows * place.stride, taken, inputs, place.stride)), Matrices::packed_single(trainer.blocks, layer.parts.partials + part * parameters, outputs, inputs))
                 Commands::resume(trainer, move parted)
