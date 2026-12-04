@@ -101,13 +101,13 @@ module Newton:
         left: holding them for the step; folding them, as a probe's, into
         the layers' factors, each of which keeps `decay` of itself; or
         replacing them by the held gradients' steps, each layer's bounded
-        to a root mean square of `bound` where that is positive, through
-        inverses kept as diagonal blocks of about `block` rows, or whole
-        where that is zero.
+        to a root mean square of `bound` where that is positive. A fold and
+        a step take the factors and their inverses as diagonal blocks of
+        about `block` rows, or whole where that is zero.
         """
         enum Move:
             Hold
-            Fold(decay: f32)
+            Fold(decay: f32, block: u32)
             Step(bound: f32, block: u32)
 
         """
@@ -132,7 +132,7 @@ module Newton:
         def taken(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], shared: NewtonLayout::Call, action: Move) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             match action:
                 Move.Hold: lifted(trainer, move recording, shared)
-                Move.Fold(decay): folded(trainer, move recording, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Worked, decay: decay})
+                Move.Fold(decay, block): folded(trainer, move recording, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Worked, decay: decay, block: block})
                 Move.Step(bound, block): stepped(trainer, move recording, NewtonLayout::Call{..shared, bound: bound, block: block})
 
     private:
@@ -145,13 +145,15 @@ module Newton:
         Folds every network's gradient, as a probe left it, into its
         layers' factors: each factor keeps the call's decay of itself and
         takes the rest from the gradient's products with itself. One launch
-        takes the products where every layer is narrow, else Metal
-        Performance Shaders takes them a layer at a time.
+        takes the products where every layer is narrow, or where the
+        factors are kept as diagonal blocks, which that launch alone folds
+        block by block; else Metal Performance Shaders takes them a layer at
+        a time.
         """
         def folded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires call.target == NewtonLayout::Target.Worked
             gradients: Commands::Buffer[Recording] = lifted(trainer, move recording, call)
-            narrow_fold(trainer, move gradients, call) if NewtonLayout::narrow(NewtonLaunch::table_of(trainer), call) else fold_products(trainer, move gradients, call)
+            narrow_fold(trainer, move gradients, call) if call.block > 0 or NewtonLayout::narrow(NewtonLaunch::table_of(trainer), call) else fold_products(trainer, move gradients, call)
 
         # A thread per value of every network's factors folds the worked gradient into it.
         def narrow_fold(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:

@@ -79,7 +79,7 @@ module NewtonTurns:
             status: mutable i32 =
                 probe: BlockHost::Plan = SequenceMoves::probe_plan(turn.plan, schedule, drawn)
                 BlockLaunch::block(trainer, probe, turn.sizes, SequenceMoves::call_of(turn, probe))
-            status <- Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Fold(decay: schedule.decay, products: turn.plan.products)) if status == 0
+            status <- Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Fold(decay: schedule.decay, products: turn.plan.products, block: schedule.block)) if status == 0
             status
 
         # How a block's inversions take the networks' factors: their running means at `correction` of their final weight, each factor kept as diagonal blocks of about `block` rows, or whole where that is zero.

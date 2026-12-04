@@ -65,10 +65,13 @@ class CurvatureTests(unittest.TestCase):
 
     def test_a_blocked_step_reads_each_factor_as_its_diagonal_blocks(self):
         """Blocks of one row keep only the diagonals; blocks of two keep the three-row factors whole and split the
-        four-row one in halves. Either way the step differs from the step of the whole factors."""
+        four-row one in halves. The factors keep the whole factors' diagonal blocks and zeroes elsewhere, and the
+        step differs from the step of the whole factors."""
         for block in (1, 2):
             with self.subTest(block=block):
-                curvature = probed(block=block)
+                curvature, whole = probed(block=block), probed()
+                for kept, full in zip(curvature.left + curvature.right, whole.left + whole.right):
+                    self.assertTrue(numpy.array_equal(kept, kept_blocks(full, block)))
                 step = curvature.precondition(gradient(7))
                 wanted = kronecker_steps(curvature, layer_steps(gradient(7)), block)
                 for got, want in zip(layer_steps(step), wanted):

@@ -79,9 +79,9 @@ class Curvature:
     `damping_floor`, and a layer's step whose root mean square exceeds
     `step_bound` is scaled down to it. `version` counts the changes of the
     factors and the damping, so that inverted factors can be kept between them.
-    With a positive `block`, each factor's step reads it as its diagonal
-    blocks of about that many rows alone, as `diagonal_blocks` splits it;
-    the factors themselves are kept whole.
+    With a positive `block`, each factor keeps its diagonal blocks of about
+    that many rows alone, as `diagonal_blocks` splits it, and zeroes
+    elsewhere, and the step inverts it block by block.
     """
 
     def __init__(self, shapes, damping, decay, damping_floor=0.0, step_bound=None, block=0):
@@ -103,8 +103,17 @@ class Curvature:
         for layer, matrix in enumerate(_layer_matrices(self.shapes, values)):
             matrix = matrix[0]
             with _products(self._numpy):
-                self.left[layer] = self.decay * self.left[layer] + (1 - self.decay) * matrix @ matrix.T
-                self.right[layer] = self.decay * self.right[layer] + (1 - self.decay) * matrix.T @ matrix
+                self.left[layer] = self.decay * self.left[layer] + (1 - self.decay) * self._kept(matrix @ matrix.T)
+                self.right[layer] = self.decay * self.right[layer] + (1 - self.decay) * self._kept(matrix.T @ matrix)
+
+    def _kept(self, factor):
+        """What a factor keeps of a probe's product: its diagonal blocks alone where the factors are kept as such."""
+        if self.block <= 0:
+            return factor
+        kept = self._numpy.zeros_like(factor)
+        for first, last in diagonal_blocks(len(factor), self.block):
+            kept[first:last, first:last] = factor[first:last, first:last]
+        return kept
 
     def precondition(self, gradient):
         """The damped Gauss-Newton step for every parameter, in the order the gradient lists them."""
@@ -234,7 +243,7 @@ class DevicePreconditioner(Preconditioner):
         for curvature in self.curvatures:
             curvature.probes += 1
             curvature.version += 1
-        gpu.newton(_FOLD_OF_PRECISION[products], self.curvatures[0].decay)
+        gpu.newton(_FOLD_OF_PRECISION[products], self.curvatures[0].decay, self.curvatures[0].block)
 
     def step(self, gpu, products=0):
         versions = [each.version for each in self.curvatures]

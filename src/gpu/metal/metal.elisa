@@ -99,8 +99,9 @@ module Session:
         `amount` what each factor keeps of itself; or a step, with `amount`
         the root mean square each layer's step is bounded to where that is
         positive and `block` the rows of each diagonal block of the inverses
-        it reads, zero for whole inverses, as `invert_curvature` was told.
-        Metal has no half-precision fold or step yet, so it takes a half
+        it reads, zero for whole inverses, as `invert_curvature` was told; a
+        fold keeps the same diagonal blocks of the factors alone. Metal has
+        no half-precision fold or step yet, so it takes a half
         fold or a half step as a fold or a step whose products stay in
         single precision. Returns one on success, else zero with `message`
         describing the failure.
@@ -229,7 +230,7 @@ module Session:
             requires NewtonLaunch::ready(trainer, network_count, layer_count)
             match action.Action():
                 Action.Hold: Newton::take(trainer, network_count, layer_count, Newton::Move.Hold, message)
-                Action.Fold | Action.HalfFold: Newton::take(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount), message)
+                Action.Fold | Action.HalfFold: Newton::take(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, block: block), message)
                 Action.Step | Action.HalfStep: Newton::take(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, block: block), message)
                 _: Message::fail(message, "unknown move of the Gauss-Newton step")
 

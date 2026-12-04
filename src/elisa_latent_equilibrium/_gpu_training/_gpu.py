@@ -370,8 +370,8 @@ class GPUTraining:
     def newton(self, move, amount=0.0, block=0):
         """One move of the Gauss-Newton step on every network's gradient from the last block, as the backend
         numbers the moves; `amount` is the factors' decay for a fold and the step's bound, zero for none, for a
-        step, and `block` the rows of each diagonal block of the inverses a step reads, as `invert_curvature` was
-        told, zero for whole inverses."""
+        step, and `block` the rows of each diagonal block of the factors a fold keeps and of the inverses a step
+        reads, as `invert_curvature` is told, zero for whole ones."""
         error = create_string_buffer(1024)
         with self._lock:
             self._check_state()

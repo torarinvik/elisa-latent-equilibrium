@@ -160,8 +160,9 @@ module Session:
         `amount` what each factor keeps of itself; or a step, with `amount`
         the root mean square each layer's step is bounded to where that is
         positive and `block` the rows of each diagonal block of the inverses
-        it reads, zero for whole inverses, as `invert_curvature` was told.
-        A fold's and a step's wide layers' products take single-precision
+        it reads, zero for whole inverses, as `invert_curvature` was told; a
+        fold keeps the same diagonal blocks of the factors alone. A fold's
+        and a step's wide layers' products take single-precision
         operands or, for a half fold and a half step, half-precision ones.
         Returns one on success.
         """
@@ -170,8 +171,8 @@ module Session:
             return Message::fail(message, "the Gauss-Newton step needs the gradient of a block of these networks") if not Newton::ready(trainer, network_count, layer_count)
             match action.Action():
                 Action.Hold: taken(trainer, network_count, layer_count, Newton::Move.Hold, message)
-                Action.Fold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Single), message)
-                Action.HalfFold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Half), message)
+                Action.Fold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Single, block: block), message)
+                Action.HalfFold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Half, block: block), message)
                 Action.Step: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Single, block: block), message)
                 Action.HalfStep: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Half, block: block), message)
                 _: Message::fail(message, "unknown move of the Gauss-Newton step")

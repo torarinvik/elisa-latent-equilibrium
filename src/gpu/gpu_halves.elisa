@@ -114,18 +114,18 @@ module SpanHalves:
         keeps `decay` of itself and takes the rest from the gradient's
         product with itself, summed in single precision: over the inputs for
         the factor over the neurons, over the neurons for the factor over the
-        inputs.
+        inputs. Where the factors are kept as diagonal blocks of about
+        `block` rows, each takes those blocks alone, a product for each.
         """
-        def fold_products(trainer: Host::Trainer&, matrices: FoldMatrices, inputs: u32, outputs: u32, decay: f32, first_slot: u32) -> i32 can[Unsafe.PointerCast]:
+        def fold_products(trainer: Host::Trainer&, matrices: FoldMatrices, inputs: u32, outputs: u32, decay: f32, first_slot: u32, block: u32) -> i32 can[Unsafe.PointerCast]:
             requires decay >= 0.0 and decay <= 1.0
             regions: NewtonRegions = newton_regions(larger(inputs, outputs))
-            rows: u32 = HalfLayout::padded(inputs)
-            columns: u32 = HalfLayout::padded(outputs)
+            grid: Grid = Grid{rows: HalfLayout::padded(inputs), columns: HalfLayout::padded(outputs)}
             pairing: HalfLayout::Pairing = HalfLayout::Pairing{first: first_slot + WORKED, second: first_slot + WORKED, taken: 1.0 - decay, kept: decay}
-            worked: Factors = Factors{left: Matrix{address: half_at(trainer, regions.operand), stride: rows}, right: Matrix{address: half_at(trainer, regions.operand), stride: rows}}
+            worked: Matrix = Matrix{address: half_at(trainer, regions.operand), stride: grid.rows}
             status: mutable i32 = narrow_padded(trainer, matrices.worked, Grid{rows: inputs, columns: outputs}, first_slot + WORKED, half_at(trainer, regions.operand))
-            status <- paired_product(trainer, pairing, Form{left: Driver::Operation.Transpose, rows: columns, columns: columns, inner: rows}, Driver::Operation.Keep, worked, Result{matrix: matrices.left, grid: Grid{rows: outputs, columns: outputs}, padded: half_at(trainer, regions.result)}) if status == 0
-            paired_product(trainer, pairing, Form{left: Driver::Operation.Keep, rows: rows, columns: rows, inner: columns}, Driver::Operation.Transpose, worked, Result{matrix: matrices.right, grid: Grid{rows: inputs, columns: inputs}, padded: half_at(trainer, regions.result)}) if status == 0 else status
+            status <- folded_blocks(trainer, pairing, Gradient{matrix: worked, grid: grid, factor: NewtonLayout::Factor.OverNeurons}, block, Result{matrix: matrices.left, grid: Grid{rows: outputs, columns: outputs}, padded: half_at(trainer, regions.result)}) if status == 0
+            folded_blocks(trainer, pairing, Gradient{matrix: worked, grid: grid, factor: NewtonLayout::Factor.OverInputs}, block, Result{matrix: matrices.right, grid: Grid{rows: inputs, columns: inputs}, padded: half_at(trainer, regions.result)}) if status == 0 else status
 
         # Where one layer's Gauss-Newton step finds its single-precision matrices: the held gradient, the first product, and where the step goes.
         struct StepMatrices:
@@ -301,19 +301,6 @@ module SpanHalves:
             grid: Grid
             padded: uintptr
 
-        """
-        One product of padded halves, of `form`'s padded sizes, at the scales
-        `pairing` sets: straight into the result's matrix, which keeps the
-        pairing's share of itself, where padding left its sizes as they were,
-        else into the padded result, which `unpad` then adds to that share.
-        """
-        def paired_product(trainer: Host::Trainer&, pairing: HalfLayout::Pairing, form: Form, right: Driver::Operation, factors: Factors, result: Result) -> i32 can[Unsafe.PointerCast]:
-            requires form.rows >= result.grid.rows and form.columns >= result.grid.columns
-            status: mutable i32 = pair(trainer, pairing)
-            return halves_into(trainer, form, right, factors, result.matrix, HalfLayout::Slots::KEPT) if status == 0 and form.rows == result.grid.rows and form.columns == result.grid.columns
-            status <- halves_product(trainer, form, right, factors, result.padded) if status == 0
-            unpad(trainer, result.padded, HalfLayout::Unpadding{rows: result.grid.rows, columns: result.grid.columns, padded_rows: form.rows, kept: pairing.kept}, result.matrix) if status == 0 else status
-
         # A factor of `rows` rows, the biases' among them where it is over a layer's inputs, kept as diagonal blocks of about `block` rows, or whole where that is zero.
         struct Diagonal:
             rows: u32
@@ -342,8 +329,10 @@ module SpanHalves:
         each diagonal block of about `block` rows of the inverse over the
         neurons: the narrowed first product's columns in that block,
         `factors.left`, times the block of `factors.right`, the narrowed
-        inverse, into the same columns of the result, as `paired_product`
-        writes a whole product.
+        inverse, into the same columns of the result: straight into its
+        matrix, which keeps the pairing's share of itself, where padding left
+        its sizes as they were, else into the padded result, which `unpad`
+        then adds to that share.
         """
         def times_inverse(trainer: Host::Trainer&, pairing: HalfLayout::Pairing, factors: Factors, block: u32, result: Result) -> i32 can[Unsafe.PointerCast]:
             rows: u32 = HalfLayout::padded(result.grid.rows)
@@ -355,6 +344,44 @@ module SpanHalves:
                     stretch: NewtonLayout::DiagonalBlock = padded_block(Diagonal{rows: result.grid.columns, block: block}, part)
                     status <- halves_at(trainer, Form{left: Driver::Operation.Keep, rows: rows, columns: stretch.rows, inner: stretch.rows}, Driver::Operation.Keep, Factors{left: Matrix{address: factors.left.address + stretch.first.usize() * rows.usize() * size_of(u16), stride: rows}, right: Matrix{address: factors.right.address + stretch.first.usize() * (columns + 1).usize() * size_of(u16), stride: columns}}, Matrix{address: target + stretch.first.usize() * rows.usize() * size_of(f32), stride: rows}, HalfLayout::Slots::KEPT if whole else HalfLayout::Slots::ZERO) if status == 0
             multiplied if whole or multiplied != 0 else unpad(trainer, result.padded, HalfLayout::Unpadding{rows: result.grid.rows, columns: result.grid.columns, padded_rows: rows, kept: pairing.kept}, result.matrix)
+
+        # The narrowed gradient a fold reads, of `grid`'s padded size, and the factor it is folded into.
+        struct Gradient:
+            matrix: Matrix
+            grid: Grid
+            factor: NewtonLayout::Factor
+
+        """
+        One factor's fold at the scales `pairing` sets, a product of the
+        narrowed gradient with itself for each diagonal block of about
+        `block` rows, into the same block of the factor, as `times_inverse`
+        writes its result. A padded result is cleared first where there are
+        several blocks, so that the factor keeps zeroes outside them.
+        """
+        def folded_blocks(trainer: Host::Trainer&, pairing: HalfLayout::Pairing, gradient: Gradient, block: u32, result: Result) -> i32 can[Unsafe.PointerCast]:
+            size: u32 = HalfLayout::padded(result.grid.rows)
+            whole: bool = size == result.grid.rows
+            multiplied: i32 =
+                count: u32 = NewtonLayout::block_count(result.grid.rows, block)
+                target: uintptr = result.matrix if whole else result.padded
+                cleared: i32 = 0 if whole or count == 1 else Driver::zero_async(target, size.usize() * size.usize() * size_of(f32), trainer.stream)
+                for part in 0..<count |status: i32 = pair(trainer, pairing) if cleared == 0 else cleared| -> status:
+                    fold: BlockFold = block_fold(gradient, padded_block(Diagonal{rows: result.grid.rows, block: block}, part))
+                    status <- halves_at(trainer, fold.form, fold.right, Factors{left: fold.operand, right: fold.operand}, Matrix{address: target + fold.first.usize() * (size + 1).usize() * size_of(f32), stride: size}, HalfLayout::Slots::KEPT if whole else HalfLayout::Slots::ZERO) if status == 0
+            multiplied if whole or multiplied != 0 else unpad(trainer, result.padded, HalfLayout::Unpadding{rows: result.grid.rows, columns: result.grid.rows, padded_rows: size, kept: pairing.kept}, result.matrix)
+
+        # The product a fold takes for one diagonal block of a factor, the block's first row, and where the gradient's part of it starts.
+        struct BlockFold:
+            form: Form
+            right: Driver::Operation
+            operand: Matrix
+            first: u32
+
+        # How the fold of diagonal block `stretch` reads the gradient: two of its columns multiplied over its rows for the factor over the neurons, two of its rows multiplied over its columns for the factor over the inputs.
+        def block_fold(gradient: Gradient, stretch: NewtonLayout::DiagonalBlock) -> BlockFold:
+            match gradient.factor:
+                NewtonLayout::Factor.OverNeurons: BlockFold{form: Form{left: Driver::Operation.Transpose, rows: stretch.rows, columns: stretch.rows, inner: gradient.grid.rows}, right: Driver::Operation.Keep, operand: Matrix{address: gradient.matrix.address + stretch.first.usize() * gradient.matrix.stride.usize() * size_of(u16), stride: gradient.matrix.stride}, first: stretch.first}
+                NewtonLayout::Factor.OverInputs: BlockFold{form: Form{left: Driver::Operation.Keep, rows: stretch.rows, columns: stretch.rows, inner: gradient.grid.columns}, right: Driver::Operation.Transpose, operand: Matrix{address: gradient.matrix.address + stretch.first.usize() * size_of(u16), stride: gradient.matrix.stride}, first: stretch.first}
 
         # Copies the padded result at `padded` into the matrix at `matrix` that `unpadding` describes.
         def unpad(trainer: Host::Trainer&, padded: uintptr, unpadding: HalfLayout::Unpadding, matrix: uintptr) -> i32 can[Unsafe.PointerCast]:

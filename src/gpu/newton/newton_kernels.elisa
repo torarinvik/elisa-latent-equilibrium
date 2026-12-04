@@ -183,13 +183,15 @@ module NewtonProducts:
         Folds the worked gradient into value `index` of network `network`'s
         factors: the factor over a layer's neurons takes the product of two
         neurons' columns, the factor over its inputs that of two inputs'
-        rows, and each keeps the call's decay of itself.
+        rows, and each keeps the call's decay of itself. A factor kept as
+        diagonal blocks keeps zeroes outside them.
         """
         def fold(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, network: u32, index: u32) -> void:
             requires network < call.networks and index < call.factors
             value: NewtonSeats::FactorValue = NewtonSeats::factor_value(layers, call, network, index)
+            size: u32 = value.layer.call.layer.outputs if value.factor == NewtonLayout::Factor.OverNeurons else rows(value.layer)
             # A layer's two factors lie one after the other, so a value's place among them is its place from the first one's start.
-            curvature[value.parts.left + value.local] <- call.decay * curvature[value.parts.left + value.local] + (1.0 - call.decay) * folded(curvature, value)
+            curvature[value.parts.left + value.local] <- call.decay * curvature[value.parts.left + value.local] + (1.0 - call.decay) * folded(curvature, value) if NewtonLayout::same_block(value.place % size, value.place / size, size, call.block) else 0.0
 
     private:
         # How many rows a layer's gradient has as a matrix: its inputs and one more for the biases.

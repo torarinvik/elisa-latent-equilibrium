@@ -107,7 +107,7 @@ module SequenceTurns:
         # A probe of the block's reverse on noise from the schedule's seed and `drawn` probes, folded into every network's factors.
         def folded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, schedule: Sequences::Schedule, drawn: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             probe: BlockHost::Plan = SequenceMoves::probe_plan(turn.plan, schedule, drawn)
-            Newton::taken(trainer, encoded(trainer, move recording, turn, probe), shared_of(trainer, turn), Newton::Move.Fold(decay: schedule.decay))
+            Newton::taken(trainer, encoded(trainer, move recording, turn, probe), shared_of(trainer, turn), Newton::Move.Fold(decay: schedule.decay, block: schedule.block))
 
         # The phases `plan` asks of the turn's block, under what a call of its own would tell the kernels of its first block.
         def encoded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, plan: BlockHost::Plan) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
