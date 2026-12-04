@@ -1,0 +1,71 @@
+"""
+The solver lanes' round at an inversion, on CUDA and ROCm. The lanes invert
+the wide factors on streams of their own, so the trainer's stream and
+theirs must meet twice. Every lane starts only after the work queued on
+the trainer's stream before it, which leaves the damped factors the lanes
+invert. And the trainer's stream goes on only once every lane is done,
+since the work after it reads their inverses.
+
+So a round is a value of type `Lanes::Round[Forked]`, from `fork`, which has
+every lane wait for the trainer's stream. Only `join` takes it on to
+`Round[Joined]`, by having the trainer's stream wait for every lane. Work
+goes onto the lanes only through `invert_alike`, with a forked round in
+hand, and the round is linear, so no path leaves the lanes unjoined. The
+round carries the first failure of forking or joining, zero where both
+went well. Where forking failed, nothing goes onto the lanes and the join
+waits for nothing.
+
+The backend's entry file includes its `Driver` before this file.
+"""
+include "../gpu_host.elisa"
+
+module Lanes:
+    public:
+        # The solver lanes' round and the first failure in it. Only this module makes a round or moves it on.
+        linear struct Round[state Forked | Joined]:
+            status: i32
+            transitions:
+                Forked -> Joined
+
+        # A round in which every lane's stream waits for the work queued on the trainer's stream so far.
+        def fork(trainer: Host::Trainer&) -> Round[Forked]:
+            waited: i32 =
+                recorded: i32 = Driver::record_event(trainer.lanes.started, trainer.stream)
+                for lane in 0..<Driver::SOLVER_LANES |status: i32 = recorded| -> status:
+                    status <- Driver::wait_event(trainer.lanes.streams[lane], trainer.lanes.started) if status == 0
+            Round[Forked]{status: waited}
+
+        # Zero where every lane waits for the trainer's stream, else the failure of forking.
+        def status_of(round: Round[Forked]&) -> i32:
+            round.status
+
+        """
+        Queues on the lanes, from lane `first_lane` on, the solvers'
+        inversion of the matrices `alike` describes, each lane working in its
+        share of `work`; where forking failed, queues nothing and returns
+        that failure.
+        """
+        def invert_alike(trainer: Host::Trainer&, round: Round[Forked]&, first_lane: u32, work: Driver::SolverWork, alike: Driver::Alike, first: uintptr, decompositions: uintptr, inversions: uintptr) -> i32:
+            requires alike.count > 0
+            round.status if round.status != 0 else Driver::invert_alike(trainer.lanes.solvers, first_lane, work, alike, first, decompositions, inversions)
+
+        # The round once the trainer's stream waits for the work queued on every lane's stream so far, where forking went well.
+        def join(trainer: Host::Trainer&, round: Round[Forked]) -> Round[Joined]:
+            settled: Round[Forked] =
+                joined: i32 = joined_lanes(trainer) if round.status == 0 else round.status
+                Round[Forked]{status: joined}
+            _ = move round
+            transition[Joined](move settled)
+
+        # Lets go of the joined round and returns the first failure of the lanes' `work`, else of forking or joining, else zero.
+        def outcome(round: Round[Joined], work: i32) -> i32:
+            status: i32 = work if work != 0 else round.status
+            _ = move round
+            status
+
+    private:
+        # Has the trainer's stream wait for the work queued on every lane's stream so far.
+        def joined_lanes(trainer: Host::Trainer&) -> i32:
+            for lane in 0..<Driver::SOLVER_LANES |status: i32 = 0| -> status:
+                status <- Driver::record_event(trainer.lanes.finished[lane], trainer.lanes.streams[lane]) if status == 0
+                status <- Driver::wait_event(trainer.stream, trainer.lanes.finished[lane]) if status == 0

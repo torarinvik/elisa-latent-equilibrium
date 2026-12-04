@@ -9,6 +9,7 @@ table of layers is the one the last block left on the device.
 """
 include "../gpu_blocks.elisa"
 include "./newton_layout.elisa"
+include "./newton_lanes.elisa"
 
 module Newton:
     public:
@@ -282,30 +283,17 @@ module Newton:
 
         """
         The solvers' inversion of every factor of the call's network that is
-        wide enough for them, where it has one: every lane starts after the
-        work queued on the trainer's stream before, and the trainer's stream
-        then waits for every lane, also where an inversion failed to start.
+        wide enough for them, where it has one, in one round of the lanes
+        (`Lanes::Round`): every lane starts after the work queued on the
+        trainer's stream before, and the trainer's stream then waits for
+        every lane, also where an inversion failed to start.
         """
         def solved(trainer: Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
             return 0 if widest(trainer, call) < NewtonInversion::SOLVED_FROM
-            joined, inverted =
-                forked: i32 = forked_lanes(trainer)
-                inverted: i32 = for layer in 0..<call.layer_count |status: i32 = forked| -> status:
-                    status <- invert_run(trainer, call, layer, run_from(trainer, call, layer)) if status == 0 and starts_run(trainer, call, layer)
-                (joined_lanes(trainer) if forked == 0 else forked, inverted)
-            inverted if inverted != 0 else joined
-
-        # Has every lane's stream wait for the work queued on the trainer's stream so far.
-        def forked_lanes(trainer: Host::Trainer&) -> i32:
-            recorded: i32 = Driver::record_event(trainer.lanes.started, trainer.stream)
-            for lane in 0..<Driver::SOLVER_LANES |status: i32 = recorded| -> status:
-                status <- Driver::wait_event(trainer.lanes.streams[lane], trainer.lanes.started) if status == 0
-
-        # Has the trainer's stream wait for the work queued on every lane's stream so far.
-        def joined_lanes(trainer: Host::Trainer&) -> i32:
-            for lane in 0..<Driver::SOLVER_LANES |status: i32 = 0| -> status:
-                status <- Driver::record_event(trainer.lanes.finished[lane], trainer.lanes.streams[lane]) if status == 0
-                status <- Driver::wait_event(trainer.stream, trainer.lanes.finished[lane]) if status == 0
+            forked: Lanes::Round[Forked] = Lanes::fork(trainer)
+            inverted: i32 = for layer in 0..<call.layer_count |status: i32 = Lanes::status_of(&forked)| -> status:
+                status <- invert_run(trainer, &forked, call, layer, run_from(trainer, call, layer)) if status == 0 and starts_run(trainer, call, layer)
+            Lanes::outcome(Lanes::join(trainer, move forked), inverted)
 
         """
         The lane whose solver takes `factor` of layer `layer` first: the
@@ -375,26 +363,26 @@ module Newton:
             for other in layer..<call.layer_count |count: u32 = 0| -> count:
                 count <- count + 1 if count == other - layer and alike(trainer, call, layer, other)
 
-        # The solver inverts the damped factors of the `count` layers from `layer` on, which share their sizes: those over their neurons, then those over their inputs.
-        def invert_run(trainer: Host::Trainer&, call: NewtonLayout::Call, layer: u32, count: u32) -> i32 can[Unsafe.PointerCast]:
+        # The solver inverts the damped factors of the `count` layers from `layer` on, which share their sizes, in the lanes' forked `round`: those over their neurons, then those over their inputs.
+        def invert_run(trainer: Host::Trainer&, round: Lanes::Round[Forked]&, call: NewtonLayout::Call, layer: u32, count: u32) -> i32 can[Unsafe.PointerCast]:
             requires count > 0 and layer + count <= call.layer_count
-            over_neurons: i32 = invert_factors(trainer, call, layer, count, NewtonLayout::Factor.OverNeurons)
-            invert_factors(trainer, call, layer, count, NewtonLayout::Factor.OverInputs) if over_neurons == 0 else over_neurons
+            over_neurons: i32 = invert_factors(trainer, round, call, layer, count, NewtonLayout::Factor.OverNeurons)
+            invert_factors(trainer, round, call, layer, count, NewtonLayout::Factor.OverInputs) if over_neurons == 0 else over_neurons
 
         # The solvers invert `factor` of each of the `count` layers from `layer` on in place, their damped copies, a call for each diagonal block, where it has NewtonInversion::SOLVED_FROM rows or more; each lane works in its share of the solvers' work.
-        def invert_factors(trainer: Host::Trainer&, call: NewtonLayout::Call, layer: u32, count: u32, factor: NewtonLayout::Factor) -> i32 can[Unsafe.PointerCast]:
+        def invert_factors(trainer: Host::Trainer&, round: Lanes::Round[Forked]&, call: NewtonLayout::Call, layer: u32, count: u32, factor: NewtonLayout::Factor) -> i32 can[Unsafe.PointerCast]:
             requires count > 0 and layer + count <= call.layer_count
             shape: Shape = shape_of(trainer, call, call.network, layer)
             return 0 if rows_of(shape, factor) < NewtonInversion::SOLVED_FROM.i32()
             for part in 0..<NewtonLayout::block_count(rows_of(shape, factor).u32(), call.block) |status: i32 = 0| -> status:
-                status <- invert_blocks(trainer, call, shape, layer, factor, Run{count: count, block: call.block, part: part}) if status == 0
+                status <- invert_blocks(trainer, round, call, shape, layer, factor, Run{count: count, block: call.block, part: part}) if status == 0
 
         # The solvers invert diagonal block `run.part` of `factor` of each of the run's layers, which start at `layer` and have `shape`, in one call; the blocks go round the lanes.
-        def invert_blocks(trainer: Host::Trainer&, call: NewtonLayout::Call, shape: Shape, layer: u32, factor: NewtonLayout::Factor, run: Run) -> i32 can[Unsafe.PointerCast]:
+        def invert_blocks(trainer: Host::Trainer&, round: Lanes::Round[Forked]&, call: NewtonLayout::Call, shape: Shape, layer: u32, factor: NewtonLayout::Factor, run: Run) -> i32 can[Unsafe.PointerCast]:
             requires layer + run.count <= call.layer_count
             reports: u32 = NewtonLayout::decomposition_report(call, call.network, layer, factor) + run.part * call.layer_count
             first: u32 = inverse_of(shape, factor) + NewtonLayout::block_start(rows_of(shape, factor).u32(), run.block, run.part) * (rows_of(shape, factor).u32() + 1)
-            status_of(Driver::invert_alike(trainer.lanes.solvers, first_lane(layer, factor) + run.part, Driver::SolverWork{address: trainer.workspace.blocks.solver_work.address, each: trainer.workspace.blocks.solver_work.count / Driver::SOLVER_LANES.usize() * size_of(f32)}, alike_of(shape, factor, run), at(trainer, first), at(trainer, reports), at(trainer, reports + NewtonLayout::reports_apart(call))))
+            status_of(Lanes::invert_alike(trainer, round, first_lane(layer, factor) + run.part, Driver::SolverWork{address: trainer.workspace.blocks.solver_work.address, each: trainer.workspace.blocks.solver_work.count / Driver::SOLVER_LANES.usize() * size_of(f32)}, alike_of(shape, factor, run), at(trainer, first), at(trainer, reports), at(trainer, reports + NewtonLayout::reports_apart(call))))
 
         # The most rows a factor of the call's network has: a layer's neurons, or its inputs with one more for the biases.
         def widest(trainer: Host::Trainer&, call: NewtonLayout::Call) -> u32 can[Unsafe.PointerCast]:

@@ -109,7 +109,9 @@ apart, so such a run's factors are taken in one call.
   layers' neurons start at the first and those over their inputs at the
   fourth, and each run's factors go round the solvers in turn. Every
   solver starts after the work queued before the inversion, and the
-  trainer's stream waits for all of them before the inverses are used.
+  trainer's stream waits for all of them before the inverses are used. A
+  round of the solvers' streams has a type of its own that keeps this
+  order ([`src/gpu/newton/newton_lanes.elisa`](../src/gpu/newton/newton_lanes.elisa)).
 - On ROCm three calls take a whole run: the solver decomposes every
   factor into a triangle L, one triangular solve of L W = I inverts every
   triangle, and one batched product writes each inverse, W transposed

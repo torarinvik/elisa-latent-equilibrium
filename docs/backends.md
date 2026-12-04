@@ -545,6 +545,16 @@ refuses an entry point that returns before waiting. The wait happens
 even after a failure, so a failed chunk's leftover work has drained
 before the trainer is used again.
 
+The solvers that invert the Gauss-Newton step's wide factors work on
+streams of their own, the lanes, which meet the trainer's stream twice in
+every inversion: the lanes start only after the work queued before them,
+and the trainer's stream goes on only once every lane is done. A round of
+the lanes has a type of its own as well
+([`src/gpu/newton/newton_lanes.elisa`](../src/gpu/newton/newton_lanes.elisa)),
+forked or joined. Work goes onto the lanes only with a forked round in
+hand, and a round must be used up, which only a joined round can be, so
+the compiler refuses an inversion that leaves the lanes unjoined.
+
 The kernels ([`src/gpu/gpu_kernels.elisa`](../src/gpu/gpu_kernels.elisa))
 use the standard library's GPU module, so the same source compiles for
 both. For CUDA they are compiled to PTX, which the NVIDIA driver compiles
