@@ -24,7 +24,13 @@ The network is that of benchmarks/compare_backprop.py. The arms:
   clipped to --clip where that is positive. Its loss is the cross-entropy's
   mean over every step and sample, as mixed precision is used in practice:
   with the sum, half precision learns less from each update than single
-  precision does, and with the mean it learns as much.
+  precision does, and with the mean it learns as much;
+- torch_fisher: the torch arm's backpropagation with the fisher arm's step
+  in place of Adam, written in PyTorch (benchmarks/torch_fisher.py): the
+  same folds, damping, inversions and step bound, the gradient taken as
+  the sum's that the library takes, and the folds' and steps' products in
+  half precision where --half is given. With the fisher arm it compares
+  the library and PyTorch on one algorithm.
 
 Every arm's learning rate follows one cosine over the run's updates. Both
 keep the training set on the GPU and pick each batch's sequences there.
@@ -53,8 +59,11 @@ import torch
 
 from benchmarks.backprop_reference import ProspectiveNetwork
 from benchmarks.compare_backprop import CLASSES, STEP, TIME, build
+from benchmarks.torch_fisher import EmpiricalFisher
 
 SCORING_BATCH = 100
+# The library's damping and decay of the curvature's running means by default, which the fisher arm keeps.
+FISHER_DAMPING, FISHER_DECAY = 0.1, 0.95
 
 
 def stretched(samples, steps):
@@ -82,7 +91,7 @@ class LibraryArm:
     def __init__(self, arguments, seed, train, labels):
         self.arguments, self.curvature = arguments, self.CURVATURES.get(arguments.arm)
         self.model = build(arguments.width, arguments.depth, arguments.batch, arguments.device, seed)
-        self.bound = arguments.step_bound if arguments.step_bound is not None else 0.02 * sqrt(53 / arguments.width)
+        self.bound = step_bound(arguments)
         # The network scores sequences in batches of its own size, from a fresh state each time.
         self.scoring_batch = arguments.batch
         # Every training sequence and its targets, each sample's class one-hot at every step, kept on the device.
@@ -111,8 +120,14 @@ class LibraryArm:
         return int(np.sum(rates.mean(axis=0).argmax(axis=1) == labels))
 
 
+def step_bound(arguments):
+    """The curvature arms' bound on the root mean square of a layer's step."""
+    return arguments.step_bound if arguments.step_bound is not None else 0.02 * sqrt(53 / arguments.width)
+
+
 class TorchArm:
-    """Backpropagation through time and a fused Adam step on the same network, compiled."""
+    """Backpropagation through time on the same network, compiled, and a fused Adam step or the library's
+    empirical-Fisher step."""
 
     def __init__(self, arguments, seed, train, labels):
         self.arguments, self.device = arguments, arguments.device
@@ -121,7 +136,18 @@ class TorchArm:
         self.labels = torch.from_numpy(labels).to(self.device)
         checkpoint = build(arguments.width, arguments.depth, arguments.batch, "cpu", seed).state_dict()
         self.network = ProspectiveNetwork(checkpoint, dt=STEP, steps=arguments.steps, device=self.device)
-        self.optimizer = torch.optim.Adam(self.network.parameters(), lr=arguments.rate, fused=True)
+        if arguments.arm == "torch_fisher":
+            # The curvature arms' rate is the cosine's share alone; the step bound sets how far a step moves.
+            self.rate = 1.0
+            self.optimizer = EmpiricalFisher(list(zip(self.network.weights, self.network.biases)),
+                                             damping=FISHER_DAMPING, decay=FISHER_DECAY,
+                                             fold_every=arguments.probe_every, invert_every=arguments.invert_every,
+                                             bound=step_bound(arguments),
+                                             gradient_scale=arguments.steps * arguments.batch,
+                                             half_products=arguments.half)
+        else:
+            self.rate = arguments.rate
+            self.optimizer = torch.optim.Adam(self.network.parameters(), lr=arguments.rate, fused=True)
         self.scaler = torch.amp.GradScaler(self.device, enabled=arguments.half)
         self.loss = torch.compile(lambda inputs, labels: self.network.loss(inputs, labels, reduction="mean"))
         self.forward = torch.compile(self.network.forward)
@@ -134,7 +160,7 @@ class TorchArm:
 
     def update(self, chosen, share):
         for group in self.optimizer.param_groups:
-            group["lr"] = self.arguments.rate * share
+            group["lr"] = self.rate * share
         self.optimizer.zero_grad(set_to_none=True)
         with torch.autocast(self.device, dtype=torch.float16, enabled=self.arguments.half):
             loss = self.loss(self.train[:, chosen, None], self.labels[chosen])
@@ -183,7 +209,7 @@ def run(arguments, seed, data, budget=None):
     """One seed's run: its first update's seconds, and (updates, training seconds, held-out accuracy) at each mark,
     or once at the end of the budget's training seconds where a budget is given."""
     train, labels, held, held_labels = data
-    arm = (TorchArm if arguments.arm == "torch" else LibraryArm)(arguments, seed, train, labels)
+    arm = (TorchArm if arguments.arm.startswith("torch") else LibraryArm)(arguments, seed, train, labels)
     stream = batches(np.random.default_rng(seed), len(train), arguments.batch)
     marks = sorted({round(arguments.updates * (place + 1) / arguments.evaluations)
                     for place in range(arguments.evaluations)})
@@ -210,7 +236,7 @@ def run(arguments, seed, data, budget=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", required=True, help="the MNIST-1D pickle")
-    parser.add_argument("--arm", choices=("newton", "fisher", "adam", "torch"), required=True)
+    parser.add_argument("--arm", choices=("newton", "fisher", "adam", "torch", "torch_fisher"), required=True)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--width", type=int, default=53)
     parser.add_argument("--depth", type=int, default=6)
