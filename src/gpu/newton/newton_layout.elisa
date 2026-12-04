@@ -15,15 +15,28 @@ the layers' inversions.
 include "../blocks/block_layout.elisa"
 
 """
+Block-diagonal curvature: a factor may be kept as its diagonal blocks
+alone, each of about a chosen number of rows, inverted one by one, so that
+an inversion takes time in proportion to the rows times the block's rows
+squared rather than the rows cubed. A factor splits into at most MOST
+blocks; every block has the rows divided by the count of blocks, the last
+also the rows left over.
+"""
+const module NewtonBlocks:
+    MOST: u32 = 16
+
+"""
 What the solver reports of one network's inversions, a 32-bit integer each
-and zero for success, in four runs of one report a layer: the
-decompositions of the factors over the layers' neurons, the inversions of
-those factors, then the same two runs for the factors over the layers'
-inputs. A run keeps its layers' reports side by side, so that one call of
-the solver reports on several layers.
+and zero for success, in four runs: the decompositions of the factors over
+the layers' neurons, the inversions of those factors, then the same two
+runs for the factors over the layers' inputs. A run keeps
+NewtonBlocks::MOST reports a layer, one for each diagonal block: block `b`
+of every layer side by side, `b` times the layer count on, so that one call
+of the solver reports on the same block of several layers. A factor kept
+whole reports as block zero.
 """
 const module NewtonStatuses:
-    A_LAYER: u32 = 4
+    A_LAYER: u32 = 64
 
 """
 Who inverts a damped factor: one with fewer than SOLVED_FROM rows a block of
@@ -35,8 +48,59 @@ const module NewtonInversion:
     SOLVED_FROM: u32 = 256
     THREADS: u32 = 256
 
+"""
+How far a damped factor's diagonal is raised when the device inverts it
+anew after its decomposition failed. A single-precision Cholesky
+decomposition of n rows can fail where the factor, scaled to a unit
+diagonal, has an eigenvalue under a few times n times the precision's unit
+rounding, 2^-24. Taken anew, every diagonal value of a damped factor of n
+rows is multiplied by one plus SHARE times n, which lifts every such
+eigenvalue above eight times n times the unit rounding.
+"""
+const module NewtonCover:
+    SHARE: f32 = 0.000000476837158203125
+
 module NewtonLayout:
     public:
+        # How a caller numbers the moves of the Gauss-Newton step: a half fold or a half step reads its wide layers' products' operands rounded to half precision where the backend has those moves.
+        const enum Action of u32:
+            Hold = 0
+            Fold = 1
+            Step = 2
+            HalfStep = 3
+            HalfFold = 4
+
+        # What an inversion on the device came to, as a caller reads it: a failure with a message; inverses fit for a step; or a damped factor the solver found not positive definite in single precision, which leaves the inverses unfit.
+        const enum Inversion of i32:
+            Failed = 0
+            Inverted = 1
+            Refused = 2
+
+        """
+        How a step's summed squares spread over the GPU: each layer's values
+        are dealt to parts of a block of `THREADS` threads each, at most
+        `MOST` of them, so that each thread takes about `SHARE` values or
+        more. Each part's partial sum waits in its layer's product matrix,
+        which the step's products are done with by then.
+        """
+        const module MeasureParts:
+            THREADS: u32 = 256
+            MOST: u32 = 32
+            SHARE: u32 = 32
+
+        # How many parts a layer of `count` values deals its summed squares to: at least one, at most `MeasureParts::MOST`.
+        def measure_parts(count: u32) -> u32:
+            parts: u32 = (count + MeasureParts::THREADS * MeasureParts::SHARE - 1) / (MeasureParts::THREADS * MeasureParts::SHARE)
+            parts if parts > 0 and parts < MeasureParts::MOST else (1 if parts == 0 else MeasureParts::MOST)
+
+        # Threads per block of the launch that sums the trace of each factor over a layer's neurons.
+        const module Trace:
+            THREADS: u32 = 256
+
+        # The most neurons, and the most inputs with the biases as one more, of a layer the kernels take the step's products and a probe's fold for: up to there a product takes less time than the matrix library takes to be asked for it.
+        const module Narrow:
+            WIDEST: u32 = 128
+
         # Which of a layer's gradients a launch writes: the one held for the step, or the one a probe is folded from.
         const enum Target of u32:
             Held = 0
@@ -73,8 +137,12 @@ module NewtonLayout:
         writes, the root mean square a layer's step is bounded to, zero for
         none, and how much of itself a factor keeps when a probe is folded
         into it. An inversion works on one network: `network`, with its
-        damping relative to the mean curvature and the share of their
-        final weight that the factors' running means have reached.
+        damping relative to the mean curvature, the share of their final
+        weight that the factors' running means have reached, `cover`, zero
+        unless the inversion is taken anew after a failed decomposition:
+        then every diagonal value of a damped factor of n rows is multiplied
+        by one plus `cover` times n, and `block`, the rows of each diagonal
+        block of a factor kept block-diagonal, zero for factors kept whole.
         """
         struct Call:
             first_layer: u32
@@ -89,6 +157,63 @@ module NewtonLayout:
             network: u32
             damping: f32
             correction: f32
+            cover: f32
+            block: u32
+
+        # How many diagonal blocks a factor of `rows` rows splits into where each is to have about `block` rows: one for a factor kept whole, where `block` is zero, and at most NewtonBlocks::MOST.
+        def block_count(rows: u32, block: u32) -> u32:
+            parts: u32 = rows / block if block > 0 else 1
+            1 if parts == 0 else (parts if parts < NewtonBlocks::MOST else NewtonBlocks::MOST)
+
+        # The first row of diagonal block `part` of a factor of `rows` rows split as `block_count` says.
+        def block_start(rows: u32, block: u32, part: u32) -> u32:
+            requires part < block_count(rows, block)
+            part * (rows / block_count(rows, block))
+
+        # How many rows diagonal block `part` of a factor of `rows` rows has: the rows divided by the count of blocks, the last block also those left over.
+        def block_rows(rows: u32, block: u32, part: u32) -> u32:
+            requires part < block_count(rows, block)
+            rows / block_count(rows, block) if part + 1 < block_count(rows, block) else rows - part * (rows / block_count(rows, block))
+
+        # One diagonal block of a factor: its first row, and how many rows it has.
+        struct DiagonalBlock:
+            first: u32
+            rows: u32
+
+        # Diagonal block `part` of a factor of `rows` rows split as `block_count` says.
+        def diagonal_block(rows: u32, block: u32, part: u32) -> DiagonalBlock:
+            requires part < block_count(rows, block)
+            DiagonalBlock{first: block_start(rows, block, part), rows: block_rows(rows, block, part)}
+
+        # Whether rows `row` and `column` of a factor of `rows` rows lie in the same diagonal block, where it splits as `block_count` says.
+        def same_block(row: u32, column: u32, rows: u32, block: u32) -> bool:
+            requires row < rows and column < rows
+            part_of(row, rows, block) == part_of(column, rows, block)
+
+        # The diagonal block that row `row` of a factor of `rows` rows lies in.
+        def part_of(row: u32, rows: u32, block: u32) -> u32:
+            requires row < rows
+            found: u32 = row / (rows / block_count(rows, block))
+            found if found < block_count(rows, block) else block_count(rows, block) - 1
+
+        # What the kernels are told for `networks` networks of `layer_count` layers each, from the table of layers `layers`, which holds the first network's layers first: a launch that writes the held gradients, with no bound and no decay.
+        def call_for(layers: BlockLayout::Layer&, networks: u32, layer_count: u32) -> Call:
+            requires networks > 0 and layer_count > 0
+            Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(layers, layer_count), factors: factors_in(layers, 0, layer_count), stride: stride_of(layers, 0, layer_count), target: Target.Held, bound: 0.0, decay: 0.0, network: 0, damping: 0.0, correction: 1.0, cover: 0.0, block: 0}
+
+        # The call taken anew after a failed decomposition: every diagonal value of a damped factor raised by the cover, NewtonCover::SHARE times the factor's rows of itself.
+        def covered(call: Call) -> Call:
+            Call{..call, cover: NewtonCover::SHARE}
+
+        # Whether every layer of the call's networks, which share their layers' sizes, is narrow.
+        def narrow(layers: BlockLayout::Layer&, call: Call) -> bool:
+            for layer in 0..<call.layer_count |fits: bool = true| -> fits:
+                fits <- fits and layers[place(call, 0, layer)].call.layer.outputs <= Narrow::WIDEST and layers[place(call, 0, layer)].call.layer.inputs < Narrow::WIDEST
+
+        # How many parameters one network's `layer_count` layers, the first in the table of layers `layers`, have: each neuron's weights and its bias.
+        def parameters(layers: BlockLayout::Layer&, layer_count: u32) -> u32:
+            for layer in 0..<layer_count |total: u32 = 0| -> total:
+                total <- total + layers[layer].call.layer.outputs * (layers[layer].call.layer.inputs + 1)
 
         # Where the gradient that `target` names starts among a layer's matrices.
         def gradient_of(parts: Parts, target: Target) -> u32:
@@ -99,12 +224,25 @@ module NewtonLayout:
         # How many values the two factors of the layers at table places `first` up to, not including, `last` take together.
         def factors_in(layers: BlockLayout::Layer&, first: u32, last: u32) -> u32:
             for position in first..<last |total: u32 = 0| -> total:
-                total <- total + layers[position].call.layer.outputs * layers[position].call.layer.outputs + (layers[position].call.layer.inputs + 1) * (layers[position].call.layer.inputs + 1)
+                total <- total + factor_values(layers[position])
 
         # How many values the working matrices of the layers at table places `first` up to, not including, `last` take together.
         def work_in(layers: BlockLayout::Layer&, first: u32, last: u32) -> u32:
             for position in first..<last |total: u32 = 0| -> total:
-                total <- total + 3 * (layers[position].call.layer.inputs + 1) * layers[position].call.layer.outputs + 2
+                total <- total + work_values(layers[position])
+
+        # How many values a layer's two factors take: the one over its neurons and the one over its inputs with the biases as one more.
+        def factor_values(layer: BlockLayout::Layer) -> u32:
+            layer.call.layer.outputs * layer.call.layer.outputs + (layer.call.layer.inputs + 1) * (layer.call.layer.inputs + 1)
+
+        # How many values a layer's working matrices take: three gradients as matrices, the sum of the squared step and the trace.
+        def work_values(layer: BlockLayout::Layer) -> u32:
+            3 * (layer.call.layer.inputs + 1) * layer.call.layer.outputs + 2
+
+        # How many values the factors, and the working matrices, of a network's layers before some layer take.
+        struct Before:
+            factors: u32
+            work: u32
 
         # How many values one network's matrices and the solver's reports take together, for layers at table places `first` up to, not including, `last`.
         def stride_of(layers: BlockLayout::Layer&, first: u32, last: u32) -> u32:
@@ -115,10 +253,14 @@ module NewtonLayout:
             requires network < call.networks
             (network + 1) * call.stride - NewtonStatuses::A_LAYER * call.layer_count
 
-        # Where the curvature buffer holds what the decomposition of `factor` of layer `layer` of network `network` reports; what that factor's inversion reports lies `call.layer_count` reports later.
+        # Where the curvature buffer holds what the decomposition of diagonal block zero of `factor` of layer `layer` of network `network` reports; block `b`'s lies `b` times the layer count later, and what each block's inversion reports one run, `reports_apart`, later.
         def decomposition_report(call: Call, network: u32, layer: u32, factor: Factor) -> u32:
             requires network < call.networks and layer < call.layer_count
-            statuses(call, network) + first_run(factor) * call.layer_count + layer
+            statuses(call, network) + first_run(factor) * reports_apart(call) + layer
+
+        # How many reports one of a network's four runs of reports holds.
+        def reports_apart(call: Call) -> u32:
+            NewtonBlocks::MOST * call.layer_count
 
         # Where the table holds layer `layer` of network `network`.
         def place(call: Call, network: u32, layer: u32) -> u32:
@@ -128,7 +270,40 @@ module NewtonLayout:
         # Where the matrices of layer `layer` of network `network` lie in the curvature buffer.
         def parts_of(layers: BlockLayout::Layer&, call: Call, network: u32, layer: u32) -> Parts:
             requires network < call.networks and layer < call.layer_count
-            placed(network * call.stride + factors_in(layers, place(call, network, 0), place(call, network, layer)), network * call.stride + 2 * call.factors + work_in(layers, place(call, network, 0), place(call, network, layer)), call.factors, layers[place(call, network, layer)].call.layer.outputs, layers[place(call, network, layer)].call.layer.inputs + 1)
+            parts_after(call, network, Before{factors: factors_in(layers, place(call, network, 0), place(call, network, layer)), work: work_in(layers, place(call, network, 0), place(call, network, layer))}, layers[place(call, network, layer)])
+
+        # Where the matrices of `layer`, a layer of network `network` whose layers before it take `before`, lie in the curvature buffer.
+        def parts_after(call: Call, network: u32, before: Before, layer: BlockLayout::Layer) -> Parts:
+            requires network < call.networks
+            placed(network * call.stride + before.factors, network * call.stride + 2 * call.factors + before.work, call.factors, layer.call.layer.outputs, layer.call.layer.inputs + 1)
+
+        # One layer's matrices and their sizes: where they lie, its neurons, and its inputs with one more for the biases, which are the rows of its gradient as the curvature buffer keeps it.
+        struct LayerMatrices:
+            parts: Parts
+            outputs: u32
+            inputs_with_bias: u32
+
+        # Where layer `layer` of network `network` keeps its matrices, and their sizes, from the table of layers `layers`.
+        def matrices_of(layers: BlockLayout::Layer&, call: Call, network: u32, layer: u32) -> LayerMatrices:
+            requires network < call.networks and layer < call.layer_count
+            LayerMatrices{parts: parts_of(layers, call, network, layer), outputs: layers[place(call, network, layer)].call.layer.outputs, inputs_with_bias: layers[place(call, network, layer)].call.layer.inputs + 1}
+
+        # A layer's factor over its neurons for an even `index`, over its inputs for an odd one.
+        def factor_at(index: u32) -> Factor:
+            requires index < 2
+            Factor.OverNeurons if index == 0 else Factor.OverInputs
+
+        # How many rows `factor` of a layer of `matrices` has.
+        def rows_of(matrices: LayerMatrices, factor: Factor) -> u32:
+            match factor:
+                Factor.OverNeurons: matrices.outputs
+                Factor.OverInputs: matrices.inputs_with_bias
+
+        # Where the curvature buffer holds the damped copy, and then the inverse, of `factor` of a layer of `matrices`.
+        def inverse_of(matrices: LayerMatrices, factor: Factor) -> u32:
+            match factor:
+                Factor.OverNeurons: matrices.parts.left_inverse
+                Factor.OverInputs: matrices.parts.right_inverse
 
         # Where parameter `local` of a layer of `outputs` neurons and `inputs` inputs lies in the layer's gradient as a matrix: a weight in its neuron's column at its input's row, a bias in its neuron's column at the last row.
         def seat(outputs: u32, inputs: u32, local: u32) -> u32:

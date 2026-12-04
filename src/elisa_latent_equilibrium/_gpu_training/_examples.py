@@ -11,6 +11,7 @@ its own copy.
 from array import array
 from ctypes import c_uint
 
+from ._blocks import _check_learns_blocks
 from ._sequences import Packed, train_source
 
 # The buffer formats of integers, which a batch of example numbers may take.
@@ -22,9 +23,9 @@ _UINT_MAX = 2**32 - 1
 class DeviceExamples:
     """Examples kept for `train_examples()`: each one sample's frames and targets at every step.
 
-    `MultilayerGLE.keep_examples()` makes them. On CUDA and ROCm they cross
-    to the device once; the host keeps a copy as well, which it gathers
-    sequences from where the device takes no part in a call. `shape` is
+    `MultilayerGLE.keep_examples()` makes them. On CUDA, ROCm and Metal they
+    are copied to the device once; the host keeps a copy as well, which it
+    gathers sequences from where the device takes no part in a call. `shape` is
     (examples, steps, inputs, outputs) and `device` the device of the
     network that kept them. Any network of the same widths on that device
     trains on them.
@@ -80,15 +81,15 @@ def keep_examples(model, inputs, targets):
         raise ValueError("inputs and targets must hold the same examples of the same steps")
     if max(len(frames), len(wanted)) > _UINT_MAX:
         raise ValueError("examples exceed the GPU backend's 32-bit indexing limit")
-    kept = (gpu.keep_frames(frames), gpu.keep_frames(wanted)) if gpu.keeps_frames() else None
+    # Only a backend that gathers sequences on its device reads a device copy; elsewhere it would only take memory.
+    kept = (gpu.keep_frames(frames), gpu.keep_frames(wanted)) if gpu.keeps_frames() and gpu.trains_sequences else None
     return DeviceExamples((frames, wanted), kept, model.device, (count, steps, first.inputs, last.outputs))
 
 
 def train_examples(model, examples, batches, **options):
     """What `MultilayerGLE.train_examples` does, for the network it is called on."""
-    gpu, first, last = model._gpu, model._layers[0], model._layers[-1]
-    if gpu is None or not gpu.learns_blocks:
-        raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
+    first, last = model._layers[0], model._layers[-1]
+    _check_learns_blocks(model._gpu)
     if not isinstance(examples, DeviceExamples):
         raise TypeError("examples must be the DeviceExamples that keep_examples() returns")
     if examples.device != model.device:

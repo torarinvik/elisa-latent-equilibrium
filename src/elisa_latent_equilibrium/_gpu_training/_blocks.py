@@ -19,7 +19,7 @@ from ._pause import paused
 _TAPE, _REVERSE, _CALIBRATE, _WHITEN, _GRADIENT, _STEP = 1, 2, 4, 8, 16, 32
 _BOUNDARIES = {"zero": 0, "calibrated": 1}
 # How a span's matrix products take their terms, as the backend numbers the choices.
-_MATRIX_PRECISIONS = {"single": 0, "half": 1}
+_MATRIX_PRECISIONS = {"single": 0, "half": 1, "plain_half": 2}
 _COUNTER_RANGE = 2**32
 # A recorded layer past every network's last: the block kernels record nothing.
 _NOTHING_RECORDED = 2**32 - 1
@@ -33,7 +33,7 @@ def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt, 
     if boundary not in _BOUNDARIES:
         raise ValueError(f"unknown boundary {boundary!r}; choose zero or calibrated")
     if matrix_precision not in _MATRIX_PRECISIONS:
-        raise ValueError(f"unknown matrix_precision {matrix_precision!r}; choose single or half")
+        raise ValueError(f"unknown matrix_precision {matrix_precision!r}; choose single, half or plain_half")
     numbers = {"forgetting": forgetting, "whiten": whiten, "whiten_band": whiten_band,
                "whiten_cut": dt if whiten_cut is None else whiten_cut}
     numbers = {name: _finite_fp32(value, name) for name, value in numbers.items()}
@@ -63,6 +63,14 @@ def _samples(first_sample, whole_batch, batch):
     return first_sample, whole_batch
 
 
+def _curvature_block(curvature_block):
+    """The rows of each diagonal block of a Kronecker factor kept block-diagonal, checked; zero keeps factors
+    whole."""
+    if isinstance(curvature_block, bool) or not isinstance(curvature_block, int) or not 0 <= curvature_block < 2**31:
+        raise ValueError("curvature_block must be a whole number of rows from 0 up, zero for whole factors")
+    return curvature_block
+
+
 def _bounds(damping_floor, step_bound):
     """The Gauss-Newton step's damping floor and step bound, checked."""
     floor = _finite_fp32(damping_floor, "damping_floor")
@@ -71,6 +79,13 @@ def _bounds(damping_floor, step_bound):
     if step_bound is not None and _finite_fp32(step_bound, "step_bound") <= 0:
         raise ValueError("step_bound must be positive, or None for no bound")
     return {"damping_floor": floor, "step_bound": step_bound}
+
+
+def _inversion_interval(invert_every):
+    """How many probes apart the Gauss-Newton factors are inverted, checked."""
+    if type(invert_every) is not int or not 1 <= invert_every < 2**32:
+        raise ValueError("invert_every expects a positive number of probes")
+    return invert_every
 
 
 def _probe_interval(probe_every):
@@ -84,6 +99,11 @@ def _probe_interval(probe_every):
 # it has them, or as wavefronts where the network fits them; tests set it to compare them.
 _FASTEST_PASSES, _LAYER_PASSES, _SPAN_PASSES, _WAVEFRONT_PASSES = 0, 1, 2, 3
 _PASSES = _FASTEST_PASSES
+# Where half-precision spans keep the halves of each layer's inputs, as the backend numbers the choices: as it finds
+# fastest (each layer's own where the device has room), each layer's own, or one region every layer shares; tests set
+# it to check both.
+_FASTEST_INPUT_HALVES, _KEPT_INPUT_HALVES, _SHARED_INPUT_HALVES = 0, 1, 2
+_INPUT_HALVES = _FASTEST_INPUT_HALVES
 # Whether the Gauss-Newton step's products are taken on the device where the backend keeps its matrices there;
 # tests clear it to compare the device's products with the host's.
 _DEVICE_STEP = True
@@ -94,7 +114,7 @@ def _plan(settings, phases, continues, probing=0, seed=0):
     error neurons hear from above where the calibrated boundary reads them."""
     return BlockPlan(phases=phases, continues=int(continues), probing=probing, seed=seed % _COUNTER_RANGE,
                      feeds_back=int(settings["boundary"] == _BOUNDARIES["calibrated"]), supervised=1,
-                     record_layer=_NOTHING_RECORDED, passes=_PASSES, **settings)
+                     record_layer=_NOTHING_RECORDED, passes=_PASSES, input_halves=_INPUT_HALVES, **settings)
 
 
 def _credit_phases(settings):
@@ -176,7 +196,9 @@ class BlockLearner:
         if self.curvatures is None:
             gpu = self._model._gpu
             self.curvatures = [Curvature(newton["shapes"], newton["damping"], newton["curvature_decay"],
-                                         newton["damping_floor"], newton["step_bound"]) for _ in range(gpu.networks)]
+                                         newton["damping_floor"], newton["step_bound"], newton["curvature_block"],
+                                         newton["invert_every"])
+                               for _ in range(gpu.networks)]
             self._preconditioner = preconditioner_for(self.curvatures, gpu, _DEVICE_STEP)
         return self._preconditioner
 
@@ -205,7 +227,7 @@ class BlockLearner:
                                                                              chunk[2], before))
         self._blocks += 1
         kept = gpu.raw_state() if trusting else None
-        self._preconditioner.step(gpu)
+        self._preconditioner.step(gpu, settings["products"])
         gpu.run_blocks(*chunk, _plan(settings, _STEP, True))
         if not trusting:
             return before
@@ -222,7 +244,7 @@ class BlockLearner:
         self._probes += 1
         gpu.run_blocks(*chunk, _plan(settings, _REVERSE | _GRADIENT, True, probing=1, seed=seed + self._probes))
         seen()
-        self._preconditioner.probe(gpu)
+        self._preconditioner.probe(gpu, settings["products"])
 
     def _judged(self, moved, kept, before, after):
         """The state each network keeps: moved where its step lowered its block's loss, else as it was."""
@@ -321,7 +343,7 @@ def run_blocks(model, inputs, *, block, dt, tau_m, tau_r, record_layer, matrix_p
     silence = array("f", bytes(4 * steps * first.batch * last.outputs))
     # Nothing is taught: the signals are silent, no phase follows the tapes, and no weight decays.
     plan = BlockPlan(phases=_TAPE, continues=0, probing=0, seed=0, feeds_back=0, supervised=0, record_layer=recorded,
-                     passes=_PASSES, **settings)
+                     passes=_PASSES, input_halves=_INPUT_HALVES, **settings)
     gpu.run_blocks(frames, silence, first.batch, steps, (*integration, 1.0), plan, trajectory=trajectory)
     model._steps += steps
     model._block_learner.continues = False
@@ -352,15 +374,14 @@ def train_population_blocks(population, inputs, targets, **options):
 
 def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta, boundary, forgetting, whiten,
            whiten_cut, whiten_band, weight_decay, optimizer, momentum, nesterov, betas, epsilon, damping,
-           curvature_decay, trust, probe_seed, probe_every, damping_floor, step_bound, matrix_precision, first_sample,
-           whole_batch, before_step):
-    """Trains a network, or every network of a population, on frames and targets packed network by network."""
-    gpu = owner._gpu
-    if gpu is None or not gpu.learns_blocks:
-        raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
-    if gpu.has_backward_weights:
-        raise ValueError("block learning carries credit through the forward weights; the layers must have no "
-                         "backward weights")
+           curvature_decay, trust, probe_seed, probe_every, damping_floor, step_bound, matrix_precision,
+           curvature_block, invert_every, first_sample, whole_batch, before_step):
+    """Trains a network, or every network of a population, on frames and targets packed network by network.
+
+    Starting moments the owner keeps none of yet builds its GPU state anew, so nothing here holds the GPU state from
+    before: its device memory goes before the new state takes its own.
+    """
+    _check_learns_blocks(owner._gpu)
     _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
     integration.append(_weight_keep(integration[3], weight_decay))
     if before_step is not None and not callable(before_step):
@@ -371,7 +392,8 @@ def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta,
     if optimizer == "gauss_newton":
         newton = {"damping": damping, "curvature_decay": curvature_decay, "trust": trust, "seed": probe_seed,
                   "probe_every": _probe_interval(probe_every), "shapes": _layer_shapes(owner),
-                  "before_step": before_step, **_bounds(damping_floor, step_bound)}
+                  "before_step": before_step, "curvature_block": _curvature_block(curvature_block),
+                  "invert_every": _inversion_interval(invert_every), **_bounds(damping_floor, step_bound)}
         loss = learner.train_gauss_newton(frames, wanted, batch, steps, integration, settings, newton)
     else:
         descent = _descent(optimizer, momentum, nesterov, betas, epsilon, owner._adam_steps)
@@ -382,3 +404,13 @@ def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta,
         owner._adam_steps += -(-steps // block) if descent[2]["stepping"] else 0
     owner._steps += steps
     return loss
+
+
+def _check_learns_blocks(gpu):
+    """Raises unless `gpu` is GPU state whose backend has the block kernels and whose layers take credit through
+    their forward weights."""
+    if gpu is None or not gpu.learns_blocks:
+        raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
+    if gpu.has_backward_weights:
+        raise ValueError("block learning carries credit through the forward weights; the layers must have no "
+                         "backward weights")

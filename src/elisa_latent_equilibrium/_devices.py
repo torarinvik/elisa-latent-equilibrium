@@ -40,7 +40,7 @@ def device_count(kind):
         raise ValueError(f"unknown backend {kind!r}; choose cpu, metal, cuda or rocm")
     if kind == "cpu":
         return 1
-    from ._gpu_training._backends import device_count as gpu_count
+    from ._gpu_training._native import device_count as gpu_count
     return gpu_count(kind)
 
 

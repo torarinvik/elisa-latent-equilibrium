@@ -17,9 +17,9 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 | Device | Requirements | Build | Run the regression example |
 | --- | --- | --- | --- |
 | CPU | Elisa Stage1 with Python module support and CPython development headers | `make` | `python3 -m examples.regression --device cpu` |
-| Metal | Apple Silicon Mac with Xcode Command Line Tools and an Elisa Stage1 that supports `-emit msl` and the `f16` type | `make metal` | `python3 -m examples.regression --device metal` |
-| CUDA | Linux with an NVIDIA GPU, the CUDA toolkit's cuBLAS and cuSOLVER, a C compiler to link, and an Elisa Stage1 that supports `-emit ptx` and the `f16` type | `make cuda` | `python3 -m examples.regression --device cuda` |
-| ROCm | Linux with an AMD GPU ROCm supports, ROCm's HIP, hipBLAS and rocSOLVER, a C compiler to link, and an Elisa Stage1 that supports `-emit hsaco` and the `f16` type | `make rocm` | `python3 -m examples.regression --device rocm` |
+| Metal | Apple Silicon Mac with Xcode Command Line Tools and an Elisa Stage1 that supports `-emit msl`, the `f16` type, statements before a protocol `transition`, a linear value moved in every arm of a `match`, and a final bare `move x` that gives its value back | `make metal` | `python3 -m examples.regression --device metal` |
+| CUDA | Linux with an NVIDIA GPU, the CUDA toolkit's cuBLAS and cuSOLVER, a C compiler to link, and an Elisa Stage1 that supports `-emit ptx`, the `f16` type, and a protocol `transition` of a local | `make cuda` | `python3 -m examples.regression --device cuda` |
+| ROCm | Linux with an AMD GPU ROCm supports, ROCm's HIP, hipBLAS and rocSOLVER, a C compiler to link, and an Elisa Stage1 that supports `-emit hsaco`, the `f16` type, and a protocol `transition` of a local | `make rocm` | `python3 -m examples.regression --device rocm` |
 
 On Windows, run `make` in an MSYS2 CLANGARM64 or CLANG64 shell, as the
 compiler's Windows guide describes; it builds the extension as `_cpu.pyd`,
@@ -336,7 +336,7 @@ are settings of the same layers:
 | Latent Equilibrium (LE) | Continuous learning with local rules | Set `tau_r` equal to `tau_m`. Rates then follow their inputs without lag, and errors reach each layer at once. |
 | Generalized Latent Equilibrium (GLE) | Credit assignment across time | Give `tau_m` and `tau_r` different values, per call or per neuron. |
 | Variational Latent Equilibrium (VLE) | Backward weights that learn to correct GLE's errors | Give each layer `backward_weights=` and pass `eta_backward=` to `run()` or `train()`. |
-| Phaseless Alignment Learning (PAL) | Feedback weights learned without reading the forward weights | Also pass `pal_noise=` and `pal_rate=`. See [Phaseless Alignment Learning](#phaseless-alignment-learning). |
+| Phaseless Alignment Learning (PAL) | Feedback weights learned without reading the forward weights | Also pass `pal_noise=` and `pal_rate=`. See [Phaseless Alignment Learning](docs/layers.md#phaseless-alignment-learning). |
 
 On its own, the VLE rule for backward weights reads the forward weights,
 so it is not local in space. With PAL it is, as the VLE paper proposes.
@@ -354,7 +354,7 @@ neither in time nor in space. See
 exact reverse of those steps, and then moves the weights once. It runs on
 Metal, CUDA and ROCm, for networks whose layers have no backward weights; a
 `GLEPopulation` trains all of its networks in the same launches (see
-[Train many networks together](#train-many-networks-together)).
+[Train many networks together](docs/populations.md)).
 
 ```python
 from elisa_latent_equilibrium import MultilayerGLE
@@ -382,12 +382,35 @@ layer's rates over a sequence without targets and without moving a weight,
 which scores a network trained in blocks at the cost of its forward pass.
 
 `train_sequences()` trains on many independent sequences, such as the
-examples of a dataset, in one call, each from a fresh state and as one
-block with the zero boundary. `keep_examples()` keeps a dataset's examples
-on the GPU, and `train_examples()` then trains on sequences named by their
-examples' numbers, with nothing copied from the host.
-[Many sequences in one call](docs/block_learning.md#many-sequences-in-one-call)
-describes both.
+examples of a dataset, in one call. Each sequence starts from a fresh
+state and is one block with the zero boundary, so it ends the way
+`reset_state()` followed by `train_blocks(..., block=steps,
+boundary="zero")` would. On a GPU backend the device runs every sequence
+of the call, its updates included, without returning to Python in between:
+
+```python
+# inputs: (sequences, steps, batch, inputs); targets: (sequences, steps, batch, outputs)
+losses = model.train_sequences(inputs, targets, dt=0.05, tau_m=0.05, tau_r=0.05, eta=0.002, optimizer="adam")
+```
+
+It returns one loss per sequence. `eta` may also be one learning rate per
+sequence, such as a schedule.
+
+A dataset trained on epoch after epoch can stay on the GPU.
+`keep_examples()` copies its examples there once, each one sample's
+frames and targets at every step. `train_examples()` then takes, for each
+sequence, the numbers of the examples that make up its batch, and the GPU
+gathers them itself:
+
+```python
+# inputs: (examples, steps, inputs); targets: (examples, steps, outputs)
+examples = model.keep_examples(inputs, targets)
+# batches: (sequences, batch) example numbers, such as a shuffled epoch
+losses = model.train_examples(examples, batches, dt=0.05, tau_m=0.05, tau_r=0.05, eta=0.002, optimizer="adam")
+```
+
+It trains exactly as `train_sequences()` would on the sequences the
+numbers name.
 
 `before_step=` runs a function of yours between each block's gradient and
 its step. It reads and replaces the gradient, the calibrated boundary's
@@ -400,84 +423,16 @@ where the part lies, so noise is drawn per sample as in the whole batch.
 ## Activations, time constants and learned feedback
 
 A layer is linear by default, takes its time constants from each call, and
-sends errors to its inputs through its transposed weights. Each of these
-can be changed per layer:
-
-```python
-DenseGLE(batch, inputs, outputs, weights,
-         activation="tanh",              # or another name from the table below
-         tau_m=membrane_times,           # one per neuron
-         tau_r=prospective_times,        # one per neuron
-         backward_weights=backward)      # shape (inputs, outputs)
-```
-
-| Activation | Rate |
-| --- | --- |
-| `"linear"` | the potential itself |
-| `"tanh"` | hyperbolic tangent |
-| `"logistic"` | 1 / (1 + e^-x) |
-| `"relu"` | max(x, 0) |
-| `"leaky_relu"` | x above zero, 0.01 x below |
-| `"elu"` | x above zero, e^x - 1 below |
-| `"softplus"` | log(1 + e^x) |
-| `"softmax"` | normalised exponentials over the layer |
-
-`"softmax"` is for a last layer trained on targets; its error is the
-difference between target and rate. Backward weights carry errors in
-place of the transposed weights. With `eta_backward=` on `run()` or
-`train()` they learn to carry what the forward weights imply, from each
-error potential and its second difference in time. The loss stays the mean
-squared distance between rates and targets for every activation.
-
-Every device runs these layers. The GPUs' activation functions can differ
-from the CPU's in the last bits. `python3 -m examples.sequence_classification` trains such a network to
-classify sequences that arrive one value per step. Pass `--data` with the
-MNIST-1D pickle its authors publish to train on that instead of the
-built-in shapes, and `--device` to pick where it runs. Every step takes a
-gradient step, carried by momentum or taken by Adam when a call asks; the
-example takes plain steps, or with `--blocks` and a GPU `--device` learns
-from exact credit over blocks with Gauss-Newton steps.
-
-### Phaseless Alignment Learning
-
-PAL makes learning the backward weights local. Neurons below a layer with
-backward weights receive a little noise at every step. The forward weights
-carry that noise into the layer's own rates, so its correlation with how
-those rates change follows the forward weights. Each layer with backward
-weights keeps `aligned_weights` that learn from this correlation. The
-backward weights then learn against the aligned weights wherever the VLE
-rule would read the forward weights.
-
-```python
-network.train(inputs, targets, dt=0.1, tau_m=0.4, tau_r=0.4, eta=0.01,
-              eta_backward=0.02, pal_noise=0.1, pal_rate=2.0, pal_seed=0)
-```
-
-- `pal_noise` is the standard deviation of the uniform noise added to each
-  such neuron's drive. Zero, the default, turns PAL off. The noise also
-  reaches the forward pass and the loss, so keep it small next to the rates.
-- `pal_rate` is the learning rate of the aligned weights, and `pal_decay`
-  how fast they decay. `pal_decay` defaults to `pal_noise` squared. With
-  linear neurons and `tau_r` equal to `tau_m`, the aligned weights then
-  settle at the transposed forward weights. Activation slopes scale them down.
-- Each step draws fresh noise, and the layer above correlates it with how
-  its rates changed over that step. This is PAL with its noise and
-  high-pass time constants equal to the step: noise reaches the layer above
-  within the step it is drawn.
-- The noise depends only on `pal_seed`, the network's step count, the layer
-  and the neuron, so the same calls repeat on any device and any number of
-  threads. Checkpoints keep the step count, so a resumed run draws the noise
-  it would have drawn. The networks of a population draw the same noise.
-- Aligned weights start as a copy of the backward weights unless
-  `DenseGLE(aligned_weights=...)` gives them, and checkpoints keep them. The
-  first layer's inputs are data, which receive no noise, so its aligned
-  weights do not learn.
+sends errors to its inputs through its transposed weights. Each layer can
+instead take an activation function, time constants of its own for each
+neuron, and backward weights that learn to carry its errors, locally with
+Phaseless Alignment Learning (PAL). [Layers](docs/layers.md) lists the
+activations and describes each of these options.
 
 ## Train many networks together
 
 `GLEPopulation` trains independent networks of one shape, each on its own
-data, in the same kernel launches on a GPU, so a network too small to fill
-the GPU alone costs little more as part of a population:
+data, in the same kernel launches on a GPU:
 
 ```python
 from elisa_latent_equilibrium import GLEPopulation
@@ -486,12 +441,9 @@ population = GLEPopulation.from_widths(8, 32, (2, 16, 1), seed=0, device="cuda")
 losses = population.fit(inputs, targets, epochs=20, dt=0.05, tau_m=0.05, tau_r=0.05, eta=0.002)
 ```
 
-It offers what a `MultilayerGLE` does, `train`, `train_blocks`, `fit`,
-`predict`, `evaluate`, saving and loading, with one result per network.
-`python3 -m examples.ensemble` trains eight differently seeded networks
-together and averages their votes. [Populations](docs/populations.md)
-describes every method, and `PopulationFitting`, the epoch loop that a
-class of your own can reuse.
+[Populations](docs/populations.md) describes what a population takes and
+returns, everything it offers besides `train()`, and `PopulationFitting`,
+the epoch loop that a class of your own can reuse.
 
 ## API at a glance
 
@@ -543,7 +495,8 @@ on any number of threads.
 CUDA kernels support, `sm_70` by default, and `ROCM_KERNEL_TARGET` the AMD
 GPU the ROCm kernels are compiled for, the installed one by default.
 [How the backends share out a training step](docs/backends.md) describes
-each backend's work in detail.
+each backend's work in detail. [How the GPU backends take the Gauss-Newton
+step](docs/gauss_newton.md) describes that step on each GPU backend.
 
 ## Checkpoint and resume
 

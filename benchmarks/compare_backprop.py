@@ -1,7 +1,9 @@
 """Time a whole-sequence block update against backpropagation through time in PyTorch, on one GPU.
 
 Run with python -m benchmarks.compare_backprop --device cuda after building
-the library for that device, in an environment that has PyTorch. Every case
+the library for that device, in an environment that has PyTorch; --device
+rocm and --device metal time the library against PyTorch on the same GPU,
+which PyTorch calls cuda under ROCm and mps under Metal. Every case
 builds one network of the MNIST-1D setup in docs/block_learning.md: one
 input, `depth` hidden tanh layers of `width` neurons whose membrane time
 constants are a third each one step, 0.6 and 1.2, and ten softmax outputs,
@@ -11,12 +13,25 @@ The cases compared, each one weight update on a batch of sequences:
 
 - library Adam: train_blocks over the whole sequence with Adam;
 - library Gauss-Newton: the same with optimizer="gauss_newton", a probe every
-  fourth update, so a group of four updates is timed and divided by four;
-- library half: each of the two with matrix_precision="half";
+  fourth update unless --probe-every says otherwise and an inversion after
+  every probe unless --invert-every says otherwise, so a group of the updates
+  from one inversion to the next is timed and divided by their count, and
+  each Kronecker factor kept whole unless --curvature-block names the rows of
+  its diagonal blocks;
+- library half and plain half: each of the two with matrix_precision="half",
+  and with "plain_half", whose forward products read each layer's inputs
+  rounded to half precision alone, as PyTorch's autocast does;
 - PyTorch: backprop_reference.ProspectiveNetwork's summed cross-entropy,
   its gradient by autograd and a fused Adam step, eager, compiled by
   torch.compile, and compiled with half-precision products (autocast and a
-  gradient scaler).
+  gradient scaler). On the mps device, where torch.compile is not used and
+  PyTorch's gradient scaler does not run, only the eager step in single
+  precision is timed, and PyTorch keeps no peak memory to report.
+
+--precisions narrows the library's cases to the matrix precisions named, and
+PyTorch's on CUDA and ROCm to those in single precision where single is
+among them and in half precision where a half one is, which keeps the widest
+networks' runs short.
 
 Both sides get each batch from host memory, as a training loop would. Each
 width first checks that the library's gradient is PyTorch's. Then the
@@ -40,6 +55,8 @@ from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
 from benchmarks.backprop_reference import ProspectiveNetwork
 
 STEP, CLASSES = 0.05, 10
+# What a library case's name adds for each matrix precision.
+PRECISION_NAMES = {"single": "", "half": " half", "plain_half": " plain half"}
 MEMBRANE_TIMES = (STEP, 0.6, 1.2)
 
 
@@ -74,7 +91,7 @@ class LibraryAdam:
 
     def __init__(self, model, steps, matrix_precision):
         self.model, self.steps, self.matrix_precision = model, steps, matrix_precision
-        self.name = f"library {self.rule}" + (" half" if matrix_precision == "half" else "")
+        self.name = f"library {self.rule}{PRECISION_NAMES[matrix_precision]}"
 
     rule = "Adam"
 
@@ -85,13 +102,53 @@ class LibraryAdam:
 
 
 class LibraryGaussNewton(LibraryAdam):
-    rule, group = "Gauss-Newton", 4
+    rule = "Gauss-Newton"
+
+    def __init__(self, model, steps, matrix_precision, curvature=(4, 0, 1)):
+        super().__init__(model, steps, matrix_precision)
+        # A probe comes every `probe_every` updates and an inversion after every `invert_every`th probe, so a group of
+        # the updates from one inversion to the next is timed together; the factors are kept as diagonal blocks of
+        # about `curvature_block` rows, or whole where that is zero.
+        self.probe_every, self.curvature_block, self.invert_every = curvature
+        self.group = self.probe_every * self.invert_every
 
     def update(self, inputs, labels, targets):
         self.model.reset_state()
         self.model.train_blocks(inputs, targets, block=self.steps, boundary="zero", optimizer="gauss_newton", eta=1.0,
-                                trust=False, damping=0.01, damping_floor=0.01, step_bound=0.001, probe_every=4,
+                                trust=False, damping=0.01, damping_floor=0.01, step_bound=0.001,
+                                probe_every=self.probe_every, curvature_block=self.curvature_block,
+                                invert_every=self.invert_every,
                                 matrix_precision=self.matrix_precision, **TIME)
+
+
+class TorchDevice:
+    """PyTorch's side of the library's device: PyTorch's name for the GPU, and its calls to wait for the GPU and to
+    measure and hand back the GPU's memory."""
+
+    def __init__(self, library_device):
+        self.name = {"metal": "mps", "rocm": "cuda"}.get(library_device, library_device)
+        self.calls = torch.mps if self.name == "mps" else torch.cuda
+        # torch.compile, and the gradient scaler that half precision needs, are used only where they run, on CUDA and
+        # ROCm. Each variant is whether the step is compiled and whether its products are in half precision.
+        self.compiles = self.name == "cuda"
+        self.variants = ((False, False), (True, False), (True, True)) if self.compiles else ((False, False),)
+
+    def description(self):
+        return torch.cuda.get_device_name() if self.name == "cuda" else self.name
+
+    def synchronize(self):
+        self.calls.synchronize()
+
+    def release(self):
+        """Hand the device memory that nothing holds any longer back to the device, and restart PyTorch's peak."""
+        gc.collect()
+        self.calls.empty_cache()
+        if self.name == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+
+    def peak_mebibytes(self):
+        """PyTorch's peak memory since the last release, or None where PyTorch keeps no peak for the device."""
+        return torch.cuda.max_memory_allocated() / 2**20 if self.name == "cuda" else None
 
 
 class TorchAdam:
@@ -101,21 +158,21 @@ class TorchAdam:
     def __init__(self, checkpoint, steps, device, compiled, half):
         self.name = "PyTorch " + ("compiled" if compiled else "eager") + (" half" if half else "")
         self.device, self.half = device, half
-        self.network = ProspectiveNetwork(checkpoint, dt=STEP, steps=steps, device=device)
+        self.network = ProspectiveNetwork(checkpoint, dt=STEP, steps=steps, device=device.name)
         self.optimizer = torch.optim.Adam(self.network.parameters(), lr=1e-3, fused=True)
-        self.scaler = torch.amp.GradScaler(device, enabled=half)
+        self.scaler = torch.amp.GradScaler(device.name, enabled=half)
         self.loss = torch.compile(self.network.loss) if compiled else self.network.loss
 
     def update(self, inputs, labels, targets):
-        frames = torch.from_numpy(inputs).to(self.device)
-        wanted = torch.from_numpy(labels).to(self.device)
+        frames = torch.from_numpy(inputs).to(self.device.name)
+        wanted = torch.from_numpy(labels).to(self.device.name)
         self.optimizer.zero_grad(set_to_none=True)
-        with torch.autocast(self.device, dtype=torch.float16, enabled=self.half):
+        with torch.autocast(self.device.name, dtype=torch.float16, enabled=self.half):
             loss = self.loss(frames, wanted)
         self.scaler.scale(loss).backward()
         self.scaler.step(self.optimizer)
         self.scaler.update()
-        torch.cuda.synchronize()
+        self.device.synchronize()
 
 
 def gradient_agreement(model, checkpoint, inputs, labels, targets, steps, device):
@@ -153,40 +210,43 @@ def timed(cases, data, rounds):
     return {name: median(values) for name, values in timings.items()}, warm_up
 
 
-def released():
-    """Hand the device memory that nothing holds any longer back to the device, and restart PyTorch's peak."""
-    gc.collect()
-    torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats()
-
-
-def library_side(arguments, width, batch, data):
+def library_side(arguments, torch_device, width, batch, data):
     """The network's starting weights, the gradient agreement, and the library's timings and warm-ups. The network
     and its device memory go when this returns."""
     model = build(width, arguments.depth, batch, arguments.device, arguments.seed)
     checkpoint = model.state_dict()
-    agreement = gradient_agreement(model, checkpoint, *data, arguments.steps, arguments.device)
-    released()
+    agreement = gradient_agreement(model, checkpoint, *data, arguments.steps, torch_device.name)
+    torch_device.release()
     # The library's cases share one network, whose buffers the widest networks fill the device with once; how long an
     # update takes does not depend on the values of the weights it starts from.
-    cases = [rule(model, arguments.steps, precision) for precision in ("single", "half")
-             for rule in (LibraryAdam, LibraryGaussNewton)]
+    cases = [case for precision in arguments.precisions
+             for case in (LibraryAdam(model, arguments.steps, precision),
+                          LibraryGaussNewton(model, arguments.steps, precision,
+                                             (arguments.probe_every, arguments.curvature_block,
+                                              arguments.invert_every)))]
     return checkpoint, agreement, *timed(cases, data, arguments.rounds)
 
 
-def measure(arguments, width, batch):
+def compared(half, precisions):
+    """Whether PyTorch's case in half precision, or in single where `half` is false, has a library case to be
+    compared with among `precisions`."""
+    return any((precision != "single") == half for precision in precisions)
+
+
+def measure(arguments, torch_device, width, batch):
     """Median milliseconds per update of every case at one width and batch, the gradient agreement, each case's
-    warm-up, and PyTorch's peak memory."""
+    warm-up, and PyTorch's peak memory, None where PyTorch keeps none."""
     # The networks of every width share the code of their loss, and torch.compile stops recompiling one piece of code
     # after a few shapes and falls back to running it uncompiled, so each width starts from no compiled code.
     torch._dynamo.reset()
     data = batch_of(np.random.default_rng(arguments.seed), arguments.steps, batch)
-    checkpoint, agreement, timings, warm_up = library_side(arguments, width, batch, data)
-    released()
-    cases = [TorchAdam(checkpoint, arguments.steps, arguments.device, compiled, half)
-             for compiled, half in ((False, False), (True, False), (True, True)) if compiled or arguments.eager]
+    checkpoint, agreement, timings, warm_up = library_side(arguments, torch_device, width, batch, data)
+    torch_device.release()
+    cases = [TorchAdam(checkpoint, arguments.steps, torch_device, compiled, half)
+             for compiled, half in torch_device.variants if compiled or arguments.eager or not torch_device.compiles
+             if not torch_device.compiles or compared(half, arguments.precisions)]
     torch_timings, torch_warm_up = timed(cases, data, arguments.rounds)
-    memory = torch.cuda.max_memory_allocated() / 2**20
+    memory = torch_device.peak_mebibytes()
     timings = {name: seconds * 1000 for name, seconds in {**timings, **torch_timings}.items()}
     return timings, agreement, {**warm_up, **torch_warm_up}, memory
 
@@ -199,16 +259,26 @@ def main():
     parser.add_argument("--depth", type=int, default=6, help="hidden layers")
     parser.add_argument("--steps", type=int, default=1440, help="steps per sequence")
     parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--probe-every", type=int, default=4,
+                        help="Gauss-Newton's updates from one probe and inversion of the curvature to the next")
+    parser.add_argument("--curvature-block", type=int, default=0,
+                        help="the rows of each diagonal block Gauss-Newton keeps of a factor, or 0 for whole factors")
+    parser.add_argument("--invert-every", type=int, default=1,
+                        help="Gauss-Newton's probes from one inversion of the curvature to the next")
+    parser.add_argument("--precisions", nargs="+", default=list(PRECISION_NAMES), choices=list(PRECISION_NAMES),
+                        help="the library's matrix precisions to time, and PyTorch's to match")
     parser.add_argument("--eager", action="store_true", help="also time PyTorch without torch.compile")
     parser.add_argument("--seed", type=int, default=0)
     arguments = parser.parse_args()
-    print(f"{torch.cuda.get_device_name()}, PyTorch {torch.__version__}, depth {arguments.depth}, "
+    torch_device = TorchDevice(arguments.device)
+    print(f"{torch_device.description()}, PyTorch {torch.__version__}, depth {arguments.depth}, "
           f"{arguments.steps} steps, {arguments.rounds} rounds", flush=True)
     for batch in arguments.batches:
         for width in arguments.widths:
-            timings, (cosine, distance), warm_up, memory = measure(arguments, width, batch)
+            timings, (cosine, distance), warm_up, memory = measure(arguments, torch_device, width, batch)
+            peak = "not kept" if memory is None else f"{memory:.0f} MiB"
             print(f"width {width:5d} batch {batch:4d}  gradient cosine {cosine:.7f} distance {distance:.1e}  "
-                  f"PyTorch peak memory {memory:.0f} MiB", flush=True)
+                  f"PyTorch peak memory {peak}", flush=True)
             fastest = min(value for name, value in timings.items() if name.startswith("PyTorch"))
             for name, value in timings.items():
                 print(f"    {name:24s} {value:9.2f} ms  {value / fastest:5.2f} x fastest PyTorch  "

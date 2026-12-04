@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from elisa_latent_equilibrium import DenseGLE, GLEPopulation, MultilayerGLE, reduce_on_plateau
+from elisa_latent_equilibrium._gpu_training._gpu import DeviceFrames
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -321,6 +322,8 @@ class PopulationTests(unittest.TestCase):
         given = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
         kept = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
         kept_inputs, kept_targets = kept.to_device(inputs, targets)
+        if DEVICE != "cpu":
+            self.assertIsInstance(kept_inputs._values, DeviceFrames)
         self.assertEqual(kept_inputs.shape, (NETWORKS, STEPS, BATCH, WIDTHS[0]))
         self.assertEqual(kept_targets.shape, (NETWORKS, STEPS, BATCH, WIDTHS[-1]))
         self.assertEqual(kept_targets.device, DEVICE)
@@ -332,6 +335,27 @@ class PopulationTests(unittest.TestCase):
         self.assertEqual(kept.state_dicts(), given.state_dicts())
         # A copy of the same shape on the same device trains on them too.
         self.assertEqual(len(kept.copy().train(kept_inputs, kept_targets, **OPTIONS)), NETWORKS)
+
+    def test_an_evaluation_on_kept_chunks_ends_as_on_their_buffers(self):
+        """A chunk that leaves the weights still, as an evaluation is, runs on kept chunks too: a backend that runs
+        such a chunk forward in blocks from host frames takes kept ones step by step, to the same losses, rates,
+        errors and feedback."""
+        inputs, targets = chunks(7, WIDTHS[0]), chunks(8, WIDTHS[-1])
+        given = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        kept = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
+        kept_inputs, kept_targets = kept.to_device(inputs, targets)
+        still = dict(OPTIONS, eta=0.0)
+        for _ in range(2):
+            expected = given.train(inputs, targets, **still)
+            actual = kept.train(kept_inputs, kept_targets, **still)
+            for mine, theirs in zip(actual, expected):
+                self.assertTrue(isclose(mine, theirs, rel_tol=1e-5, abs_tol=1e-7), (mine, theirs))
+        for mine, theirs in zip(kept.state_dicts(), given.state_dicts()):
+            for actual, expected in zip(mine["layers"], theirs["layers"]):
+                self.assertEqual(actual["weights"], expected["weights"])
+                for field in ("rates", "errors", "feedback"):
+                    for x, y in zip(actual[field], expected[field]):
+                        self.assertTrue(isclose(x, y, rel_tol=1e-4, abs_tol=1e-6), (field, x, y))
 
     def test_kept_chunks_go_only_to_train_on_a_population_they_fit(self):
         population = GLEPopulation([network(0), network(1)], device=DEVICE)

@@ -5,7 +5,7 @@ from math import sin
 import unittest
 from unittest import mock
 
-from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
+from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT, old_state_held
 from elisa_latent_equilibrium import MultilayerGLE, _sequence_buffer
 from elisa_latent_equilibrium._gpu_training import _blocks
 
@@ -225,6 +225,23 @@ class BlockLearning(unittest.TestCase):
                               (*INTEGRATION.values(), 0.0, 1.0), _blocks._plan(settings, _blocks._TAPE, True))
         self.assertEqual(kept_values(model._gpu), before)
 
+    def test_a_reverse_in_a_call_of_its_own_reads_what_the_call_before_taped(self):
+        """A call that only tapes needs fewer tapes than one that reverses, so the reverse's call may need a larger
+        block buffer; that buffer keeps the tapes, and the gradient is the one a call that tapes and reverses
+        leaves."""
+        settings = _blocks._settings(STEPS, "zero", .99, 0.0, None, 0.0, INTEGRATION["dt"], "single")
+        chunk = (_sequence_buffer(INPUTS, BATCH, WIDTHS[0], "inputs"), _sequence_buffer(TARGETS, BATCH, WIDTHS[-1], "targets"),
+                 BATCH, STEPS, (*INTEGRATION.values(), 0.0, 1.0))
+        credit = _blocks._REVERSE | _blocks._GRADIENT
+        gradients = []
+        for calls in ((_blocks._TAPE | credit,), (_blocks._TAPE, credit)):
+            model = network()
+            for phases in calls:
+                model._gpu.run_blocks(*chunk, _blocks._plan(settings, phases, False))
+            gradients.append(list(model._gpu.gradient(0)))
+        self.assertTrue(any(gradients[0]))
+        self.assertEqual(gradients[1], gradients[0])
+
     def test_a_trainer_takes_the_block_kernels_when_it_first_learns_in_blocks(self):
         """CUDA and ROCm load them apart, so that a network that never learns in blocks never pays for them."""
         model = network()
@@ -232,6 +249,13 @@ class BlockLearning(unittest.TestCase):
         self.assertEqual(model._gpu._holds_blocks, not loads_apart)
         model.train_blocks(INPUTS[:4], TARGETS[:4], block=2, eta=.01, **INTEGRATION)
         self.assertTrue(model._gpu._holds_blocks)
+
+    def test_adams_first_call_trains_once_the_state_from_before_its_moments_is_gone(self):
+        model = network()
+        model.train_blocks(INPUTS, TARGETS, block=4, eta=.01, **INTEGRATION)
+        held = old_state_held(model, model._block_learner, "train", lambda: model.train_blocks(
+            INPUTS, TARGETS, block=4, eta=.01, optimizer="adam", **INTEGRATION))
+        self.assertEqual(held, [False])
 
     def test_what_block_learning_cannot_do_is_refused(self):
         model = network()
@@ -250,6 +274,10 @@ class BlockLearning(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "probe_every"):
             model.train_blocks(INPUTS, TARGETS, block=4, eta=1.0, optimizer="gauss_newton", probe_every=0,
                                **INTEGRATION)
+        for invert_every in (0, 2.0, True):
+            with self.assertRaisesRegex(ValueError, "invert_every"):
+                model.train_blocks(INPUTS, TARGETS, block=4, eta=1.0, optimizer="gauss_newton",
+                                   invert_every=invert_every, **INTEGRATION)
         with self.assertRaisesRegex(RuntimeError, "GPU"):
             MultilayerGLE.from_widths(BATCH, WIDTHS).train_blocks(INPUTS, TARGETS, block=4, eta=.01, **INTEGRATION)
 

@@ -7,6 +7,7 @@ Streams, events, modules, kernels and device addresses are all
 pointer-sized values in C, so they are `uintptr` here. Every call returns
 zero on success.
 """
+include "./newton/hip_inverse.elisa"
 
 extern hipInit(flags: u32) -> i32
 extern hipGetErrorString(status: i32) -> uintptr
@@ -32,6 +33,8 @@ extern hipMemcpyDtoDAsync(destination: uintptr, source: uintptr, bytes: usize, s
 extern hipHostMalloc(address: mutable uintptr&, bytes: usize, flags: u32) -> i32
 extern hipHostFree(address: uintptr) -> i32
 extern hipMemsetD8Async(destination: uintptr, value: u8, bytes: usize, stream: uintptr) -> i32
+# Sets `count` 32-bit values to `value`.
+extern hipMemsetD32Async(destination: uintptr, value: i32, count: usize, stream: uintptr) -> i32
 
 extern hipStreamCreateWithFlags(stream: mutable uintptr&, flags: u32) -> i32
 extern hipStreamSynchronize(stream: uintptr) -> i32
@@ -41,6 +44,8 @@ extern hipEventRecord(event: uintptr, stream: uintptr) -> i32
 extern hipEventSynchronize(event: uintptr) -> i32
 extern hipEventElapsedTime(milliseconds: mutable f32&, start: uintptr, end: uintptr) -> i32
 extern hipEventDestroy(event: uintptr) -> i32
+# Has `stream` wait, before the work queued on it after this, until `event` is recorded.
+extern hipStreamWaitEvent(stream: uintptr, event: uintptr, flags: u32) -> i32
 
 # `arguments` is the address of an array holding the address of each kernel argument.
 extern hipModuleLaunchKernel(kernel: uintptr, grid_x: u32, grid_y: u32, grid_z: u32, block_x: u32, block_y: u32, block_z: u32, shared_bytes: u32, stream: uintptr, arguments: uintptr, extra: uintptr) -> i32
@@ -65,15 +70,6 @@ extern hipblasGemmStridedBatchedEx(handle: uintptr, left_operation: i32, right_o
 extern rocblas_create_handle(handle: mutable uintptr&) -> i32
 extern rocblas_destroy_handle(handle: uintptr) -> i32
 extern rocblas_set_stream(handle: uintptr, stream: uintptr) -> i32
-# Between the two, a call of the solver only has the handle note how many bytes of device memory it would work in; `bytes` is the most any call noted.
-extern rocblas_start_device_memory_size_query(handle: uintptr) -> i32
-extern rocblas_stop_device_memory_size_query(handle: uintptr, bytes: mutable usize&) -> i32
-# Has the solver work in the caller's `bytes` bytes of device memory at `address`, where it would else allocate its own in every call.
-extern rocblas_set_workspace(handle: uintptr, address: uintptr, bytes: usize) -> i32
-# The Cholesky decompositions of `count` symmetric positive-definite, column-major device matrices of `size` rows in one triangle, matrix `m` starting `m * apart` values after `matrices`. `reports` is the device address of `count` 32-bit integers, a matrix's zero after a success.
-extern rocsolver_spotrf_strided_batched(handle: uintptr, triangle: i32, size: i32, matrices: uintptr, stride: i32, apart: i64, reports: uintptr, count: i32) -> i32
-# The inverse of one such matrix from its decomposition, in the same triangle; `report` is the device address of one 32-bit integer.
-extern rocsolver_spotri(handle: uintptr, triangle: i32, size: i32, matrix: uintptr, stride: i32, report: uintptr) -> i32
 
 module Driver:
     public:
@@ -90,11 +86,23 @@ module Driver:
             right: i64
             result: i64
 
-        # The matrices one call of `invert_alike` inverts: `count` of them of `size` rows each, each starting `apart` values after the one before.
+        # The matrices one call of `invert_alike` inverts: `count` of them of `size` rows each, each starting `apart` values after the one before, a column `stride` values after the one before it, which is more than `size` for a diagonal block of a larger matrix.
         struct Alike:
             size: i32
             count: i32
             apart: i64
+            stride: i32
+
+        # How many solvers invert the Gauss-Newton step's factors at once, each on a stream of its own: one, since the solver takes a run's decompositions in one call.
+        const SOLVER_LANES: u32 = 1
+
+        # The fewest neurons, and inputs with the biases as one more, of a layer whose Gauss-Newton fold and step take their products with half-precision operands where a call asks for them: from this width on the products save more than narrowing their operands takes, which on ROCm is wider than on CUDA, since narrowing costs more there beside the products.
+        const NEWTON_HALVED_FROM: i32 = 1024
+
+        # The device memory the solvers work in: `each` bytes for every lane, lane after lane from `address` on.
+        struct SolverWork:
+            address: uintptr
+            each: usize
 
         # How a multiply takes an operand: as it stands, or transposed first, numbered as the matrix library numbers the two.
         const enum Operation of i32:
@@ -211,6 +219,10 @@ module Driver:
         def destroy_event(event: uintptr) -> i32:
             hipEventDestroy(event)
 
+        # Has `stream` wait, before the work queued on it after this, until `event` is recorded.
+        def wait_event(stream: uintptr, event: uintptr) -> i32:
+            hipStreamWaitEvent(stream, event, 0)
+
         # Starts `kernel` with one-dimensional blocks. `arguments` holds the address of each kernel argument.
         def launch(kernel: uintptr, blocks: u32, threads: u32, stream: uintptr, arguments: uintptr) -> i32:
             hipModuleLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, 0, stream, arguments, 0)
@@ -237,37 +249,27 @@ module Driver:
         def destroy_solver(handle: uintptr) -> i32:
             rocblas_destroy_handle(handle)
 
-        """
-        Leaves in `bytes` how many bytes of device memory `invert_alike`
-        works in for the matrices `alike` describes, the first at device
-        address `first`. The solver is asked for their decompositions and an
-        inversion while its handle only notes how much device memory each
-        would work in, so no matrix is read and no report written.
-        """
+        # Leaves in `bytes` how many bytes of device memory `invert_alike` works in for the matrices `alike` describes, the first at device address `first`; no matrix is read and no report written.
         def inversion_work(handle: uintptr, alike: Alike, first: uintptr, bytes: mutable usize&) -> i32:
             requires alike.count > 0
-            asked: i32 =
-                started: i32 = rocblas_start_device_memory_size_query(handle)
-                asked_for_work(handle, alike, first) if started == 0 else started
-            stopped: i32 = rocblas_stop_device_memory_size_query(handle, bytes)
-            asked if asked != 0 else stopped
+            HipInversion::work(handle, matrices_of(alike, first), bytes)
 
         """
-        Replaces the lower triangle of each of the symmetric
-        positive-definite, column-major device matrices `alike` describes,
-        the first at `first`, by that of its inverse: the solver takes all
-        their decompositions in one call, then inverts them one at a time.
-        `decompositions` and `inversions` are the device addresses of a
-        32-bit integer for each matrix, zero after a success. `work` is the
-        device address of `work_bytes` bytes the solver works in.
+        Replaces each of the symmetric positive-definite, column-major device
+        matrices `alike` describes, the first at `first`, by its inverse, at
+        least in the lower triangle, on the solver of lane `first_lane`,
+        counted round the lanes, and in that lane's share of `work`. The
+        solver decomposes matrices of fewer than 2,048 rows whole and
+        larger ones in diagonal blocks, with matrix products between them, as
+        `newton/hip_inverse.elisa` tells. `decompositions` and `inversions` are
+        the device addresses of a 32-bit value for each matrix, zero after
+        a success. Each lane's share of `work` holds at least the bytes
+        that `inversion_work` leaves for the matrices.
         """
-        def invert_alike(handle: uintptr, alike: Alike, first: uintptr, work: uintptr, work_bytes: usize, decompositions: uintptr, inversions: uintptr) -> i32:
+        def invert_alike(solvers: uintptr[SOLVER_LANES], first_lane: u32, work: SolverWork, alike: Alike, first: uintptr, decompositions: uintptr, inversions: uintptr) -> i32:
             requires alike.count > 0
-            decomposed: i32 =
-                lent: i32 = rocblas_set_workspace(handle, work, work_bytes)
-                rocsolver_spotrf_strided_batched(handle, Triangle::LOWER, alike.size, first, alike.size, alike.apart, decompositions, alike.count) if lent == 0 else lent
-            for matrix in 0..<alike.count.usize() |status: i32 = decomposed| -> status:
-                status <- rocsolver_spotri(handle, Triangle::LOWER, alike.size, first + matrix * alike.apart.usize() * size_of(f32), alike.size, inversions + matrix * size_of(i32)) if status == 0
+            lane: u32 = first_lane % SOLVER_LANES
+            HipInversion::inverted(solvers[lane], matrices_of(alike, first), work.address + lane.usize() * work.each, work.each, HipInversion::Reports{decompositions: decompositions, inversions: inversions})
 
         """
         result <- scale * left * right + keep * result, on column-major device
@@ -308,24 +310,9 @@ module Driver:
             multiplied if multiplied != 0 else restored
 
     private:
-        # What the solver answers while its handle only notes the work a call takes: that the noted size grew, or that it stayed. `FAILED` is the matrix library's number for a failure of its own, given where the solver answered otherwise.
-        const module WorkQuery:
-            INCREASED: i32 = 9
-            UNCHANGED: i32 = 10
-            FAILED: i32 = 6
-
-        # Whether the solver's answer `status` says the handle noted a call's work.
-        def noted(status: i32) -> bool:
-            status == WorkQuery::INCREASED or status == WorkQuery::UNCHANGED
-
-        # Asks for the decompositions and one inversion of the matrices `alike` describes while the handle only notes their work; zero where it noted both.
-        def asked_for_work(handle: uintptr, alike: Alike, first: uintptr) -> i32:
-            decomposed: i32 = rocsolver_spotrf_strided_batched(handle, Triangle::LOWER, alike.size, first, alike.size, alike.apart, first, alike.count)
-            0 if noted(decomposed) and noted(rocsolver_spotri(handle, Triangle::LOWER, alike.size, first, alike.size, first)) else WorkQuery::FAILED
-
-        # The solver's name for a matrix's lower triangle.
-        const module Triangle:
-            LOWER: i32 = 122
+        # The matrices `alike` describes, the first at device address `first`, as the inversion takes them.
+        def matrices_of(alike: Alike, first: uintptr) -> HipInversion::Matrices:
+            HipInversion::Matrices{first: first, size: alike.size, stride: alike.stride, apart: alike.apart, count: alike.count}
 
         # hipBLAS's numbers for a matrix of single-precision values and of half-precision ones.
         const module DataType:

@@ -1,143 +1,19 @@
 """
-The Metal backend's C interface: create a trainer, run chunks on it, read
-its state back, and destroy it. Objects Metal hands out for the length of a
-call are returned to it by the autorelease pool each entry point opens.
+The Metal backend's C interface: create a trainer, run chunks and blocks
+on it, keep values on the device for chunks to read, train it on many
+sequences in one call, take the Gauss-Newton step's moves and inversions,
+read its state back, and destroy it. Objects Metal hands out for the
+length of a call are returned to it by the autorelease pool each entry
+point opens.
 """
 include "./metal_host.elisa"
 include "./metal_schedule.elisa"
+include "./metal_commands.elisa"
 include "./metal_blocks.elisa"
-
-module Kernels:
-    public:
-        # Compiles the source and builds every kernel's pipeline. A pipeline's state is zero where that failed.
-        def load(device: uintptr, source: cstr, failure: mutable uintptr&) -> Host::Pipelines can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            library: uintptr = compile(device, source, failure)
-            Objc::release_after[Host::Pipelines](library, Host::Pipelines{
-                forward: pipeline(device, library, "forward", failure),
-                feedback: pipeline(device, library, "feedback", failure),
-                learn: pipeline(device, library, "learn", failure),
-                settle: pipeline(device, library, "settle", failure),
-                learn_backward: pipeline(device, library, "learn_backward", failure),
-                reduce: pipeline(device, library, "reduce_loss", failure),
-                mixed: pipeline(device, library, "mixed", failure),
-                sweep: grouped_pipeline(device, library, "sweep", failure),
-                blocks: no_blocks()
-            })
-
-        # Compiles the block kernels' source and builds their pipelines. A pipeline's state is zero where that failed.
-        def load_blocks(device: uintptr, source: cstr, failure: mutable uintptr&) -> Host::BlockPipelines can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            library: uintptr = compile(device, source, failure)
-            Objc::release_after[Host::BlockPipelines](library, Host::BlockPipelines{
-                transpose: pipeline(device, library, "block_transpose", failure),
-                forward: grouped_pipeline(device, library, "block_forward", failure),
-                forward_wavefront: widest_pipeline(device, library, "block_forward_wavefront", failure),
-                reverse: grouped_pipeline(device, library, "block_reverse", failure),
-                reverse_wavefront: widest_pipeline(device, library, "block_reverse_wavefront", failure),
-                calibrate: pipeline(device, library, "block_calibrate", failure),
-                whiten: pipeline(device, library, "block_whiten", failure),
-                gradient: grouped_pipeline(device, library, "block_gradient", failure),
-                gather: pipeline(device, library, "block_gather", failure),
-                step: pipeline(device, library, "block_step", failure)
-            })
-
-        # Whether every phase has a pipeline; the wavefronts may lack one, since each phase can run without them.
-        def blocks_are_built(blocks: Host::BlockPipelines) -> bool:
-            built: bool = blocks.transpose.state != 0 and blocks.forward.state != 0 and blocks.reverse.state != 0 and blocks.calibrate.state != 0
-            built and blocks.whiten.state != 0 and blocks.gradient.state != 0 and blocks.gather.state != 0 and blocks.step.state != 0
-
-        # The pipeline for a slot of `segment_count` segments, the first of which does `kind` of work.
-        def for_slot(pipelines: Host::Pipelines, kind: Schedule::Work, segment_count: u32) -> Host::Pipeline:
-            return pipelines.sweep if Schedule::sweeps(kind)
-            return pipelines.mixed if segment_count != 1
-            match kind:
-                Schedule::Work.Forward: pipelines.forward
-                Schedule::Work.Feedback: pipelines.feedback
-                Schedule::Work.Learn: pipelines.learn
-                Schedule::Work.Settle: pipelines.settle
-                Schedule::Work.LearnBackward: pipelines.learn_backward
-                _: pipelines.reduce
-
-        def are_built(pipelines: Host::Pipelines) -> bool:
-            built: bool = pipelines.forward.state != 0 and pipelines.feedback.state != 0 and pipelines.learn.state != 0 and pipelines.settle.state != 0
-            built and pipelines.learn_backward.state != 0 and pipelines.reduce.state != 0 and pipelines.mixed.state != 0 and pipelines.sweep.state != 0
-
-        # The same pipelines, each with one more owner.
-        def retained(pipelines: Host::Pipelines) -> Host::Pipelines:
-            _ = Objc::retained(pipelines.forward.state)
-            _ = Objc::retained(pipelines.feedback.state)
-            _ = Objc::retained(pipelines.learn.state)
-            _ = Objc::retained(pipelines.settle.state)
-            _ = Objc::retained(pipelines.learn_backward.state)
-            _ = Objc::retained(pipelines.reduce.state)
-            _ = Objc::retained(pipelines.mixed.state)
-            _ = Objc::retained(pipelines.sweep.state)
-            _ = Objc::retained(pipelines.blocks.transpose.state)
-            _ = Objc::retained(pipelines.blocks.forward.state)
-            _ = Objc::retained(pipelines.blocks.forward_wavefront.state)
-            _ = Objc::retained(pipelines.blocks.reverse_wavefront.state)
-            _ = Objc::retained(pipelines.blocks.reverse.state)
-            _ = Objc::retained(pipelines.blocks.calibrate.state)
-            _ = Objc::retained(pipelines.blocks.whiten.state)
-            _ = Objc::retained(pipelines.blocks.gradient.state)
-            _ = Objc::retained(pipelines.blocks.gather.state)
-            _ = Objc::retained(pipelines.blocks.step.state)
-            pipelines
-
-        def release_blocks(blocks: Host::BlockPipelines) -> void:
-            Objc::release(blocks.step.state)
-            Objc::release(blocks.gather.state)
-            Objc::release(blocks.gradient.state)
-            Objc::release(blocks.whiten.state)
-            Objc::release(blocks.calibrate.state)
-            Objc::release(blocks.reverse.state)
-            Objc::release(blocks.reverse_wavefront.state)
-            Objc::release(blocks.forward_wavefront.state)
-            Objc::release(blocks.forward.state)
-            Objc::release(blocks.transpose.state)
-
-        def release(pipelines: Host::Pipelines) -> void:
-            release_blocks(pipelines.blocks)
-            Objc::release(pipelines.sweep.state)
-            Objc::release(pipelines.mixed.state)
-            Objc::release(pipelines.reduce.state)
-            Objc::release(pipelines.learn_backward.state)
-            Objc::release(pipelines.settle.state)
-            Objc::release(pipelines.learn.state)
-            Objc::release(pipelines.feedback.state)
-            Objc::release(pipelines.forward.state)
-
-    private:
-        # Compiles the kernels' source text. Zero on failure, with the reason in `failure`.
-        def compile(device: uintptr, source: cstr, failure: mutable uintptr&) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            options: uintptr = Objc::call(Objc::class_named("MTLCompileOptions"), "new")
-            # Safe math keeps the kernels' results the same as the other backends'.
-            if Objc::responds_to(options, "setMathMode:"):
-                _ = Objc::send_one(options, Objc::selector("setMathMode:"), MetalNames::MATH_SAFE)
-            Objc::release_after[uintptr](options, Objc::send_three(device, Objc::selector("newLibraryWithSource:options:error:"), Objc::string_of(source), options, address_of_failure(failure)))
-
-        def pipeline(device: uintptr, library: uintptr, name: cstr, failure: mutable uintptr&) -> Host::Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            state: uintptr =
-                kernel: uintptr = Objc::send_one(library, Objc::selector("newFunctionWithName:"), Objc::string_of(name))
-                # Metal stops the process when asked for a pipeline of a kernel that does not exist.
-                Objc::release_after[uintptr](kernel, Objc::send_two(device, Objc::selector("newComputePipelineStateWithFunction:error:"), kernel, address_of_failure(failure)) if kernel != 0 else 0)
-            Host::Pipeline{state: state, width: Objc::call(state, "threadExecutionWidth").u32()}
-
-        # The pipelines of block learning before its kernels are compiled.
-        def no_blocks() -> Host::BlockPipelines:
-            Host::BlockPipelines{transpose: Host::Pipeline{state: 0, width: 0}, forward: Host::Pipeline{state: 0, width: 0}, forward_wavefront: Host::Pipeline{state: 0, width: 0}, reverse: Host::Pipeline{state: 0, width: 0}, reverse_wavefront: Host::Pipeline{state: 0, width: 0}, calibrate: Host::Pipeline{state: 0, width: 0}, whiten: Host::Pipeline{state: 0, width: 0}, gradient: Host::Pipeline{state: 0, width: 0}, gather: Host::Pipeline{state: 0, width: 0}, step: Host::Pipeline{state: 0, width: 0}}
-
-        # The pipeline of a kernel whose threadgroups work together: they take Schedule::SWEEP_THREADS threads where the device allows that many, else one SIMD group.
-        def grouped_pipeline(device: uintptr, library: uintptr, name: cstr, failure: mutable uintptr&) -> Host::Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            built: Host::Pipeline = pipeline(device, library, name, failure)
-            Host::Pipeline{state: built.state, width: Schedule::SWEEP_THREADS if Objc::call(built.state, "maxTotalThreadsPerThreadgroup").u32() >= Schedule::SWEEP_THREADS else built.width}
-
-        # The pipeline of a kernel whose threadgroups may be as wide as the device allows for it; `width` is that most.
-        def widest_pipeline(device: uintptr, library: uintptr, name: cstr, failure: mutable uintptr&) -> Host::Pipeline can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            built: Host::Pipeline = pipeline(device, library, name, failure)
-            Host::Pipeline{state: built.state, width: Objc::call(built.state, "maxTotalThreadsPerThreadgroup").u32()}
-
-        def address_of_failure(failure: mutable uintptr&) -> uintptr can[Unsafe.PointerCast]:
-            failure.cast[uintptr]
+include "./metal_kernels.elisa"
+include "./metal_newton_inverse.elisa"
+include "./metal_kept.elisa"
+include "./metal_sequences.elisa"
 
 module Session:
     public:
@@ -230,16 +106,100 @@ module Session:
             return Message::fail(message, "the block buffer holds fewer values than given") if not Views::run_fits(first, source.len, value_count(buffer))
             copied(value_at(buffer, first), Views::address(source), source.len)
 
+        # Fills `destination` from the curvature buffer, from value `first` on. Returns one, or zero where the buffer is shorter.
+        def read_curvature(handle: uintptr, destination: mutable view[f32], first: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            buffer: uintptr = (handle.cast[Host::Trainer&] can Unsafe.PointerCast).newton.curvature
+            return Message::fail(message, "the curvature buffer holds fewer values than asked for") if not Views::run_fits(first, destination.len, value_count(buffer))
+            copied(Views::address(destination), value_at(buffer, first), destination.len)
+
+        # Copies `source` over the curvature buffer from value `first` on. Returns one, or zero where the buffer is shorter.
+        def write_curvature(handle: uintptr, source: view[f32], first: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            buffer: uintptr = (handle.cast[Host::Trainer&] can Unsafe.PointerCast).newton.curvature
+            return Message::fail(message, "the curvature buffer holds fewer values than given") if not Views::run_fits(first, source.len, value_count(buffer))
+            copied(value_at(buffer, first), Views::address(source), source.len)
+
+        """
+        One move of the Gauss-Newton step for `network_count` networks of
+        `layer_count` layers each, on the gradients the last block left, as
+        `NewtonLayout::Action` numbers the moves: a hold; a fold, with
+        `amount` what each factor keeps of itself; or a step, with `amount`
+        the root mean square each layer's step is bounded to where that is
+        positive and `block` the rows of each diagonal block of the inverses
+        it reads, zero for whole inverses, as `invert_curvature` was told; a
+        fold keeps the same diagonal blocks of the factors alone. Metal has
+        no half-precision fold or step yet, so it takes a half
+        fold or a half step as a fold or a step whose products stay in
+        single precision. Returns one on success, else zero with `message`
+        describing the failure.
+        """
+        def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "this Metal device cannot run the Gauss-Newton step's kernels") if not NewtonLaunch::built(trainer)
+            return Message::fail(message, "the Gauss-Newton step needs the gradient of a block of these networks") if not NewtonLaunch::ready(trainer, network_count, layer_count)
+            pool: uintptr = objc_autoreleasePoolPush()
+            Objc::drained[i32](pool, moved(trainer, action, network_count, layer_count, amount, block, message))
+
+        """
+        One where the trainer's device runs the Gauss-Newton step's moves
+        and inversions, else zero: where it cannot build their kernels, or
+        has no Metal Performance Shaders, the host takes the step instead.
+        """
+        def keeps_curvature(handle: uintptr) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            1 if NewtonLaunch::built(handle.cast[Host::Trainer&] can Unsafe.PointerCast) else 0
+
+        """
+        Inverts the damped factors of network `network` of `network_count`
+        networks of `layer_count` layers each on the device, where the
+        Gauss-Newton step reads them: `damping` is relative to the mean
+        curvature, and `correction` the share of their final weight that
+        the factors' running means have reached; each factor is kept as
+        diagonal blocks of about `block` rows, or whole where that is zero.
+        Where a decomposition finds a damped factor not positive definite
+        in single precision, it inverts the network's factors anew, each
+        diagonal raised by the cover `NewtonLayout::covered` names. Returns
+        what the last inversion came to as `NewtonLayout::Inversion` numbers
+        it, with `message` describing a failure.
+        """
+        def invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "this Metal device cannot run the Gauss-Newton step's kernels") if not NewtonLaunch::built(trainer)
+            return Message::fail(message, "an inversion needs the factors a probe of these networks left") if not NewtonLaunch::ready(trainer, network_count, layer_count) or network >= network_count or correction <= 0.0
+            shared: NewtonLayout::Call = NewtonLayout::call_for(NewtonLaunch::table_of(trainer), network_count, layer_count)
+            return Message::fail(message, "an inversion needs the factors a probe of these networks left") if value_count(trainer.newton.curvature) < (shared.networks * shared.stride).usize()
+            pool: uintptr = objc_autoreleasePoolPush()
+            Objc::drained[i32](pool, Inverses::covered_where_refused(trainer, NewtonLayout::Call{..shared, network: network, damping: damping, correction: correction, block: block}, message).i32())
+
+        """
+        Trains `network_count` networks of one shape on `steps / plan.length`
+        sequences each, laid one after another, as `SequenceRun::run` says,
+        with a half fold or a half step of the Gauss-Newton step taken in
+        single precision, as `newton` takes it. Every buffer `given` and
+        `found` hold is checked against the chunk first. Returns one on
+        success, else zero with `message` describing the failure.
+        """
+        def train_sequences(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: Sequences::Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "a sequence needs at least one step, and the sequences must fill the chunk") if plan[0].length == 0 or steps == 0 or steps % plan[0].length != 0
+            return Message::fail(message, "block learning needs the block kernels, which were not compiled") if trainer.pipelines.blocks.per_sample.forward.state == 0
+            shape: Shape::ChunkShape = Shape::build(layers, layer_count, network_count, trainer.state_count, batch, steps, plan[0].record_layer, plan[0].supervised, Shape::Integration{dt: time[0].dt, tau_m: time[0].tau_m, tau_r: time[0].tau_r, eta: time[0].eta, eta_backward: 0.0, weight_keep: time[0].weight_keep, alignment: Layout::AlignmentPlan{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0}})
+            misfit: sview = SequenceRun::misfit(trainer, given[0], schedule[0], found[0].losses.len, shape, plan[0].length)
+            Message::fail(message, misfit) if misfit.len != 0 else Objc::drained[i32](objc_autoreleasePoolPush(), SequenceRun::run(trainer, layers, shape, BlockRun::settled(trainer, layers, shape, plan[0]), given[0], schedule[0], found, message))
+
         """
         Runs the phases `plan` asks of every block of one chunk of each of
         `network_count` networks. Returns one on success, else zero with
         `message` describing the failure. `losses` receives each network's
-        mean squared failure over the chunk where the blocks were taped.
+        mean squared failure over the chunk where the blocks were taped, and
+        `passes_taken` the passes the call settled on, whether it succeeds
+        or not.
         """
-        def run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, passes_taken: mutable BlockHost::Passes&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             pool: uintptr = objc_autoreleasePoolPush()
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
-            Objc::drained[i32](pool, BlockRun::run(trainer, layers, Shape::build(layers, layer_count, network_count, trainer.state_count, batch, steps, plan[0].record_layer, plan[0].supervised, Shape::Integration{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: 0.0, weight_keep: weight_keep, alignment: Layout::AlignmentPlan{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0}}), BlockPhases::settled(plan[0], false), inputs, signals, losses, trajectory, message))
+            shape: Shape::ChunkShape = Shape::build(layers, layer_count, network_count, trainer.state_count, batch, steps, plan[0].record_layer, plan[0].supervised, Shape::Integration{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: 0.0, weight_keep: weight_keep, alignment: Layout::AlignmentPlan{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0}})
+            settled: BlockHost::Plan = BlockRun::settled(trainer, layers, shape, plan[0])
+            passes_taken[0] <- settled.passes
+            Objc::drained[i32](pool, BlockRun::run(trainer, layers, shape, settled, inputs, signals, losses, trajectory, message))
 
         """
         Zeroes runs of the packed state. `ranges` holds each run's first
@@ -263,11 +223,43 @@ module Session:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
             Objc::drained[i32](pool, Chunk::run(trainer, layers, Shape::build(layers, layer_count, network_count, trainer.state_count, batch, steps, record_layer, supervised, Shape::Integration{dt: dt, tau_m: tau_m, tau_r: tau_r, eta: eta, eta_backward: eta_backward, weight_keep: weight_keep, alignment: Layout::AlignmentPlan{deviation: deviation, rate: alignment_rate, decay: decay, seed: seed, first_step: first_step}}), inputs, signals, losses, trajectory, gpu_seconds, memory_bytes, phase_seconds, message))
 
+        # `run`, reading the inputs and signals from the buffers `keep` filled, which must hold the whole chunk.
+        def run_kept(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires layer_count > 0 and network_count > 0
+            fits: bool = Kept::holds(inputs, (network_count * steps * batch * layers[0].inputs).usize()) and Kept::holds(signals, (network_count * steps * batch * layers[layer_count - 1].outputs).usize())
+            run(handle, layers, layer_count, network_count, Kept::values_of(inputs), Kept::values_of(signals), batch, steps, record_layer, supervised, dt, tau_m, tau_r, eta, eta_backward, weight_keep, deviation, alignment_rate, decay, seed, first_step, losses, trajectory, gpu_seconds, memory_bytes, phase_seconds, message) if fits else Message::fail(message, "a kept copy holds fewer values than the chunk reads")
+
+        """
+        Copies `values` into a Metal buffer of their own, which `kept`
+        describes and which a chunk's inputs or signals are read from until
+        `release_kept` lets go of it. Returns one on success; on failure
+        `kept` holds nothing and `message` describes why.
+        """
+        def keep(values: view[f32], kept: mutable Kept::KeptMemory&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            pool: uintptr = objc_autoreleasePoolPush()
+            Objc::drained[i32](pool, Kept::keep(values, kept, message))
+
+        # Lets go of the buffer `kept` describes; `kept` holds nothing after.
+        def release_kept(kept: mutable Kept::KeptMemory&) -> void:
+            Kept::release(kept)
+
         # `run` for one network.
         def run_one(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             run(handle, layers, layer_count, 1, inputs, signals, batch, steps, record_layer, supervised, dt, tau_m, tau_r, eta, eta_backward, weight_keep, deviation, alignment_rate, decay, seed, first_step, loss, trajectory, gpu_seconds, memory_bytes, phase_seconds, message)
 
     private:
+        # The moves of the Gauss-Newton step, named here so that a caller's number converts to its move.
+        type Action = NewtonLayout::Action
+
+        # One where move `action` of the Gauss-Newton step ran, else zero with `message` describing the failure.
+        def moved(trainer: mutable Host::Trainer&, action: u32, network_count: u32, layer_count: u32, amount: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires NewtonLaunch::ready(trainer, network_count, layer_count)
+            match action.Action():
+                Action.Hold: Newton::take(trainer, network_count, layer_count, Newton::Move.Hold, message)
+                Action.Fold | Action.HalfFold: Newton::take(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, block: block), message)
+                Action.Step | Action.HalfStep: Newton::take(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, block: block), message)
+                _: Message::fail(message, "unknown move of the Gauss-Newton step")
+
         # Copies `count` values from `source` to `destination`. Returns one.
         def copied(destination: uintptr, source: uintptr, count: usize) -> i32:
             _ = memcpy(destination, source, count * size_of(f32))
@@ -321,7 +313,7 @@ module Session:
             trainer.queue <- Objc::call(trainer.device, "newCommandQueue")
             trainer.state <- Objc::send_three(trainer.device, Objc::selector("newBufferWithBytes:length:options:"), Views::address(initial), initial.len * size_of(f32), MetalNames::STORAGE_SHARED)
             trainer.state_count <- initial.len.u32()
-            trainer.selectors <- Encoder::selectors()
+            trainer.selectors <- Commands::selectors()
             1 if is_complete(trainer) else Message::fail_with(message, failure, "unable to allocate Metal training resources")
 
         def compiled_in(handle: uintptr, ordinal: u32, source: cstr, message: mutable view[u8]) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -355,6 +347,14 @@ module Session:
             trainer.queue != 0 and trainer.state != 0 and Kernels::are_built(trainer.pipelines)
 
         def close(trainer: Host::Trainer&) -> void:
+            Objc::release(trainer.newton.table)
+            Objc::release(trainer.sequences.batches)
+            Objc::release(trainer.sequences.losses)
+            Objc::release(trainer.newton.status)
+            Objc::release(trainer.newton.solver)
+            Objc::release(trainer.newton.curvature)
+            Objc::release(trainer.spans.halves)
+            Objc::release(trainer.spans.scales)
             Objc::release(trainer.blocks)
             Objc::release(trainer.schedule)
             Objc::release(trainer.chunk)
@@ -368,34 +368,27 @@ module Chunk:
         def run(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, inputs: uintptr, signals: uintptr, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             return Message::fail(message, "unable to allocate Metal training workspace") if not reserve(trainer, Shape::byte_count(shape), Schedule::byte_count(shape))
             stage(Objc::call(trainer.chunk, "contents"), shape, inputs, signals)
-            timed: uintptr = Profile::create(shape, phase_seconds)
+            timed: Profile::Slots = Profile::create(shape, phase_seconds)
             status: i32 =
-                table: Schedule::SlotTable = Schedule::build(layers, shape, Objc::call(trainer.schedule, "contents"), timed != 0)
+                table: Schedule::SlotTable = Schedule::build(layers, shape, Objc::call(trainer.schedule, "contents"), Profile::timing(&timed))
                 outcome: i32 =
-                    command_buffer: uintptr = Objc::call(trainer.queue, "commandBuffer")
-                    encoded: bool =
-                        encoder: uintptr = Encoder::begin(trainer, command_buffer)
-                        encode_slots(trainer, encoder, table, timed)
-                        Encoder::finish(encoder, command_buffer)
-                    _ = Objc::call(command_buffer, "waitUntilCompleted")
-                    finish(trainer, shape, command_buffer, encoded and table.slots != 0, timed, losses, trajectory, gpu_seconds, memory_bytes, phase_seconds, message)
-                Schedule::discard(table, outcome)
-            Profile::close(timed, status)
+                    completed: Commands::Buffer[Completed] =
+                        committed: Commands::Buffer[Committed] =
+                            recording: Commands::Buffer[Recording] = Commands::begin(trainer)
+                            encode_slots(trainer, &recording, &table, &timed)
+                            Commands::commit(move recording)
+                        Commands::wait(move committed)
+                    status: i32 = finish(trainer, shape, &completed, table.slots != 0, &timed, losses, trajectory, gpu_seconds, memory_bytes, phase_seconds, message)
+                    Commands::finished(move completed, status)
+                Schedule::discard(move table, outcome)
+            Profile::close(move timed, status)
 
     private:
         # Makes the chunk and schedule buffers at least as long as asked. False if the device has no room.
         def reserve(trainer: mutable Host::Trainer&, chunk_bytes: usize, schedule_bytes: usize) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            trainer.chunk <- with_room(trainer, trainer.chunk, chunk_bytes)
-            trainer.schedule <- with_room(trainer, trainer.schedule, schedule_bytes)
+            trainer.chunk <- SharedBuffers::with_room(trainer.device, trainer.chunk, chunk_bytes, 0)
+            trainer.schedule <- SharedBuffers::with_room(trainer.device, trainer.schedule, schedule_bytes, 0)
             Objc::call(trainer.chunk, "length") >= chunk_bytes and Objc::call(trainer.schedule, "length") >= schedule_bytes
-
-        # `buffer`, or a new buffer of `bytes` in its place where it is shorter and the device has room.
-        def with_room(trainer: Host::Trainer&, buffer: uintptr, bytes: usize) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            return buffer if Objc::call(buffer, "length") >= bytes
-            larger: uintptr = Objc::send_two(trainer.device, Objc::selector("newBufferWithLength:options:"), bytes, MetalNames::STORAGE_SHARED)
-            return buffer if larger == 0
-            Objc::release(buffer)
-            larger
 
         # Copies every network's input frames and signals to the start of the chunk buffer.
         def stage(staging: uintptr, shape: Shape::ChunkShape, inputs: uintptr, signals: uintptr) -> void:
@@ -406,14 +399,14 @@ module Chunk:
             base + index.usize() * size_of(f32)
 
         # Encodes one dispatch per slot of the chunk's schedule.
-        def encode_slots(trainer: Host::Trainer&, encoder: uintptr, table: Schedule::SlotTable, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def encode_slots(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, table: Schedule::SlotTable&, timed: Profile::Slots&) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             if table.slots != 0:
                 slots: Schedule::Slot& = table.slots.cast[Schedule::Slot&] can Unsafe.PointerCast
                 segments: Schedule::Segment& = Objc::call(trainer.schedule, "contents").cast[Schedule::Segment&] can Unsafe.PointerCast
                 for slot in 1..<table.count + 1 |slots, segments|:
                     first: Schedule::Segment = segments[slots[slot].first]
                     pipeline: Host::Pipeline = Kernels::for_slot(trainer.pipelines, first.kind, slots[slot].count)
-                    submit(trainer, encoder, pipeline, settings_of(table, segments, slot, slots[slot]), settings_length(slots[slot], first.kind), threads_of(segments, slots[slot], pipeline), first.timed_slot, timed)
+                    submit(trainer, recording, pipeline, settings_of(table, segments, slot, slots[slot]), settings_length(slots[slot], first.kind), threads_of(segments, slots[slot], pipeline), first.timed_slot, timed)
 
         # The threads of a slot's dispatch. Each of a sweep's threadgroups is as wide as its pipeline's.
         def threads_of(segments: Schedule::Segment&, slot: Schedule::Slot, pipeline: Host::Pipeline) -> u32:
@@ -424,7 +417,7 @@ module Chunk:
         segment's own where `run` has one segment, else the slot. A sweep reads
         the slot however many layers it has.
         """
-        def settings_of(table: Schedule::SlotTable, segments: Schedule::Segment&, slot: u32, run: Schedule::Slot) -> uintptr can[Unsafe.PointerCast]:
+        def settings_of(table: Schedule::SlotTable&, segments: Schedule::Segment&, slot: u32, run: Schedule::Slot) -> uintptr can[Unsafe.PointerCast]:
             return table.slots + slot.usize() * size_of(Schedule::Slot) if run.count != 1 or Schedule::sweeps(segments[run.first].kind)
             address_of_reduction(&segments[run.first].reduction) if segments[run.first].kind == Schedule::Work.Reduce else address_of_dispatch(&segments[run.first].every)
 
@@ -439,30 +432,33 @@ module Chunk:
             reduction.cast[uintptr]
 
         """
-        Encodes one slot's dispatch of `threads` threads of `pipeline`, in a
-        command buffer of its own where its one segment is being timed.
+        Encodes one slot's dispatch of `threads` threads of `pipeline` into
+        the chunk's buffer, or, where its one segment is being timed, into a
+        command buffer of its own, committed before the chunk's.
         """
-        def submit(trainer: Host::Trainer&, encoder: uintptr, pipeline: Host::Pipeline, settings: uintptr, length: usize, threads: u32, timed_slot: u32, timed: uintptr) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            if timed == 0 or timed_slot == Layout::ABSENT:
-                Encoder::dispatch(trainer.selectors, encoder, pipeline, settings, length, threads)
+        def submit(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, settings: uintptr, length: usize, threads: u32, timed_slot: u32, timed: Profile::Slots&) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            if not Profile::timing(timed) or timed_slot == Layout::ABSENT:
+                Commands::dispatch(trainer.selectors, recording, pipeline, settings, length, threads)
             else:
-                command_buffer: uintptr = Objc::call(trainer.queue, "commandBuffer")
-                _ =
-                    isolated: uintptr = Encoder::begin(trainer, command_buffer)
-                    Encoder::dispatch(trainer.selectors, isolated, pipeline, settings, length, threads)
-                    Encoder::finish(isolated, command_buffer)
-                Profile::keep(timed, timed_slot.usize(), command_buffer)
+                isolated: Commands::Buffer[Recording] = Commands::begin(trainer)
+                Commands::dispatch(trainer.selectors, &isolated, pipeline, settings, length, threads)
+                Profile::keep(timed, timed_slot.usize(), Commands::commit(move isolated))
 
         # Checks that the chunk ran and copies its results out. Returns one on success.
-        def finish(trainer: Host::Trainer&, shape: Shape::ChunkShape, command_buffer: uintptr, encoded: bool, timed: uintptr, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            return Message::fail(message, "unable to create a Metal compute command encoder") if not encoded
-            return Message::fail_with(message, Objc::call(command_buffer, "error"), "Metal training failed") if Objc::call(command_buffer, "status") != MetalNames::BUFFER_COMPLETED
-            if timed != 0:
-                return Message::fail(message, "Metal phase profiling failed") if not Profile::collect((timed.cast[uintptr&] can Unsafe.PointerCast), shape, phase_seconds.cast[mutable f64&] can Unsafe.PointerCast)
+        def finish(trainer: Host::Trainer&, shape: Shape::ChunkShape, completed: Commands::Buffer[Completed]&, scheduled: bool, timed: Profile::Slots&, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return Message::fail(message, Commands::refusal(completed)) if not Commands::recorded(completed)
+            return Message::fail(message, "unable to create a Metal compute command encoder") if not scheduled
+            return Message::fail_with(message, Commands::failure(completed), "Metal training failed") if not Commands::completed(completed)
+            if Profile::timing(timed):
+                return Message::fail(message, "Metal phase profiling failed") if not Profile::collect(timed, shape, (phase_seconds.cast[mutable f64&] can Unsafe.PointerCast), completed)
             copy_results(Objc::call(trainer.chunk, "contents"), shape, losses, trajectory)
-            gpu_seconds[0] <- Profile::seconds_on_device(command_buffer)
-            memory_bytes[0] <- (Objc::call(trainer.state, "length") + Objc::call(trainer.chunk, "length") + Objc::call(trainer.schedule, "length")).u64()
+            gpu_seconds[0] <- Commands::seconds_on_device(completed)
+            memory_bytes[0] <- (Objc::call(trainer.state, "length") + Objc::call(trainer.chunk, "length") + Objc::call(trainer.schedule, "length") + Objc::call(trainer.blocks, "length") + Objc::call(trainer.spans.scales, "length") + Objc::call(trainer.spans.halves, "length") + newton_bytes(trainer.newton)).u64()
             1
+
+        # The bytes of the buffers the Gauss-Newton step keeps.
+        def newton_bytes(buffers: Host::NewtonBuffers) -> usize:
+            Objc::call(buffers.curvature, "length") + Objc::call(buffers.solver, "length") + Objc::call(buffers.status, "length") + Objc::call(buffers.table, "length")
 
         # Copies each network's loss and recorded rates out of the chunk buffer.
         def copy_results(staging: uintptr, shape: Shape::ChunkShape, losses: mutable f32&, trajectory: uintptr) -> void can[Unsafe.PointerCast]:
@@ -485,7 +481,16 @@ export fn elisa_gpu_compile_blocks(compiled: uintptr, source: cstr, message: mut
 export fn elisa_gpu_write(handle: uintptr, source: view[f32], first: u32, message: mutable view[u8]) -> i32 = Session::write
 export fn elisa_gpu_read_blocks(handle: uintptr, destination: mutable view[f32], first: u32, message: mutable view[u8]) -> i32 = Session::read_blocks
 export fn elisa_gpu_write_blocks(handle: uintptr, source: view[f32], first: u32, message: mutable view[u8]) -> i32 = Session::write_blocks
-export fn elisa_gpu_run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, message: mutable view[u8]) -> i32 = Session::run_blocks
+export fn elisa_gpu_run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, passes_taken: mutable BlockHost::Passes&, message: mutable view[u8]) -> i32 = Session::run_blocks
+export fn elisa_gpu_read_curvature(handle: uintptr, destination: mutable view[f32], first: u32, message: mutable view[u8]) -> i32 = Session::read_curvature
+export fn elisa_gpu_write_curvature(handle: uintptr, source: view[f32], first: u32, message: mutable view[u8]) -> i32 = Session::write_curvature
+export fn elisa_gpu_newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, block: u32, message: mutable view[u8]) -> i32 = Session::newton
+export fn elisa_gpu_keeps_curvature(handle: uintptr) -> i32 = Session::keeps_curvature
+export fn elisa_gpu_train_sequences(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: Sequences::Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable view[u8]) -> i32 = Session::train_sequences
+export fn elisa_gpu_invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 = Session::invert_curvature
+export fn elisa_gpu_keep(values: view[f32], kept: mutable Kept::KeptMemory&, message: mutable view[u8]) -> i32 = Session::keep
+export fn elisa_gpu_release_kept(kept: mutable Kept::KeptMemory&) -> void = Session::release_kept
+export fn elisa_gpu_run_networks_kept(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 = Session::run_kept
 export fn elisa_gpu_read(handle: uintptr, destination: mutable view[f32], message: mutable view[u8]) -> i32 = Session::read
 export fn elisa_gpu_zero(handle: uintptr, ranges: view[u32], message: mutable view[u8]) -> i32 = Session::zero
 export fn elisa_gpu_run(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 = Session::run_one

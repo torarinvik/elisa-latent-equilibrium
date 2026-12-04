@@ -12,7 +12,7 @@ class BlockMethods:
                      whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
                      nesterov=False, betas=None, epsilon=None, damping=0.01, curvature_decay=0.95, trust=False,
                      probe_seed=0, probe_every=4, damping_floor=0.01, step_bound=0.005, matrix_precision="single",
-                     first_sample=0, whole_batch=None, before_step=None):
+                     curvature_block=0, invert_every=1, first_sample=0, whole_batch=None, before_step=None):
         """Train on targets with exact credit over blocks of `block` steps, on a GPU. Returns mean squared error.
 
         The weights stay still while a block is taped. The exact reverse of
@@ -47,17 +47,37 @@ class BlockMethods:
         eta, exceeds step_bound, the step is scaled down to it, so that eta
         times step_bound is the most a layer moves per block; None leaves
         the step unbounded. It needs NumPy. The layers must have no
-        backward weights.
+        backward weights. curvature_block keeps each Kronecker factor as
+        its diagonal blocks of about that many rows, at most sixteen blocks
+        a factor, inverted one by one; a wide layer's inversion then takes
+        time in proportion to its width times the block's rows squared, not
+        its width cubed. Zero, the default, keeps every factor whole. The
+        damped factors are inverted after the first probe and after every
+        invert_every-th probe from it, counted across calls, and after every
+        change of damping; the steps between reuse the inverses taken last.
+        One, the default, inverts after every probe. The curvature's
+        settings are those of the first Gauss-Newton call.
 
         matrix_precision="half" lets the matrix products of blocks that run
-        as spans on CUDA and ROCm read their operands rounded to half
+        as spans on CUDA, ROCm and Metal read their operands rounded to half
         precision and sum their terms in single precision, so that the
         matrix library may take them on a GPU's half-precision matrix units.
         Each operand is first scaled by a power of two that brings its
         largest value near the top of half precision's range, so small
-        credits keep their digits. The tapes, the scans along time and the
-        step stay in single precision. "single" keeps every product in
-        single precision; the other backends take "half" as "single".
+        credits keep their digits. The forward pass's products also add
+        back what rounding each layer's inputs left out, so the inputs reach
+        every layer as closely as single precision keeps them.
+        matrix_precision="plain_half" leaves that out and reads every
+        operand rounded alone, as PyTorch's automatic mixed precision does,
+        so its forward products take half as long. The tapes, the scans
+        along time and the step stay in single precision. "single" keeps
+        every product in single precision. The passes of blocks that run as
+        wavefronts or a layer at a time take no matrix products, so the
+        precision leaves those passes as they are; with
+        optimizer="gauss_newton" on CUDA and ROCm, the products that fold a
+        probe into a wide layer's factors and those of its step read
+        half-precision operands whatever the passes. Metal has no
+        half-precision fold or step yet and keeps those in single precision.
 
         before_step, a function, is called with a BlockPause after each
         block's gradient is summed on the device and before the step moves
@@ -78,7 +98,8 @@ class BlockMethods:
                             momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon, damping=damping,
                             curvature_decay=curvature_decay, trust=trust, probe_seed=probe_seed,
                             probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
-                            matrix_precision=matrix_precision, first_sample=first_sample, whole_batch=whole_batch,
+                            matrix_precision=matrix_precision, curvature_block=curvature_block,
+                            invert_every=invert_every, first_sample=first_sample, whole_batch=whole_batch,
                             before_step=before_step)
 
     def run_blocks(self, inputs, *, block, dt, tau_m, tau_r, record_layer=-1, matrix_precision="single"):
@@ -99,7 +120,7 @@ class BlockMethods:
     def train_sequences(self, inputs, targets, *, dt, tau_m, tau_r, eta, whiten=0.0, whiten_cut=None, whiten_band=0.0,
                         weight_decay=0.0, optimizer="sgd", momentum=0.0, nesterov=False, betas=None, epsilon=None,
                         damping=0.01, curvature_decay=0.95, probe_seed=0, probe_every=4, damping_floor=0.01,
-                        step_bound=0.005, matrix_precision="single"):
+                        step_bound=0.005, matrix_precision="single", curvature_block=0, invert_every=1):
         """Train on many independent sequences in one call, on a GPU. Returns each sequence's mean squared error.
 
         inputs and targets hold the sequences one after another, with
@@ -123,7 +144,8 @@ class BlockMethods:
                                optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
                                damping=damping, curvature_decay=curvature_decay, probe_seed=probe_seed,
                                probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
-                               matrix_precision=matrix_precision)
+                               matrix_precision=matrix_precision, curvature_block=curvature_block,
+                               invert_every=invert_every)
 
     def keep_examples(self, inputs, targets):
         """Examples copied to the GPU once, as DeviceExamples for train_examples().
@@ -131,16 +153,17 @@ class BlockMethods:
         An example is one sample's sequence. inputs and targets have shapes
         (examples, steps, inputs) and (examples, steps, outputs): every
         example's frames and targets at every step, such as a dataset's
-        training set. On CUDA and ROCm they cross to the device here and
-        never again; any network of this one's widths on the same device
-        trains on them.
+        training set. On CUDA, ROCm and Metal they are copied to the device
+        here and never again; any network of this one's widths on the same
+        device trains on them.
         """
         return keep_examples(self, inputs, targets)
 
     def train_examples(self, examples, batches, *, dt, tau_m, tau_r, eta, whiten=0.0, whiten_cut=None,
                        whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0, nesterov=False, betas=None,
                        epsilon=None, damping=0.01, curvature_decay=0.95, probe_seed=0, probe_every=4,
-                       damping_floor=0.01, step_bound=0.005, matrix_precision="single"):
+                       damping_floor=0.01, step_bound=0.005, matrix_precision="single", curvature_block=0,
+                       invert_every=1):
         """Train on sequences of kept examples in one call, as train_sequences() does. Returns each sequence's mean
         squared error.
 
@@ -157,4 +180,5 @@ class BlockMethods:
                               optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
                               damping=damping, curvature_decay=curvature_decay, probe_seed=probe_seed,
                               probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
-                              matrix_precision=matrix_precision)
+                              matrix_precision=matrix_precision, curvature_block=curvature_block,
+                              invert_every=invert_every)

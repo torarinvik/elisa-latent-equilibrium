@@ -127,6 +127,47 @@ learns a bias or a small layer's weights, loads sixteen values before
 adding any. Each sum still adds its terms in order, so the bits match
 taking the items one at a time.
 
+What a population's `to_device()` or a network's `keep_examples()` keeps
+on Metal lies in a buffer of its own that the CPU and GPU share
+([`src/gpu/metal/metal_kept.elisa`](../src/gpu/metal/metal_kept.elisa)).
+Each one holds its own claim on the device, so it stays valid however long
+it outlives the trainers that read it. On Metal neither a kept chunk nor a
+host's crosses to the device, so a chunk copies its frames and targets from
+a kept buffer as it copies them from the host's memory; the host refuses a
+kept buffer that holds fewer values than the chunk reads.
+
+A chunk's dispatches are recorded into one command buffer, which is then
+committed to the device and waited for before its results are read
+([`src/gpu/metal/metal_commands.elisa`](../src/gpu/metal/metal_commands.elisa)).
+Metal stops the process if a dispatch is recorded into a committed buffer
+or a buffer's encoder is let go without being ended, and a wait for a
+buffer that was never committed never returns. So the host gives a
+command buffer a type for each of its states, recording, committed and
+completed. A buffer moves from one state to the next only by being handed
+to the call that takes it there, and only a completed buffer tells how
+the device ran it. The compiler refuses a program that records into a
+committed buffer, waits for one that was not committed, or reads the
+outcome of one that has not completed. Phase timing commits each timed
+piece in a buffer of its own and reads the pieces' times only once the
+chunk's buffer, committed after them all, has completed.
+
+Matrix products and the Gauss-Newton step's Cholesky decompositions and
+solves, which Metal Performance Shaders takes
+([`src/gpu/metal/metal_matrices.elisa`](../src/gpu/metal/metal_matrices.elisa)),
+and copies between buffers are encoded into the command buffer itself, and
+Metal stops the process if anything is encoded there while a compute
+encoder is open. So a recording buffer may pause, which ends its encoder
+and leaves it in a fourth state, between encoders, that takes matrix work
+and copies but no dispatch; it then resumes recording with a new encoder
+that has the trainer's buffers bound again. The Metal command buffer is a
+private field of the buffer's type, which only the module that encodes
+matrix work, copies and dispatches reaches, so the compiler refuses matrix
+work encoded while an encoder is open and a dispatch recorded while none
+is. The device runs everything in one command buffer in the order it was
+encoded. Where the device cannot make the command buffer, an encoder, a
+matrix kernel or a copy, the buffer remembers which, records nothing
+more, and the call fails with that reason once the buffer has completed.
+
 ### Block learning
 
 `train_blocks()` runs kernels written in Elisa
@@ -196,10 +237,13 @@ the kernel itself allows in one block.
 On CUDA and ROCm a block of 64 steps or more with the zero boundary takes
 its forward pass, its reverse and its gradient as spans
 ([`src/gpu/blocks/block_span.elisa`](../src/gpu/blocks/block_span.elisa) and
-[`src/gpu/gpu_spans.elisa`](../src/gpu/gpu_spans.elisa)): each layer in
-turn is taken over the whole span of the block's steps. The weights stay
-still over a block and a layer hears only from the layer below, so cuBLAS
-or hipBLAS multiplies the layer's weights with the taped rates of the
+[`src/gpu/gpu_spans.elisa`](../src/gpu/gpu_spans.elisa)), and on Metal
+such a block does where the network has too many neurons for a wavefront
+([`src/gpu/metal/metal_spans.elisa`](../src/gpu/metal/metal_spans.elisa)):
+each layer in turn is taken over the whole span of the block's steps. The
+weights stay still over a block and a layer hears only from the layer
+below, so cuBLAS, hipBLAS or Metal Performance Shaders multiplies the
+layer's weights with the taped rates of the
 layer below for every step and sample at once, which leaves every neuron's
 weighted inputs where its rates go. A launch then scans each neuron of
 each sample through the steps: its soma follows its weighted inputs by a
@@ -212,17 +256,27 @@ layer above's credits through its weights and a scan joining them with
 what each membrane is owed. The gradient is one batched multiply per
 layer, of each part of the block's inputs with its credits, and a launch
 that sums the biases' share; a thread per parameter adds the parts in
-order as it adds a tile's eight. Unless the credits are whitened between
-the reverse and the gradient, each layer's multiply runs inside the
-reverse, right after the multiply that carries its credits down, so the
-two read the layer's credits while they are fresh.
+order as it adds a tile's eight. Where the block's rows make one part,
+as wide layers' blocks do, the multiplies write straight into the
+gradient, which that thread then divides by the batch where it lies, so
+no separate copy of the gradient's parts is kept. Unless the credits are
+whitened between the reverse and the gradient, each layer's multiply
+runs inside the reverse, right after the multiply that carries its
+credits down, so the two read the layer's credits while they are fresh. The reverse scan then
+also adds up each neuron's credits of each sample as it works them out, so
+the biases' share only adds those sums over the samples instead of reading
+every credit again.
 
 A scan's recurrences are linear, so a neuron's steps need not run in one
 go. Where a layer has too few neurons and samples to keep the GPU busy,
 each neuron's steps are shared out among up to 64 threads of one block of
 threads. Every thread first finds what its segment alone would leave from
 a start of nothing, the threads meet at a barrier, and each then starts
-from what the segments before it left and takes its own steps for good. A
+from what the segments before it left and takes its own steps for good.
+What a neuron starts the block from is read before the barrier: the last
+segment's thread leaves the block's end in the same place, the forward
+scan in the model state and the reverse on the tape, and after the barrier
+it may do so before another segment's thread has read the start. A
 block of threads takes at least 8 neighbouring neurons, a segment's
 threads side by side, so neighbouring threads read neighbouring values of
 each step. A thread loads its steps in runs of eight: it asks for all
@@ -231,7 +285,11 @@ at once rather than one. Only the reverse at the output layer, which works
 out what each step is owed from the targets, takes its steps one at a
 time. Each segment reads its steps twice, so a scan takes only as many
 segments as leave all of its threads running at once: the driver says how
-many of its blocks of threads a multiprocessor runs together. A scan keeps
+many of its blocks of threads a multiprocessor runs together. Every host
+shares this rule
+([`src/gpu/blocks/span_plan.elisa`](../src/gpu/blocks/span_plan.elisa)),
+given how wide its blocks of threads are and how many threads its device
+runs at once. A scan keeps
 one thread per neuron where that alone keeps the GPU busy. For the
 reverse, whose steps are a multiply and an add, that is where the loads
 its threads keep under way fill the GPU. For the forward pass, whose every
@@ -241,8 +299,10 @@ the GPU.
 With `matrix_precision="half"` every product of a span reads half-precision
 copies of its operands and sums its terms in single precision into the
 single-precision tapes
-([`src/gpu/gpu_halves.elisa`](../src/gpu/gpu_halves.elisa) and
-[`src/gpu/blocks/block_halves.elisa`](../src/gpu/blocks/block_halves.elisa)).
+([`src/gpu/gpu_halves.elisa`](../src/gpu/gpu_halves.elisa),
+[`src/gpu/blocks/block_halves.elisa`](../src/gpu/blocks/block_halves.elisa),
+and [`src/gpu/blocks/half_places.elisa`](../src/gpu/blocks/half_places.elisa)
+for where the copies go).
 Credits late in training are far smaller than half precision's smallest
 normal value, and probes' credits can be far larger than its largest, so
 each operand is first multiplied by a power of two of its own, taken from
@@ -279,26 +339,82 @@ high halves alone, as are the operands of the reverse's and the
 gradient's products, whose credits and sums learning tolerates rounding
 in.
 
+`matrix_precision="plain_half"` leaves the low halves out, as PyTorch's
+automatic mixed precision does: the forward pass narrows each layer's
+inputs to their high halves alone and multiplies them by the weights' high
+halves in a product half as long, so its products take about half the time
+and the inputs reach the next layer with a half's eleven bits. Everything
+else runs as with `"half"`.
+
 The forward pass splits each layer's inputs and narrows its weights, the
 reverse narrows the credits it carries down, and the gradient narrows
-only what neither left it. Each layer keeps the high halves of its inputs
-and the joined halves of its weights from the forward pass on, so the
-gradient reads the one and the reverse the other without narrowing them
+what neither left it. Each layer keeps the joined halves of its weights
+from the forward pass on, so the reverse reads them without narrowing them
 again; no step comes between the passes of one call, so only a reverse
 without a forward pass narrows the weights itself. The inputs' joined
 halves and the credits each take one region, with room for the largest
 layer, that every layer and network uses in turn, since the products run
 one after another and the gradient reads a layer's credits right after
-the carry narrows them.
-Each copy starts on a boundary of 64 values, as do the tapes, so the
-matrix library takes its fastest paths.
+the carry narrows them. Each layer also keeps the high halves of its
+inputs from the forward pass to its gradient, a copy of every layer's
+inputs over the whole block. Where the device has no room for that copy,
+the inputs' high halves take one shared region too, and the gradient
+narrows each layer's inputs anew from the tape of rates, by the same
+power of two and so into the same halves, except the last layer's of a
+lone network, whose inputs are still in their region when the reverse
+takes that layer's gradient first. That saves the copy at the cost of
+one more pass over each layer's inputs, a few percent of an update, so
+the library shares the region only where it must. The half buffer keeps
+nothing from one call to the next, so on CUDA and ROCm, where a later
+reservation finds no room, as the Gauss-Newton step's first may after a
+block call kept every layer's inputs, the host frees the half buffer and
+tries again, and the next call reserves it anew with the inputs' halves
+shared. Each copy starts on a boundary of 64 values, as do the tapes, so
+the matrix library takes its fastest paths.
 
 Spans take a few launches per layer whatever the block's length, where a
 wavefront's rounds of barriers grow with it. Shorter blocks, and blocks
-whose error neurons hear from the layer above, keep the passes above, as
-every block does on Metal. The sums of a product are not taken in the
-order of a pass a layer at a time, so spans agree with the other passes to
-rounding and not to the bit.
+whose error neurons hear from the layer above, keep the passes above. The
+sums of a product are not taken in the order of a pass a layer at a time,
+so spans agree with the other passes to rounding and not to the bit.
+
+On Metal a network that fits a wavefront keeps the wavefronts for long
+blocks too, since a wavefront takes each pass of a block in one launch,
+with no matrix products and no pause of the command buffer; only a network
+too big for a wavefront, which would otherwise take its passes a layer at
+a time, takes spans. A product goes into the command buffer between compute
+encoders, so for each layer the host pauses the buffer, encodes one
+product for each network, and resumes the buffer for the scan. Metal
+Performance Shaders batches products only where each matrix of a batch
+starts a whole number of rows after the one before, which the partial
+gradients do not, so the gradient takes one product for each part of
+each layer. Metal does not tell a host how many threads its device runs at
+once, so a scan's segments are sized for a fixed room of 16,384 threads,
+and each of its threadgroups is as wide as the largest power of two the
+kernel allows, up to 512.
+
+With `matrix_precision="half"` or `"plain_half"` Metal's spans narrow
+their operands with the same kernels, into the same places, as CUDA's
+([`src/gpu/metal/metal_halves.elisa`](../src/gpu/metal/metal_halves.elisa)).
+Metal Performance Shaders fixes a product's scale when the product is
+encoded, before the device has found the operands' powers of two, so each
+product sums at a scale of one and a dispatch then multiplies its result
+by the two inverse powers. Every network's products share the half
+buffer's first regions, so each network's come one after another. Each
+row of a layer's narrowed inputs, and each part of a row of its weights'
+joined halves, is padded with zeros to a multiple of eight halves, which
+the reported memory counts, so that every forward product sums over a
+multiple of eight terms; the zeros add exactly nothing, whatever the
+matrix library does with the tail of a sum. A device that does not allow
+the narrowing kernels 512 threads a threadgroup keeps single precision.
+
+Each call that runs blocks reports the passes it settled on, spans,
+wavefronts or a layer at a time, through an output of its own, which it
+writes whether the call succeeds or not; Python keeps it as the trainer's
+`settled_passes`. Passes settled as wavefronts run a layer at a time where
+the network does not fit a wavefront. The tests read it, so that a test of
+spans fails, rather than passing on other passes, on a host that lacks the
+span kernels or its matrix library.
 
 `run_blocks()` asks for the forward pass alone with a layer recorded. A
 pass a layer at a time and a wavefront write that layer's rates to the
@@ -316,9 +432,29 @@ Gauss-Newton steps it queues the moves Python would otherwise ask for
 between a block's passes: the hold of the gradient, the probe and its
 fold into the factors, the inversion of every network's damped factors
 and the step's products. After an inversion it waits to read what each
-factor reported, and where one was not positive definite it stops before
-that block's step and says so, for Python to invert that network's
-factors and call again from the step.
+factor reported. Where one was not positive definite it inverts that
+network's factors anew with their diagonals raised, as [the Gauss-Newton
+notes](gauss_newton.md#when-a-decomposition-fails) say, and where
+that fails too it stops before that block's step and says so, for Python
+to invert that network's factors and call again from the step.
+
+On Metal `train_sequences()` runs the same loop
+([`src/gpu/metal/metal_sequences.elisa`](../src/gpu/metal/metal_sequences.elisa)),
+and both hosts take what they share, from the buffers a call is handed to
+which Gauss-Newton moves each block takes, from
+[`src/gpu/blocks/sequence_plan.elisa`](../src/gpu/blocks/sequence_plan.elisa).
+Before each block a copy encoder zeroes the neurons' dynamics, and after
+the block's credit another copies each network's losses to a buffer of
+the sequences' own. Without Gauss-Newton steps every block goes into one
+command buffer, and the host waits once. With them a command buffer runs
+up to each inversion: the step of the block the buffer before it inverted
+for, the whole turn of every later block, probes included, and the credit,
+probe and inversions of the next block that inverts. The host
+waits for it, reads the reports, and where one refuses a network's
+factors it inverts them anew, covered, in a buffer of its own, before it
+stops or goes on as on CUDA. A call over kept examples first gathers its
+sequences from them in a buffer of its own, with the kernel CUDA and ROCm
+launch.
 
 Every buffer Python hands the call arrives with its length, as a view,
 and the host checks each against the call before it reads any of them:
@@ -363,77 +499,67 @@ tape by tape and network by network within a tape. A call allocates only
 the tapes it uses: the rates always; the credits where it reverses, whitens
 or sums a gradient, or runs as spans, whose forward pass leaves each
 step's squared failures on the output layer's credits; and the smoothed
-credits where whitening lifts the credits above them. Since the tapes come
-last in that order, what a call leaves for the next one stays where the
-next one reads it, whichever tapes either holds. A call that needs a longer buffer than the last one gets a
-new buffer of zeroes, which takes over everything before the tapes.
+credits where whitening lifts the credits above them. Where a call runs as
+spans and its reverse takes each layer's gradient as soon as it has
+carried the layer's credits down, as plain descent, Adam and Gauss-Newton's
+probes do, no more than two layers' credits are needed at once: the layers
+take turns at two stretches of the tape of credits, each as long as the
+widest layer needs, so a deep network's tape of credits takes about two of
+its layers' room rather than all of them. A span call that only tapes or
+only steps lays its credits out the same way, so that the calls of one
+update keep the buffer at one size. Since the tapes come last in that
+order and the rates come first, what a call leaves for the next one stays
+where the next one reads it, whichever tapes either holds. A call that needs a longer buffer than the last one gets a
+new buffer of zeroes, which takes over everything the last one held, its tapes too, so that a call that
+asks for more tapes than the call before, as a reverse after a call that only taped does, reads what
+that call taped.
 
-For Gauss-Newton a probe reruns the reverse on random output errors over
-the tape already there, drawn by each value's place on its own network's
-tape of rates, so a network probes in a population as it would alone and
-the same way whatever else the buffer holds. The trust region replays every
-network's block at once and keeps or refuses each network's step by that
-network's own loss. On Metal the host reads each network's gradient out and
-writes its step back; it keeps the matrices in NumPy, one pair of factors
-per layer and network, and takes every network's step for a layer in one
-batched product, with the inverted factors kept until a probe or a change
-of damping.
-
-CUDA and ROCm keep the matrices on the device, in a curvature buffer of
-their own ([`src/gpu/newton/`](../src/gpu/newton)), wherever the damping
-floor is at least 0.001; under a smaller floor the single-precision factors
-would not be damped beyond their rounding, and the host takes the products
-as on Metal. Each network's share of the buffer holds every layer's two
-factors, then their damped inverses in the same order, then what a step
-works in: each layer's gradient as a matrix with the biases as one more
-input, held for the step; another being worked on; and a product. A kernel
-copies the gradients from the block buffer to those matrices. The matrix
-library folds a probe's gradient into a layer's factors in two products
-and takes a layer's step in two more; where no layer has more than 128
-neurons or inputs, kernels take them instead, a thread per value and one
-launch for every layer and network, since the matrix library takes longer
-to be asked for so small a product than the product takes. A kernel sums
-each layer's squared
-step, and another writes the step, bounded, back over the gradient in the
-block buffer, where the block's step phase reads it. After a probe or a
-change of damping the inverses are taken anew, and between those nothing
-of the step crosses to the host. The device inverts the factors where they
-lie ([`src/gpu/newton/newton_inverse.elisa`](../src/gpu/newton/newton_inverse.elisa)):
-a kernel sums the trace of each factor over a layer's neurons, and another
-writes the damped factors where the inverses go. One launch then inverts
-every factor of fewer than 256 rows, a block of threads each, by
-Gauss-Jordan elimination, which needs no pivoting since a damped factor is
-positive definite; asking the solver library for so small an inversion
-takes longer than the inversion. The solver takes each larger factor's
-Cholesky decomposition and its inverse in the lower triangle, and a kernel
-mirrors that triangle. Layers in a row that share their sizes keep their
-factors equally far apart, so the solver is asked for all of such a run's
-factors' decompositions at once: ROCm's solver then takes them together,
-which takes less time than one after another, and CUDA's takes them in
-turn; each factor is then inverted from its decomposition on its own. Each
-inversion's reports stay in the curvature buffer, a run of layers' reports
-side by side; where one says a damped factor was not positive definite in
-single precision, the host reads that network's factors, inverts them
-damped in double precision, and writes the inverses back.
-`learner.curvature` reads the factors from the device when it is asked for
-them.
+For Gauss-Newton, [the Gauss-Newton notes](gauss_newton.md) say how a probe
+reruns the reverse, where each backend keeps the curvature, and how the
+device folds the probes into it, steps along it and inverts it.
 
 ## CUDA and ROCm
 
 The CUDA and ROCm backends are written in Elisa and share their host and
 kernels. The host
 ([`src/gpu/gpu_session.elisa`](../src/gpu/gpu_session.elisa),
-[`src/gpu/gpu_copies.elisa`](../src/gpu/gpu_copies.elisa) and
-[`src/gpu/gpu_host.elisa`](../src/gpu/gpu_host.elisa)) reaches the GPU
+[`src/gpu/gpu_copies.elisa`](../src/gpu/gpu_copies.elisa),
+[`src/gpu/gpu_host.elisa`](../src/gpu/gpu_host.elisa) and, for wide layers,
+[`src/gpu/gpu_matrices.elisa`](../src/gpu/gpu_matrices.elisa)) reaches the GPU
 through a `Driver` module: the CUDA driver API, cuBLAS and cuSOLVER
 ([`src/gpu/cuda_driver.elisa`](../src/gpu/cuda_driver.elisa)) for NVIDIA
 GPUs, HIP, hipBLAS and rocSOLVER
-([`src/gpu/hip_driver.elisa`](../src/gpu/hip_driver.elisa)) for AMD GPUs.
+([`src/gpu/hip_driver.elisa`](../src/gpu/hip_driver.elisa), with the
+inversions in [`src/gpu/newton/hip_inverse.elisa`](../src/gpu/newton/hip_inverse.elisa))
+for AMD GPUs.
 [`src/gpu/cuda.elisa`](../src/gpu/cuda.elisa) and
 [`src/gpu/rocm.elisa`](../src/gpu/rocm.elisa) each pair one driver with
 the host. A model opens the GPU its device names, `"cuda:1"` the driver's
 device 1, and `"cuda"` alone device 0; on CUDA it takes that device's
 primary context, which every model on the device shares.
+
+The host queues copies and launches on a trainer's stream and goes on
+while the device runs them. Until the stream has run them, host memory a
+copy fills still holds its old values, and host memory a copy reads must
+not change. So work queued has a type of its own
+([`src/gpu/gpu_queue.elisa`](../src/gpu/gpu_queue.elisa)), queued or
+arrived. Only waiting for the stream turns queued work into arrived work,
+and whatever reads the losses, solver reports or event times that copies
+and launches leave takes the arrived work. The compiler then refuses a
+read before the wait, and since queued work must be used up, it also
+refuses an entry point that returns before waiting. The wait happens
+even after a failure, so a failed chunk's leftover work has drained
+before the trainer is used again.
+
+The solvers that invert the Gauss-Newton step's wide factors work on
+streams of their own, the lanes, which meet the trainer's stream twice in
+every inversion: the lanes start only after the work queued before them,
+and the trainer's stream goes on only once every lane is done. A round of
+the lanes has a type of its own as well
+([`src/gpu/newton/newton_lanes.elisa`](../src/gpu/newton/newton_lanes.elisa)),
+forked or joined. Work goes onto the lanes only with a forked round in
+hand, and a round must be used up, which only a joined round can be, so
+the compiler refuses an inversion that leaves the lanes unjoined.
 
 The kernels ([`src/gpu/gpu_kernels.elisa`](../src/gpu/gpu_kernels.elisa))
 use the standard library's GPU module, so the same source compiles for

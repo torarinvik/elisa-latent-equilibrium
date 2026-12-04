@@ -21,7 +21,8 @@ module BlockStore:
         Makes `store` hold at least `values` values. A new buffer starts as
         zeroes and takes the first `kept` values of the one it replaces, so
         what the networks keep from call to call outlives a longer chunk.
-        The stream has drained when a new buffer takes over.
+        The stream has drained when a new buffer takes over, so the old one
+        is freed only once nothing queued reads it.
         """
         def reserve(store: mutable Buffers::Device[f32]&, stream: uintptr, values: usize, kept: usize) -> i32:
             ensure result != 0 or store.count >= values
@@ -31,8 +32,7 @@ module BlockStore:
                 status: mutable i32 = Driver::allocate(&larger, values * size_of(f32))
                 status <- Driver::zero_async(larger, values * size_of(f32), stream) if status == 0
                 status <- Driver::copy_on_device_async(larger, store.address, smaller(kept, store.count) * size_of(f32), stream) if status == 0 and store.address != 0 and kept > 0
-                status <- Driver::synchronize_stream(stream) if status == 0
-                (status: status, address: larger)
+                (status: Queue::outcome(Queue::waited(Queue::queued(stream, status))), address: larger)
             if filled.status == 0:
                 Buffer::release[f32](store)
                 store.address <- filled.address
@@ -65,19 +65,59 @@ module BlockStore:
                 BlockTable::fill((workspace.staged_table.address.cast[mutable BlockLayout::Layer&] can Unsafe.PointerCast), layers, chunk, plan, squares_offset(chunk))
             Driver::copy_to_device_async(workspace.table.address, workspace.staged_table.address, entries * size_of(BlockLayout::Layer), stream) if status == 0 else status
 
-        # Makes room for the narrowed operands of a span's half-precision products, and for their scales, which start as zeroes.
-        def reserve_halves(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes) -> i32:
-            status: i32 = Buffer::reserve[u16](&trainer.workspace.blocks.halves, SpanHalves::value_count(layers, sizes.networks, chunk.layer_count, sizes.steps * sizes.batch).usize())
-            BlockStore::reserve(&trainer.workspace.blocks.scales, trainer.stream, SpanHalves::scale_count(sizes.networks, chunk.layer_count).usize(), 0) if status == 0 else status
+        """
+        Makes room for the narrowed operands of a span's half-precision
+        products and for their scales, which start as zeroes. Each layer's
+        inputs' high halves go where `plan` asks; where it leaves that to the
+        host, each layer keeps its own where the device has room for them,
+        and else every layer shares one region.
+        """
+        def reserve_halves(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes, plan: BlockHost::Plan) -> i32:
+            status: mutable i32 = reserve_operands(trainer, layers, chunk, sizes, BlockPhases::first_input_halves(plan))
+            status <- reserve_operands(trainer, layers, chunk, sizes, BlockHost::InputHalves.Shared) if status != 0 and plan.input_halves == BlockHost::InputHalves.Fastest
+            reserve_scales(trainer, SpanHalves::scale_count(sizes.networks, chunk.layer_count).usize()) if status == 0 else status
+
+        # Makes the block buffer hold `values` values, keeping its first `kept` (`reserve`); where the device has no room, the half buffer makes way first (`made_way`).
+        def reserve_values(trainer: mutable Host::Trainer&, values: usize, kept: usize) -> i32:
+            status: mutable i32 = reserve(&trainer.workspace.blocks.values, trainer.stream, values, kept)
+            status <- (reserve(&trainer.workspace.blocks.values, trainer.stream, values, kept) if made_way(trainer) else status) if status != 0
+            status
+
+        """
+        Frees the half buffer once nothing queued reads it, so that a
+        reservation the device had no room for may be tried again; whether
+        there was one to free. The half buffer keeps nothing from one call or
+        move to the next, and the next call to need it reserves it anew,
+        sharing each layer's inputs' halves where the plan leaves that open
+        and the device has no room to keep them.
+        """
+        def made_way(trainer: mutable Host::Trainer&) -> bool:
+            return false if trainer.workspace.blocks.halves.address == 0
+            drained: bool = Queue::outcome(Queue::waited(Queue::queued(trainer.stream, 0))) == 0
+            if drained:
+                Buffer::release[u16](&trainer.workspace.blocks.halves)
+            drained
+
+        # Makes the scales buffer hold `values` values, which start as zeroes; a new one has none of the narrowed inverses' powers, so they are no longer current.
+        def reserve_scales(trainer: mutable Host::Trainer&, values: usize) -> i32:
+            trainer.workspace.blocks.inverses.current <- trainer.workspace.blocks.inverses.current and values <= trainer.workspace.blocks.scales.count
+            reserve(&trainer.workspace.blocks.scales, trainer.stream, values, 0)
 
     private:
+        # Makes room for the narrowed operands with each layer's inputs' high halves where `input_halves` says, which the workspace then remembers.
+        def reserve_operands(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes, input_halves: BlockHost::InputHalves) -> i32:
+            requires input_halves != BlockHost::InputHalves.Fastest
+            status: i32 = Buffer::reserve[u16](&trainer.workspace.blocks.halves, HalfPlaces::value_count(layers, sizes.networks, chunk.layer_count, sizes.steps * sizes.batch, HalfPlaces::InputRows.Packed, input_halves).usize())
+            trainer.workspace.blocks.input_halves <- input_halves if status == 0
+            status
+
         def smaller(left: usize, right: usize) -> usize:
             left if left < right else right
 
 module BlockLaunch:
     public:
         # Launches the phases `plan` asks of one block, for every network, in the order a block runs them.
-        def block(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def block(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             kernels: KernelSets::Blocks = trainer.kernels.blocks
             status: mutable i32 = forward_pass(trainer, plan, sizes, call) if BlockPhases::asks(plan, BlockPhases::TAPES) else 0
             status <- reverse_pass(trainer, plan, sizes, call) if status == 0 and BlockPhases::asks(plan, BlockPhases::REVERSE)
@@ -96,26 +136,26 @@ module BlockLaunch:
         layer's weights from a transposed copy, which a thread per weight
         makes first.
         """
-        def forward_pass(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def forward_pass(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             kernels: KernelSets::Blocks = trainer.kernels.blocks
             return SpanLaunch::forward(trainer, plan, sizes, call) if BlockPhases::spans(plan)
             transposed: i32 = BlockStart::spread(trainer, kernels.transpose, sizes.networks * BlockBuffer::weight_count(sizes), call)
             per_sample(trainer, Wavefronts::pass_for(sizes, kernels.forward_wavefront_limit) if plan.feeds_back == 0 and plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime, kernels.forward_wavefront, kernels.forward, sizes, call) if transposed == 0 else transposed
 
         # The reverse: as a span where the settled plan says so, else with a block of threads per sample, as a wavefront where the network fits one and a layer at a time where not.
-        def reverse_pass(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def reverse_pass(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             kernels: KernelSets::Blocks = trainer.kernels.blocks
             return SpanLaunch::reverse(trainer, plan, sizes, call) if BlockPhases::spans(plan)
             per_sample(trainer, Wavefronts::pass_for(sizes, kernels.reverse_wavefront_limit) if plan.passes == BlockHost::Passes.Wavefronts else Wavefronts::Pass.LayerAtATime, kernels.reverse_wavefront, kernels.reverse, sizes, call)
 
         # Launches a pass with a block of threads per sample: the `wavefront` kernel, as wide as `way` says, or the kernel that takes a layer at a time.
-        def per_sample(trainer: Host::Trainer&, way: Wavefronts::Pass, wavefront: uintptr, layered: uintptr, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def per_sample(trainer: Host::Trainer&, way: Wavefronts::Pass, wavefront: uintptr, layered: uintptr, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             match way:
                 Wavefronts::Pass.Wavefront(width): BlockStart::launch(trainer, wavefront, sizes.networks * sizes.batch, width, call)
                 Wavefronts::Pass.LayerAtATime: BlockStart::launch(trainer, layered, sizes.networks * sizes.batch, BlockThreads::SAMPLE, call)
 
         # Every parameter's partial gradients: a span's multiplies where the settled plan says so, else a block of threads per part of each tile.
-        def partial_gradients(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Block) -> i32 can[Unsafe.PointerCast]:
+        def partial_gradients(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> i32 can[Unsafe.PointerCast]:
             return SpanLaunch::gradient(trainer, plan, sizes, call) if BlockPhases::spans(plan)
             BlockStart::launch(trainer, trainer.kernels.blocks.gradient, sizes.networks * sizes.tiles * GradientTiles::PARTS, BlockThreads::TILE_PART, call)
 
@@ -134,21 +174,21 @@ module BlockRun:
         def run(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, inputs: uintptr, signals: uintptr, losses: mutable f32&, trajectory: uintptr) -> i32 can[Unsafe.PointerCast]:
             requires plan.length > 0 and chunk.steps > 0
             sizes: BlockHost::Sizes = BlockBuffer::sizes(layers, chunk, plan)
-            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
-            status <- BlockStore::reserve(&trainer.workspace.blocks.values, trainer.stream, BlockBuffer::value_count(sizes).usize(), BlockBuffer::tapes_start(sizes).usize()) if status == 0
-            status <- BlockStore::reserve_halves(trainer, layers, chunk, sizes) if status == 0 and plan.products == BlockHost::Products.Half and BlockPhases::spans(plan)
-            status <- BlockStore::stage_chunk(trainer, chunk, inputs, signals) if status == 0
-            status <- BlockStore::stage_table(&trainer.workspace.blocks, trainer.stream, layers, chunk, plan) if status == 0
-            status <- zero_losses(trainer, sizes) if status == 0 and BlockPhases::asks(plan, BlockPhases::TAPES)
-            for block in 0..<BlockTable::count(chunk, plan) |status|:
-                status <- BlockLaunch::block(trainer, plan, sizes, BlockTable::call_for(chunk, plan, sizes, block)) if status == 0
-                status <- keep_taped_rates(trainer, layers, chunk, sizes, block, BlockTable::call_for(chunk, plan, sizes, block).steps) if status == 0 and records_from_tapes(chunk, plan)
-            status <- read_losses(trainer, chunk, sizes, losses) if status == 0
-            status <- Driver::copy_to_host(trajectory, Buffer::float_at(&trainer.workspace.chunk, chunk.capture_offset), Plan::capture_count(chunk) * size_of(f32)) if status == 0 and trajectory != 0 and chunk.capture_stride != 0
-            # A failed chunk may leave work queued. Let it drain before reporting.
-            if status != 0:
-                _ = Driver::synchronize_stream(trainer.stream)
-            status
+            arrived: Queue::Work[Arrived] =
+                status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+                # A larger buffer keeps the tapes as well, so that a call asking for more tapes than the one before, as a reverse after a call that only tapes does, reads what that call taped.
+                status <- BlockStore::reserve_values(trainer, BlockBuffer::value_count(sizes).usize(), BlockBuffer::value_count(sizes).usize()) if status == 0
+                status <- BlockStore::reserve_halves(trainer, layers, chunk, sizes, plan) if status == 0 and BlockHost::in_half_precision(plan.products) and BlockPhases::spans(plan)
+                status <- BlockStore::stage_chunk(trainer, chunk, inputs, signals) if status == 0
+                status <- BlockStore::stage_table(&trainer.workspace.blocks, trainer.stream, layers, chunk, plan) if status == 0
+                status <- zero_losses(trainer, sizes) if status == 0 and BlockPhases::asks(plan, BlockPhases::TAPES)
+                for block in 0..<BlockTable::count(chunk, plan) |status|:
+                    status <- BlockLaunch::block(trainer, plan, sizes, BlockTable::call_for(chunk, plan, sizes, block)) if status == 0
+                    status <- keep_taped_rates(trainer, layers, chunk, sizes, block, BlockTable::call_for(chunk, plan, sizes, block).steps) if status == 0 and records_from_tapes(chunk, plan)
+                status <- queue_losses(trainer, sizes) if status == 0
+                Queue::waited(Queue::queued(trainer.stream, status))
+            status: i32 = handed_out(trainer, chunk, sizes, losses, trajectory, &arrived)
+            Queue::finished(move arrived, status)
 
     private:
         # Whether the recorded layer's rates are taken from the tapes: a span tapes them and writes nothing to the chunk buffer.
@@ -173,20 +213,24 @@ module BlockRun:
                 status <- Driver::zero_async(Buffer::float_at(&trainer.workspace.blocks.values, BlockBuffer::losses(sizes, network)), sizes.batch.usize() * size_of(f32), trainer.stream) if status == 0
             status
 
-        """
-        Copies each network's samples' losses behind the chunk's last block,
-        waits for them, and hands out each network's mean squared failure:
-        its samples' losses added in order, over its outputs of every step.
-        """
-        def read_losses(trainer: mutable Host::Trainer&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes, losses: mutable f32&) -> i32 can[Unsafe.PointerCast]:
+        # Queues the copy of each network's samples' losses behind the chunk's last block, into host memory kept for them.
+        def queue_losses(trainer: mutable Host::Trainer&, sizes: BlockHost::Sizes) -> i32:
             status: mutable i32 = Pinned::reserve[f32](&trainer.workspace.blocks.losses, (sizes.networks * sizes.batch).usize())
             for network in 0..<sizes.networks |status|:
                 status <- Driver::copy_to_host_async(trainer.workspace.blocks.losses.address + (network * sizes.batch).usize() * size_of(f32), Buffer::float_at(&trainer.workspace.blocks.values, BlockBuffer::losses(sizes, network)), sizes.batch.usize() * size_of(f32), trainer.stream) if status == 0
-            status <- Driver::synchronize_stream(trainer.stream) if status == 0
-            if status == 0:
-                for network in 0..<sizes.networks |losses|:
-                    losses[network] <- summed(&trainer.workspace.blocks.losses, network * sizes.batch, sizes.batch) / (chunk.signal_stride * chunk.steps).f32()
             status
+
+        """
+        Once the chunk's work has arrived, hands out each network's mean
+        squared failure, its samples' losses added in order over its outputs
+        of every step, and copies the recorded rates out. Returns the work's
+        status where it failed, else that of the copy.
+        """
+        def handed_out(trainer: Host::Trainer&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes, losses: mutable f32&, trajectory: uintptr, arrived: Queue::Work[Arrived]&) -> i32 can[Unsafe.PointerCast]:
+            return Queue::status_of(arrived) if Queue::status_of(arrived) != 0
+            for network in 0..<sizes.networks |losses|:
+                losses[network] <- summed(&trainer.workspace.blocks.losses, network * sizes.batch, sizes.batch) / (chunk.signal_stride * chunk.steps).f32()
+            Driver::copy_to_host(trajectory, Buffer::float_at(&trainer.workspace.chunk, chunk.capture_offset), Plan::capture_count(chunk) * size_of(f32)) if trajectory != 0 and chunk.capture_stride != 0 else 0
 
         # Adds `count` values from value `first` on, in order.
         def summed(values: Buffers::Pinned[f32]&, first: u32, count: u32) -> f32 can[Unsafe.PointerCast]:

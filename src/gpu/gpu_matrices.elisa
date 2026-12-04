@@ -1,0 +1,148 @@
+"""
+The matrix path of the GPU host the CUDA and ROCm backends share: where a
+network's layers are wide, each phase of each layer runs as a matrix
+multiply of the `Driver`'s matrix library, with small kernels of
+`gpu_kernels.elisa` in between, instead of the whole chunk running as one
+cooperative launch.
+"""
+include "./gpu_host.elisa"
+
+module Matrices:
+    public:
+        """
+        Runs each layer's forward pass, feedback and parameter update as matrix
+        multiplies. Row-major `(rows, columns)` buffers are passed to the matrix
+        library as their column-major transposes, so weights are an
+        `inputs x outputs` matrix and per-sample buffers have one sample per
+        column. `events` holds two events per phase of each layer, or is zero
+        when no phase timing was asked for.
+        """
+        def run(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan, events: uintptr) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = Buffer::reserve[f32](&trainer.workspace.sums, plan.batch.usize() * Plan::widest_output(layers, plan))
+            status <- Buffer::reserve[f32](&trainer.workspace.squares, plan.signal_stride.usize() * plan.steps.usize()) if status == 0
+            status <- Buffer::reserve[f32](&trainer.workspace.gradients, Plan::widest_moments(layers, plan)) if status == 0
+            status <- Buffer::reserve[f64](&trainer.workspace.losses, 1 + plan.steps.usize() * (1 + KernelThreads::CHUNK.usize())) if status == 0
+            status <- Driver::zero_async(trainer.workspace.losses.address, size_of(f64), trainer.stream) if status == 0
+            for step in 0..<plan.steps |status|:
+                for index in 0..<plan.layer_count |status|:
+                    status <- layer_step(trainer, Layout::dispatch_for(layers, plan, index, step), plan, step, phase_events(events, plan, index, step)) if status == 0
+            status <- add_losses(trainer, plan) if status == 0 and plan.supervised != 0 and plan.steps != 0
+            status
+
+        # How many phases a layer has: forward, feedback and, when learning, the update.
+        def phase_count(plan: Layout::ChunkPlan) -> u32:
+            3 if plan.eta != 0.0 else 2
+
+    private:
+        # The address of a layer's first event on the first step, else zero.
+        def phase_events(events: uintptr, plan: Layout::ChunkPlan, index: u32, step: u32) -> uintptr:
+            events + (index * phase_count(plan) * 2).usize() * size_of(uintptr) if events != 0 and step == 0 else 0
+
+        # Records event `offset` of a layer when phase timing is on.
+        def mark(trainer: Host::Trainer&, events: uintptr, offset: usize) -> void can[Unsafe.PointerCast]:
+            if events != 0:
+                _ = Driver::record_event((events.cast[uintptr&] can Unsafe.PointerCast)[offset], trainer.stream)
+
+        # Steps one layer at step `step` of the chunk; a supervised layer leaves its squared errors in that step's run.
+        def layer_step(trainer: mutable Host::Trainer&, call: Layout::Dispatch, plan: Layout::ChunkPlan, step: u32, events: uintptr) -> i32 can[Unsafe.PointerCast]:
+            mark(trainer, events, 0)
+            status: mutable i32 = forward(trainer, call, Buffer::float_at(&trainer.workspace.squares, step * plan.signal_stride))
+            mark(trainer, events, 1)
+            mark(trainer, events, 2)
+            # A timed step runs every phase, so that each has a time.
+            status <- feedback(trainer, call) if status == 0 and (events != 0 or Layout::feeds_back(call, step + 1 == plan.steps))
+            mark(trainer, events, 3)
+            if call.eta != 0.0:
+                mark(trainer, events, 4)
+                status <- learn(trainer, call) if status == 0
+                mark(trainer, events, 5)
+            status
+
+        # The device address of a layer's input: the chunk's frames or the previous layer's rates.
+        def presynaptic(trainer: Host::Trainer&, call: Layout::Dispatch) -> uintptr:
+            Buffer::float_at(&trainer.workspace.chunk, call.input) if call.external_input != 0 else Buffer::float_at(&trainer.workspace.state, call.input)
+
+        def multiply_status(status: i32) -> i32:
+            0 if status == 0 else Message::MATRIX_FAILURE
+
+        def forward(trainer: mutable Host::Trainer&, call: Layout::Dispatch, squares: uintptr) -> i32 can[Unsafe.PointerCast]:
+            one: mutable f32 = 1.0
+            zero: mutable f32 = 0.0
+            status: mutable i32 = multiply_status(Driver::multiply(trainer.matrices, Driver::Operation.Transpose, Driver::Operation.Keep, call.layer.outputs.i32(), call.batch.i32(), call.layer.inputs.i32(), (&one).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32(), presynaptic(trainer, call), call.layer.inputs.i32(), (&zero).cast[uintptr], trainer.workspace.sums.address, call.layer.outputs.i32()))
+            status <- advance_layer(trainer, call, squares) if status == 0
+            status
+
+        # Advances the layer's neurons from the sums the multiply wrote; a supervised layer writes its squared errors to `squares`.
+        def advance_layer(trainer: mutable Host::Trainer&, call: Layout::Dispatch, squares: uintptr) -> i32 can[Unsafe.PointerCast]:
+            launch_call: mutable Layout::Dispatch = call
+            step_squares: mutable uintptr = squares
+            Launch::start(trainer, trainer.kernels.advance_layer, Launch::groups(call.batch * call.layer.outputs), KernelThreads::GROUP, (&trainer.workspace.state.address).cast[uintptr], (&trainer.workspace.chunk.address).cast[uintptr], (&trainer.workspace.sums.address).cast[uintptr], (&step_squares).cast[uintptr], (&launch_call).cast[uintptr])
+
+        def feedback(trainer: mutable Host::Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
+            one: mutable f32 = 1.0
+            zero: mutable f32 = 0.0
+            multiply_status(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, call.layer.inputs.i32(), call.batch.i32(), call.layer.outputs.i32(), (&one).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&zero).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.feedback), call.layer.inputs.i32()))
+
+        # Biases update first: they read the same errors and are independent of weights.
+        def learn(trainer: mutable Host::Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
+            return learn_through_moments(trainer, call) if call.layer.descent.velocity != Layout::ABSENT
+            learn_plainly(trainer, call)
+
+        """
+        A layer that keeps moments has each weight's summed gradient written
+        by one matrix multiply, and a kernel then moves every weight through
+        its moments as the single-launch path does.
+        """
+        def learn_through_moments(trainer: mutable Host::Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = learn_bias(trainer, call)
+            status <- sum_weight_gradients(trainer, call) if status == 0
+            status <- step_weights(trainer, call) if status == 0
+            status
+
+        # Writes each weight's gradient, summed over the batch, to the workspace's gradients.
+        def sum_weight_gradients(trainer: mutable Host::Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
+            one: mutable f32 = 1.0
+            zero: mutable f32 = 0.0
+            multiply_status(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Transpose, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&one).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&zero).cast[uintptr], trainer.workspace.gradients.address, call.layer.inputs.i32()))
+
+        def step_weights(trainer: mutable Host::Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
+            launch_call: mutable Layout::Dispatch = call
+            Launch::start(trainer, trainer.kernels.step_weights, Launch::groups(call.layer.inputs * call.layer.outputs), KernelThreads::GROUP, (&trainer.workspace.state.address).cast[uintptr], (&trainer.workspace.gradients.address).cast[uintptr], (&launch_call).cast[uintptr], 0, 0)
+
+        def learn_plainly(trainer: mutable Host::Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
+            # The weights are scaled by `weight_keep` as the gradient is added, which is the weight decay.
+            keep: mutable f32 = call.weight_keep
+            rate: mutable f32 = call.eta / call.batch.f32()
+            status: mutable i32 = learn_bias(trainer, call)
+            status <- multiply_status(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Transpose, call.layer.inputs.i32(), call.layer.outputs.i32(), call.batch.i32(), (&rate).cast[uintptr], presynaptic(trainer, call), call.layer.inputs.i32(), Buffer::float_at(&trainer.workspace.state, call.layer.errors), call.layer.outputs.i32(), (&keep).cast[uintptr], Buffer::float_at(&trainer.workspace.state, call.layer.weights), call.layer.inputs.i32())) if status == 0
+            status
+
+        def learn_bias(trainer: mutable Host::Trainer&, call: Layout::Dispatch) -> i32 can[Unsafe.PointerCast]:
+            launch_call: mutable Layout::Dispatch = call
+            Launch::start(trainer, trainer.kernels.learn_bias, Launch::groups(call.layer.outputs), KernelThreads::GROUP, (&trainer.workspace.state.address).cast[uintptr], (&trainer.workspace.chunk.address).cast[uintptr], (&launch_call).cast[uintptr], 0, 0)
+
+        """
+        Adds the chunk's squared errors to the total in slot zero of `losses`
+        once every step has run: one block per step sums that step's errors,
+        side by side with the other steps, and one thread then adds the steps'
+        sums to the total in order, so the total is what adding them step by
+        step would give.
+        """
+        def add_losses(trainer: mutable Host::Trainer&, plan: Layout::ChunkPlan) -> i32 can[Unsafe.PointerCast]:
+            status: i32 = sum_steps(trainer, plan)
+            status if status != 0 else add_step_sums(trainer, plan)
+
+        # Sums each step's squared errors into the step's slot after the total, one block per step.
+        def sum_steps(trainer: Host::Trainer&, plan: Layout::ChunkPlan) -> i32 can[Unsafe.PointerCast]:
+            requires plan.steps > 0
+            count: mutable u32 = plan.signal_stride
+            step_sums: mutable uintptr = trainer.workspace.losses.address + size_of(f64)
+            shares: mutable uintptr = step_sums + plan.steps.usize() * size_of(f64)
+            Launch::start(trainer, trainer.kernels.sum_step_squares, plan.steps, KernelThreads::CHUNK, (&trainer.workspace.squares.address).cast[uintptr], (&count).cast[uintptr], (&step_sums).cast[uintptr], (&shares).cast[uintptr], 0)
+
+        # Adds the steps' sums to the total in slot zero, step after step.
+        def add_step_sums(trainer: Host::Trainer&, plan: Layout::ChunkPlan) -> i32 can[Unsafe.PointerCast]:
+            step_sums: mutable uintptr = trainer.workspace.losses.address + size_of(f64)
+            steps: mutable u32 = plan.steps
+            total: mutable uintptr = trainer.workspace.losses.address
+            Launch::start(trainer, trainer.kernels.add_step_sums, 1, 1, (&step_sums).cast[uintptr], (&steps).cast[uintptr], (&total).cast[uintptr], 0, 0)

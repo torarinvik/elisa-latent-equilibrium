@@ -1,0 +1,272 @@
+"""
+Inverts symmetric positive-definite device matrices for the `Driver` module
+of AMD GPUs, with rocSOLVER and rocBLAS, the matrix library it is built on.
+
+A matrix is inverted through its Cholesky decomposition L: a solve of
+L W = I inverts L, and the inverse is W transposed times W. The solver
+decomposes a matrix of fewer than `BLOCKS_FROM` rows whole. A larger one
+is taken in diagonal blocks of `BLOCK` rows, the last with the rows left
+over, since the device takes matrix products faster than the solver's
+decomposition of a large matrix:
+
+- L, block by block: the solver decomposes a diagonal block, a triangular
+  solve gives L's columns below it, and a product takes those columns'
+  share off the matrix to their right, which leaves the next diagonal
+  block ready to decompose.
+- W, a solve for each block: the rows of L from the block down, against the
+  identity's columns of that block. W has zeros above the diagonal, so the
+  rows above the block need no solve.
+- W transposed times W, a product for each block: the block's rows of the
+  inverse, up to the block's own columns, summed over W's rows from the
+  block down, since the rows above hold zeros there. That fills the lower
+  triangle; a single block's product fills both.
+
+Each decomposition reports on every matrix, zero for success. A matrix in
+several blocks has a report for each. Read as single-precision values the
+reports are zero or above zero, so the sum of their absolute values is zero
+only where every block's decomposition succeeded, and that sum is what the
+matrix reports.
+
+An inversion works in device memory its caller lends: first what the
+solver's own calls work in; then a row of ones, a zero and a minus one,
+which the calls read as their scales; then the blocks' reports; then the
+scratch, a matrix for each matrix, where W is taken.
+"""
+
+# Whether the calls below read their `scale` and `keep` from host or device memory.
+extern rocblas_set_pointer_mode(handle: uintptr, mode: i32) -> i32
+extern rocblas_get_stream(handle: uintptr, stream: mutable uintptr&) -> i32
+# Copies `count` single-precision device values, each `source_step` values after the one before, to places `destination_step` values apart.
+extern rocblas_scopy(handle: uintptr, count: i32, source: uintptr, source_step: i32, destination: uintptr, destination_step: i32) -> i32
+# Solves A X = scale * B, or X A = scale * B where `side` names the right, for `count` triangular, column-major device matrices A, each taken as `operation` says: matrix `m`'s B, of `rows` by `columns` and `m * solutions_apart` values after `solutions`, is replaced by its X.
+extern rocblas_strsm_strided_batched(handle: uintptr, side: i32, triangle: i32, operation: i32, diagonal: i32, rows: i32, columns: i32, scale: uintptr, matrices: uintptr, stride: i32, apart: i64, solutions: uintptr, solutions_stride: i32, solutions_apart: i64, count: i32) -> i32
+# result <- scale * left * right + keep * result for `count` column-major products, each operand taken as its operation says.
+extern rocblas_sgemm_strided_batched(handle: uintptr, left_operation: i32, right_operation: i32, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, left_apart: i64, right: uintptr, right_stride: i32, right_apart: i64, keep: uintptr, result: uintptr, result_stride: i32, result_apart: i64, count: i32) -> i32
+# The sum of the absolute values of `count` values `step` apart, for each of `runs` runs that start `apart` values after one another; run `r`'s sum is left as value `r` of `sums`.
+extern rocblas_sasum_strided_batched(handle: uintptr, count: i32, values: uintptr, step: i32, apart: i64, runs: i32, sums: uintptr) -> i32
+# Between the two, a call of the solver or the matrix library only has the handle note how many bytes of device memory it would work in; `bytes` is the most any call noted.
+extern rocblas_start_device_memory_size_query(handle: uintptr) -> i32
+extern rocblas_stop_device_memory_size_query(handle: uintptr, bytes: mutable usize&) -> i32
+# Has the solver work in the caller's `bytes` bytes of device memory at `address`, where it would else allocate its own in every call.
+extern rocblas_set_workspace(handle: uintptr, address: uintptr, bytes: usize) -> i32
+# The Cholesky decompositions of `count` symmetric positive-definite, column-major device matrices of `size` rows in one triangle, matrix `m` starting `m * apart` values after `matrices`. `reports` is the device address of `count` 32-bit integers, a matrix's zero after a success.
+extern rocsolver_spotrf_strided_batched(handle: uintptr, triangle: i32, size: i32, matrices: uintptr, stride: i32, apart: i64, reports: uintptr, count: i32) -> i32
+
+module HipInversion:
+    public:
+        # `count` column-major device matrices of `size` rows each: the first starts at device address `first`, a column lies `stride` values after the one before, which is more than `size` for a diagonal block of a larger matrix, and a matrix `apart` values after the one before.
+        struct Matrices:
+            first: uintptr
+            size: i32
+            stride: i32
+            apart: i64
+            count: i32
+
+        # Where an inversion leaves its reports, a 32-bit value for each matrix and zero for success: whether every decomposition succeeded, and whether what followed did.
+        struct Reports:
+            decompositions: uintptr
+            inversions: uintptr
+
+        """
+        Leaves in `bytes` how many bytes of device memory `inverted` works
+        in for `matrices`. The solver and the matrix library are asked for
+        every decomposition and solve of the inversion, and for the sum of
+        the reports where there are several blocks, while the handle only
+        notes how much device memory each would work in, so no matrix is
+        read and no report written; the inversion's own room comes on top.
+        """
+        def work(handle: uintptr, matrices: Matrices, bytes: mutable usize&) -> i32:
+            requires matrices.size > 0 and matrices.count > 0
+            asked: i32 =
+                started: i32 = rocblas_start_device_memory_size_query(handle)
+                asked_from_device(handle, matrices) if started == 0 else started
+            stopped: i32 = rocblas_stop_device_memory_size_query(handle, bytes)
+            bytes[0] <- bytes[0] + room_bytes(matrices)
+            asked if asked != 0 else stopped
+
+        """
+        Replaces each of the symmetric positive-definite matrices by its
+        inverse, at least in the lower triangle, on the stream of `handle`,
+        the solver's matrix library, in the `work_bytes` bytes of device
+        memory at `work`, which are at least what `work` leaves for the
+        matrices. A matrix's decomposition report is zero where every
+        block's decomposition succeeded; the inversions report success
+        always, since neither a solve nor a product has a failure of its
+        own.
+        """
+        def inverted(handle: uintptr, matrices: Matrices, work: uintptr, work_bytes: usize, reports: Reports) -> i32:
+            requires matrices.size > 0 and matrices.count > 0
+            stream: mutable uintptr = 0
+            taken: i32 =
+                prepared: i32 =
+                    found: i32 =
+                        lent: i32 = rocblas_set_workspace(handle, work, work_bytes - room_bytes(matrices))
+                        rocblas_get_stream(handle, &stream) if lent == 0 else lent
+                    numbers_written(matrices, room_at(matrices, work + work_bytes, stream)) if found == 0 else found
+                taken_from_device(handle, matrices, room_at(matrices, work + work_bytes, stream), reports.decompositions) if prepared == 0 else prepared
+            hipMemsetD8Async(reports.inversions, 0, matrices.count.usize() * size_of(i32), stream) if taken == 0 else taken
+
+    private:
+        # The rows of a diagonal block of a matrix taken in blocks, each decomposed by the solver on its own. With fewer rows a block the solver's calls outweigh what the products save.
+        const BLOCK: i32 = 512
+
+        # The fewest rows of a matrix taken in blocks: four blocks' rows. A matrix of fewer rows is decomposed whole, since in two or three blocks it saves little time, and decomposed whole it keeps the solver's own rounding.
+        const BLOCKS_FROM: i32 = 2048
+
+        # The device memory an inversion works in beside the solver's own: a row of ones, whose first is the calls' scale of one; a zero; a minus one; the blocks' reports, block after block; the scratch; and the stream the room is written on.
+        struct Room:
+            ones: uintptr
+            zero: uintptr
+            minus_one: uintptr
+            reports: uintptr
+            scratch: uintptr
+            stream: uintptr
+
+        # A diagonal block of the matrices: the row and column it starts at, its rows, and how many rows lie under it.
+        struct Part:
+            start: i32
+            rows: i32
+            under: i32
+
+        # How many diagonal blocks a matrix of `size` rows is taken in.
+        def parts(size: i32) -> i32:
+            requires size > 0
+            size / BLOCK if size >= BLOCKS_FROM else 1
+
+        # Diagonal block `part` of a matrix of `size` rows: the last block takes the rows left over.
+        def part_of(size: i32, part: i32) -> Part:
+            requires part >= 0 and part < parts(size)
+            rows: i32 = BLOCK if part + 1 < parts(size) else size - part * BLOCK
+            Part{start: part * BLOCK, rows: rows, under: size - part * BLOCK - rows}
+
+        # The device address of the first matrix's value in row `row` and column `column`.
+        def at(matrices: Matrices, row: i32, column: i32) -> uintptr:
+            matrices.first + (row.usize() + column.usize() * matrices.stride.usize()) * size_of(f32)
+
+        # The device address of the value in row `row` and column `column` of the first matrix's scratch, whose columns lie the matrix's rows apart.
+        def in_scratch(matrices: Matrices, room: Room, row: i32, column: i32) -> uintptr:
+            room.scratch + (row.usize() + column.usize() * matrices.size.usize()) * size_of(f32)
+
+        # How many values a matrix's scratch holds, and so how far apart the matrices' scratches lie.
+        def scratch_values(matrices: Matrices) -> i64:
+            matrices.size.i64() * matrices.size.i64()
+
+        # The room for `matrices`, which ends at device address `end` and is written on `stream`.
+        def room_at(matrices: Matrices, end: uintptr, stream: uintptr) -> Room:
+            ones: uintptr = end - room_bytes(matrices)
+            zero: uintptr = ones + matrices.size.usize() * size_of(f32)
+            reports: uintptr = zero + 2 * size_of(f32)
+            Room{ones: ones, zero: zero, minus_one: zero + size_of(f32), reports: reports, scratch: reports + reports_bytes(matrices), stream: stream}
+
+        # The bytes of the room for `matrices`: its ones, zero and minus one, the blocks' reports, and the scratch.
+        def room_bytes(matrices: Matrices) -> usize:
+            (matrices.size.usize() + 2) * size_of(f32) + reports_bytes(matrices) + matrices.count.usize() * scratch_values(matrices).usize() * size_of(f32)
+
+        # The bytes of every block's report on every matrix.
+        def reports_bytes(matrices: Matrices) -> usize:
+            parts(matrices.size).usize() * matrices.count.usize() * size_of(i32)
+
+        # Where the decomposition of diagonal block `part` reports: at `reports` itself where the matrices are one block, else at the block's place in the room.
+        def report_of(matrices: Matrices, room: Room, reports: uintptr, part: i32) -> uintptr:
+            reports if parts(matrices.size) == 1 else room.reports + part.usize() * matrices.count.usize() * size_of(i32)
+
+        # Writes the room's row of ones, its zero and its minus one.
+        def numbers_written(matrices: Matrices, room: Room) -> i32:
+            emptied: i32 =
+                ones: i32 = hipMemsetD32Async(room.ones, Bits::ONE, matrices.size.usize(), room.stream)
+                hipMemsetD32Async(room.zero, 0, 1, room.stream) if ones == 0 else ones
+            hipMemsetD32Async(room.minus_one, Bits::MINUS_ONE, 1, room.stream) if emptied == 0 else emptied
+
+        # The inversion with the scales read from the room, which is device memory; the handle reads such numbers from host memory again afterwards.
+        def taken_from_device(handle: uintptr, matrices: Matrices, room: Room, reports: uintptr) -> i32:
+            taken: i32 =
+                status: i32 = rocblas_set_pointer_mode(handle, Library::DEVICE)
+                reported(handle, matrices, room, reports) if status == 0 else status
+            restored: i32 = rocblas_set_pointer_mode(handle, Library::HOST)
+            taken if taken != 0 else restored
+
+        # Inverts the matrices and leaves each one's report at `reports`: its one block's own, or the sum of its blocks' absolute values.
+        def reported(handle: uintptr, matrices: Matrices, room: Room, reports: uintptr) -> i32:
+            multiplied: i32 = inverted_by_blocks(handle, matrices, room, reports)
+            rocblas_sasum_strided_batched(handle, parts(matrices.size), room.reports, matrices.count, 1, matrices.count, reports) if multiplied == 0 and parts(matrices.size) > 1 else multiplied
+
+        # The inverses where the matrices lay: the decompositions L, their inverses W in the scratch, and W transposed times W.
+        def inverted_by_blocks(handle: uintptr, matrices: Matrices, room: Room, reports: uintptr) -> i32:
+            solved: i32 =
+                decomposed: i32 = decomposed_by_blocks(handle, matrices, room, reports)
+                triangles_inverted(handle, matrices, room) if decomposed == 0 else decomposed
+            squared(handle, matrices, room) if solved == 0 else solved
+
+        # The decompositions L, block by block: the solver decomposes a diagonal block, a solve gives L's columns below it, and a product takes them off the matrix to their right.
+        def decomposed_by_blocks(handle: uintptr, matrices: Matrices, room: Room, reports: uintptr) -> i32:
+            for place in 0..<parts(matrices.size) |status: i32 = 0| -> status:
+                part: Part = part_of(matrices.size, place)
+                status <- rocsolver_spotrf_strided_batched(handle, Library::LOWER, part.rows, at(matrices, part.start, part.start), matrices.stride, matrices.apart, report_of(matrices, room, reports, place), matrices.count) if status == 0
+                status <- rocblas_strsm_strided_batched(handle, Library::RIGHT, Library::LOWER, Library::TRANSPOSE, Library::NOT_UNIT, part.under, part.rows, room.ones, at(matrices, part.start, part.start), matrices.stride, matrices.apart, at(matrices, part.start + part.rows, part.start), matrices.stride, matrices.apart, matrices.count) if status == 0 and part.under > 0
+                status <- rocblas_sgemm_strided_batched(handle, Library::KEEP, Library::TRANSPOSE, part.under, part.under, part.rows, room.minus_one, at(matrices, part.start + part.rows, part.start), matrices.stride, matrices.apart, at(matrices, part.start + part.rows, part.start), matrices.stride, matrices.apart, room.ones, at(matrices, part.start + part.rows, part.start + part.rows), matrices.stride, matrices.apart, matrices.count) if status == 0 and part.under > 0
+
+        # W, the decompositions' inverses, in the scratch: identities there, then for each diagonal block a solve of L's rows from that block down against the identity's columns of the block.
+        def triangles_inverted(handle: uintptr, matrices: Matrices, room: Room) -> i32:
+            written: i32 = identities_written(handle, matrices, room)
+            for place in 0..<parts(matrices.size) |status: i32 = written| -> status:
+                part: Part = part_of(matrices.size, place)
+                status <- rocblas_strsm_strided_batched(handle, Library::LEFT, Library::LOWER, Library::KEEP, Library::NOT_UNIT, part.rows + part.under, part.rows, room.ones, at(matrices, part.start, part.start), matrices.stride, matrices.apart, in_scratch(matrices, room, part.start, part.start), matrices.size, scratch_values(matrices), matrices.count) if status == 0
+
+        # W transposed times W where each matrix lay: for each diagonal block, its rows of the inverse up to its own columns, summed over W's rows from the block down.
+        def squared(handle: uintptr, matrices: Matrices, room: Room) -> i32:
+            for place in 0..<parts(matrices.size) |status: i32 = 0| -> status:
+                part: Part = part_of(matrices.size, place)
+                status <- rocblas_sgemm_strided_batched(handle, Library::TRANSPOSE, Library::KEEP, part.rows, part.start + part.rows, part.rows + part.under, room.ones, in_scratch(matrices, room, part.start, part.start), matrices.size, scratch_values(matrices), in_scratch(matrices, room, part.start, 0), matrices.size, scratch_values(matrices), room.zero, at(matrices, part.start, 0), matrices.stride, matrices.apart, matrices.count) if status == 0
+
+        # An identity for each matrix in the scratch: zeros, then the row of ones copied onto each diagonal.
+        def identities_written(handle: uintptr, matrices: Matrices, room: Room) -> i32:
+            matrix_bytes: usize = scratch_values(matrices).usize() * size_of(f32)
+            cleared: i32 = hipMemsetD8Async(room.scratch, 0, matrices.count.usize() * matrix_bytes, room.stream)
+            for matrix in 0..<matrices.count.usize() |status: i32 = cleared| -> status:
+                status <- rocblas_scopy(handle, matrices.size, room.ones, 1, room.scratch + matrix * matrix_bytes, matrices.size + 1) if status == 0
+
+        # Asks for the inversion's decompositions, solves and sum while the handle only notes their work; zero where it noted them all. Their numbers are named as device memory, as in the inversion itself: the matrix library reads a host scale when it is called, also when it only notes the work.
+        def asked_from_device(handle: uintptr, matrices: Matrices) -> i32:
+            asked: bool =
+                status: i32 = rocblas_set_pointer_mode(handle, Library::DEVICE)
+                status == 0 and blocks_noted(handle, matrices) and sum_noted(handle, matrices)
+            restored: i32 = rocblas_set_pointer_mode(handle, Library::HOST)
+            0 if asked and restored == 0 else WorkQuery::FAILED
+
+        # Whether the handle noted the decomposition and the two solves of every diagonal block; a solve under the last block has no rows and is not asked for.
+        def blocks_noted(handle: uintptr, matrices: Matrices) -> bool:
+            for place in 0..<parts(matrices.size) |all: bool = true| -> all:
+                part: Part = part_of(matrices.size, place)
+                all <- all and noted(rocsolver_spotrf_strided_batched(handle, Library::LOWER, part.rows, matrices.first, matrices.stride, matrices.apart, matrices.first, matrices.count))
+                all <- all and (part.under == 0 or noted(rocblas_strsm_strided_batched(handle, Library::RIGHT, Library::LOWER, Library::TRANSPOSE, Library::NOT_UNIT, part.under, part.rows, matrices.first, matrices.first, matrices.stride, matrices.apart, matrices.first, matrices.stride, matrices.apart, matrices.count)))
+                all <- all and noted(rocblas_strsm_strided_batched(handle, Library::LEFT, Library::LOWER, Library::KEEP, Library::NOT_UNIT, part.rows + part.under, part.rows, matrices.first, matrices.first, matrices.stride, matrices.apart, matrices.first, matrices.size, scratch_values(matrices), matrices.count))
+
+        # Whether the handle noted the sum of the blocks' reports, which matrices of one block do not take.
+        def sum_noted(handle: uintptr, matrices: Matrices) -> bool:
+            parts(matrices.size) == 1 or noted(rocblas_sasum_strided_batched(handle, parts(matrices.size), matrices.first, matrices.count, 1, matrices.count, matrices.first))
+
+        # Whether the answer `status` says the handle noted a call's work.
+        def noted(status: i32) -> bool:
+            status == WorkQuery::INCREASED or status == WorkQuery::UNCHANGED
+
+        # What a call answers while its handle only notes the work it takes: that the noted size grew, or that it stayed. `FAILED` is the matrix library's number for a failure of its own, given where a call answered otherwise.
+        const module WorkQuery:
+            INCREASED: i32 = 9
+            UNCHANGED: i32 = 10
+            FAILED: i32 = 6
+
+        # The matrix library's and the solver's numbers: an operand as it stands or transposed, a matrix's lower triangle, a triangular matrix whose diagonal is stored, a solve with the matrix on the left or on the right of the unknown, and scales read from host or from device memory.
+        const module Library:
+            KEEP: i32 = 111
+            TRANSPOSE: i32 = 112
+            LOWER: i32 = 122
+            NOT_UNIT: i32 = 131
+            LEFT: i32 = 141
+            RIGHT: i32 = 142
+            HOST: i32 = 0
+            DEVICE: i32 = 1
+
+        # The bits of a single-precision one and of a minus one.
+        const module Bits:
+            ONE: i32 = 1065353216
+            MINUS_ONE: i32 = -1082130432

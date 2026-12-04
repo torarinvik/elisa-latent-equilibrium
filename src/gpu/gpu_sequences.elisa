@@ -7,116 +7,33 @@ the caller names, its neurons' dynamics, are zeroed before it, as
 block's own share, so a schedule over the sequences needs no call of its
 own, and Adam counts each block as a step, as it counts a chunk's blocks.
 Each block's losses are copied out behind it, and the host waits once, at
-the end, so the host's work does not grow with the sequences.
+the end, so the host's work does not grow with the sequences. What this
+host shares with Metal's, from what a call is handed to which moves each
+block takes, lies in `blocks/sequence_plan.elisa`.
 
 A call with Gauss-Newton steps runs their moves between a block's phases
 on the device: the block's credit, the hold of its gradient, a probe every
 `probe_every` blocks folded into the factors, the inversion of every
-network's damped factors after a probe, the step's products, and the
-block's step. The host waits after an inversion to read what it reported:
-where a network's damped factor proved not positive definite, the call
-stops before that block's step and says so, and the caller inverts that
-network's factors on the host and goes on from the step.
+network's damped factors after the probes the schedule inverts after, the
+step's products, and the block's step. The host waits after an inversion
+to read what it reported: where a network's damped factor proved not
+positive definite, the call stops before that block's step and says so,
+and the caller inverts that network's factors on the host and goes on from
+the step.
 """
 include "./gpu_blocks.elisa"
 include "./newton/newton_host.elisa"
 include "./blocks/block_examples.elisa"
-
-module Sequences:
-    public:
-        """
-        Examples kept on the device that a call gathers its sequences from:
-        the device addresses of their frames and targets, how many examples
-        there are, and, sequence by sequence, the number of each sample's
-        example. An example's steps are a sequence's. A call whose
-        `batches` are empty gathers nothing.
-        """
-        struct Kept:
-            inputs: uintptr
-            targets: uintptr
-            examples: u32
-            batches: view[u32]
-
-        """
-        What the host hands a call besides the layers, each with its length:
-        the chunk's frames and signals, empty where the call gathers them
-        from `kept` examples; each block's share of the learning rate; the
-        ranges of the model state a fresh state zeroes, as pairs of first
-        value and count; and each network's damping relative to its mean
-        curvature.
-        """
-        struct Given:
-            inputs: view[f32]
-            signals: view[f32]
-            shares: view[f32]
-            ranges: view[u32]
-            dampings: view[f32]
-            kept: Kept
-
-        # What a call hands back: each block's mean squared failure for each network, block by block, and what the call came to.
-        struct Found:
-            losses: mutable view[f32]
-            outcome: mutable Outcome
-
-        """
-        What a call's Gauss-Newton steps follow; a `probe_every` of zero
-        asks for none. A probe comes every `probe_every` blocks, counted
-        from the first block of the first call: `blocks_before` blocks come
-        before this call's first block, and earlier calls drew
-        `probes_before` probes. Each probe
-        draws its noise from `seed` plus the probes drawn so far, this one
-        included, and its factors keep `decay` of themselves. A layer's step
-        is bounded to a root mean square of `bound`, zero for none. `stale`
-        says the inverses need taking before the first block's step even
-        without a probe, and `resumes` that the first block starts at its
-        step, an earlier call having taken its credit and its inverses.
-        """
-        struct Schedule:
-            probe_every: u32
-            blocks_before: u32
-            probes_before: u32
-            seed: u32
-            decay: f32
-            bound: f32
-            stale: u32
-            resumes: u32
-
-        # What a call came to: the blocks it took to their step, the probes it drew, and whether it stopped before the step of the block after those, where a network's damped factor proved not positive definite.
-        struct Outcome:
-            blocks: u32
-            probes: u32
-            refused: u32
-
-        # How far a call has come: the status of its last move, and its outcome so far.
-        struct Taken:
-            status: i32
-            outcome: Outcome
-
-        # One block's turn: the chunk, the plan of its credit, or of its whole work where it takes no Gauss-Newton step, the sizes of the block buffer, and the block's place in the chunk.
-        struct Turn:
-            chunk: Layout::ChunkPlan
-            plan: BlockHost::Plan
-            sizes: BlockHost::Sizes
-            block: u32
+include "./blocks/sequence_plan.elisa"
 
 module SequenceBlocks:
     public:
         # A block's work from a fresh state, as `turn.plan` asks, with its losses kept.
         def taped(trainer: Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = freshened(trainer, given)
-            status <- BlockLaunch::block(trainer, turn.plan, turn.sizes, call_of(turn, turn.plan)) if status == 0
+            status <- BlockLaunch::block(trainer, turn.plan, turn.sizes, SequenceMoves::call_of(turn, turn.plan)) if status == 0
             status <- kept_losses(trainer, turn.sizes, turn.block) if status == 0
             status
-
-        """
-        What the kernels are told of the turn's block under `plan`: what a
-        call of its own would tell them of its first block, so a probe draws
-        the noise that call would draw. A sequence starts from a fresh state
-        at the zero boundary, which reads no gains, so none are fitted.
-        """
-        def call_of(turn: Sequences::Turn, plan: BlockHost::Plan) -> BlockLayout::Block:
-            own: BlockLayout::Block = BlockTable::call_for(turn.chunk, plan, turn.sizes, turn.block)
-            BlockLayout::Block{..own, key: Noise::key(plan.seed, 0, turn.chunk.layer_count), learns_gains: 0}
 
     private:
         # Zeroes the ranges of the model state that `given` names.
@@ -133,31 +50,22 @@ module SequenceBlocks:
 """
 A block's Gauss-Newton moves. A resumed first block starts at its step;
 any other takes its credit and holds its gradient, draws a probe where the
-schedule says so, and inverts every network's damped factors after a probe
-or where the inverses are stale, before its step.
+schedule says so, and inverts every network's damped factors where the
+schedule says so after a probe, or where the inverses are stale, before its
+step.
 """
 module NewtonTurns:
     public:
         def taken(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule, outcome: Sequences::Outcome) -> Sequences::Taken can[Unsafe.PointerCast]:
-            moved(trainer, turn, given, schedule, outcome, moves_of(schedule, turn.block))
+            moved(trainer, turn, given, schedule, outcome, SequenceMoves::moves_of(schedule, turn.block))
 
     private:
-        # Which of its moves a block takes: none before its step where it is the resumed first block; a probe; an inversion.
-        struct Moves:
-            resumed: bool
-            probing: bool
-            inverting: bool
-
-        def moves_of(schedule: Sequences::Schedule, block: u32) -> Moves:
-            resumed: bool = schedule.resumes != 0 and block == 0
-            Moves{resumed: resumed, probing: not resumed and (schedule.blocks_before + block) % schedule.probe_every == 0, inverting: not resumed and ((schedule.blocks_before + block) % schedule.probe_every == 0 or (schedule.stale != 0 and block == 0))}
-
         # The block's `moves`, then its step unless an inversion was refused.
-        def moved(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule, outcome: Sequences::Outcome, moves: Moves) -> Sequences::Taken can[Unsafe.PointerCast]:
+        def moved(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule, outcome: Sequences::Outcome, moves: SequenceMoves::Moves) -> Sequences::Taken can[Unsafe.PointerCast]:
             probes: u32 = outcome.probes + (1 if moves.probing else 0)
             status: mutable i32 = 0 if moves.resumed else credited(trainer, turn, given)
             status <- probed(trainer, turn, schedule, schedule.probes_before + probes) if status == 0 and moves.probing
-            status <- inverted(trainer, turn, given, 1.0 - power(schedule.decay, schedule.probes_before + probes)) if status == 0 and moves.inverting
+            status <- inverted(trainer, turn, given, Inversion{correction: SequenceMoves::correction(schedule, probes), block: schedule.block}) if status == 0 and moves.inverting
             refused: bool = status == 0 and moves.inverting and any_refused(trainer, turn)
             status <- stepped(trainer, turn, schedule) if status == 0 and not refused
             Sequences::Taken{status: status, outcome: Sequences::Outcome{blocks: outcome.blocks + (1 if status == 0 and not refused else 0), probes: probes, refused: 1 if refused else 0}}
@@ -171,20 +79,47 @@ module NewtonTurns:
         # A probe of the block's reverse on noise from the schedule's seed and the probes drawn so far, `drawn` of them with this one, folded into every network's factors.
         def probed(trainer: mutable Host::Trainer&, turn: Sequences::Turn, schedule: Sequences::Schedule, drawn: u32) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 =
-                probe: BlockHost::Plan = BlockHost::Plan{..turn.plan, phases: BlockPhases::REVERSE | BlockPhases::GRADIENT, probing: 1, seed: ((schedule.seed.u64() + drawn.u64()) % SEEDS).u32()}
-                BlockLaunch::block(trainer, probe, turn.sizes, SequenceBlocks::call_of(turn, probe))
-            status <- Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Fold(decay: schedule.decay)) if status == 0
+                probe: BlockHost::Plan = SequenceMoves::probe_plan(turn.plan, schedule, drawn)
+                BlockLaunch::block(trainer, probe, turn.sizes, SequenceMoves::call_of(turn, probe))
+            status <- Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Fold(decay: schedule.decay, products: turn.plan.products, block: schedule.block)) if status == 0
             status
 
-        # Inverts every network's damped factors, under its own damping, their running means at `correction` of their final weight.
-        def inverted(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, correction: f32) -> i32 can[Unsafe.PointerCast]:
-            for network in 0..<turn.sizes.networks |status: i32 = 0| -> status:
-                status <- Newton::invert(trainer, Newton::inversion_for(trainer, turn.sizes.networks, turn.chunk.layer_count, network, given.dampings[network.usize()], correction)) if status == 0
+        # How a block's inversions take the networks' factors: their running means at `correction` of their final weight, each factor kept as diagonal blocks of about `block` rows, or whole where that is zero.
+        struct Inversion:
+            correction: f32
+            block: u32
 
-        # Whether an inversion's reports say a network's damped factor was not positive definite; the host waits for the reports, and a failed read counts as a refusal, so the caller inverts on the host.
-        def any_refused(trainer: mutable Host::Trainer&, turn: Sequences::Turn) -> bool can[Unsafe.PointerCast]:
-            call: NewtonLayout::Call = Newton::call_for(trainer, turn.sizes.networks, turn.chunk.layer_count)
-            read_reports(trainer, call) != 0 or Newton::refused(trainer, call.networks * NewtonStatuses::A_LAYER * call.layer_count)
+        """
+        Inverts every network's damped factors, under its own damping, as
+        `inversion` says, and reads what the inversions reported to the
+        host. Where the reports refuse a network's factors, it inverts them
+        anew with their diagonals raised by the cover `NewtonLayout::covered`
+        names and reads the reports again.
+        """
+        def inverted(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion) -> i32 can[Unsafe.PointerCast]:
+            status: mutable i32 = attempted(trainer, turn, given, inversion, Attempt.First)
+            status <- attempted(trainer, turn, given, inversion, Attempt.Anew) if status == 0 and any_refused(trainer, turn)
+            status
+
+        # Which inversion of the block's factors the host takes: every network's first, then anew, covered, each network's the reports refused.
+        enum Attempt:
+            First
+            Anew
+
+        # Inverts the damped factors of the networks that `attempt` names, then reads every network's reports to the host.
+        def attempted(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion, attempt: Attempt) -> i32 can[Unsafe.PointerCast]:
+            inverting: i32 =
+                each: u32 = NewtonStatuses::A_LAYER * turn.chunk.layer_count
+                for network in 0..<turn.sizes.networks |status: i32 = 0| -> status:
+                    call: NewtonLayout::Call = Newton::inversion_for(trainer, turn.sizes.networks, turn.chunk.layer_count, network, given.dampings[network.usize()], inversion.correction, inversion.block)
+                    match attempt:
+                        Attempt.First: status <- Newton::invert(trainer, call) if status == 0
+                        Attempt.Anew: status <- Newton::invert(trainer, NewtonLayout::covered(call)) if status == 0 and Newton::refused(trainer, network * each, each)
+            read_reports(trainer, Newton::call_for(trainer, turn.sizes.networks, turn.chunk.layer_count)) if inverting == 0 else inverting
+
+        # Whether the reports of the block's inversions, as the host last read them, say a network's damped factor was not positive definite.
+        def any_refused(trainer: Host::Trainer&, turn: Sequences::Turn) -> bool can[Unsafe.PointerCast]:
+            Newton::refused(trainer, 0, turn.sizes.networks * NewtonStatuses::A_LAYER * turn.chunk.layer_count)
 
         # Copies what every network's inversions reported to the host and waits for it; each network's reports lie at the end of its share of the curvature buffer.
         def read_reports(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> i32:
@@ -193,21 +128,13 @@ module NewtonTurns:
                 reserved: i32 = Pinned::reserve[u32](&trainer.workspace.blocks.reports, (call.networks * each).usize())
                 for network in 0..<call.networks |status: i32 = reserved| -> status:
                     status <- Driver::copy_to_host_async(trainer.workspace.blocks.reports.address + (network * each).usize() * size_of(u32), Buffer::float_at(&trainer.workspace.blocks.curvature, NewtonLayout::statuses(call, network)), each.usize() * size_of(u32), trainer.stream) if status == 0
-            Driver::synchronize_stream(trainer.stream) if copied == 0 else copied
+            Queue::outcome(Queue::waited(Queue::queued(trainer.stream, copied)))
 
         # The step's products and its bound, then the block's step.
         def stepped(trainer: mutable Host::Trainer&, turn: Sequences::Turn, schedule: Sequences::Schedule) -> i32 can[Unsafe.PointerCast]:
-            multiplied: i32 = Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Step(bound: schedule.bound))
-            step: BlockHost::Plan = BlockHost::Plan{..turn.plan, phases: BlockPhases::STEP}
-            BlockLaunch::block(trainer, step, turn.sizes, SequenceBlocks::call_of(turn, step)) if multiplied == 0 else multiplied
-
-        # How many seeds a probe may draw its noise from; a seed past the last wraps around to the first.
-        const SEEDS: u64 = 4294967296
-
-        # `factor` raised to the power `count`.
-        def power(factor: f32, count: u32) -> f32:
-            for taken in 0..<count |raised: f32 = 1.0| -> raised:
-                raised <- raised * factor
+            multiplied: i32 = Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Step(bound: schedule.bound, products: turn.plan.products, block: schedule.block))
+            step: BlockHost::Plan = SequenceMoves::step_plan(turn.plan)
+            BlockLaunch::block(trainer, step, turn.sizes, SequenceMoves::call_of(turn, step)) if multiplied == 0 else multiplied
 
 module SequenceRun:
     public:
@@ -224,15 +151,17 @@ module SequenceRun:
                 for block in 0..<chunk.steps / plan.length |progress: Sequences::Taken = Sequences::Taken{status: started, outcome: Sequences::Outcome{blocks: 0, probes: 0, refused: 0}}| -> progress:
                     progress <- next(trainer, Sequences::Turn{chunk: chunk, plan: plan, sizes: sizes, block: block}, given, schedule, progress.outcome) if progress.status == 0 and progress.outcome.refused == 0
             found.outcome <- taken.outcome
-            drained(trainer, read_losses(trainer, chunk, plan, found) if taken.status == 0 else taken.status)
+            arrived: Queue::Work[Arrived] = Queue::waited(Queue::queued(trainer.stream, taken.status))
+            status: i32 = read_losses(trainer, chunk, plan, found, &arrived)
+            Queue::finished(move arrived, status)
 
     private:
         # The block buffer reserved, with room for half-precision operands where the plan asks for them, the chunk staged or gathered and the table staged, and room for every block's losses, the losses starting at zero.
         def prepared(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, given: Sequences::Given) -> i32 can[Unsafe.PointerCast]:
             sizes: BlockHost::Sizes = BlockBuffer::sizes(layers, chunk, plan)
             status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
-            status <- BlockStore::reserve(&trainer.workspace.blocks.values, trainer.stream, BlockBuffer::value_count(sizes).usize(), BlockBuffer::tapes_start(sizes).usize()) if status == 0
-            status <- BlockStore::reserve_halves(trainer, layers, chunk, sizes) if status == 0 and plan.products == BlockHost::Products.Half and BlockPhases::spans(plan)
+            status <- BlockStore::reserve_values(trainer, BlockBuffer::value_count(sizes).usize(), BlockBuffer::tapes_start(sizes).usize()) if status == 0
+            status <- BlockStore::reserve_halves(trainer, layers, chunk, sizes, plan) if status == 0 and BlockHost::in_half_precision(plan.products) and BlockPhases::spans(plan)
             status <- (gathered(trainer, chunk, plan, given.kept) if given.kept.batches.len != 0 else BlockStore::stage_chunk(trainer, chunk, Views::address(given.inputs), Views::address(given.signals))) if status == 0
             status <- stage_table(trainer, layers, chunk, plan, given.shares) if status == 0
             status <- Pinned::reserve[f32](&trainer.workspace.blocks.losses, (chunk.steps / plan.length * sizes.networks * sizes.batch).usize()) if status == 0
@@ -262,15 +191,8 @@ module SequenceRun:
             status: mutable i32 = Pinned::reserve[BlockLayout::Layer](&trainer.workspace.blocks.staged_table, entries.usize())
             status <- Buffer::reserve[BlockLayout::Layer](&trainer.workspace.blocks.table, entries.usize()) if status == 0
             if status == 0:
-                table: mutable BlockLayout::Layer& = (trainer.workspace.blocks.staged_table.address.cast[mutable BlockLayout::Layer&] can Unsafe.PointerCast)
-                BlockTable::fill(table, layers, chunk, plan, BlockStore::squares_offset(chunk))
-                for entry in 0..<entries |table|:
-                    table[entry] <- shared(table[entry], shares[(entry / (chunk.network_count * chunk.layer_count)).usize()])
+                SequenceTable::fill((trainer.workspace.blocks.staged_table.address.cast[mutable BlockLayout::Layer&] can Unsafe.PointerCast), layers, chunk, plan, BlockStore::squares_offset(chunk), shares)
             Driver::copy_to_device_async(trainer.workspace.blocks.table.address, trainer.workspace.blocks.staged_table.address, entries.usize() * size_of(BlockLayout::Layer), trainer.stream) if status == 0 else status
-
-        # A layer's entry with its learning rate scaled by `share`, and its weight decay with it.
-        def shared(layer: BlockLayout::Layer, share: f32) -> BlockLayout::Layer:
-            BlockLayout::Layer{..layer, call: Layout::Dispatch{..layer.call, eta: layer.call.eta * share, weight_keep: 1.0 - (1.0 - layer.call.weight_keep) * share}}
 
         # The next block's turn: its whole work where the call takes no Gauss-Newton step, else its moves.
         def next(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule, outcome: Sequences::Outcome) -> Sequences::Taken can[Unsafe.PointerCast]:
@@ -278,62 +200,20 @@ module SequenceRun:
             NewtonTurns::taken(trainer, turn, given, schedule, outcome)
 
         """
-        Waits for the losses of every block of the chunk and hands out each
-        block's mean squared failure for each network: its samples' losses
-        added in order, over its outputs of every step.
+        Once the chunk's work has arrived, hands out each block's mean
+        squared failure for each network: its samples' losses added in
+        order, over its outputs of every step. Returns the work's status.
         """
-        def read_losses(trainer: Host::Trainer&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, found: mutable Sequences::Found&) -> i32 can[Unsafe.PointerCast]:
-            status: i32 = Driver::synchronize_stream(trainer.stream)
-            if status == 0:
+        def read_losses(trainer: Host::Trainer&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, found: mutable Sequences::Found&, arrived: Queue::Work[Arrived]&) -> i32 can[Unsafe.PointerCast]:
+            if Queue::status_of(arrived) == 0:
                 for place in 0..<chunk.steps / plan.length * chunk.network_count |found|:
                     found.losses[place.usize()] <- summed(&trainer.workspace.blocks.losses, place * chunk.batch, chunk.batch) / (chunk.signal_stride * plan.length).f32()
-            status
-
-        # `status`, once the stream has drained where it is a failure: a failed call may leave work queued.
-        def drained(trainer: Host::Trainer&, status: i32) -> i32:
-            if status != 0:
-                _ = Driver::synchronize_stream(trainer.stream)
-            status
+            Queue::status_of(arrived)
 
         # Adds `count` values from value `first` on, in order.
         def summed(values: Buffers::Pinned[f32]&, first: u32, count: u32) -> f32 can[Unsafe.PointerCast]:
             for index in 0..<count |total: f32 = 0.0| -> total:
                 total <- total + Pinned::float_at(values, first + index)
-
-"""
-What a call's buffers must hold, checked before any of them is read: the
-host's buffers carry their lengths, so a short one is refused with a
-message rather than read past its end.
-"""
-module SequenceChecks:
-    public:
-        # What is wrong with the buffers of a call over `chunk`, sequences of `length` steps, with room for `loss_count` losses; empty where nothing is.
-        def misfit(given: Sequences::Given, loss_count: usize, chunk: Layout::ChunkPlan, length: u32, state_count: u32) -> sview:
-            requires length > 0
-            misfit_of(given, loss_count, chunk, (chunk.steps / length).usize(), state_count)
-
-    private:
-        # What is wrong with the buffers of a call of `blocks` sequences; empty where nothing is.
-        def misfit_of(given: Sequences::Given, loss_count: usize, chunk: Layout::ChunkPlan, blocks: usize, state_count: u32) -> sview:
-            return "each sequence needs its share of the learning rate" if given.shares.len != blocks
-            return "each network needs its damping" if given.dampings.len < chunk.network_count.usize()
-            return "each sequence needs room for each network's loss" if loss_count < blocks * chunk.network_count.usize()
-            return "the ranges a fresh state zeroes must come in pairs, each inside the model state" if not Views::ranges_fit(given.ranges, state_count)
-            return kept_misfit(given.kept, blocks * chunk.batch.usize(), chunk.network_count) if given.kept.batches.len != 0
-            return "the frames and signals must fill the chunk" if given.inputs.len != Plan::frame_count(chunk) or given.signals.len != Plan::signal_count(chunk)
-            ""
-
-        # What is wrong with kept examples for `samples` samples of one network's sequences; empty where nothing is.
-        def kept_misfit(kept: Sequences::Kept, samples: usize, networks: u32) -> sview:
-            return "kept examples train one network" if networks != 1
-            return "each sample of each sequence needs the number of its example" if kept.batches.len != samples
-            return "every example number must name a kept example" if not numbers_fit(kept.batches, kept.examples)
-            ""
-
-        # Whether every number of `batches` is below `examples`.
-        def numbers_fit(batches: view[u32], examples: u32) -> bool:
-            for place in 0..<batches.len |fits: bool = true| -> fits:
-                fits <- fits and batches[place] < examples
 
 module SequenceSession:
     public:
@@ -344,20 +224,12 @@ module SequenceSession:
         first. Returns one on success, else zero with `message` describing
         the failure.
         """
-        def train(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+        def train(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: Sequences::Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "a sequence needs at least one step, and the sequences must fill the chunk") if plan[0].length == 0 or steps == 0 or steps % plan[0].length != 0
             return Message::fail(message, "block learning needs the block kernels, which were not loaded") if trainer.kernels.blocks.loaded == 0
             chunk: Layout::ChunkPlan = Plan::build(layers, layer_count, network_count, trainer.state_count, batch, steps, plan[0].record_layer, plan[0].supervised, time[0].dt, time[0].tau_m, time[0].tau_r, time[0].eta, 0.0, time[0].weight_keep, Layout::AlignmentPlan{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0})
-            misfit: sview = SequenceChecks::misfit(given[0], found[0].losses.len, chunk, plan[0].length, trainer.state_count)
+            misfit: sview = SequenceChecks::misfit(given[0], schedule[0], found[0].losses.len, chunk, plan[0].length, trainer.state_count)
             Message::fail(message, misfit) if misfit.len != 0 else Message::reported(message, SequenceRun::run(trainer, layers, chunk, BlockPhases::settled(plan[0], true), given[0], schedule[0], found))
 
-        # A call's step and time constants, its learning rate before each block's share, and what an update multiplies the weights by first.
-        struct Time:
-            dt: f32
-            tau_m: f32
-            tau_r: f32
-            eta: f32
-            weight_keep: f32
-
-export fn elisa_gpu_train_sequences(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: SequenceSession::Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable view[u8]) -> i32 = SequenceSession::train
+export fn elisa_gpu_train_sequences(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: Sequences::Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable view[u8]) -> i32 = SequenceSession::train

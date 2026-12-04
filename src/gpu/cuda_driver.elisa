@@ -43,6 +43,8 @@ extern cuEventRecord(event: uintptr, stream: uintptr) -> i32
 extern cuEventSynchronize(event: uintptr) -> i32
 extern cuEventElapsedTime(milliseconds: mutable f32&, start: uintptr, end: uintptr) -> i32
 extern cuEventDestroy_v2(event: uintptr) -> i32
+# Has `stream` wait, before the work queued on it after this, until `event` is recorded.
+extern cuStreamWaitEvent(stream: uintptr, event: uintptr, flags: u32) -> i32
 
 # `arguments` is the address of an array holding the address of each kernel argument.
 extern cuLaunchKernel(kernel: uintptr, grid_x: u32, grid_y: u32, grid_z: u32, block_x: u32, block_y: u32, block_z: u32, shared_bytes: u32, stream: uintptr, arguments: uintptr, extra: uintptr) -> i32
@@ -88,11 +90,23 @@ module Driver:
             right: i64
             result: i64
 
-        # The matrices one call of `invert_alike` inverts: `count` of them of `size` rows each, each starting `apart` values after the one before.
+        # The matrices one call of `invert_alike` inverts: `count` of them of `size` rows each, each starting `apart` values after the one before, a column `stride` values after the one before it, which is more than `size` for a diagonal block of a larger matrix.
         struct Alike:
             size: i32
             count: i32
             apart: i64
+            stride: i32
+
+        # How many solvers invert the Gauss-Newton step's factors at once, each on a stream of its own: a factorization or inversion of one matrix keeps only part of the device busy.
+        const SOLVER_LANES: u32 = 6
+
+        # The fewest neurons, and inputs with the biases as one more, of a layer whose Gauss-Newton fold and step take their products with half-precision operands where a call asks for them: from this width on the products save more than narrowing their operands takes.
+        const NEWTON_HALVED_FROM: i32 = 256
+
+        # The device memory the solvers work in: `each` bytes for every lane, lane after lane from `address` on.
+        struct SolverWork:
+            address: uintptr
+            each: usize
 
         # How a multiply takes an operand: as it stands, or transposed first, numbered as the matrix library numbers the two.
         const enum Operation of i32:
@@ -208,6 +222,10 @@ module Driver:
         def destroy_event(event: uintptr) -> i32:
             cuEventDestroy_v2(event)
 
+        # Has `stream` wait, before the work queued on it after this, until `event` is recorded.
+        def wait_event(stream: uintptr, event: uintptr) -> i32:
+            cuStreamWaitEvent(stream, event, 0)
+
         # Starts `kernel` with one-dimensional blocks. `arguments` holds the address of each kernel argument.
         def launch(kernel: uintptr, blocks: u32, threads: u32, stream: uintptr, arguments: uintptr) -> i32:
             cuLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, 0, stream, arguments, 0)
@@ -235,21 +253,24 @@ module Driver:
         def inversion_work(handle: uintptr, alike: Alike, first: uintptr, bytes: mutable usize&) -> i32:
             decomposition: mutable i32 = 0
             inversion: mutable i32 = 0
-            asked: i32 = cusolverDnSpotrf_bufferSize(handle, Triangle::LOWER, alike.size, first, alike.size, &decomposition)
-            noted_larger(bytes, decomposition, inversion) if asked == 0 and cusolverDnSpotri_bufferSize(handle, Triangle::LOWER, alike.size, first, alike.size, &inversion) == 0 else Triangle::QUERY_FAILED
+            asked: i32 = cusolverDnSpotrf_bufferSize(handle, Triangle::LOWER, alike.size, first, alike.stride, &decomposition)
+            noted_larger(bytes, decomposition, inversion) if asked == 0 and cusolverDnSpotri_bufferSize(handle, Triangle::LOWER, alike.size, first, alike.stride, &inversion) == 0 else Triangle::QUERY_FAILED
 
         """
         Replaces the lower triangle of each of the symmetric
         positive-definite, column-major device matrices `alike` describes,
-        the first at `first`, by that of its inverse, a matrix at a time.
-        `decompositions` and `inversions` are the device addresses of a
-        32-bit integer for each matrix, zero after a success. `work` is the
-        device address of `work_bytes` bytes the solver works in.
+        the first at `first`, by that of its inverse, a matrix at a time:
+        matrix `m` by the solver of lane `first_lane + m`, counted round the
+        lanes, in that lane's share of `work`, so that the lanes' streams
+        take several matrices at once. `decompositions` and `inversions` are
+        the device addresses of a 32-bit integer for each matrix, zero after
+        a success.
         """
-        def invert_alike(handle: uintptr, alike: Alike, first: uintptr, work: uintptr, work_bytes: usize, decompositions: uintptr, inversions: uintptr) -> i32:
+        def invert_alike(solvers: uintptr[SOLVER_LANES], first_lane: u32, work: SolverWork, alike: Alike, first: uintptr, decompositions: uintptr, inversions: uintptr) -> i32:
             requires alike.count > 0
             for matrix in 0..<alike.count.usize() |status: i32 = 0| -> status:
-                status <- invert(handle, alike.size, first + matrix * alike.apart.usize() * size_of(f32), work, (work_bytes / size_of(f32)).i32(), decompositions + matrix * size_of(i32), inversions + matrix * size_of(i32)) if status == 0
+                lane: u32 = (first_lane + matrix.u32()) % SOLVER_LANES
+                status <- invert(solvers[lane], alike, first + matrix * alike.apart.usize() * size_of(f32), work.address + lane.usize() * work.each, (work.each / size_of(f32)).i32(), decompositions + matrix * size_of(i32), inversions + matrix * size_of(i32)) if status == 0
 
         def destroy_matrices(handle: uintptr) -> i32:
             cublasDestroy_v2(handle)
@@ -293,10 +314,10 @@ module Driver:
             multiplied if multiplied != 0 else restored
 
     private:
-        # Replaces the lower triangle of the device matrix of `size` rows at `matrix` by that of its inverse; `decomposition` and `inversion` are the device addresses of the two reports.
-        def invert(handle: uintptr, size: i32, matrix: uintptr, work: uintptr, work_count: i32, decomposition: uintptr, inversion: uintptr) -> i32:
-            status: i32 = cusolverDnSpotrf(handle, Triangle::LOWER, size, matrix, size, work, work_count, decomposition)
-            cusolverDnSpotri(handle, Triangle::LOWER, size, matrix, size, work, work_count, inversion) if status == 0 else status
+        # Replaces the lower triangle of the device matrix at `matrix`, of the rows and column stride `alike` gives, by that of its inverse; `decomposition` and `inversion` are the device addresses of the two reports.
+        def invert(handle: uintptr, alike: Alike, matrix: uintptr, work: uintptr, work_count: i32, decomposition: uintptr, inversion: uintptr) -> i32:
+            status: i32 = cusolverDnSpotrf(handle, Triangle::LOWER, alike.size, matrix, alike.stride, work, work_count, decomposition)
+            cusolverDnSpotri(handle, Triangle::LOWER, alike.size, matrix, alike.stride, work, work_count, inversion) if status == 0 else status
 
         # Writes to `bytes` the bytes of the larger of two counts of single-precision values; zero.
         def noted_larger(bytes: mutable usize&, one: i32, other: i32) -> i32:

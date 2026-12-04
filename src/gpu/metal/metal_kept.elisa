@@ -1,0 +1,52 @@
+"""
+Values kept on the Metal device for chunks and examples to read in place
+of the host's. Each kept copy is a buffer of its own that the CPU and GPU
+share, on the system's default device, which every trainer runs on. It
+holds a claim of its own on that device, so it needs no trainer: it stays
+valid however long it outlives the trainers that read it, and freeing it
+reads nothing but itself. A chunk copies its frames and targets from a
+kept copy into the chunk buffer, as it copies them from the host's memory.
+"""
+include "./metal_host.elisa"
+
+module Kept:
+    public:
+        """
+        A kept copy, laid out as the CUDA and ROCm hosts lay out theirs, so
+        that Python reads them alike: no device number, the Metal device the
+        copy holds a claim on in place of a context, and the Metal buffer
+        that holds the values as its address. Zero everywhere where it holds
+        nothing.
+        """
+        struct KeptMemory:
+            device: mutable i32
+            context: mutable uintptr
+            address: mutable uintptr
+
+        """
+        Copies `values` into a Metal buffer of their own, which `kept`
+        describes until `release` frees it. Returns one on success; on
+        failure `kept` holds nothing and `message` describes why.
+        """
+        def keep(values: view[f32], kept: mutable KeptMemory&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return Message::fail(message, "a kept copy holds at least one value and fewer than 2^32") if not Views::countable(values)
+            device: uintptr = MTLCreateSystemDefaultDevice()
+            kept <- KeptMemory{device: 0, context: device, address: Objc::send_three(device, Objc::selector("newBufferWithBytes:length:options:"), Views::address(values), values.len * size_of(f32), MetalNames::STORAGE_SHARED) if device != 0 else 0}
+            return 1 if kept.address != 0
+            release(kept)
+            Message::fail(message, "no Metal compute device is available" if device == 0 else "unable to allocate Metal memory for a kept copy")
+
+        # Lets go of the buffer `kept` describes and of its claim on the device; `kept` holds nothing after.
+        def release(kept: mutable KeptMemory&) -> void:
+            Objc::release(kept.address)
+            Objc::release(kept.context)
+            kept <- KeptMemory{device: 0, context: 0, address: 0}
+
+        # Whether the kept buffer `address` holds at least `count` values.
+        def holds(address: uintptr, count: usize) -> bool:
+            address != 0 and Objc::call(address, "length") >= count * size_of(f32)
+
+        # The host address of the values the kept buffer `address` holds, which the CPU reads where the GPU does.
+        def values_of(address: uintptr) -> uintptr:
+            requires address != 0
+            Objc::call(address, "contents")

@@ -10,10 +10,14 @@ rates averaged over its steps.
 The network is that of benchmarks/compare_backprop.py. The arms:
 
 - newton: the library's whole-sequence Gauss-Newton rule (EVLE-N), a probe
-  every fourth update, its step bound 0.02 * sqrt(53 / width);
+  every fourth update unless --probe-every says otherwise, an inversion
+  after every probe unless --invert-every says otherwise, each Kronecker
+  factor whole unless --curvature-block names the rows of its diagonal
+  blocks, its step bound 0.02 * sqrt(53 / width);
 - adam: the library's whole-sequence credit with Adam;
 - torch: backpropagation through time in PyTorch with a fused Adam step,
-  compiled, in half precision where --half is given.
+  compiled, in half precision where --half is given, the gradient's norm
+  clipped to --clip where that is positive.
 
 Every arm's learning rate follows one cosine over the run's updates. Both
 keep the training set on the GPU and pick each batch's sequences there.
@@ -74,7 +78,9 @@ class LibraryArm:
         if self.newton:
             return self.model.train_examples(self.examples, np.stack(batches), optimizer="gauss_newton",
                                              eta=list(shares), damping=0.01, damping_floor=0.01,
-                                             step_bound=self.bound, probe_every=4, **options)
+                                             step_bound=self.bound, probe_every=self.arguments.probe_every,
+                                             curvature_block=self.arguments.curvature_block,
+                                             invert_every=self.arguments.invert_every, **options)
         return self.model.train_examples(self.examples, np.stack(batches), optimizer="adam",
                                          eta=[self.arguments.rate * share for share in shares], **options)
 
@@ -115,6 +121,10 @@ class TorchArm:
         with torch.autocast(self.device, dtype=torch.float16, enabled=self.arguments.half):
             loss = self.loss(self.train[:, chosen, None], self.labels[chosen])
         self.scaler.scale(loss).backward()
+        if self.arguments.clip > 0:
+            # The scaler's scale comes off the gradient before its norm is measured.
+            self.scaler.unscale_(self.optimizer)
+            torch.nn.utils.clip_grad_norm_(self.network.parameters(), self.arguments.clip)
         self.scaler.step(self.optimizer)
         self.scaler.update()
         return loss.item()
@@ -177,8 +187,16 @@ def main():
     parser.add_argument("--sequences", type=int, default=32, help="the library's updates in one call")
     parser.add_argument("--rate", type=float, default=3e-3, help="Adam's learning rate at the start of the cosine")
     parser.add_argument("--half", action="store_true", help="PyTorch's products in half precision")
-    parser.add_argument("--matrix-precision", default="single", choices=("single", "half"),
+    parser.add_argument("--clip", type=float, default=0.0,
+                        help="the norm PyTorch's gradient is clipped to before each step, or 0 for no clipping")
+    parser.add_argument("--matrix-precision", default="single", choices=("single", "half", "plain_half"),
                         help="the library's span products")
+    parser.add_argument("--probe-every", type=int, default=4,
+                        help="Gauss-Newton's updates from one probe and inversion of the curvature to the next")
+    parser.add_argument("--curvature-block", type=int, default=0,
+                        help="the rows of each diagonal block Gauss-Newton keeps of a factor, or 0 for whole factors")
+    parser.add_argument("--invert-every", type=int, default=1,
+                        help="Gauss-Newton's probes from one inversion of the curvature to the next")
     parser.add_argument("--evaluations", type=int, default=4)
     parser.add_argument("--seconds", type=float, default=280.0, help="training seconds after which a seed stops")
     parser.add_argument("--seeds", default="0-0", help="a range such as 0-2")

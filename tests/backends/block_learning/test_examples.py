@@ -6,7 +6,7 @@ from math import sin
 import unittest
 from unittest import mock
 
-from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
+from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT, old_state_held
 from elisa_latent_equilibrium import DeviceExamples, MultilayerGLE
 from elisa_latent_equilibrium._gpu_training import _examples, _sequences
 from elisa_latent_equilibrium._gpu_training._curvature import Curvature
@@ -109,6 +109,13 @@ class KeptExamples(unittest.TestCase):
         losses = model.train_examples(kept, BATCHES, eta=.02, **INTEGRATION)
         self.assertEqual((list(losses), parameters(model)), trained(steps, True, True, eta=.02))
 
+    def test_adams_first_call_trains_once_the_state_from_before_its_moments_is_gone(self):
+        model = network()
+        examples = model.keep_examples(examples_of(30, WIDTHS[0], .7), examples_of(30, WIDTHS[-1], -.4))
+        held = old_state_held(model, _sequences, "_device_call", lambda: model.train_examples(
+            examples, BATCHES, eta=.01, optimizer="adam", **INTEGRATION))
+        self.assertEqual(held, [False])
+
     def test_numbers_outside_the_examples_are_refused(self):
         model = network()
         kept = model.keep_examples(examples_of(30, WIDTHS[0], .7), examples_of(30, WIDTHS[-1], -.4))
@@ -118,7 +125,24 @@ class KeptExamples(unittest.TestCase):
         with self.assertRaises(TypeError):
             model.train_examples(kept, [[0, 1.5, 2]], eta=.01, **INTEGRATION)
 
-    @unittest.skipIf(BLOCK_DEVICE == "metal", "Metal gathers the sequences on the host")
+    def test_the_device_keeps_a_copy_only_where_it_gathers_the_sequences(self):
+        """A device copy is read only by a backend that gathers the sequences on its device; elsewhere the host
+        gathers them from its own copy, and a device copy would only take memory."""
+        model = network()
+        kept = model.keep_examples(examples_of(30, WIDTHS[0], .7), examples_of(30, WIDTHS[-1], -.4))
+        self.assertEqual(kept._kept is not None, model._gpu.trains_sequences)
+
+    def test_the_device_gathers_the_sequences_itself(self):
+        """With every sequence in one call, the device gathers them from the kept examples, so the host gathers
+        none; a first-order rule and Gauss-Newton steps whose curvature the device keeps alike."""
+        steps, rules = STEP_COUNTS[1], [dict(eta=SCHEDULE), dict(eta=.01, optimizer="adam", weight_decay=.1)]
+        rules += [dict(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2)] if HAS_NUMPY else []
+        for options in rules:
+            with self.subTest(**options):
+                with mock.patch.object(_examples._Gathered, "packed", side_effect=AssertionError("gathered on the host")):
+                    on_device = trained(steps, True, True, **options)
+                self.assertEqual(on_device, trained(steps, False, True, **options))
+
     def test_the_device_refuses_a_number_past_the_kept_examples(self):
         model = network()
         kept = model.keep_examples(examples_of(30, WIDTHS[0], .7), examples_of(30, WIDTHS[-1], -.4))

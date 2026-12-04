@@ -9,7 +9,8 @@ inverse of R plus d s/m on the diagonal. A factor with fewer than
 NewtonInversion::SOLVED_FROM rows is inverted by a block of threads of its
 own, every narrow factor of a network in one launch; the solver takes each
 larger one and leaves its inverse in the lower triangle, which a kernel then
-mirrors.
+mirrors. A factor kept block-diagonal is damped with zeros outside its
+diagonal blocks, and the solver inverts each block where it lies.
 """
 include "std:gpu.elisa"
 include "./newton_kernels.elisa"
@@ -35,8 +36,9 @@ module NewtonInverse:
         def damp(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, index: u32) -> void:
             requires call.network < call.networks and index < call.factors
             value: NewtonSeats::FactorValue = NewtonSeats::factor_value(layers, call, call.network, index)
-            # A layer's two inverses lie one after the other as its two factors do.
-            curvature[value.parts.left_inverse + value.local] <- damped(curvature[value.parts.left + value.local], curvature[value.parts.trace], call, entry_of(value))
+            entry: Entry = entry_of(value)
+            # A layer's two inverses lie one after the other as its two factors do; a factor kept block-diagonal keeps zeros outside its diagonal blocks.
+            curvature[value.parts.left_inverse + value.local] <- damped(curvature[value.parts.left + value.local], curvature[value.parts.trace], call, entry) if NewtonLayout::same_block(entry.place % entry.size, entry.place / entry.size, entry.size, call.block) else 0.0
 
         # Copies value `index` of the call's network's inverses from the lower triangle, which the solver filled, where it lies above the diagonal.
         def mirror(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, index: u32) -> void:
@@ -64,7 +66,7 @@ module NewtonInverse:
                         positive <- eliminated(curvature, square, pivot) and positive
                 if Gpu::thread_in_block() == 0:
                     curvature[square.reports] <- 0.0 if positive else 1.0
-                    curvature[square.reports + call.layer_count] <- 0.0
+                    curvature[square.reports + NewtonLayout::reports_apart(call)] <- 0.0
 
     private:
         # One of a layer's damped factors as `invert` takes it: where it starts, how many rows it has, and where its decomposition's report lies.
@@ -129,12 +131,13 @@ module NewtonInverse:
             for taken in 0..<NewtonSums::share(size, thread) |sum: f32 = 0.0| -> sum:
                 sum <- sum + curvature[first + (thread + taken * Gpu::threads_per_block()) * (size + 1)]
 
-        # A factor's value as the solver is given it, with `trace` the trace of the factor over the layer's neurons.
+        # A factor's value as the solver is given it, with `trace` the trace of the factor over the layer's neurons, and on the diagonal raised by the call's cover.
         def damped(value: f32, trace: f32, call: NewtonLayout::Call, entry: Entry) -> f32:
             on_diagonal: f32 = 1.0 if entry.place % (entry.size + 1) == 0 else 0.0
+            raised: f32 = 1.0 + on_diagonal * call.cover * entry.size.f32()
             match entry.factor:
-                NewtonLayout::Factor.OverNeurons: value / trace + on_diagonal * call.damping / entry.size.f32()
-                NewtonLayout::Factor.OverInputs: (value + on_diagonal * call.damping * trace / entry.size.f32()) / call.correction
+                NewtonLayout::Factor.OverNeurons: (value / trace + on_diagonal * call.damping / entry.size.f32()) * raised
+                NewtonLayout::Factor.OverInputs: (value + on_diagonal * call.damping * trace / entry.size.f32()) / call.correction * raised
 
 @callconv(gpu_kernel)
 def newton_trace_entry(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:

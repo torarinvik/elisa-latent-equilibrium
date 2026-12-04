@@ -15,6 +15,10 @@ its low halves, which together keep the split operand's values as closely
 as single precision does. Both go in one product of joined halves
 (`HalfLayout::Joined`): the split operand's rows followed by their low
 halves, and the narrowed operand's rows followed by themselves lowered.
+Joined rows may take more halves than they have values; `narrow` and
+`split` then write zeros past each row's values, in both parts, so that
+the tail of a product's inner sum adds exactly nothing whatever the matrix
+library does with it.
 
 Narrowing one operand takes three launches: `largest` leaves each block of
 threads' largest magnitude among the scales, `scale` folds those into the
@@ -23,8 +27,18 @@ operand's power of two and its inverse, kept in the operand's slot, and
 just taped skip `largest`: the scan left its blocks' largest magnitudes. A narrowing whose power is
 known before its values are, as for values within one in magnitude, takes
 `narrow` or `split` alone, whose first thread keeps that power and its
-inverse in the slot. `alpha` multiplies two operands' inverses into the
-scales a product reads.
+inverse in the slot. `alpha` multiplies two operands' inverses, and the
+share of their product a result takes, into the scale a product reads, and
+leaves the share of itself a result keeps where a product that adds to it
+reads it. A host whose matrix library takes a product's scale only as a
+number fixed when the product is recorded multiplies at a scale of one
+instead, and `unscale` then multiplies the result by the two operands'
+inverses.
+
+A matrix's narrowing may pad it (`HalfLayout::Padding`), so that a product
+of padded operands has dimensions the matrix library takes fastest; such a
+product writes a padded result, which `unpad` copies into the matrix of
+the operands' own size.
 """
 include "std:gpu.elisa"
 include "./block_scratch.elisa"
@@ -84,41 +98,68 @@ module HalfKernels:
                 scales[narrowing.slot] <- HalfScaling::power_for(folded)
                 scales[narrowing.slot + 1] <- 1.0 / HalfScaling::power_for(folded)
 
-        # The operand's values this thread narrows: HalfLayout::LOADS of them, a grid apart from its own on; zero past the last.
+        # The operand's values for the halves this thread writes: HalfLayout::LOADS of them, a grid apart from its own on; zero for a padding half and past the last.
         def loaded(source: f32&, narrowing: HalfLayout::Narrowing) -> f32[HalfLayout::LOADS] can[Global.Read]:
             values: mutable f32[HalfLayout::LOADS] = zeroed
             for each in 0..<HalfLayout::LOADS |values|:
-                values[each] <- source[taken(narrowing, each)] if taken(narrowing, each) < narrowing.count else 0.0
+                values[each] <- (value_at(source, narrowing, taken(narrowing, each)) can Global.Read)
             values
+
+        # The operand's value for half `index` of the narrowing's halves, zero for one that holds none.
+        def value_at(source: f32&, narrowing: HalfLayout::Narrowing, index: u32) -> f32 can[Global.Read]:
+            read: u32 = source_of(narrowing, index)
+            source[read] if read < narrowing.count else 0.0
+
+        """
+        Which of the operand's values half `index` of the narrowing's halves
+        holds: value `index` where it neither pads nor leaves room past its
+        joined rows' values, else the value of the same row and column, and
+        `narrowing.count`, past every value, for a padding half or one past
+        a joined row's values.
+        """
+        def source_of(narrowing: HalfLayout::Narrowing, index: u32) -> u32:
+            requires narrowing.stride >= narrowing.run
+            return index if narrowing.padding.rows == 0 and narrowing.stride == narrowing.run
+            return joined_source(narrowing, index) if narrowing.padding.rows == 0
+            row: u32 = index % narrowing.padding.padded_rows
+            column: u32 = index / narrowing.padding.padded_rows
+            column * narrowing.padding.rows + row if row < narrowing.padding.rows and column < narrowing.count / narrowing.padding.rows else narrowing.count
 
         # The index of the value this thread takes `each`-th: a grid apart from its own on.
         def taken(narrowing: HalfLayout::Narrowing, each: u32) -> u32:
             Gpu::thread_in_grid() + each * Gpu::threads_in_grid()
 
-        # Narrows `value`, value `index` of the operand, by its power of two; where the narrowing joins its halves, its high half is followed in its row by itself lowered.
+        """
+        Narrows `value`, the operand's value for half `index`, by its power of
+        two; where the narrowing joins its halves, its high half is followed in
+        its row by itself lowered. A half past a joined row's values has a
+        zero value, so both of its halves are zero.
+        """
         def narrow(value: f32, scales: f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, index: u32) -> void can[Global.Read, Global.Write]:
-            requires index < narrowing.count
+            requires index < HalfLayout::written(narrowing)
+            requires narrowing.run == 0 or narrowing.padding.rows == 0
             high: f16 = HalfScaling::held(value * (power_of(scales, narrowing) can Global.Read)).f16()
             if narrowing.run == 0:
                 destination[index] <- high
             else:
-                destination[HalfLayout::Joined::high_at(index, narrowing.run)] <- high
-                destination[HalfLayout::Joined::high_at(index, narrowing.run) + narrowing.run] <- (high.f32() * HalfLayout::Split::LOWER).f16()
+                destination[HalfLayout::Joined::high_at(index, narrowing.stride)] <- high
+                destination[HalfLayout::Joined::high_at(index, narrowing.stride) + narrowing.stride] <- (high.f32() * HalfLayout::Split::LOWER).f16()
 
         """
-        Splits `value`, value `index` of the operand, narrowed by its power of
-        two, into a high half, which `destination` keeps, and a low half, and
-        writes both, joined, at `joined`. The high half is what `narrow`
-        writes; the low half is what the high half misses, raised by
-        `Split::RAISE`. A held value is within 16 of its high half, so its
-        low half is finite.
+        Splits `value`, the operand's value for half `index` of its rows of
+        `stride` halves, narrowed by its power of two, into a high half, which
+        `destination` keeps at `index`, and a low half, and writes both,
+        joined, at `joined`. The high half is what `narrow` writes; the low
+        half is what the high half misses, raised by `Split::RAISE`. A held
+        value is within 16 of its high half, so its low half is finite. A half
+        past a row's values has a zero value, so all three halves are zero.
         """
         def split(value: f32, scales: f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, joined: mutable f16&, index: u32) -> void can[Global.Read, Global.Write]:
-            requires index < narrowing.count and narrowing.run > 0
+            requires index < HalfLayout::written(narrowing) and narrowing.run > 0
             scaled: f32 = HalfScaling::held(value * (power_of(scales, narrowing) can Global.Read))
             destination[index] <- scaled.f16()
-            joined[HalfLayout::Joined::high_at(index, narrowing.run)] <- scaled.f16()
-            joined[HalfLayout::Joined::high_at(index, narrowing.run) + narrowing.run] <- ((scaled - scaled.f16().f32()) * HalfLayout::Split::RAISE).f16()
+            joined[HalfLayout::Joined::high_at(index, narrowing.stride)] <- scaled.f16()
+            joined[HalfLayout::Joined::high_at(index, narrowing.stride) + narrowing.stride] <- ((scaled - scaled.f16().f32()) * HalfLayout::Split::RAISE).f16()
 
         # Where the narrowing's power was known before its values, keeps it and its inverse in its slot for `alpha`.
         def kept(scales: mutable f32&, narrowing: HalfLayout::Narrowing) -> void can[Global.Write]:
@@ -126,11 +167,30 @@ module HalfKernels:
                 scales[narrowing.slot] <- narrowing.power
                 scales[narrowing.slot + 1] <- 1.0 / narrowing.power
 
-        # The scale a product of two operands reads: their inverses' product.
+        # Copies value `index` of the matrix `unpadding` describes from its padded copy at `source`, adding it to what the value keeps of itself where it keeps any.
+        def unpad(source: f32&, unpadding: HalfLayout::Unpadding, destination: mutable f32&, index: u32) -> void can[Global.Read, Global.Write]:
+            requires index < unpadding.rows * unpadding.columns and unpadding.rows <= unpadding.padded_rows
+            value: f32 = source[index / unpadding.rows * unpadding.padded_rows + index % unpadding.rows]
+            destination[index] <- value + unpadding.kept * destination[index] if unpadding.kept > 0.0 else value
+
+        # The scales a product of two operands reads: their inverses' product times the share of the product its result takes, and the share of itself a result that the product adds to keeps.
         def alpha(scales: mutable f32&, pairing: HalfLayout::Pairing) -> void can[Global.Read, Global.Write]:
-            scales[HalfLayout::Slots::PRODUCT_SCALE] <- scales[pairing.first + 1] * scales[pairing.second + 1]
+            scales[HalfLayout::Slots::PRODUCT_SCALE] <- scales[pairing.first + 1] * scales[pairing.second + 1] * pairing.taken
+            scales[HalfLayout::Slots::KEPT] <- pairing.kept
+
+        # Multiplies value `index` of the result `unscaling` describes, summed at a scale of one, by its two operands' inverses.
+        def unscale(scales: f32&, unscaling: HalfLayout::Unscaling, values: mutable f32&, index: u32) -> void can[Global.Read, Global.Write]:
+            requires index < unscaling.count and unscaling.run > 0 and unscaling.stride >= unscaling.run
+            at: u32 = index / unscaling.run * unscaling.stride + index % unscaling.run
+            values[at] <- values[at] * (scales[unscaling.first + 1] * scales[unscaling.second + 1])
 
     private:
+        # Which of the operand's values half `index` of its joined rows of `stride` halves holds, `narrowing.count` for one past a row's values.
+        def joined_source(narrowing: HalfLayout::Narrowing, index: u32) -> u32:
+            requires narrowing.stride >= narrowing.run and narrowing.run > 0
+            column: u32 = index % narrowing.stride
+            index / narrowing.stride * narrowing.run + column if column < narrowing.run else narrowing.count
+
         # The power of two the narrowing narrows by: the one known before its values, else the one `scale` kept in its slot.
         def power_of(scales: f32&, narrowing: HalfLayout::Narrowing) -> f32 can[Global.Read]:
             narrowing.power if narrowing.power > 0.0 else scales[narrowing.slot]
@@ -156,7 +216,7 @@ def block_half_narrow_entry(source: f32&, scales: mutable f32&, narrowing: HalfL
     can Global{Read, Write}:
         values: f32[HalfLayout::LOADS] = HalfKernels::loaded(source, narrowing)
         for each in 0..<HalfLayout::LOADS |destination|:
-            if HalfKernels::taken(narrowing, each) < narrowing.count:
+            if HalfKernels::taken(narrowing, each) < HalfLayout::written(narrowing):
                 HalfKernels::narrow(values[each], scales, narrowing, destination, HalfKernels::taken(narrowing, each))
 
 @callconv(gpu_kernel)
@@ -164,9 +224,15 @@ def block_half_split_entry(source: f32&, scales: mutable f32&, narrowing: HalfLa
     if Gpu::thread_in_grid() == 0:
         can Global.Write:
             HalfKernels::kept(scales, narrowing)
-    if Gpu::thread_in_grid() < narrowing.count:
+    if Gpu::thread_in_grid() < HalfLayout::written(narrowing):
         can Global{Read, Write}:
-            HalfKernels::split(source[Gpu::thread_in_grid()], scales, narrowing, destination, joined, Gpu::thread_in_grid())
+            HalfKernels::split(HalfKernels::value_at(source, narrowing, Gpu::thread_in_grid()), scales, narrowing, destination, joined, Gpu::thread_in_grid())
+
+@callconv(gpu_kernel)
+def block_half_unpad_entry(source: f32&, unpadding: HalfLayout::Unpadding, destination: mutable f32&) -> void:
+    if Gpu::thread_in_grid() < unpadding.rows * unpadding.columns:
+        can Global{Read, Write}:
+            HalfKernels::unpad(source, unpadding, destination, Gpu::thread_in_grid())
 
 @callconv(gpu_kernel)
 def block_half_alpha_entry(scales: mutable f32&, pairing: HalfLayout::Pairing) -> void:
@@ -174,8 +240,16 @@ def block_half_alpha_entry(scales: mutable f32&, pairing: HalfLayout::Pairing) -
         can Global{Read, Write}:
             HalfKernels::alpha(scales, pairing)
 
+@callconv(gpu_kernel)
+def block_half_unscale_entry(scales: f32&, unscaling: HalfLayout::Unscaling, values: mutable f32&) -> void:
+    if Gpu::thread_in_grid() < unscaling.count:
+        can Global{Read, Write}:
+            HalfKernels::unscale(scales, unscaling, values, Gpu::thread_in_grid())
+
 export fn block_half_largest(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void = block_half_largest_entry
 export fn block_half_scale(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void = block_half_scale_entry
 export fn block_half_narrow(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void = block_half_narrow_entry
 export fn block_half_split(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, joined: mutable f16&) -> void = block_half_split_entry
+export fn block_half_unpad(source: f32&, unpadding: HalfLayout::Unpadding, destination: mutable f32&) -> void = block_half_unpad_entry
 export fn block_half_alpha(scales: mutable f32&, pairing: HalfLayout::Pairing) -> void = block_half_alpha_entry
+export fn block_half_unscale(scales: f32&, unscaling: HalfLayout::Unscaling, values: mutable f32&) -> void = block_half_unscale_entry

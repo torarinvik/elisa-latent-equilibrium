@@ -7,6 +7,7 @@ Python may call from any thread. The backend's entry file includes its
 the same trainer.
 """
 include "./gpu_host.elisa"
+include "./gpu_matrices.elisa"
 include "./gpu_copies.elisa"
 include "./gpu_blocks.elisa"
 include "./newton/newton_host.elisa"
@@ -15,27 +16,46 @@ extern calloc(count: usize, size: usize) -> uintptr
 
 module Phases:
     public:
-        # Allocates and creates `count` events. Returns zero if either step fails.
-        def create(count: usize) -> uintptr can[Unsafe.PointerCast]:
+        """
+        The events that bracket each timed phase, `count` of them at
+        `address`, which is zero where they could not all be had. They are
+        linear: `destroy` frees them and takes them, so none is read after
+        it is freed and none is left unfreed.
+        """
+        linear struct Events:
+            address: uintptr
+            count: usize
+
+        # Allocates and creates `count` events, or none where either step fails.
+        def create(count: usize) -> Events can[Unsafe.PointerCast]:
             events: uintptr = calloc(count, size_of(uintptr))
-            return 0 if events == 0
+            return Events{address: 0, count: count} if events == 0
             if create_each((events.cast[mutable uintptr&] can Unsafe.PointerCast), count) != 0:
-                destroy(events, count)
-                return 0
-            events
+                released(events, count)
+                return Events{address: 0, count: count}
+            Events{address: events, count: count}
 
-        def destroy(events: uintptr, count: usize) -> void can[Unsafe.PointerCast]:
-            if events != 0:
-                destroy_each((events.cast[uintptr&] can Unsafe.PointerCast), count)
-                free(events)
+        # Whether every event could be had.
+        def created(events: Events&) -> bool:
+            events.address != 0
 
-        # Adds each phase's duration, summed over layers, to `phase_seconds`.
-        def collect(events: uintptr&, plan: Layout::ChunkPlan, phase_seconds: mutable f64&) -> i32:
-            status: mutable i32 = 0
-            for index in 0..<plan.layer_count |status, phase_seconds|:
-                for phase in 0..<Matrices::phase_count(plan) |status, phase_seconds|:
-                    status <- add_duration(events, ((index * Matrices::phase_count(plan) + phase) * 2).usize(), phase_seconds, phase.usize()) if status == 0
+        # The address of the first event, which launches record the phases' events from.
+        def first(events: Events&) -> uintptr:
+            events.address
+
+        # Destroys and frees the events and passes `status` on.
+        def destroy(events: Events, status: i32) -> i32 can[Unsafe.PointerCast]:
+            released(events.address, events.count)
+            _ = move events
             status
+
+        # Adds each phase's duration, summed over layers, to `phase_seconds`, once the work that recorded the events has arrived.
+        def collect(events: Events&, plan: Layout::ChunkPlan, phase_seconds: mutable f64&, arrived: Queue::Work[Arrived]&) -> i32 can[Unsafe.PointerCast]:
+            requires created(events) and Queue::status_of(arrived) == 0
+            recorded: uintptr& = events.address.cast[uintptr&] can Unsafe.PointerCast
+            for index in 0..<plan.layer_count |status: i32 = 0, phase_seconds| -> status:
+                for phase in 0..<Matrices::phase_count(plan) |status, phase_seconds|:
+                    status <- add_duration(recorded, ((index * Matrices::phase_count(plan) + phase) * 2).usize(), phase_seconds, phase.usize()) if status == 0
 
         # The time the stream spent between two recorded events.
         def seconds_between(start: uintptr, end: uintptr) -> (status: i32, seconds: f64):
@@ -43,6 +63,11 @@ module Phases:
             (status: Driver::elapsed_milliseconds(&milliseconds, start, end), seconds: milliseconds.f64() / 1000.0)
 
     private:
+        def released(events: uintptr, count: usize) -> void can[Unsafe.PointerCast]:
+            if events != 0:
+                destroy_each((events.cast[uintptr&] can Unsafe.PointerCast), count)
+                free(events)
+
         def create_each(events: mutable uintptr&, count: usize) -> i32:
             status: mutable i32 = 0
             for index in 0..<count |status, events|:
@@ -149,18 +174,25 @@ module Session:
         """
         One move of the Gauss-Newton step for `network_count` networks of
         `layer_count` layers each, on the gradients the last block left, as
-        `Action` numbers the moves: a hold; a fold, with `amount` what each
-        factor keeps of itself; or a step, with `amount` the root mean
-        square each layer's step is bounded to where that is positive.
+        `NewtonLayout::Action` numbers the moves: a hold; a fold, with
+        `amount` what each factor keeps of itself; or a step, with `amount`
+        the root mean square each layer's step is bounded to where that is
+        positive and `block` the rows of each diagonal block of the inverses
+        it reads, zero for whole inverses, as `invert_curvature` was told; a
+        fold keeps the same diagonal blocks of the factors alone. A fold's
+        and a step's wide layers' products take single-precision
+        operands or, for a half fold and a half step, half-precision ones.
         Returns one on success.
         """
-        def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+        def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "the Gauss-Newton step needs the gradient of a block of these networks") if not Newton::ready(trainer, network_count, layer_count)
             match action.Action():
                 Action.Hold: taken(trainer, network_count, layer_count, Newton::Move.Hold, message)
-                Action.Fold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount), message)
-                Action.Step: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount), message)
+                Action.Fold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Single, block: block), message)
+                Action.HalfFold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Half, block: block), message)
+                Action.Step: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Single, block: block), message)
+                Action.HalfStep: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Half, block: block), message)
                 _: Message::fail(message, "unknown move of the Gauss-Newton step")
 
         """
@@ -168,33 +200,42 @@ module Session:
         networks of `layer_count` layers each on the device, where the
         Gauss-Newton step reads them: `damping` is relative to the mean
         curvature, and `correction` the share of their final weight that
-        the factors' running means have reached. Returns what the inversion
-        came to as `Inversion` numbers it, with `message` describing a
-        failure.
+        the factors' running means have reached; each factor is kept as
+        diagonal blocks of about `block` rows, or whole where that is zero.
+        Where the solver finds a
+        damped factor not positive definite in single precision, it inverts
+        the network's factors anew, each diagonal raised by the cover
+        `NewtonLayout::covered` names. Returns what the last inversion came to as
+        `NewtonLayout::Inversion` numbers it, with `message` describing a failure.
         """
-        def invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+        def invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "an inversion needs the factors a probe of these networks left") if not Newton::ready(trainer, network_count, layer_count) or network >= network_count or correction <= 0.0
-            call: NewtonLayout::Call = Newton::inversion_for(trainer, network_count, layer_count, network, damping, correction)
+            call: NewtonLayout::Call = Newton::inversion_for(trainer, network_count, layer_count, network, damping, correction, block)
             return Message::fail(message, "an inversion needs the factors a probe of these networks left") if trainer.workspace.blocks.curvature.count < (call.networks * call.stride).usize()
-            status: i32 =
-                current: i32 = Driver::make_current(trainer.device, trainer.context)
-                Newton::invert(trainer, call) if current == 0 else current
-            inverted(trainer, call, message).i32() if status == 0 else Message::reported(message, status)
+            current: i32 = Driver::make_current(trainer.device, trainer.context)
+            (covered_where_refused(trainer, call, message) if current == 0 else judged(message, current, false)).i32()
 
         """
         Runs the phases `plan` asks of every block of one chunk of each of
         `network_count` networks. Returns one on success, else zero with
         `message` describing the failure. `losses` receives each network's
-        mean squared failure over the chunk where the blocks were taped.
+        mean squared failure over the chunk where the blocks were taped, and
+        `passes_taken` the passes the call settled on, whether it succeeds
+        or not.
         """
-        def run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+        def run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, passes_taken: mutable BlockHost::Passes&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
+            settled: BlockHost::Plan = BlockPhases::settled(plan[0], true)
+            passes_taken[0] <- settled.passes
             return Message::fail(message, "a block needs at least one step") if plan[0].length == 0 or steps == 0
             return Message::fail(message, "block learning needs the block kernels, which were not loaded") if (handle.cast[Host::Trainer&] can Unsafe.PointerCast).kernels.blocks.loaded == 0
             chunk: Layout::ChunkPlan = planned(handle, layers, layer_count, network_count, batch, steps, plan[0].record_layer, plan[0].supervised, dt, tau_m, tau_r, eta, 0.0, weight_keep, Layout::AlignmentPlan{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0})
-            Message::reported(message, BlockRun::run((handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast), layers, chunk, BlockPhases::settled(plan[0], true), inputs, signals, losses, trajectory))
+            Message::reported(message, BlockRun::run((handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast), layers, chunk, settled, inputs, signals, losses, trajectory))
 
     private:
+        # The moves of the Gauss-Newton step, named here so that a caller's number converts to its move.
+        type Action = NewtonLayout::Action
+
         # The memory a chunk's inputs and signals are read from: the host's, or the device's, which `Session::keep` filled.
         enum Memory:
             OfHost
@@ -206,30 +247,28 @@ module Session:
             signals: uintptr
             memory: Memory
 
-        # How a caller numbers the moves of the Gauss-Newton step.
-        const enum Action of u32:
-            Hold = 0
-            Fold = 1
-            Step = 2
+        # What inverting the call's network's damped factors came to, taken anew with the diagonals raised by the cover where the solver refused them.
+        def covered_where_refused(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
+            first: NewtonLayout::Inversion = attempted(trainer, call, message)
+            attempted(trainer, NewtonLayout::covered(call), message) if first == NewtonLayout::Inversion.Refused else first
 
-        # What an inversion on the device came to, as a caller reads it: a failure with a message; inverses fit for a step; or a damped factor the solver found not positive definite in single precision, which leaves the inverses unfit.
-        const enum Inversion of i32:
-            Failed = 0
-            Inverted = 1
-            Refused = 2
+        # What one inversion of the call's network's damped factors came to.
+        def attempted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
+            status: i32 = Newton::invert(trainer, call)
+            inverted(trainer, call, message) if status == 0 else judged(message, status, false)
 
         # What the inversion of the call's network came to, by the solver's reports, which the host reads in one piece: one that is not of success refuses the inverses.
-        def inverted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> Inversion can[Unsafe.PointerCast]:
+        def inverted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
             count: u32 = NewtonStatuses::A_LAYER * call.layer_count
             copied: i32 =
                 reserved: i32 = Pinned::reserve[u32](&trainer.workspace.blocks.reports, count.usize())
                 Copies::copied_out(trainer, trainer.workspace.blocks.reports.address, Buffer::float_at(&trainer.workspace.blocks.curvature, NewtonLayout::statuses(call, call.network)), count.usize()) if reserved == 0 else reserved
-            judged(message, copied, copied == 0 and Newton::refused(trainer, count))
+            judged(message, copied, copied == 0 and Newton::refused(trainer, 0, count))
 
         # A failure, with `message` describing it, where reading the solver's reports gave `status`; else what the reports say: whether one was not of success.
-        def judged(message: mutable view[u8], status: i32, refused: bool) -> Inversion can[Unsafe.PointerCast]:
+        def judged(message: mutable view[u8], status: i32, refused: bool) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
             Message::describe(message, status) if status != 0
-            Inversion.Failed if status != 0 else Inversion.Refused if refused else Inversion.Inverted
+            NewtonLayout::Inversion.Failed if status != 0 else NewtonLayout::Inversion.Refused if refused else NewtonLayout::Inversion.Inverted
 
         # One where move `action` of the Gauss-Newton step was queued on the trainer's stream, else zero with `message` describing the failure.
         def taken(trainer: mutable Host::Trainer&, network_count: u32, layer_count: u32, action: Newton::Move, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
@@ -315,6 +354,7 @@ module Session:
             status <- Driver::find_kernel(&blocks.spans.reverse, blocks.loaded, "block_span_reverse") if status == 0
             status <- Driver::find_kernel(&blocks.spans.bias, blocks.loaded, "block_span_bias") if status == 0
             status <- Driver::find_kernel(&blocks.newton.lift, blocks.loaded, "newton_lift") if status == 0
+            status <- Driver::find_kernel(&blocks.newton.measure_part, blocks.loaded, "newton_measure_part") if status == 0
             status <- Driver::find_kernel(&blocks.newton.measure, blocks.loaded, "newton_measure") if status == 0
             status <- Driver::find_kernel(&blocks.newton.lower, blocks.loaded, "newton_lower") if status == 0
             status <- Driver::find_kernel(&blocks.newton.first, blocks.loaded, "newton_first") if status == 0
@@ -328,6 +368,7 @@ module Session:
             status <- Driver::find_kernel(&blocks.halves.scale, blocks.loaded, "block_half_scale") if status == 0
             status <- Driver::find_kernel(&blocks.halves.narrow, blocks.loaded, "block_half_narrow") if status == 0
             status <- Driver::find_kernel(&blocks.halves.split, blocks.loaded, "block_half_split") if status == 0
+            status <- Driver::find_kernel(&blocks.halves.unpad, blocks.loaded, "block_half_unpad") if status == 0
             status <- Driver::find_kernel(&blocks.halves.alpha, blocks.loaded, "block_half_alpha") if status == 0
             status <- Driver::find_kernel(&blocks.calibrate, blocks.loaded, "block_calibrate") if status == 0
             status <- Driver::find_kernel(&blocks.whiten, blocks.loaded, "block_whiten") if status == 0
@@ -384,8 +425,7 @@ module Session:
                 _ = Driver::synchronize_stream(trainer.stream)
             if trainer.matrices != 0:
                 _ = Driver::destroy_matrices(trainer.matrices)
-            if trainer.solver != 0:
-                _ = Driver::destroy_solver(trainer.solver)
+            close_lanes(&trainer.lanes)
             release_workspace(&trainer.workspace)
             if trainer.start != 0:
                 _ = Driver::destroy_event(trainer.start)
@@ -397,6 +437,19 @@ module Session:
                 _ = Driver::unload_module(trainer.kernels.blocks.loaded)
             if trainer.stream != 0:
                 _ = Driver::destroy_stream(trainer.stream)
+
+        # Destroys what the solver lanes made: each lane's solver, its event and, once its work is done, its stream, and the event that starts them.
+        def close_lanes(lanes: mutable Host::SolverLanes&) -> void:
+            for lane in 0..<Driver::SOLVER_LANES |lanes|:
+                if lanes.solvers[lane] != 0:
+                    _ = Driver::destroy_solver(lanes.solvers[lane])
+                if lanes.finished[lane] != 0:
+                    _ = Driver::destroy_event(lanes.finished[lane])
+                if lanes.streams[lane] != 0:
+                    _ = Driver::synchronize_stream(lanes.streams[lane])
+                    _ = Driver::destroy_stream(lanes.streams[lane])
+            if lanes.started != 0:
+                _ = Driver::destroy_event(lanes.started)
 
         def release_workspace(workspace: mutable Host::Workspace&) -> void:
             Buffer::release[f32](&workspace.state)
@@ -419,6 +472,8 @@ module Session:
             Buffer::release[u32](&workspace.blocks.batches)
             Buffer::release[u16](&workspace.blocks.halves)
             Buffer::release[f32](&workspace.blocks.scales)
+            Buffer::release[u16](&workspace.blocks.inverses.values)
+            workspace.blocks.inverses.current <- false
 
         # The bytes of every device buffer the trainer holds.
         def workspace_bytes(workspace: Host::Workspace&) -> usize:
@@ -426,22 +481,20 @@ module Session:
 
         # The bytes of every device buffer of block learning.
         def block_bytes(blocks: Host::BlockWorkspace&) -> usize:
-            Buffer::bytes[f32](&blocks.values) + Buffer::bytes[f32](&blocks.curvature) + Buffer::bytes[f32](&blocks.solver_work) + Buffer::bytes[BlockLayout::Layer](&blocks.table) + Buffer::bytes[u32](&blocks.batches) + Buffer::bytes[u16](&blocks.halves) + Buffer::bytes[f32](&blocks.scales)
+            Buffer::bytes[f32](&blocks.values) + Buffer::bytes[f32](&blocks.curvature) + Buffer::bytes[f32](&blocks.solver_work) + Buffer::bytes[BlockLayout::Layer](&blocks.table) + Buffer::bytes[u32](&blocks.batches) + Buffer::bytes[u16](&blocks.halves) + Buffer::bytes[f32](&blocks.scales) + Buffer::bytes[u16](&blocks.inverses.values)
 
         def run_plan(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan, source: ChunkSource, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr) -> i32 can[Unsafe.PointerCast]:
-            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
-            status <- upload(trainer, layers, plan, source) if status == 0
-            status <- Driver::record_event(trainer.start, trainer.stream) if status == 0
-            status <- execute(trainer, layers, plan, phase_seconds) if status == 0
-            status <- queue_losses(trainer, plan) if status == 0 and plan.supervised != 0
-            status <- Driver::record_event(trainer.end, trainer.stream) if status == 0
-            status <- Driver::synchronize_event(trainer.end) if status == 0
-            status <- download(trainer, plan, losses, trajectory, gpu_seconds) if status == 0
-            # A failed chunk may leave work queued. Let it drain before reporting.
-            if status != 0:
-                _ = Driver::synchronize_stream(trainer.stream)
+            arrived: Queue::Work[Arrived] =
+                status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
+                status <- upload(trainer, layers, plan, source) if status == 0
+                status <- Driver::record_event(trainer.start, trainer.stream) if status == 0
+                status <- execute(trainer, layers, plan, phase_seconds) if status == 0
+                status <- queue_losses(trainer, plan) if status == 0 and plan.supervised != 0
+                status <- Driver::record_event(trainer.end, trainer.stream) if status == 0
+                Queue::waited(Queue::queued(trainer.stream, status))
             memory_bytes[0] <- workspace_bytes(&trainer.workspace).u64()
-            status
+            status: i32 = download(trainer, plan, losses, trajectory, gpu_seconds, &arrived)
+            Queue::finished(move arrived, status)
 
         def upload(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan, source: ChunkSource) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 = Buffer::reserve[f32](&trainer.workspace.chunk, plan.capture_offset.usize() + Plan::capture_count(plan))
@@ -475,20 +528,23 @@ module Session:
         def event_count(plan: Layout::ChunkPlan) -> usize:
             (plan.layer_count * Matrices::phase_count(plan) * 2).usize()
 
-        def timed_run(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan, phase_seconds: mutable f64&, events: uintptr) -> i32 can[Unsafe.PointerCast]:
-            return Message::MATRIX_FAILURE if events == 0
-            status: mutable i32 = Matrices::run(trainer, layers, plan, events)
-            status <- Phases::collect((events.cast[uintptr&] can Unsafe.PointerCast), plan, phase_seconds) if status == 0
-            Phases::destroy(events, event_count(plan))
-            status
+        def timed_run(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, plan: Layout::ChunkPlan, phase_seconds: mutable f64&, events: Phases::Events) -> i32 can[Unsafe.PointerCast]:
+            return Phases::destroy(move events, Message::MATRIX_FAILURE) if not Phases::created(&events)
+            arrived: Queue::Work[Arrived] = Queue::waited(Queue::queued(trainer.stream, Matrices::run(trainer, layers, plan, Phases::first(&events))))
+            status: i32 = Phases::collect(&events, plan, phase_seconds, &arrived) if Queue::status_of(&arrived) == 0 else Queue::status_of(&arrived)
+            Queue::finished(move arrived, Phases::destroy(move events, status))
 
-        def download(trainer: Host::Trainer&, plan: Layout::ChunkPlan, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&) -> i32 can[Unsafe.PointerCast]:
-            status: mutable i32 = read_seconds(trainer, gpu_seconds)
-            status <- read_losses(trainer, plan, losses) if status == 0 and plan.supervised != 0
+        # Once the chunk's work has arrived, hands out its time on the device, its losses and its recorded rates. Returns the work's status where it failed.
+        def download(trainer: Host::Trainer&, plan: Layout::ChunkPlan, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, arrived: Queue::Work[Arrived]&) -> i32 can[Unsafe.PointerCast]:
+            return Queue::status_of(arrived) if Queue::status_of(arrived) != 0
+            status: mutable i32 = read_seconds(trainer, gpu_seconds, arrived)
+            status <- read_losses(trainer, plan, losses, arrived) if status == 0 and plan.supervised != 0
             status <- Driver::copy_to_host(trajectory, Buffer::float_at(&trainer.workspace.chunk, plan.capture_offset), Plan::capture_count(plan) * size_of(f32)) if status == 0 and plan.capture_stride != 0
             status
 
-        def read_seconds(trainer: Host::Trainer&, gpu_seconds: mutable f64&) -> i32:
+        # The device's time between the events that bracket the chunk, which the arrived work recorded.
+        def read_seconds(trainer: Host::Trainer&, gpu_seconds: mutable f64&, arrived: Queue::Work[Arrived]&) -> i32:
+            requires Queue::status_of(arrived) == 0
             elapsed: (status: i32, seconds: f64) = Phases::seconds_between(trainer.start, trainer.end)
             gpu_seconds[0] <- elapsed.seconds
             elapsed.status
@@ -499,8 +555,9 @@ module Session:
             status <- Driver::copy_to_host_async(trainer.workspace.loss_totals.address, trainer.workspace.losses.address, plan.network_count.usize() * size_of(f64), trainer.stream) if status == 0
             status
 
-        # Each loss is the mean squared error over every output of every step of one network.
-        def read_losses(trainer: Host::Trainer&, plan: Layout::ChunkPlan, losses: mutable f32&) -> i32 can[Unsafe.PointerCast]:
+        # Each loss is the mean squared error over every output of every step of one network, from the summed errors the arrived work copied to the host.
+        def read_losses(trainer: Host::Trainer&, plan: Layout::ChunkPlan, losses: mutable f32&, arrived: Queue::Work[Arrived]&) -> i32 can[Unsafe.PointerCast]:
+            requires Queue::status_of(arrived) == 0
             for network in 0..<plan.network_count |losses|:
                 losses[network] <- (Pinned::double_at(&trainer.workspace.loss_totals, network) / (plan.signal_stride.f64() * plan.steps.f64())).f32()
             0
@@ -515,7 +572,7 @@ export fn elisa_gpu_keep(values: view[f32], kept: mutable Session::KeptMemory&, 
 export fn elisa_gpu_keep_on(ordinal: u32, values: view[f32], kept: mutable Session::KeptMemory&, message: mutable view[u8]) -> i32 = Session::keep_on
 export fn elisa_gpu_release_kept(kept: mutable Session::KeptMemory&) -> void = Session::release_kept
 export fn elisa_gpu_load_blocks(handle: uintptr, compiled: uintptr, message: mutable view[u8]) -> i32 = Session::load_blocks
-export fn elisa_gpu_invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, message: mutable view[u8]) -> i32 = Session::invert_curvature
-export fn elisa_gpu_newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable view[u8]) -> i32 = Session::newton
-export fn elisa_gpu_run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, message: mutable view[u8]) -> i32 = Session::run_blocks
+export fn elisa_gpu_invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 = Session::invert_curvature
+export fn elisa_gpu_newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, block: u32, message: mutable view[u8]) -> i32 = Session::newton
+export fn elisa_gpu_run_blocks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, weight_keep: f32, plan: BlockHost::Plan&, losses: mutable f32&, trajectory: uintptr, passes_taken: mutable BlockHost::Passes&, message: mutable view[u8]) -> i32 = Session::run_blocks
 export fn elisa_gpu_run_networks_kept(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 = Session::run_kept

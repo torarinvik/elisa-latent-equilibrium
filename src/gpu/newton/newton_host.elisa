@@ -9,137 +9,205 @@ table of layers is the one the last block left on the device.
 """
 include "../gpu_blocks.elisa"
 include "./newton_layout.elisa"
+include "./newton_lanes.elisa"
 
 module Newton:
     public:
         """
         A move of the Gauss-Newton step on the gradients the last block
         left: holding them for the step; folding them, as a probe's, into
-        the layers' factors, each of which keeps `decay` of itself; or
+        the layers' factors, each of which keeps `decay` of itself and, where
+        `block` is positive, its diagonal blocks of about that many rows
+        alone, zeroes elsewhere; or
         replacing them by the held gradients' steps, each layer's bounded
-        to a root mean square of `bound` where that is positive.
+        to a root mean square of `bound` where that is positive, from
+        inverses kept as diagonal blocks of about `block` rows, or whole
+        where that is zero, as the inversion left them. A wide layer's
+        products take operands of the precision `products` names.
         """
         enum Move:
             Hold
-            Fold(decay: f32)
-            Step(bound: f32)
+            Fold(decay: f32, products: BlockHost::Products, block: u32)
+            Step(bound: f32, products: BlockHost::Products, block: u32)
 
         # Whether the device holds the table of `networks` networks of `layer_count` layers that a block left, and with it their gradients.
         def ready(trainer: Host::Trainer&, networks: u32, layer_count: u32) -> bool:
             trainer.kernels.blocks.loaded != 0 and networks > 0 and layer_count > 0 and trainer.workspace.blocks.staged_table.count >= (networks * layer_count).usize()
 
-        # Queues `action` for `networks` networks of `layer_count` layers each on the trainer's stream, the curvature buffer made to hold their matrices first.
+        # Queues `action` for `networks` networks of `layer_count` layers each on the trainer's stream once it is prepared (`prepared`), the half buffer making way where the device has no room (`BlockStore::made_way`).
         def take(trainer: mutable Host::Trainer&, networks: u32, layer_count: u32, action: Move) -> i32 can[Unsafe.PointerCast]:
             requires ready(trainer, networks, layer_count)
             shared: NewtonLayout::Call = call_for(trainer, networks, layer_count)
-            reserved: i32 = reserve(trainer, shared)
-            taken(trainer, shared, action) if reserved == 0 else reserved
+            status: mutable i32 = prepared(trainer, shared, action)
+            status <- (prepared(trainer, shared, action) if BlockStore::made_way(trainer) else status) if status != 0
+            taken(trainer, shared, action) if status == 0 else status
 
         # What the kernels are told for `networks` networks of `layer_count` layers each, read from the host's copy of the table: a launch that writes the held gradients, with no bound and no decay.
         def call_for(trainer: Host::Trainer&, networks: u32, layer_count: u32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
             requires ready(trainer, networks, layer_count)
-            table: BlockLayout::Layer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast)
-            NewtonLayout::Call{first_layer: 0, layer_count: layer_count, networks: networks, parameters: parameters(table, layer_count), factors: NewtonLayout::factors_in(table, 0, layer_count), stride: NewtonLayout::stride_of(table, 0, layer_count), target: NewtonLayout::Target.Held, bound: 0.0, decay: 0.0, network: 0, damping: 0.0, correction: 1.0}
+            NewtonLayout::call_for((trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast), networks, layer_count)
 
-        # What the kernels are told for the inversion of network `network`'s factors under `damping`, their running means at `correction` of their final weight.
-        def inversion_for(trainer: Host::Trainer&, networks: u32, layer_count: u32, network: u32, damping: f32, correction: f32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
+        # What the kernels are told for the inversion of network `network`'s factors under `damping`, their running means at `correction` of their final weight, each factor kept as diagonal blocks of about `block` rows, or whole where that is zero.
+        def inversion_for(trainer: Host::Trainer&, networks: u32, layer_count: u32, network: u32, damping: f32, correction: f32, block: u32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
             requires ready(trainer, networks, layer_count) and network < networks
             shared: NewtonLayout::Call = call_for(trainer, networks, layer_count)
-            NewtonLayout::Call{..shared, network: network, damping: damping, correction: correction}
+            NewtonLayout::Call{..shared, network: network, damping: damping, correction: correction, block: block}
 
         """
         Inverts the damped factors of the call's network where the step
         reads them: the trace of each factor over a layer's neurons, the
         damped factors' copy, one launch that inverts every factor of fewer
-        than NewtonInversion::SOLVED_FROM rows, the solver's inversion of
-        the larger ones, one call for the layers of a run that share their
-        sizes, and the mirroring of the solver's inverses. What each
-        inversion reports stays in the curvature buffer.
+        than NewtonInversion::SOLVED_FROM rows, the solvers' inversion of
+        the larger ones on every lane at once, and the mirroring of the
+        solvers' inverses. What each inversion reports stays in the
+        curvature buffer.
         """
         def invert(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
             requires call.network < call.networks and call.correction > 0.0
+            trainer.workspace.blocks.inverses.current <- false
             status: mutable i32 = prepared_solver(trainer, call)
-            status <- launch(trainer, trainer.kernels.blocks.inverse.trace, call.layer_count, Measure::THREADS, call) if status == 0
+            status <- (prepared_solver(trainer, call) if BlockStore::made_way(trainer) else status) if status != 0
+            status <- launch(trainer, trainer.kernels.blocks.inverse.trace, call.layer_count, NewtonLayout::Trace::THREADS, call) if status == 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.damp, Launch::groups(call.factors), KernelThreads::GROUP, call) if status == 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.invert, 2 * call.layer_count, NewtonInversion::THREADS, call) if status == 0
-            for layer in 0..<call.layer_count |status|:
-                status <- invert_run(trainer, call, layer, run_from(trainer, call, layer)) if status == 0 and starts_run(trainer, call, layer)
+            status <- solved(trainer, call) if status == 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.mirror, Launch::groups(call.factors), KernelThreads::GROUP, call) if status == 0
             status
 
-        # Whether one of the first `count` reports of inversions that the host read from the device, into the trainer's pinned reports, is not of success: a damped factor was not positive definite in single precision.
-        def refused(trainer: Host::Trainer&, count: u32) -> bool can[Unsafe.PointerCast]:
-            requires trainer.workspace.blocks.reports.count >= count.usize()
+        # Whether one of the `count` reports of inversions from report `first` on, which the host read from the device into the trainer's pinned reports, is not of success: a damped factor was not positive definite in single precision.
+        def refused(trainer: Host::Trainer&, first: u32, count: u32) -> bool can[Unsafe.PointerCast]:
+            requires trainer.workspace.blocks.reports.count >= (first + count).usize()
             reports: u32& = (trainer.workspace.blocks.reports.address.cast[u32&] can Unsafe.PointerCast)
-            for place in 0..<count |found: bool = false| -> found:
+            for place in first..<first + count |found: bool = false| -> found:
                 found <- found or reports[place] != 0
 
     private:
-        # Makes the curvature buffer hold every network's matrices; a new buffer starts as zeroes and takes over what the one before held.
-        def reserve(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> i32:
-            BlockStore::reserve(&trainer.workspace.blocks.curvature, trainer.stream, (call.networks * call.stride).usize(), trainer.workspace.blocks.curvature.count)
+        # Zero once the curvature buffer, and for a move in half precision the half buffer, hold the move's matrices (`reserve`), and for such a step the wide layers' inverses are narrowed where they changed.
+        def prepared(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, action: Move) -> i32 can[Unsafe.PointerCast]:
+            reserved: i32 = reserve(trainer, call, action)
+            narrowed_inverses(trainer, call, action) if reserved == 0 else reserved
+
+        """
+        Makes the curvature buffer hold every network's matrices; a new
+        buffer starts as zeroes and takes over what the one before held. For
+        a fold or a step whose wide layers' products take half-precision
+        operands, it also makes the half buffer hold the moves' two regions
+        and the scales buffer their slots.
+        """
+        def reserve(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, action: Move) -> i32 can[Unsafe.PointerCast]:
+            reserved: i32 = BlockStore::reserve(&trainer.workspace.blocks.curvature, trainer.stream, (call.networks * call.stride).usize(), trainer.workspace.blocks.curvature.count)
+            reserved if reserved != 0 or halved_width(trainer, call, action) == 0 else reserve_halves(trainer, call, halved_width(trainer, call, action))
+
+        # Makes the half buffer hold the moves' two regions for matrices of up to `widest` rows and columns, and the scales buffer the moves' slots, which start as zeroes.
+        def reserve_halves(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, widest: u32) -> i32:
+            status: i32 = Buffer::reserve[u16](&trainer.workspace.blocks.halves, SpanHalves::newton_values(widest).usize())
+            BlockStore::reserve_scales(trainer, SpanHalves::scale_count(call.networks, call.layer_count).usize()) if status == 0 else status
+
+        """
+        For a step whose wide layers' products take half-precision operands,
+        narrows every such layer's inverses, network by network and layer by
+        layer, into the trainer's narrowed inverses, where they are not those
+        of the inverses the curvature buffer holds.
+        """
+        def narrowed_inverses(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, action: Move) -> i32 can[Unsafe.PointerCast]:
+            return 0 if trainer.workspace.blocks.inverses.current or not stepped_in_halves(action) or halved_width(trainer, call, action) == 0
+            narrowed: i32 =
+                reserved: i32 = Buffer::reserve[u16](&trainer.workspace.blocks.inverses.values, (call.networks * narrowed_before(trainer, call, call.layer_count)).usize())
+                for member in 0..<call.networks * call.layer_count |status: i32 = reserved| -> status:
+                    status <- narrow_layer_inverses(trainer, call, member / call.layer_count, member % call.layer_count) if status == 0 and halved(shape_of(trainer, call, member / call.layer_count, member % call.layer_count), BlockHost::Products.Half)
+            trainer.workspace.blocks.inverses.current <- narrowed == 0
+            narrowed
+
+        # Whether `action` is a step whose wide layers' products take half-precision operands.
+        def stepped_in_halves(action: Move) -> bool:
+            match action:
+                Move.Step(bound, products, block): BlockHost::in_half_precision(products)
+                _: false
+
+        # How many half values the narrowed inverses of one network's wide layers before layer `layer` take.
+        def narrowed_before(trainer: Host::Trainer&, call: NewtonLayout::Call, layer: u32) -> u32 can[Unsafe.PointerCast]:
+            requires layer <= call.layer_count
+            for other in 0..<layer |total: u32 = 0| -> total:
+                total <- total + SpanHalves::inverse_values(shape_of(trainer, call, 0, other).inputs.u32(), shape_of(trainer, call, 0, other).outputs.u32()) if halved(shape_of(trainer, call, 0, other), BlockHost::Products.Half)
+
+        # Where layer `layer` of network `network`, a wide one, keeps its narrowed inverses and their powers.
+        def narrowed_of(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> SpanHalves::Narrowed can[Unsafe.PointerCast]:
+            requires network < call.networks and layer < call.layer_count
+            first: u32 = network * narrowed_before(trainer, call, call.layer_count) + narrowed_before(trainer, call, layer)
+            SpanHalves::Narrowed{address: trainer.workspace.blocks.inverses.values.address + first.usize() * size_of(u16), slot: SpanHalves::inverse_slot(call.networks, call.layer_count, network * call.layer_count + layer)}
+
+        # Narrows the inverses of layer `layer` of network `network`, a wide one, where every step until the next inversion reads them.
+        def narrow_layer_inverses(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
+            shape: Shape = shape_of(trainer, call, network, layer)
+            SpanHalves::narrow_inverses(trainer, SpanHalves::Inverses{right: at(trainer, shape.parts.right_inverse), left: at(trainer, shape.parts.left_inverse)}, shape.inputs.u32(), shape.outputs.u32(), narrowed_of(trainer, call, network, layer))
+
+        # The most rows or columns of a matrix of a layer whose products take half-precision operands for `action`, or zero where none does.
+        def halved_width(trainer: Host::Trainer&, call: NewtonLayout::Call, action: Move) -> u32 can[Unsafe.PointerCast]:
+            products: BlockHost::Products = products_of(action)
+            for layer in 0..<call.layer_count |widest: u32 = 0| -> widest:
+                widest <- larger(widest, larger(shape_of(trainer, call, 0, layer).outputs.u32(), shape_of(trainer, call, 0, layer).inputs.u32())) if halved(shape_of(trainer, call, 0, layer), products)
+
+        # The precision of the operands a move's wide layers' products take; a hold takes no products.
+        def products_of(action: Move) -> BlockHost::Products:
+            match action:
+                Move.Fold(decay, products, block): products
+                Move.Step(bound, products, block): products
+                _: BlockHost::Products.Single
+
+        # Whether a layer of `shape` takes its fold's and step's products with half-precision operands where they are `products`: where it is wide enough that the products save more than narrowing their operands takes.
+        def halved(shape: Shape, products: BlockHost::Products) -> bool:
+            BlockHost::in_half_precision(products) and shape.outputs >= Driver::NEWTON_HALVED_FROM and shape.inputs >= Driver::NEWTON_HALVED_FROM
 
         # The move `action` on the gradients of the networks `shared` describes.
         def taken(trainer: Host::Trainer&, shared: NewtonLayout::Call, action: Move) -> i32 can[Unsafe.PointerCast]:
             match action:
                 Move.Hold: lift(trainer, shared)
-                Move.Fold(decay): fold(trainer, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Worked, decay: decay})
-                Move.Step(bound): step(trainer, NewtonLayout::Call{..shared, bound: bound})
+                Move.Fold(decay, products, block): fold(trainer, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Worked, decay: decay, block: block}, products)
+                Move.Step(bound, products, block): step(trainer, NewtonLayout::Call{..shared, bound: bound, block: block}, products)
 
         """
         Folds every network's gradient, as a probe left it, into its
         layers' factors: each factor keeps the call's decay of itself and
         takes the rest from the gradient's products with itself. One launch
         takes the products where every layer is narrow, else the matrix
-        library takes them a layer at a time.
+        library takes them a layer at a time, a wide layer's with operands
+        of the precision `products` names.
         """
-        def fold(trainer: Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
+        def fold(trainer: Host::Trainer&, call: NewtonLayout::Call, products: BlockHost::Products) -> i32 can[Unsafe.PointerCast]:
             requires call.target == NewtonLayout::Target.Worked
             lifted: i32 = lift(trainer, call)
             return launch(trainer, trainer.kernels.blocks.newton.fold, Launch::groups(call.networks * call.factors), KernelThreads::GROUP, call) if lifted == 0 and narrow(trainer, call)
             for member in 0..<call.networks * call.layer_count |status: i32 = lifted| -> status:
-                status <- fold_layer(trainer, call, member / call.layer_count, member % call.layer_count) if status == 0
+                status <- fold_layer(trainer, call, member / call.layer_count, member % call.layer_count, products) if status == 0
 
         """
         Replaces every network's gradient in the block buffer by its
         Gauss-Newton step: the held gradient between its layer's inverted
-        factors, bounded to the call's root mean square.
+        factors, bounded to the call's root mean square, a wide layer's
+        products taking operands of the precision `products` names.
         """
-        def step(trainer: Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
+        def step(trainer: Host::Trainer&, call: NewtonLayout::Call, products: BlockHost::Products) -> i32 can[Unsafe.PointerCast]:
             measured: i32 =
-                multiplied: i32 = products(trainer, call)
-                launch(trainer, trainer.kernels.blocks.newton.measure, call.networks * call.layer_count, Measure::THREADS, call) if multiplied == 0 else multiplied
+                parted: i32 =
+                    multiplied: i32 = step_products(trainer, call, products)
+                    launch(trainer, trainer.kernels.blocks.newton.measure_part, call.networks * call.layer_count * NewtonLayout::MeasureParts::MOST, NewtonLayout::MeasureParts::THREADS, call) if multiplied == 0 else multiplied
+                launch(trainer, trainer.kernels.blocks.newton.measure, Launch::groups(call.networks * call.layer_count), KernelThreads::GROUP, call) if parted == 0 else parted
             launch(trainer, trainer.kernels.blocks.newton.lower, Launch::groups(call.networks * call.parameters), KernelThreads::GROUP, call) if measured == 0 else measured
-
-        # Threads per block of the launch that sums a layer's squared step.
-        const module Measure:
-            THREADS: u32 = 256
-
-        # The most neurons, and the most inputs with the biases as one more, of a layer the kernels take the step's products for: up to there a product takes less time than the matrix library takes to be asked for it.
-        const module Narrow:
-            WIDEST: u32 = 128
 
         # Whether every layer of the call's networks, which share their layers' sizes, is narrow.
         def narrow(trainer: Host::Trainer&, call: NewtonLayout::Call) -> bool can[Unsafe.PointerCast]:
-            table: BlockLayout::Layer& = (trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast)
-            for layer in 0..<call.layer_count |fits: bool = true| -> fits:
-                fits <- fits and table[layer].call.layer.outputs <= Narrow::WIDEST and table[layer].call.layer.inputs < Narrow::WIDEST
+            NewtonLayout::narrow((trainer.workspace.blocks.staged_table.address.cast[BlockLayout::Layer&] can Unsafe.PointerCast), call)
 
-        # The two products of every layer's step: two launches where every layer is narrow, else the matrix library's, a layer at a time.
-        def products(trainer: Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
+        # The two products of every layer's step: two launches where every layer is narrow, else the matrix library's, a layer at a time, with half-precision operands where `products` asks for them and the layer is wide.
+        def step_products(trainer: Host::Trainer&, call: NewtonLayout::Call, products: BlockHost::Products) -> i32 can[Unsafe.PointerCast]:
             return narrow_products(trainer, call) if narrow(trainer, call)
             for member in 0..<call.networks * call.layer_count |status: i32 = 0| -> status:
-                status <- step_layer(trainer, call, member / call.layer_count, member % call.layer_count) if status == 0
+                status <- (step_layer_halves(trainer, call, member / call.layer_count, member % call.layer_count) if halved(shape_of(trainer, call, member / call.layer_count, member % call.layer_count), products) else step_layer(trainer, call, member / call.layer_count, member % call.layer_count)) if status == 0
 
         # A thread per parameter takes each of the step's two products in turn.
         def narrow_products(trainer: Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
             first: i32 = launch(trainer, trainer.kernels.blocks.newton.first, Launch::groups(call.networks * call.parameters), KernelThreads::GROUP, call)
             launch(trainer, trainer.kernels.blocks.newton.second, Launch::groups(call.networks * call.parameters), KernelThreads::GROUP, call) if first == 0 else first
-
-        # How many parameters one network's `layer_count` layers have: each neuron's weights and its bias.
-        def parameters(table: BlockLayout::Layer&, layer_count: u32) -> u32:
-            for layer in 0..<layer_count |total: u32 = 0| -> total:
-                total <- total + table[layer].call.layer.outputs * (table[layer].call.layer.inputs + 1)
 
         # The Gauss-Newton kernels take the curvature buffer, the call, the table and the block buffer.
         def launch(trainer: Host::Trainer&, kernel: uintptr, blocks: u32, threads: u32, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
@@ -167,25 +235,76 @@ module Newton:
         def status_of(status: i32) -> i32:
             0 if status == 0 else Message::MATRIX_FAILURE
 
-        # The factor over a layer's neurons takes the worked gradient's product with itself over its inputs, the factor over its inputs the product over its neurons.
-        def fold_layer(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
+        # The factor over a layer's neurons takes the worked gradient's product with itself over its inputs, the factor over its inputs the product over its neurons; a wide layer's take half-precision operands where `products` asks for them.
+        def fold_layer(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32, products: BlockHost::Products) -> i32 can[Unsafe.PointerCast]:
             shape: Shape = shape_of(trainer, call, network, layer)
-            kept: mutable f32 = call.decay
-            taken: mutable f32 = 1.0 - call.decay
-            status: i32 = status_of(Driver::multiply(trainer.matrices, Driver::Operation.Transpose, Driver::Operation.Keep, shape.outputs, shape.outputs, shape.inputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs, at(trainer, shape.parts.worked), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.left), shape.outputs))
-            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Transpose, shape.inputs, shape.inputs, shape.outputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs, at(trainer, shape.parts.worked), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.right), shape.inputs)) if status == 0 else status
+            return SpanHalves::fold_products(trainer, SpanHalves::FoldMatrices{worked: at(trainer, shape.parts.worked), left: at(trainer, shape.parts.left), right: at(trainer, shape.parts.right)}, shape.inputs.u32(), shape.outputs.u32(), call.decay, SpanHalves::newton_slots(call.networks, call.layer_count), call.block) if halved(shape, products)
+            over_neurons: i32 = for part in 0..<NewtonLayout::block_count(shape.outputs.u32(), call.block) |status: i32 = 0| -> status:
+                status <- fold_neurons(trainer, shape, call.decay, NewtonLayout::diagonal_block(shape.outputs.u32(), call.block, part)) if status == 0
+            for part in 0..<NewtonLayout::block_count(shape.inputs.u32(), call.block) |status: i32 = over_neurons| -> status:
+                status <- fold_inputs(trainer, shape, call.decay, NewtonLayout::diagonal_block(shape.inputs.u32(), call.block, part)) if status == 0
 
-        # Zero once the trainer has a solver on its stream with room for its work, where a factor of the call's network is wide enough for the solver.
+        # Folds the worked gradient into the diagonal block `stretch` of a layer's factor over its neurons, which keeps `decay` of itself: the products of the block's neurons' columns.
+        def fold_neurons(trainer: Host::Trainer&, shape: Shape, decay: f32, stretch: NewtonLayout::DiagonalBlock) -> i32 can[Unsafe.PointerCast]:
+            kept: mutable f32 = decay
+            taken: mutable f32 = 1.0 - decay
+            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Transpose, Driver::Operation.Keep, stretch.rows.i32(), stretch.rows.i32(), shape.inputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked + stretch.first * shape.inputs.u32()), shape.inputs, at(trainer, shape.parts.worked + stretch.first * shape.inputs.u32()), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.left + stretch.first * (shape.outputs.u32() + 1)), shape.outputs))
+
+        # Folds the worked gradient into the diagonal block `stretch` of a layer's factor over its inputs, which keeps `decay` of itself: the products of the block's inputs' rows.
+        def fold_inputs(trainer: Host::Trainer&, shape: Shape, decay: f32, stretch: NewtonLayout::DiagonalBlock) -> i32 can[Unsafe.PointerCast]:
+            kept: mutable f32 = decay
+            taken: mutable f32 = 1.0 - decay
+            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Transpose, stretch.rows.i32(), stretch.rows.i32(), shape.outputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked + stretch.first), shape.inputs, at(trainer, shape.parts.worked + stretch.first), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.right + stretch.first * (shape.inputs.u32() + 1)), shape.inputs))
+
+        # Zero once the trainer has its solver lanes, each with room for its work, where a factor of the call's network is wide enough for the solvers.
         def prepared_solver(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
             return 0 if widest(trainer, call) < NewtonInversion::SOLVED_FROM
             status: i32 = solving(trainer)
-            BlockStore::reserve(&trainer.workspace.blocks.solver_work, trainer.stream, solver_work(trainer, call).usize(), 0) if status == 0 else status
+            BlockStore::reserve(&trainer.workspace.blocks.solver_work, trainer.stream, (Driver::SOLVER_LANES * solver_work(trainer, call)).usize(), 0) if status == 0 else status
 
-        # Zero once the trainer has a solver on its stream, made now where it had none.
+        # Zero once the trainer has every solver lane and the event that starts them, each made now where it had none.
         def solving(trainer: mutable Host::Trainer&) -> i32:
-            return 0 if trainer.solver != 0
-            created: i32 = status_of(Driver::create_solver(&trainer.solver))
-            status_of(Driver::attach_solver(trainer.solver, trainer.stream)) if created == 0 else created
+            made: i32 = for lane in 0..<Driver::SOLVER_LANES |status: i32 = 0| -> status:
+                status <- lane_made(trainer, lane) if status == 0
+            Driver::create_event(&trainer.lanes.started) if made == 0 and trainer.lanes.started == 0 else made
+
+        # Zero once lane `lane` has its stream, its solver on that stream, and the event its stream records when its inversions are done, each made now where it had none.
+        def lane_made(trainer: mutable Host::Trainer&, lane: u32) -> i32:
+            requires lane < Driver::SOLVER_LANES
+            status: mutable i32 = 0
+            if trainer.lanes.streams[lane] == 0:
+                status <- Driver::create_stream(&trainer.lanes.streams[lane])
+            if status == 0 and trainer.lanes.solvers[lane] == 0:
+                status <- status_of(Driver::create_solver(&trainer.lanes.solvers[lane]))
+                status <- status_of(Driver::attach_solver(trainer.lanes.solvers[lane], trainer.lanes.streams[lane])) if status == 0
+            if status == 0 and trainer.lanes.finished[lane] == 0:
+                status <- Driver::create_event(&trainer.lanes.finished[lane])
+            status
+
+        """
+        The solvers' inversion of every factor of the call's network that is
+        wide enough for them, where it has one, in one round of the lanes
+        (`Lanes::Round`): every lane starts after the work queued on the
+        trainer's stream before, and the trainer's stream then waits for
+        every lane, also where an inversion failed to start.
+        """
+        def solved(trainer: Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
+            return 0 if widest(trainer, call) < NewtonInversion::SOLVED_FROM
+            forked: Lanes::Round[Forked] = Lanes::fork(trainer)
+            inverted: i32 = for layer in 0..<call.layer_count |status: i32 = Lanes::status_of(&forked)| -> status:
+                status <- invert_run(trainer, &forked, call, layer, run_from(trainer, call, layer)) if status == 0 and starts_run(trainer, call, layer)
+            Lanes::outcome(Lanes::join(trainer, move forked), inverted)
+
+        """
+        The lane whose solver takes `factor` of layer `layer` first: the
+        factors over the layers' neurons start at the first lane and those
+        over their inputs half the lanes on, so that each lane takes about as
+        many factors as any other.
+        """
+        def first_lane(layer: u32, factor: NewtonLayout::Factor) -> u32:
+            match factor:
+                NewtonLayout::Factor.OverNeurons: layer % Driver::SOLVER_LANES
+                NewtonLayout::Factor.OverInputs: (layer + Driver::SOLVER_LANES / 2) % Driver::SOLVER_LANES
 
         # The most values of work the solver needs for one call on the matrices of the call's network: a run of layers that share their sizes is one call for each of the two factors.
         def solver_work(trainer: Host::Trainer&, call: NewtonLayout::Call) -> u32 can[Unsafe.PointerCast]:
@@ -213,11 +332,20 @@ module Newton:
             shape: Shape = shape_of(trainer, call, call.network, layer)
             return 0 if rows_of(shape, factor) < NewtonInversion::SOLVED_FROM.i32()
             bytes: mutable usize = 0
-            ((bytes + size_of(f32) - 1) / size_of(f32)).u32() if Driver::inversion_work(trainer.solver, alike_of(shape, factor, run_from(trainer, call, layer)), at(trainer, inverse_of(shape, factor)), &bytes) == 0 else 0
+            # The last diagonal block is the largest.
+            last: u32 = NewtonLayout::block_count(rows_of(shape, factor).u32(), call.block) - 1
+            ((bytes + size_of(f32) - 1) / size_of(f32)).u32() if Driver::inversion_work(trainer.lanes.solvers[0], alike_of(shape, factor, Run{count: run_from(trainer, call, layer), block: call.block, part: last}), at(trainer, inverse_of(shape, factor)), &bytes) == 0 else 0
 
-        # `factor` of each of `count` layers in a row of `shape` as the solver takes them: successive layers' matrices lie one layer's two factors apart.
-        def alike_of(shape: Shape, factor: NewtonLayout::Factor, count: u32) -> Driver::Alike:
-            Driver::Alike{size: rows_of(shape, factor), count: count.i32(), apart: (shape.outputs * shape.outputs + shape.inputs * shape.inputs).i64()}
+        # The same diagonal block, `part` of a factor split into blocks of about `block` rows, of each of `count` layers in a row.
+        struct Run:
+            count: u32
+            block: u32
+            part: u32
+
+        # Diagonal block `run.part` of `factor` of each of the run's layers, of `shape`, as the solver takes them: within its factor's rows, successive layers' blocks one layer's two factors apart.
+        def alike_of(shape: Shape, factor: NewtonLayout::Factor, run: Run) -> Driver::Alike:
+            rows: u32 = rows_of(shape, factor).u32()
+            Driver::Alike{size: NewtonLayout::block_rows(rows, run.block, run.part).i32(), count: run.count.i32(), apart: (shape.outputs * shape.outputs + shape.inputs * shape.inputs).i64(), stride: rows.i32()}
 
         # Whether layers `layer` and `other` of the call's network have as many neurons and as many inputs as each other.
         def alike(trainer: Host::Trainer&, call: NewtonLayout::Call, layer: u32, other: u32) -> bool can[Unsafe.PointerCast]:
@@ -235,29 +363,53 @@ module Newton:
             for other in layer..<call.layer_count |count: u32 = 0| -> count:
                 count <- count + 1 if count == other - layer and alike(trainer, call, layer, other)
 
-        # The solver inverts the damped factors of the `count` layers from `layer` on, which share their sizes: those over their neurons, then those over their inputs.
-        def invert_run(trainer: Host::Trainer&, call: NewtonLayout::Call, layer: u32, count: u32) -> i32 can[Unsafe.PointerCast]:
+        # The solver inverts the damped factors of the `count` layers from `layer` on, which share their sizes, in the lanes' forked `round`: those over their neurons, then those over their inputs.
+        def invert_run(trainer: Host::Trainer&, round: Lanes::Round[Forked]&, call: NewtonLayout::Call, layer: u32, count: u32) -> i32 can[Unsafe.PointerCast]:
             requires count > 0 and layer + count <= call.layer_count
-            over_neurons: i32 = invert_factors(trainer, call, layer, count, NewtonLayout::Factor.OverNeurons)
-            invert_factors(trainer, call, layer, count, NewtonLayout::Factor.OverInputs) if over_neurons == 0 else over_neurons
+            over_neurons: i32 = invert_factors(trainer, round, call, layer, count, NewtonLayout::Factor.OverNeurons)
+            invert_factors(trainer, round, call, layer, count, NewtonLayout::Factor.OverInputs) if over_neurons == 0 else over_neurons
 
-        # The solver inverts `factor` of each of the `count` layers from `layer` on in place, their damped copies, in one call, where it has NewtonInversion::SOLVED_FROM rows or more.
-        def invert_factors(trainer: Host::Trainer&, call: NewtonLayout::Call, layer: u32, count: u32, factor: NewtonLayout::Factor) -> i32 can[Unsafe.PointerCast]:
+        # The solvers invert `factor` of each of the `count` layers from `layer` on in place, their damped copies, a call for each diagonal block, where it has NewtonInversion::SOLVED_FROM rows or more; each lane works in its share of the solvers' work.
+        def invert_factors(trainer: Host::Trainer&, round: Lanes::Round[Forked]&, call: NewtonLayout::Call, layer: u32, count: u32, factor: NewtonLayout::Factor) -> i32 can[Unsafe.PointerCast]:
             requires count > 0 and layer + count <= call.layer_count
             shape: Shape = shape_of(trainer, call, call.network, layer)
             return 0 if rows_of(shape, factor) < NewtonInversion::SOLVED_FROM.i32()
-            reports: u32 = NewtonLayout::decomposition_report(call, call.network, layer, factor)
-            status_of(Driver::invert_alike(trainer.solver, alike_of(shape, factor, count), at(trainer, inverse_of(shape, factor)), trainer.workspace.blocks.solver_work.address, trainer.workspace.blocks.solver_work.count * size_of(f32), at(trainer, reports), at(trainer, reports + call.layer_count)))
+            for part in 0..<NewtonLayout::block_count(rows_of(shape, factor).u32(), call.block) |status: i32 = 0| -> status:
+                status <- invert_blocks(trainer, round, call, shape, layer, factor, Run{count: count, block: call.block, part: part}) if status == 0
+
+        # The solvers invert diagonal block `run.part` of `factor` of each of the run's layers, which start at `layer` and have `shape`, in one call; the blocks go round the lanes.
+        def invert_blocks(trainer: Host::Trainer&, round: Lanes::Round[Forked]&, call: NewtonLayout::Call, shape: Shape, layer: u32, factor: NewtonLayout::Factor, run: Run) -> i32 can[Unsafe.PointerCast]:
+            requires layer + run.count <= call.layer_count
+            reports: u32 = NewtonLayout::decomposition_report(call, call.network, layer, factor) + run.part * call.layer_count
+            first: u32 = inverse_of(shape, factor) + NewtonLayout::block_start(rows_of(shape, factor).u32(), run.block, run.part) * (rows_of(shape, factor).u32() + 1)
+            status_of(Lanes::invert_alike(trainer, round, first_lane(layer, factor) + run.part, Driver::SolverWork{address: trainer.workspace.blocks.solver_work.address, each: trainer.workspace.blocks.solver_work.count / Driver::SOLVER_LANES.usize() * size_of(f32)}, alike_of(shape, factor, run), at(trainer, first), at(trainer, reports), at(trainer, reports + NewtonLayout::reports_apart(call))))
 
         # The most rows a factor of the call's network has: a layer's neurons, or its inputs with one more for the biases.
         def widest(trainer: Host::Trainer&, call: NewtonLayout::Call) -> u32 can[Unsafe.PointerCast]:
             for layer in 0..<call.layer_count |most: u32 = 0| -> most:
                 most <- larger(most, larger(shape_of(trainer, call, call.network, layer).outputs.u32(), shape_of(trainer, call, call.network, layer).inputs.u32()))
 
-        # A layer's step: the inverted factor over its inputs times its held gradient, times the inverted factor over its neurons, left as the worked gradient.
+        # As `step_layer`, each operand narrowed to half precision by a power of two of its own, the inverses as `narrowed_inverses` left them, and each product summed in single precision.
+        def step_layer_halves(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
+            shape: Shape = shape_of(trainer, call, network, layer)
+            SpanHalves::step_products(trainer, SpanHalves::StepMatrices{held: at(trainer, shape.parts.held), product: at(trainer, shape.parts.product), worked: at(trainer, shape.parts.worked)}, shape.inputs.u32(), shape.outputs.u32(), SpanHalves::newton_slots(call.networks, call.layer_count), narrowed_of(trainer, call, network, layer), call.block)
+
+        # A layer's step: the inverted factor over its inputs times its held gradient, times the inverted factor over its neurons, left as the worked gradient; a product for each diagonal block where the call keeps the inverses as such.
         def step_layer(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
             shape: Shape = shape_of(trainer, call, network, layer)
+            first: i32 = for part in 0..<NewtonLayout::block_count(shape.inputs.u32(), call.block) |status: i32 = 0| -> status:
+                status <- inverse_times(trainer, shape, NewtonLayout::diagonal_block(shape.inputs.u32(), call.block, part)) if status == 0
+            for part in 0..<NewtonLayout::block_count(shape.outputs.u32(), call.block) |status: i32 = first| -> status:
+                status <- times_inverse(trainer, shape, NewtonLayout::diagonal_block(shape.outputs.u32(), call.block, part)) if status == 0
+
+        # The rows of a layer's first step product that `stretch`, a diagonal block of its inverse over its inputs, covers: that block times the same rows of the held gradient.
+        def inverse_times(trainer: Host::Trainer&, shape: Shape, stretch: NewtonLayout::DiagonalBlock) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
-            status: i32 = status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, shape.inputs, shape.outputs, shape.inputs, (&one).cast[uintptr], at(trainer, shape.parts.right_inverse), shape.inputs, at(trainer, shape.parts.held), shape.inputs, (&zero).cast[uintptr], at(trainer, shape.parts.product), shape.inputs))
-            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, shape.inputs, shape.outputs, shape.outputs, (&one).cast[uintptr], at(trainer, shape.parts.product), shape.inputs, at(trainer, shape.parts.left_inverse), shape.outputs, (&zero).cast[uintptr], at(trainer, shape.parts.worked), shape.inputs)) if status == 0 else status
+            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, stretch.rows.i32(), shape.outputs, stretch.rows.i32(), (&one).cast[uintptr], at(trainer, shape.parts.right_inverse + stretch.first * (shape.inputs.u32() + 1)), shape.inputs, at(trainer, shape.parts.held + stretch.first), shape.inputs, (&zero).cast[uintptr], at(trainer, shape.parts.product + stretch.first), shape.inputs))
+
+        # The columns of a layer's step that `stretch`, a diagonal block of its inverse over its neurons, covers: the same columns of the first product times that block.
+        def times_inverse(trainer: Host::Trainer&, shape: Shape, stretch: NewtonLayout::DiagonalBlock) -> i32 can[Unsafe.PointerCast]:
+            one: mutable f32 = 1.0
+            zero: mutable f32 = 0.0
+            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, shape.inputs, stretch.rows.i32(), stretch.rows.i32(), (&one).cast[uintptr], at(trainer, shape.parts.product + stretch.first * shape.inputs.u32()), shape.inputs, at(trainer, shape.parts.left_inverse + stretch.first * (shape.outputs.u32() + 1)), shape.outputs, (&zero).cast[uintptr], at(trainer, shape.parts.worked + stretch.first * shape.inputs.u32()), shape.inputs))

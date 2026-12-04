@@ -1,7 +1,7 @@
 """Native GPU command submission and packed model state."""
 from array import array
-from ctypes import (Structure, addressof, byref, c_char_p, c_double, c_float, c_int, c_size_t, c_uint, c_uint64,
-                    c_ulonglong, c_void_p, cast, create_string_buffer)
+from ctypes import (Structure, addressof, byref, c_double, c_float, c_int, c_uint, c_uint64, c_ulonglong, c_void_p,
+                    create_string_buffer)
 import os
 import sys
 from threading import Lock
@@ -9,7 +9,7 @@ from time import perf_counter
 
 from .._descent import _QUIET_ADAM
 from .._devices import _device_kind, _device_number
-from ._backends import _VIEW, _backend, _block_kernels, _kernel_source
+from ._native import _backend, _block_kernels, _kernel_source, _pointer, _view
 
 _UINT_MAX = 2**32 - 1
 # The offset the kernels read as "this layer has no such part".
@@ -43,7 +43,8 @@ class BlockPlan(Structure):
     _fields_ = [("length", c_uint), ("phases", c_uint), ("boundary", c_uint), ("probing", c_uint),
                 ("seed", c_uint), ("continues", c_uint), ("feeds_back", c_uint), ("supervised", c_uint),
                 ("record_layer", c_uint), ("passes", c_uint), ("forgetting", c_float), ("strength", c_float), ("cut", c_float),
-                ("band", c_float), ("products", c_uint), ("first_sample", c_uint), ("whole_batch", c_uint)]
+                ("band", c_float), ("products", c_uint), ("input_halves", c_uint), ("first_sample", c_uint),
+                ("whole_batch", c_uint)]
 
 
 def device_state(layer, state):
@@ -67,45 +68,9 @@ def _float_bits(value):
     return array("I", array("f", [value]).tobytes())[0]
 
 
-class _View(Structure):
-    """Host memory a backend reads or fills, with how many values it holds, as an Elisa `view` lays them out in a
-    record."""
-    _fields_ = [("data", c_void_p), ("len", c_size_t)]
-
-
-def _view(values):
-    """A view of `values` for the backend, and the ctypes object that owns the memory it points at, which must
-    stay alive until the call that reads the view returns. None or no values give an empty view."""
-    if values is None or not len(values):
-        return _View(None, 0), None
-    owner = _pointer(values)
-    return _View(_address(owner), len(values)), owner
-
-
-def _address(owner):
-    """The address of the memory a ctypes object from `_pointer` reads, or zero for none."""
-    if owner is None:
-        return 0
-    return cast(owner, c_void_p).value if isinstance(owner, c_char_p) else addressof(owner)
-
-
-def _pointer(values):
-    """A ctypes object that reads `values` in place, or a copy where they are read-only; None for no values."""
-    if not len(values):
-        return None
-    view = memoryview(values)
-    if type(view.obj) is bytes and view.nbytes == len(view.obj):
-        # A full view starts at the first byte. ctypes keeps this owner alive
-        # until native submission, including any asynchronous upload, finishes.
-        return c_char_p(view.obj)
-    buffer_type = c_float * len(values)
-    return (buffer_type.from_buffer_copy(values) if view.readonly
-            else buffer_type.from_buffer(values))
-
-
 class _KeptMemory(Structure):
-    """Device memory the backend filled, with the device and context it lies in, as its `Session::KeptMemory` lays
-    them out."""
+    """Device memory the backend filled, with the device and context it lies in, as the CUDA and ROCm hosts'
+    `Session::KeptMemory` and the Metal host's `Kept::KeptMemory` lay them out."""
     _fields_ = [("device", c_int), ("context", c_void_p), ("address", c_void_p)]
 
 
@@ -154,6 +119,8 @@ class GPUTraining:
     def __init__(self, device, layers, states, activations, networks=1):
         self._handle = None
         self._failed = False
+        # The passes the last call of run_blocks settled on, as the backend numbers them, or None before one.
+        self.settled_passes = None
         self._lock = Lock()
         kind, self._number = _device_kind(device), _device_number(device)
         if kind == "metal" and sys.platform != "darwin":
@@ -224,6 +191,12 @@ class GPUTraining:
         """Whether `keep_frames` can hold values on this backend's device."""
         return hasattr(self._library, "elisa_gpu_keep")
 
+    @property
+    def trains_sequences(self):
+        """Whether the backend runs every sequence of a call in one call of its own, which gathers sequences from
+        examples kept on the device there."""
+        return hasattr(self._library, "elisa_gpu_train_sequences")
+
     def keep_frames(self, values):
         """`values` in device memory that `run` reads as its frames or signals, uploaded once."""
         return DeviceFrames(self._library, values, self._number)
@@ -262,9 +235,11 @@ class GPUTraining:
         `descent` the momentum that carries the velocities of layers that
         keep them, whether steps look ahead by Nesterov's rule, and the
         chunk's Adam settings. Frames and signals are both host buffers, or
-        both `DeviceFrames`.
+        both `DeviceFrames`. Blocks read host frames alone, so a chunk kept
+        on the device runs step by step even where it leaves the weights
+        still.
         """
-        if self._leaves_weights_still(parameters, alignment, descent):
+        if not isinstance(frames, DeviceFrames) and self._leaves_weights_still(parameters, alignment, descent):
             return self._run_forward(frames, signals, trajectory, record_layer, batch, steps, supervised, parameters)
         losses = (c_float * self._networks)()
         seconds = c_double()
@@ -362,18 +337,21 @@ class GPUTraining:
         float for a single network. `parameters` holds dt, tau_m, tau_r, eta
         and the factor weight decay leaves on the weights at each block's
         step, and `descent` is as `run` takes it. `trajectory`, where given,
-        receives the recorded layer's rates.
+        receives the recorded layer's rates. `settled_passes` then holds the
+        passes the backend settled on, even where the call failed.
         """
-        losses = (c_float * self._networks)()
+        losses, taken =(c_float * self._networks)(), c_uint()
         error = create_string_buffer(1024)
         with self._lock:
             self._check_state()
             self._hold_blocks()
             self._set_descent(*descent)
-            if not self._library.elisa_gpu_run_blocks(
-                    self._handle, self._layout, self._layer_count, self._networks, _pointer(frames), _pointer(signals),
-                    batch, steps, *parameters, byref(plan), losses, None if trajectory is None else _pointer(trajectory),
-                    error, len(error)):
+            succeeded = self._library.elisa_gpu_run_blocks(
+                self._handle, self._layout, self._layer_count, self._networks, _pointer(frames), _pointer(signals),
+                batch, steps, *parameters, byref(plan), losses, None if trajectory is None else _pointer(trajectory),
+                byref(taken), error, len(error))
+            self.settled_passes = taken.value
+            if not succeeded:
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))
         return tuple(losses) if self._networks > 1 else losses[0]
@@ -425,31 +403,40 @@ class GPUTraining:
 
     @property
     def keeps_curvature(self):
-        """Whether the backend keeps the Gauss-Newton step's matrices on the device and takes its products there."""
-        return hasattr(self._library, "elisa_gpu_newton")
+        """Whether the backend keeps the Gauss-Newton step's matrices on the device and takes its products there.
+        Metal says whether its device runs the step's kernels; CUDA and ROCm run them wherever they export them."""
+        native = self._library
+        if not hasattr(native, "elisa_gpu_newton"):
+            return False
+        return not hasattr(native, "elisa_gpu_keeps_curvature") or bool(native.elisa_gpu_keeps_curvature(self._handle))
 
-    def newton(self, move, amount=0.0):
+    def newton(self, move, amount=0.0, block=0):
         """One move of the Gauss-Newton step on every network's gradient from the last block, as the backend
         numbers the moves; `amount` is the factors' decay for a fold and the step's bound, zero for none, for a
-        step."""
+        step, and `block` the rows of each diagonal block of the factors a fold keeps and of the inverses a step
+        reads, as `invert_curvature` is told, zero for whole ones."""
         error = create_string_buffer(1024)
         with self._lock:
             self._check_state()
-            if not self._library.elisa_gpu_newton(self._handle, move, self._layer_count, self._networks, amount, error,
-                                                  len(error)):
+            if not self._library.elisa_gpu_newton(self._handle, move, self._layer_count, self._networks, amount, block,
+                                                  error, len(error)):
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))
 
-    def invert_curvature(self, network, damping, correction):
+    def invert_curvature(self, network, damping, correction, block=0):
         """Invert a network's damped factors on the device, where its Gauss-Newton step reads them: `damping` is
         relative to the mean curvature, and `correction` the share of their final weight that the factors' running
-        means have reached. Returns whether the device's solver found the damped factors positive definite; where
-        it did not, the inverses it left are unfit for a step."""
+        means have reached, and `block` the rows of each diagonal block of a factor kept block-diagonal, zero for
+        whole factors. Where the device's solver finds a damped factor not positive definite, the device
+        inverts the factors anew with every diagonal value raised by a share of itself that covers single
+        precision's rounding over the factor's rows. Returns whether the last inversion found them positive
+        definite; where it did not, the inverses it left are unfit for a step. The backend numbers what an inversion
+        came to as its `NewtonLayout::Inversion` does: zero for a failure, one for inverses fit for a step."""
         error = create_string_buffer(1024)
         with self._lock:
             self._check_state()
             outcome = self._library.elisa_gpu_invert_curvature(self._handle, self._layer_count, self._networks, network,
-                                                               damping, correction, error, len(error))
+                                                               damping, correction, block, error, len(error))
             if not outcome:
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))

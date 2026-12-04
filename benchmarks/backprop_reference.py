@@ -78,12 +78,14 @@ class ProspectiveNetwork(torch.nn.Module):
             shape = (layer["outputs"], layer["inputs"])
             self.weights.append(torch.nn.Parameter(torch.tensor(layer["weights"], device=device).view(shape)))
             self.biases.append(torch.nn.Parameter(torch.tensor(layer["bias"], device=device)))
-            membrane = torch.tensor(layer["tau_m"], dtype=torch.float64, device=device)
+            # The constants are worked out in double precision on the host, since not every device's PyTorch has
+            # double precision, and only their single-precision values go to the device.
+            membrane = torch.tensor(layer["tau_m"], dtype=torch.float64)
             leak = dt / membrane
             self.activations.append(layer.get("activation", "linear"))
-            self.lookahead.append((torch.tensor(layer["tau_r"], dtype=torch.float64, device=device) / membrane).float())
-            self.leak.append(leak.float())
-            self.sums.append(LeakySums((1.0 - leak).float(), steps))
+            self.lookahead.append((torch.tensor(layer["tau_r"], dtype=torch.float64) / membrane).float().to(device))
+            self.leak.append(leak.float().to(device))
+            self.sums.append(LeakySums((1.0 - leak).float().to(device), steps))
 
     def forward(self, inputs):
         """The output layer's prospective potentials at every step, shape (steps, batch, classes)."""

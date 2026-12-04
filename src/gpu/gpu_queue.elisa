@@ -1,0 +1,56 @@
+"""
+Work queued on a trainer's stream, which the host may count on only once
+the stream has run it. The host queues copies and launches and goes on
+while the device runs them later. Until then, host memory that a copy
+writes still holds its old values, and host memory that a copy reads must
+stay as it is; an entry point that returned before then would hand its
+caller values the device has not written, or let the caller change values
+the device has not read yet.
+
+So queued work is a value of type `Queue::Work[Queued]`, and only
+`Queue::waited` takes it on to `Work[Arrived]`, by waiting for the stream.
+What reads host memory that copies fill, or the times of recorded events,
+takes the arrived work, and the work is linear, so no path through an
+entry point leaves it unwaited for. The work carries the status of
+queuing it, zero where every call went well. The wait happens whatever
+that status, since a failure may leave work queued that must drain before
+the trainer is used again, and the arrived work's status is the first
+failure of queuing the work or of waiting for it.
+
+The backend's entry file includes its `Driver` before this file.
+"""
+module Queue:
+    public:
+        # Work queued on `stream`, and the status of queuing it. Only this module makes work or moves it on.
+        linear struct Work[state Queued | Arrived]:
+            stream: uintptr
+            status: i32
+            transitions:
+                Queued -> Arrived
+
+        # The work queued on `stream`, where queuing it ended with `status`.
+        def queued(stream: uintptr, status: i32) -> Work[Queued]:
+            Work[Queued]{stream: stream, status: status}
+
+        # The work, once the stream has run it, with the first failure of queuing it or of waiting for it.
+        def waited(work: Work[Queued]) -> Work[Arrived]:
+            settled: Work[Queued] =
+                drained: i32 = Driver::synchronize_stream(work.stream)
+                Work[Queued]{stream: work.stream, status: work.status if work.status != 0 else drained}
+            _ = move work
+            transition[Arrived](move settled)
+
+        # The first failure of queuing the work or of waiting for it, else zero.
+        def status_of(work: Work[Arrived]&) -> i32:
+            work.status
+
+        # Lets go of the arrived work and returns its status.
+        def outcome(work: Work[Arrived]) -> i32:
+            status: i32 = work.status
+            _ = move work
+            status
+
+        # Lets go of the arrived work and passes `result` on.
+        def finished[Result](work: Work[Arrived], result: Result) -> Result:
+            _ = move work
+            result

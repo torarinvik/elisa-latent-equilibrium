@@ -8,6 +8,7 @@ runtime: it allocates with the C allocator only.
 """
 include "../layout.elisa"
 include "../host_views.elisa"
+include "../blocks/block_host.elisa"
 include "./objc_runtime.elisa"
 
 extern MTLCreateSystemDefaultDevice() -> uintptr
@@ -28,7 +29,8 @@ const module MetalNames:
 """
 Where the kernel's argument table holds each buffer: the model state, the
 chunk, one dispatch's settings, the chunk's schedule or its table of block
-layers, and the block buffer, which only the block kernels read.
+layers, the block buffer, which only the block kernels read, and the scales
+that only the reverse scan of a span is handed.
 """
 const module ArgumentSlots:
     STATE: usize = 0
@@ -36,6 +38,7 @@ const module ArgumentSlots:
     SETTINGS: usize = 2
     SCHEDULE: usize = 3
     BLOCKS: usize = 4
+    SCALES: usize = 5
 
 module Host:
     public:
@@ -45,23 +48,101 @@ module Host:
             width: mutable u32
 
         """
-        One pipeline for each phase of a block. The forward pass and the reverse
-        take a threadgroup per sample, whose `width` is their pipeline's; as
-        wavefronts they take as wide a threadgroup as the network needs, up to
-        their pipeline's `width`. Each state is zero until the block kernels are
-        compiled.
+        The pipelines of a block's passes as spans: each layer's scan
+        forward, the output layer's finish of every step and its scan of the
+        losses, each layer's scan in reverse, the biases' share of the
+        gradient, and the narrowings of half-precision products. A scan's
+        `width` is the width of each of its threadgroups.
         """
-        struct BlockPipelines:
-            transpose: mutable Pipeline
+        struct SpanPipelines:
+            forward: mutable Pipeline
+            finish: mutable Pipeline
+            loss: mutable Pipeline
+            reverse: mutable Pipeline
+            bias: mutable Pipeline
+            halves: mutable HalfPipelines
+
+        """
+        The pipelines of half-precision products' operands and results, the
+        kernels of `blocks/block_halves.elisa`: finding an operand's largest
+        magnitudes, folding them into its power of two, narrowing it,
+        splitting it, and multiplying a result by its operands' inverses.
+        Each one's `width` is HalfLayout::THREADS, which their threadgroups
+        take, or zero where the device does not allow that many.
+        """
+        struct HalfPipelines:
+            largest: mutable Pipeline
+            scale: mutable Pipeline
+            narrow: mutable Pipeline
+            split: mutable Pipeline
+            unscale: mutable Pipeline
+
+        """
+        The pipelines of a block's forward pass and its reverse with a
+        threadgroup per sample: a layer at a time, whose threadgroups are as
+        wide as their pipeline's `width`, or as wavefronts, which take as wide
+        a threadgroup as the network needs, up to their pipeline's `width`.
+        """
+        struct PerSamplePipelines:
             forward: mutable Pipeline
             forward_wavefront: mutable Pipeline
             reverse: mutable Pipeline
             reverse_wavefront: mutable Pipeline
+
+        """
+        The pipelines of the Gauss-Newton step's moves, the kernels of
+        `newton/newton_kernels.elisa`: a gradient's copy to its layers'
+        matrices, a step's summed squares by parts and then by layer, the
+        bounded step's copy back, and, for narrow layers, the step's two
+        products and a probe's fold. The summed squares by parts take
+        NewtonLayout::MeasureParts::THREADS threads a threadgroup: that
+        pipeline's `width` is that many, or zero where the device does not
+        allow that many.
+        """
+        struct NewtonPipelines:
+            lift: mutable Pipeline
+            measure_part: mutable Pipeline
+            measure: mutable Pipeline
+            lower: mutable Pipeline
+            first: mutable Pipeline
+            second: mutable Pipeline
+            fold: mutable Pipeline
+
+        """
+        The pipelines of the inversion of a network's damped factors, the
+        kernels of `newton/newton_inverse.elisa`: the trace of each factor
+        over a layer's neurons, the damped factors' copy, the narrow
+        factors' inversion, and the mirroring of the inverses' lower
+        triangles. The trace takes NewtonLayout::Trace::THREADS threads a
+        threadgroup and the inversion NewtonInversion::THREADS: their
+        pipelines' `width` is that many, or zero where the device does not
+        allow that many.
+        """
+        struct InversePipelines:
+            trace: mutable Pipeline
+            damp: mutable Pipeline
+            invert: mutable Pipeline
+            mirror: mutable Pipeline
+
+        """
+        One pipeline for each phase of a block. The forward pass and the
+        reverse take the pipelines `per_sample` holds, or as spans those
+        `spans` holds; the Gauss-Newton step those `newton` and `inverse`
+        hold. `examples` gathers a call's sequences from kept examples. Each
+        state is zero until the block kernels are compiled.
+        """
+        struct BlockPipelines:
+            transpose: mutable Pipeline
+            per_sample: mutable PerSamplePipelines
+            spans: mutable SpanPipelines
+            newton: mutable NewtonPipelines
+            inverse: mutable InversePipelines
             calibrate: mutable Pipeline
             whiten: mutable Pipeline
             gradient: mutable Pipeline
             gather: mutable Pipeline
             step: mutable Pipeline
+            examples: mutable Pipeline
 
         """
         One pipeline for each kind of work, for a slot with a single segment,
@@ -93,6 +174,45 @@ module Host:
             device: mutable uintptr
             pipelines: mutable Pipelines
 
+        """
+        What a block's spans need besides the trainer's other buffers: the
+        scales of half-precision products, where a reverse scan may leave
+        its largest credits, the halves those products read, and where the
+        last reservation of the halves left each layer's inputs' high
+        halves. The scan is handed the scales whatever it leaves, so they
+        exist, a value long, from a trainer's first span on; the halves exist
+        from its first span with half-precision products on.
+        """
+        struct SpanBuffers:
+            scales: mutable uintptr
+            halves: mutable uintptr
+            input_halves: mutable BlockHost::InputHalves
+
+        """
+        What the Gauss-Newton step keeps on the device, each buffer zero
+        until a trainer's first move needs it: the curvature buffer, which
+        `newton/newton_layout.elisa` lays out; the solver's buffer, where
+        a wide factor's Cholesky decomposition goes, `order` rows of
+        `order` values, and after it an identity matrix of as many rows,
+        which the solve of the inverse reads; the status the last
+        decomposition reports, a 32-bit integer, with a zero after it; and
+        a copy of the table of layers the last block call left, which the
+        step reads. A chunk's schedule takes the buffer the blocks read
+        their table from, so the step keeps a table of its own that a chunk
+        leaves as it was.
+        """
+        struct NewtonBuffers:
+            curvature: mutable uintptr
+            solver: mutable uintptr
+            order: mutable u32
+            status: mutable uintptr
+            table: mutable uintptr
+
+        # What a call over many sequences keeps besides the block buffer, each zero until a trainer's first call that needs it: each sequence's samples' losses, sequence by sequence and network by network within one, and the number of each sample's example where the call gathers its sequences from kept examples.
+        struct SequenceBuffers:
+            losses: mutable uintptr
+            batches: mutable uintptr
+
         # One model on the device: its queue, the buffers the CPU and GPU share, and the kernels' pipelines.
         struct Trainer:
             device: mutable uintptr
@@ -105,8 +225,28 @@ module Host:
             schedule: mutable uintptr
             # What block learning keeps from call to call, and its tapes.
             blocks: mutable uintptr
+            spans: mutable SpanBuffers
+            newton: mutable NewtonBuffers
+            sequences: mutable SequenceBuffers
             pipelines: mutable Pipelines
             selectors: mutable EncoderSelectors
+
+module SharedBuffers:
+    public:
+        """
+        `buffer`, or in its place a new buffer of `bytes` bytes on `device`,
+        which the CPU and GPU share, where `buffer` is shorter and the device
+        has room. A new buffer starts as zeroes, then takes the first `kept`
+        bytes of the one it replaces.
+        """
+        def with_room(device: uintptr, buffer: uintptr, bytes: usize, kept: usize) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return buffer if Objc::call(buffer, "length") >= bytes
+            larger: uintptr = Objc::send_two(device, Objc::selector("newBufferWithLength:options:"), bytes, MetalNames::STORAGE_SHARED)
+            return buffer if larger == 0
+            if buffer != 0 and kept > 0:
+                _ = memcpy(Objc::call(larger, "contents"), Objc::call(buffer, "contents"), kept if Objc::call(buffer, "length") >= kept else Objc::call(buffer, "length"))
+            Objc::release(buffer)
+            larger
 
 module Message:
     public:
@@ -280,108 +420,6 @@ module Shape:
     private:
         def flag(condition: bool) -> u32:
             1 if condition else 0
-
-module Encoder:
-    public:
-        def selectors() -> Host::EncoderSelectors:
-            Host::EncoderSelectors{
-                set_pipeline: Objc::selector("setComputePipelineState:"),
-                set_bytes: Objc::selector("setBytes:length:atIndex:"),
-                set_buffer: Objc::selector("setBuffer:offset:atIndex:"),
-                dispatch: Objc::selector("dispatchThreads:threadsPerThreadgroup:"),
-                barrier: Objc::selector("memoryBarrierWithScope:")
-            }
-
-        # A compute encoder on a new command buffer, with the trainer's buffers bound.
-        def begin(trainer: Host::Trainer&, command_buffer: uintptr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            encoder: uintptr = Objc::call(command_buffer, "computeCommandEncoder")
-            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.state, 0, ArgumentSlots::STATE)
-            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.chunk, 0, ArgumentSlots::CHUNK)
-            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.schedule, 0, ArgumentSlots::SCHEDULE)
-            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.blocks, 0, ArgumentSlots::BLOCKS)
-            encoder
-
-        """
-        Runs `pipeline` over `count` threads with the `bytes` of settings at
-        `settings`, then makes its writes visible to the next dispatch.
-        """
-        def dispatch(selectors: Host::EncoderSelectors, encoder: uintptr, pipeline: Host::Pipeline, settings: uintptr, bytes: usize, count: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            _ = Objc::send_one(encoder, selectors.set_pipeline, pipeline.state)
-            _ = Objc::send_three(encoder, selectors.set_bytes, settings, bytes, ArgumentSlots::SETTINGS)
-            _ =
-                threads: Extent = Extent{width: count.usize(), height: 1, depth: 1}
-                group: Extent = Extent{width: (count if count < pipeline.width else pipeline.width).usize(), height: 1, depth: 1}
-                Objc::send_two(encoder, selectors.dispatch, address_of_extent(&threads), address_of_extent(&group))
-            _ = Objc::send_one(encoder, selectors.barrier, MetalNames::BARRIER_BUFFERS)
-
-        # Ends the encoder and submits its command buffer. False if there was no encoder to end.
-        def finish(encoder: uintptr, command_buffer: uintptr) -> bool:
-            _ = Objc::call(encoder, "endEncoding")
-            _ = Objc::call(command_buffer, "commit")
-            encoder != 0
-
-    private:
-        # Metal's MTLSize.
-        struct Extent:
-            width: usize
-            height: usize
-            depth: usize
-
-        def address_of_extent(extent: Extent&) -> uintptr can[Unsafe.PointerCast]:
-            extent.cast[uintptr]
-
-"""
-Phase timing. Each piece of the first step's work runs in a command buffer
-of its own, kept in one slot per layer and piece, so the device reports how
-long that one piece took.
-"""
-module Profile:
-    public:
-        # Slots for every layer's dispatches, all empty, or zero where none are wanted or none could be had.
-        def create(shape: Shape::ChunkShape, phase_seconds: uintptr) -> uintptr:
-            calloc(slot_count(shape), size_of(uintptr)) if phase_seconds != 0 else 0
-
-        # Frees the slots and passes the chunk's `status` on.
-        def close(slots: uintptr, status: i32) -> i32:
-            free(slots)
-            status
-
-        def keep(slots: uintptr, slot: usize, command_buffer: uintptr) -> void can[Unsafe.PointerCast]:
-            store((slots.cast[mutable uintptr&] can Unsafe.PointerCast), slot, command_buffer)
-
-        # Adds each timed dispatch to its phase. False if one of them did not complete.
-        def collect(slots: uintptr&, shape: Shape::ChunkShape, phase_seconds: mutable f64&) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            for slot in 0..<slot_count(shape) |complete: bool = true, phase_seconds| -> complete:
-                if slots[slot] != 0:
-                    complete <- complete and Objc::call(slots[slot], "status") == MetalNames::BUFFER_COMPLETED
-                    phase_seconds[phase_of(slot).usize()] <- phase_seconds[phase_of(slot).usize()] + seconds_on_device(slots[slot])
-
-        def seconds_on_device(command_buffer: uintptr) -> f64 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            Objc::send_for_seconds(command_buffer, Objc::selector("GPUEndTime")) - Objc::send_for_seconds(command_buffer, Objc::selector("GPUStartTime"))
-
-    private:
-        # The phases a caller's times are summed by, in the order of its `phase_seconds`.
-        const enum Phase of usize:
-            Forward = 0
-            Feedback = 1
-            Learn = 2
-
-        # A layer's pieces of work in one step, each timed in a slot of its own and numbered as `Schedule::Work` numbers them: the three phases, then settling a softmax layer and learning the backward weights.
-        const SLOTS_PER_LAYER: usize = 5
-
-        def slot_count(shape: Shape::ChunkShape) -> usize:
-            shape.layer_count.usize() * SLOTS_PER_LAYER
-
-        # The phase a slot's time counts toward. Settling is part of the forward pass, and learning the backward weights of learning.
-        def phase_of(slot: usize) -> Phase:
-            match Schedule::kind_of((slot % SLOTS_PER_LAYER).u32()):
-                Schedule::Work.Forward: Phase.Forward
-                Schedule::Work.Settle: Phase.Forward
-                Schedule::Work.Feedback: Phase.Feedback
-                _: Phase.Learn
-
-        def store(slots: mutable uintptr&, slot: usize, command_buffer: uintptr) -> void:
-            slots[slot] <- command_buffer
 
 """
 The Metal devices a trainer may open: the system's default, or one chosen

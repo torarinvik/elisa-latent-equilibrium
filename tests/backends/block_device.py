@@ -2,6 +2,8 @@
 import os
 from pathlib import Path
 import sys
+from unittest import mock
+import weakref
 
 import elisa_latent_equilibrium
 
@@ -15,3 +17,18 @@ _PLATFORM = {"metal": "darwin", "cuda": "linux", "rocm": "linux"}
 BLOCKS_BUILT = (sys.platform.startswith(_PLATFORM[BLOCK_DEVICE])
                 and all((_PACKAGE / name).exists() for name in _BUILT[BLOCK_DEVICE]))
 NOT_BUILT = f"needs the {BLOCK_DEVICE} host and its block kernels; build them with `make {BLOCK_DEVICE}`"
+
+
+def old_state_held(model, owner, name, train):
+    """For each call of `owner.name` while `train()` runs, whether the GPU state `model` had before still lives.
+    Starting Adam's moments builds a network's GPU state anew, and the old state's device memory must be gone before
+    the new state takes its own, or the widest networks need room for both."""
+    before, held = weakref.ref(model._gpu), []
+    call = getattr(owner, name)
+
+    def checked(*arguments, **keywords):
+        held.append(before() is not None)
+        return call(*arguments, **keywords)
+    with mock.patch.object(owner, name, checked):
+        train()
+    return held

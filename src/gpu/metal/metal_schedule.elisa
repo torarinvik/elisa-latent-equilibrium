@@ -58,8 +58,13 @@ module Schedule:
             first: mutable u32
             count: mutable u32
 
-        # The slots of one chunk, numbered from one. `slots` is zero where there was no memory for them.
-        struct SlotTable:
+        """
+        The slots of one chunk, numbered from one. `slots` is zero where
+        there was no memory for them. The table owns that memory and is
+        linear: `discard` frees it and takes the table, so no slot is read
+        after it is freed and no table is left unfreed.
+        """
+        linear struct SlotTable:
             slots: uintptr
             count: u32
 
@@ -69,7 +74,7 @@ module Schedule:
 
         """
         Writes the chunk's segments to `segments`, slot by slot, and returns
-        where each slot's segments lie. The caller frees the table's slots.
+        where each slot's segments lie, for `discard` to free.
         """
         def build(layers: Layout::LayerLayout&, shape: Shape::ChunkShape, segments: uintptr, timed: bool) -> SlotTable can[Unsafe.PointerCast]:
             table: uintptr = calloc(segment_limit(shape) + 1, size_of(Slot))
@@ -82,6 +87,7 @@ module Schedule:
         # Frees the table's slots and passes the chunk's `status` on.
         def discard(table: SlotTable, status: i32) -> i32:
             free(table.slots)
+            _ = move table
             status
 
         # How many threads the segments of `slot` take together.
@@ -92,10 +98,6 @@ module Schedule:
         # Whether a segment of `kind` is a layer's piece of a sweep.
         def sweeps(kind: Work) -> bool:
             kind == Work.Sweep or kind == Work.SweepSilent
-
-        # The kind of work that `number` numbers.
-        def kind_of(number: u32) -> Work:
-            number.Work()
 
     private:
         # The largest group of samples or outputs one thread takes, and the threads a segment keeps, as `layout.h` says.

@@ -11,7 +11,7 @@ include "./gpu_host.elisa"
 
 module Copies:
     public:
-        # Copies the packed model state to `destination`, which has room for exactly all of it. Returns one on success.
+        # Copies the packed model state to `destination`, which has room for exactly all of it, behind the work queued before. Returns one on success.
         def read(handle: uintptr, destination: mutable view[f32], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "the room given must hold the whole model state") if destination.len != trainer.state_count.usize()
@@ -65,22 +65,22 @@ module Copies:
 
         # Copies `source` over the curvature buffer from value `first` on. Returns one on success.
         def write_curvature(handle: uintptr, source: view[f32], first: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
-            trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
+            trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
+            # What the host writes may be the step's inverses.
+            trainer.workspace.blocks.inverses.current <- false
             copied_over(trainer, &trainer.workspace.blocks.curvature, first, source, "the curvature buffer holds fewer values than given", message)
 
-        # Copies `count` values from host memory `source` to device address `destination` behind the work queued before, and waits for the copy.
+        # Copies `count` values from host memory `source` to device address `destination` behind the work queued before, and waits for the copy, so the caller may change `source` once it returns.
         def copied_in(trainer: Host::Trainer&, destination: uintptr, source: uintptr, count: usize) -> i32:
             status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
             status <- Driver::copy_to_device_async(destination, source, count * size_of(f32), trainer.stream) if status == 0
-            status <- Driver::synchronize_stream(trainer.stream) if status == 0
-            status
+            Queue::outcome(Queue::waited(Queue::queued(trainer.stream, status)))
 
-        # Copies `count` values from device address `source` to host memory `destination` behind the work queued before, and waits for the copy.
+        # Copies `count` values from device address `source` to host memory `destination` behind the work queued before, and waits for the copy, so the caller may read `destination` once it returns.
         def copied_out(trainer: Host::Trainer&, destination: uintptr, source: uintptr, count: usize) -> i32:
             status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
             status <- Driver::copy_to_host_async(destination, source, count * size_of(f32), trainer.stream) if status == 0
-            status <- Driver::synchronize_stream(trainer.stream) if status == 0
-            status
+            Queue::outcome(Queue::waited(Queue::queued(trainer.stream, status)))
 
     private:
         # Copies `source` over `buffer` from value `first` on where it fits there, else refuses with `refusal`. Returns one on success.
@@ -100,11 +100,9 @@ module Copies:
                 status <- Driver::zero_async(Buffer::float_at(&trainer.workspace.state, ranges[2 * pair]), ranges[2 * pair + 1].usize() * size_of(f32), trainer.stream) if status == 0
             status
 
-        # Copies the first `count` values of the packed state to host memory `destination`.
+        # Copies the first `count` values of the packed state to host memory `destination` behind the work queued before, and waits for the copy: a copy outside the trainer's stream would not wait for that work.
         def read_state(trainer: Host::Trainer&, destination: uintptr, count: usize) -> i32:
-            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
-            status <- Driver::copy_to_host(destination, trainer.workspace.state.address, count * size_of(f32)) if status == 0
-            status
+            copied_out(trainer, destination, trainer.workspace.state.address, count)
 
 export fn elisa_gpu_read(handle: uintptr, destination: mutable view[f32], message: mutable view[u8]) -> i32 = Copies::read
 export fn elisa_gpu_zero(handle: uintptr, ranges: view[u32], message: mutable view[u8]) -> i32 = Copies::zero

@@ -1,0 +1,468 @@
+"""
+Metal command buffers, whose life the compiler checks, and the phase
+timing that keeps some of them apart.
+
+A command buffer records dispatches through its compute encoder; once
+committed, the device runs it; once it has completed, it tells how it
+went. Metal ends the process if a dispatch is recorded into a committed
+buffer or an encoder is let go without being ended, and waiting for a
+buffer that was never committed never returns. So each of the three
+moments is a state of its own type, `Commands::Buffer[Recording]`,
+`[Committed]` and `[Completed]`, and a buffer reaches the next only by
+being moved into the call that takes it there. A dispatch into a buffer
+past recording, a wait for one not committed, or a read of the status of
+one not completed does not compile. The buffer is linear, so every buffer
+begun is taken through to its end.
+
+Work that Metal Performance Shaders encodes, and copies, go into the
+command buffer itself, between compute encoders: Metal ends the process if
+anything else is encoded while a compute encoder is open. So a recording
+buffer may also pause, ending its encoder, into the state
+`Commands::Buffer[Between]`, which takes such work and no dispatch, and
+resume, with a new encoder that has the trainer's buffers bound, to
+record dispatches again. The device runs everything encoded into one
+buffer in order. The Metal command buffer is a private field, which only
+this module reaches, so nothing but the matrix work (`multiply`,
+`multiply_into`, `decompose` and `solve`), `copy`, `zero` and `zero_runs`
+encode work between encoders, and they take only a buffer that has paused.
+
+Where the device cannot make the command buffer, an encoder, or a matrix
+kernel, the buffer remembers the failure, records nothing more, and its
+run reports the failure once the buffer has completed.
+"""
+include "./metal_host.elisa"
+include "./metal_matrices.elisa"
+
+module Commands:
+    public:
+        """
+        What kept a buffer from recording all of its work: nothing, or the
+        first object the device could not make. A buffer that has failed
+        records nothing more, and its run reports the failure once the
+        buffer has completed.
+        """
+        enum Failure:
+            Nothing
+            NoCommandBuffer
+            NoEncoder
+            NoProduct
+            NoCopy
+            NoDecomposition
+            NoSolve
+
+        """
+        One command buffer, its compute encoder, zero between encoders or
+        where the buffer has failed, and what made it fail. Only this module
+        makes a buffer, moves it on, or reaches its fields.
+        """
+        linear struct Buffer[state Recording | Between | Committed | Completed]:
+            private:
+                commands: uintptr
+                encoder: uintptr
+                failure: Failure
+            transitions:
+                Recording -> Between
+                Between -> Recording
+                Recording -> Committed
+                Committed -> Completed
+
+        def selectors() -> Host::EncoderSelectors:
+            Host::EncoderSelectors{
+                set_pipeline: Objc::selector("setComputePipelineState:"),
+                set_bytes: Objc::selector("setBytes:length:atIndex:"),
+                set_buffer: Objc::selector("setBuffer:offset:atIndex:"),
+                dispatch: Objc::selector("dispatchThreads:threadsPerThreadgroup:"),
+                barrier: Objc::selector("memoryBarrierWithScope:")
+            }
+
+        """
+        A new command buffer on the trainer's queue, recording through a
+        compute encoder that has the trainer's buffers bound. Where the
+        queue gives no command buffer, the buffer has failed from the start
+        and asks for no encoder.
+        """
+        def begin(trainer: Host::Trainer&) -> Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            commands: uintptr = Objc::call(trainer.queue, "commandBuffer")
+            encoder: uintptr = encoder_of(trainer, commands) if commands != 0 else 0
+            Buffer[Recording]{commands: commands, encoder: encoder, failure: Failure.NoCommandBuffer if commands == 0 else opening(encoder)}
+
+        # Ends the buffer's encoder, so that other work may be encoded into the buffer.
+        def pause(buffer: Buffer[Recording]) -> Buffer[Between]:
+            end(buffer.encoder)
+            paused: Buffer[Recording] = Buffer[Recording]{commands: buffer.commands, encoder: 0, failure: buffer.failure}
+            _ = move buffer
+            transition[Between](move paused)
+
+        # Records into the buffer again through a new compute encoder that has the trainer's buffers bound; none where the buffer has failed.
+        def resume(trainer: Host::Trainer&, buffer: Buffer[Between]) -> Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            reopened: Buffer[Between] =
+                encoder: uintptr = encoder_of(trainer, buffer.commands) if not failed(buffer.failure) else 0
+                Buffer[Between]{commands: buffer.commands, encoder: encoder, failure: buffer.failure if failed(buffer.failure) else opening(encoder)}
+            _ = move buffer
+            transition[Recording](move reopened)
+
+        """
+        Encodes into the buffer the product `left` times `right`, written
+        over `result`, on `device`. A buffer that has failed encodes
+        nothing; one for which Metal Performance Shaders makes no product
+        or no matrix fails.
+        """
+        def multiply(device: uintptr, buffer: Buffer[Between], left: Matrices::Factor, right: Matrices::Factor, result: Matrices::Matrix) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::multipliable(left, right, result)
+            multiply_into(device, move buffer, left, right, result, Matrices::overwriting())
+
+        # As `multiply`, with `result` taking the product and keeping what it held by the shares `shares` names.
+        def multiply_into(device: uintptr, buffer: Buffer[Between], left: Matrices::Factor, right: Matrices::Factor, result: Matrices::Matrix, shares: Matrices::Shares) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::multipliable(left, right, result)
+            refused: bool = not failed(buffer.failure) and not encoded_product(device, buffer.commands, (left: left, right: right, result: result), shares)
+            failing(move buffer, Failure.NoProduct if refused else Failure.Nothing)
+
+        """
+        Encodes into the buffer the Cholesky decomposition of the symmetric
+        matrix `source`, from its lower triangle, leaving the triangle in
+        the lower triangle of `result`, and its status, zero where `source`
+        was positive definite, as a 32-bit integer at the start of Metal
+        buffer `status`. A buffer that has failed encodes nothing; one for
+        which Metal Performance Shaders makes no decomposition or no matrix
+        fails.
+        """
+        def decompose(device: uintptr, buffer: Buffer[Between], source: Matrices::Matrix, result: Matrices::Matrix, status: uintptr) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::square(source) and Matrices::square(result) and source.rows == result.rows and status != 0
+            refused: bool = not failed(buffer.failure) and not encoded_decomposition(device, buffer.commands, (source: source, result: result), status)
+            failing(move buffer, Failure.NoDecomposition if refused else Failure.Nothing)
+
+        """
+        Encodes into the buffer the solve, from the lower triangle `factor`
+        a decomposition left of a matrix A, of A `solution` = `right`, where
+        `solution` and `right` are matrices of as many rows as A with a
+        column for each right-hand side. A buffer that has failed encodes
+        nothing; one for which Metal Performance Shaders makes no solve or
+        no matrix fails.
+        """
+        def solve(device: uintptr, buffer: Buffer[Between], factor: Matrices::Matrix, right: Matrices::Matrix, solution: Matrices::Matrix) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::square(factor) and Matrices::square(right) and Matrices::square(solution) and factor.rows == right.rows and right.rows == solution.rows
+            refused: bool = not failed(buffer.failure) and not encoded_solve(device, buffer.commands, (factor: factor, right: right, solution: solution))
+            failing(move buffer, Failure.NoSolve if refused else Failure.Nothing)
+
+        """
+        Copies `bytes` bytes from `source_offset` bytes into Metal buffer
+        `source` to `destination_offset` bytes into `destination`, through
+        a copy encoder of its own. A buffer that has failed copies nothing;
+        one that the device gives no copy encoder fails.
+        """
+        def copy(buffer: Buffer[Between], source: uintptr, source_offset: usize, destination: uintptr, destination_offset: usize, bytes: usize) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            refused: bool = not failed(buffer.failure) and not copied(buffer.commands, (buffer: source, offset: source_offset), (buffer: destination, offset: destination_offset), bytes)
+            failing(move buffer, Failure.NoCopy if refused else Failure.Nothing)
+
+        """
+        Zeroes `count` 32-bit values of Metal buffer `destination` from
+        value `first` on, through a copy encoder of its own. A buffer that
+        has failed zeroes nothing, and neither does a count of zero; one
+        that the device gives no copy encoder fails.
+        """
+        def zero(buffer: Buffer[Between], destination: uintptr, first: u32, count: u32) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            refused: bool = not failed(buffer.failure) and count != 0 and not run_zeroed(buffer.commands, destination, (first: first, count: count))
+            failing(move buffer, Failure.NoCopy if refused else Failure.Nothing)
+
+        # As `zero` for each run of `runs`, a run's first value and its count in turn, all through one copy encoder.
+        def zero_runs(buffer: Buffer[Between], destination: uintptr, runs: view[u32]) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires runs.len % 2 == 0
+            refused: bool = not failed(buffer.failure) and runs.len != 0 and not runs_zeroed(buffer.commands, destination, runs)
+            failing(move buffer, Failure.NoCopy if refused else Failure.Nothing)
+
+        """
+        Records a run of `pipeline` over `count` threads with the `bytes` of
+        settings at `settings`, then makes its writes visible to the next
+        dispatch.
+        """
+        def dispatch(selectors: Host::EncoderSelectors, buffer: Buffer[Recording]&, pipeline: Host::Pipeline, settings: uintptr, bytes: usize, count: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            _ = Objc::send_one(buffer.encoder, selectors.set_pipeline, pipeline.state)
+            _ = Objc::send_three(buffer.encoder, selectors.set_bytes, settings, bytes, ArgumentSlots::SETTINGS)
+            ran(selectors, buffer.encoder, pipeline, count)
+
+        # Where a kernel finds one of its buffers: Metal buffer `buffer`, none where it is zero, from `offset` bytes into it on.
+        struct Place:
+            buffer: uintptr
+            offset: usize
+
+        # A kernel's settings: `bytes` bytes at `address`, which it finds at argument `index`.
+        struct Settings:
+            address: uintptr
+            bytes: usize
+            index: u32
+
+        """
+        Records a run of `pipeline` over `count` threads of a kernel whose
+        arguments are not the trainer's buffers: place `index` of `places`
+        at argument `index`, where it has a buffer, and its settings where
+        `settings` says. It then makes its writes visible to the next
+        dispatch and binds the trainer's buffers again where every other
+        kernel finds them.
+        """
+        def launch(trainer: Host::Trainer&, buffer: Buffer[Recording]&, pipeline: Host::Pipeline, places: Place[ARGUMENTS], settings: Settings, count: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires settings.index < ARGUMENTS and places[settings.index].buffer == 0
+            _ = Objc::send_one(buffer.encoder, trainer.selectors.set_pipeline, pipeline.state)
+            for index in 0..<ARGUMENTS:
+                if places[index].buffer != 0:
+                    _ = Objc::send_three(buffer.encoder, trainer.selectors.set_buffer, places[index].buffer, places[index].offset, index.usize())
+            _ = Objc::send_three(buffer.encoder, trainer.selectors.set_bytes, settings.address, settings.bytes, settings.index.usize())
+            ran(trainer.selectors, buffer.encoder, pipeline, count)
+            _ = bound(trainer, buffer.encoder)
+
+        # How many of a kernel's arguments `launch` may bind buffers at.
+        const ARGUMENTS: u32 = 5
+
+        # Ends the buffer's encoder and commits the buffer, which the device runs after every buffer committed to the queue before it.
+        def commit(buffer: Buffer[Recording]) -> Buffer[Committed]:
+            end(buffer.encoder)
+            _ = Objc::call(buffer.commands, "commit")
+            transition[Committed](move buffer)
+
+        # Returns once the device has run the committed buffer.
+        def wait(buffer: Buffer[Committed]) -> Buffer[Completed]:
+            _ = Objc::call(buffer.commands, "waitUntilCompleted")
+            transition[Completed](move buffer)
+
+        # Whether the buffer recorded all of its work: the device made the buffer and every encoder and product asked of it.
+        def recorded(buffer: Buffer[Completed]&) -> bool:
+            not failed(buffer.failure)
+
+        # What kept the buffer from recording all of its work.
+        def refusal(buffer: Buffer[Completed]&) -> sview:
+            requires not recorded(buffer)
+            match buffer.failure:
+                Failure.Nothing: "nothing went wrong"
+                Failure.NoCommandBuffer: "unable to create a Metal command buffer"
+                Failure.NoEncoder: "unable to create a Metal compute command encoder"
+                Failure.NoProduct: "unable to encode a Metal Performance Shaders matrix product"
+                Failure.NoCopy: "unable to create a Metal blit command encoder"
+                Failure.NoDecomposition: "unable to encode a Metal Performance Shaders Cholesky decomposition"
+                Failure.NoSolve: "unable to encode a Metal Performance Shaders Cholesky solve"
+
+        # Whether the device ran every command of the buffer.
+        def completed(buffer: Buffer[Completed]&) -> bool:
+            Objc::call(buffer.commands, "status") == MetalNames::BUFFER_COMPLETED
+
+        # The error the device reports for a buffer it did not complete.
+        def failure(buffer: Buffer[Completed]&) -> uintptr:
+            Objc::call(buffer.commands, "error")
+
+        # How long the device spent running the buffer.
+        def seconds_on_device(buffer: Buffer[Completed]&) -> f64 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            seconds_between(buffer.commands)
+
+        # Lets go of the completed buffer and passes `result` on.
+        def finished[Result](buffer: Buffer[Completed], result: Result) -> Result:
+            _ = move buffer
+            result
+
+        """
+        Lets go of a committed buffer's type for its Metal command buffer,
+        for a caller that reads the command buffer only once a buffer
+        committed after it to the same queue has completed.
+        """
+        def handed_on(buffer: Buffer[Committed]) -> uintptr:
+            commands: uintptr = buffer.commands
+            _ = move buffer
+            commands
+
+        # How long the device spent running Metal command buffer `commands`, which has completed.
+        def seconds_between(commands: uintptr) -> f64 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            Objc::send_for_seconds(commands, Objc::selector("GPUEndTime")) - Objc::send_for_seconds(commands, Objc::selector("GPUStartTime"))
+
+    private:
+        # Whether `failure` is a failure.
+        def failed(failure: Failure) -> bool:
+            match failure:
+                Failure.Nothing: false
+                _: true
+
+        # The failure of a buffer opening the compute encoder `encoder`: none unless the device gave none.
+        def opening(encoder: uintptr) -> Failure:
+            Failure.NoEncoder if encoder == 0 else Failure.Nothing
+
+        # `buffer`, failed with `failure` unless it had failed before.
+        def failing(buffer: Buffer[Between], failure: Failure) -> Buffer[Between]:
+            kept: Buffer[Between] = Buffer[Between]{commands: buffer.commands, encoder: buffer.encoder, failure: buffer.failure if failed(buffer.failure) else failure}
+            _ = move buffer
+            move kept
+
+        """
+        A new compute encoder of Metal command buffer `commands`, with the
+        trainer's buffers bound, or zero where the device gave none. The
+        buffer owns it until `end`, so that an autorelease pool drained
+        while it is open does not let go of it.
+        """
+        def encoder_of(trainer: Host::Trainer&, commands: uintptr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            bound(trainer, Objc::retained(Objc::call(commands, "computeCommandEncoder")))
+
+        # Ends the compute encoder `encoder`, if any, and lets go of it.
+        def end(encoder: uintptr) -> void:
+            _ = Objc::call(encoder, "endEncoding")
+            Objc::release(encoder)
+
+        # Encodes `left` times `right` into `result`, by the shares `shares` names, into Metal command buffer `commands`. False where Metal Performance Shaders made no product or no matrix, and nothing was encoded.
+        def encoded_product(device: uintptr, commands: uintptr, operands: (left: Matrices::Factor, right: Matrices::Factor, result: Matrices::Matrix), shares: Matrices::Shares) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::multipliable(operands.left, operands.right, operands.result)
+            product: uintptr = Matrices::product(device, operands.left, operands.right, operands.result, shares)
+            Objc::release_after[bool](product, encoded_over(commands, product, "encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:", (first: Matrices::described(operands.left.matrix), second: Matrices::described(operands.right.matrix), third: Matrices::described(operands.result))))
+
+        # Encodes the decomposition of `matrices.source` into `matrices.result`, with its status at the start of Metal buffer `status`, into Metal command buffer `commands`. False where Metal Performance Shaders made no decomposition or no matrix, and nothing was encoded.
+        def encoded_decomposition(device: uintptr, commands: uintptr, matrices: (source: Matrices::Matrix, result: Matrices::Matrix), status: uintptr) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::square(matrices.source) and matrices.source.rows == matrices.result.rows
+            decomposition: uintptr = Matrices::decomposition(device, matrices.source.rows)
+            Objc::release_after[bool](decomposition, encoded_over(commands, decomposition, "encodeToCommandBuffer:sourceMatrix:resultMatrix:status:", (first: Matrices::described(matrices.source), second: Matrices::described(matrices.result), third: Objc::retained(status))))
+
+        # Encodes the solve from `matrices.factor` of `matrices.right` into `matrices.solution` into Metal command buffer `commands`. False where Metal Performance Shaders made no solve or no matrix, and nothing was encoded.
+        def encoded_solve(device: uintptr, commands: uintptr, matrices: (factor: Matrices::Matrix, right: Matrices::Matrix, solution: Matrices::Matrix)) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires Matrices::square(matrices.factor) and matrices.factor.rows == matrices.right.rows
+            solve: uintptr = Matrices::solution(device, matrices.factor.rows)
+            Objc::release_after[bool](solve, encoded_over(commands, solve, "encodeToCommandBuffer:sourceMatrix:rightHandSideMatrix:solutionMatrix:", (first: Matrices::described(matrices.factor), second: Matrices::described(matrices.right), third: Matrices::described(matrices.solution))))
+
+        """
+        Encodes the matrix kernel `kernel` by its method `encoding`, which
+        takes the command buffer and the three `operands`, each an object it
+        owns, into Metal command buffer `commands` where the kernel and
+        every operand were made, then lets go of the operands. False where
+        one was not made.
+        """
+        def encoded_over(commands: uintptr, kernel: uintptr, encoding: cstr, operands: (first: uintptr, second: uintptr, third: uintptr)) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            made: bool = kernel != 0 and operands.first != 0 and operands.second != 0 and operands.third != 0
+            if made:
+                _ = Objc::send_four(kernel, Objc::selector(encoding), commands, operands.first, operands.second, operands.third)
+            Objc::release(operands.third)
+            Objc::release(operands.second)
+            Objc::release(operands.first)
+            made
+
+        # Copies `bytes` bytes from the place `origin` to the place `target`, each a Metal buffer and an offset in bytes into it, in Metal command buffer `commands` through a copy encoder of its own. False where the device gave no copy encoder.
+        def copied(commands: uintptr, origin: (buffer: uintptr, offset: usize), target: (buffer: uintptr, offset: usize), bytes: usize) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            copier: uintptr = Objc::call(commands, "blitCommandEncoder")
+            if copier != 0:
+                _ = Objc::send_five(copier, Objc::selector("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), origin.buffer, origin.offset, target.buffer, target.offset, bytes)
+                _ = Objc::call(copier, "endEncoding")
+            copier != 0
+
+        # Zeroes the run `run` of 32-bit values of Metal buffer `destination` in Metal command buffer `commands`, through a copy encoder of its own. False where the device gave no copy encoder.
+        def run_zeroed(commands: uintptr, destination: uintptr, run: (first: u32, count: u32)) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            filler: uintptr = Objc::call(commands, "blitCommandEncoder")
+            if filler != 0:
+                filled(filler, destination, run)
+                _ = Objc::call(filler, "endEncoding")
+            filler != 0
+
+        # As `run_zeroed` for each run of `runs`, a run's first value and its count in turn, all through one copy encoder.
+        def runs_zeroed(commands: uintptr, destination: uintptr, runs: view[u32]) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            filler: uintptr = Objc::call(commands, "blitCommandEncoder")
+            if filler != 0:
+                for run in 0..<runs.len / 2:
+                    if runs[2 * run + 1] != 0:
+                        filled(filler, destination, (first: runs[2 * run], count: runs[2 * run + 1]))
+                _ = Objc::call(filler, "endEncoding")
+            filler != 0
+
+        # Fills the run `run` of 32-bit values of Metal buffer `destination` with zero bytes through the copy encoder `filler`.
+        def filled(filler: uintptr, destination: uintptr, run: (first: u32, count: u32)) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            _ = Objc::send_four(filler, Objc::selector("fillBuffer:range:value:"), destination, run.first.usize() * size_of(u32), run.count.usize() * size_of(u32), 0)
+
+        # The compute encoder `encoder`, with the trainer's buffers bound where its kernels find them.
+        def bound(trainer: Host::Trainer&, encoder: uintptr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.state, 0, ArgumentSlots::STATE)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.chunk, 0, ArgumentSlots::CHUNK)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.schedule, 0, ArgumentSlots::SCHEDULE)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.blocks, 0, ArgumentSlots::BLOCKS)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.spans.scales, 0, ArgumentSlots::SCALES)
+            encoder
+
+        # Records a run of `pipeline`, whose arguments are bound, over `count` threads through compute encoder `encoder`, then makes its writes visible to the next dispatch.
+        def ran(selectors: Host::EncoderSelectors, encoder: uintptr, pipeline: Host::Pipeline, count: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            _ =
+                threads: Extent = Extent{width: count.usize(), height: 1, depth: 1}
+                group: Extent = Extent{width: (count if count < pipeline.width else pipeline.width).usize(), height: 1, depth: 1}
+                Objc::send_two(encoder, selectors.dispatch, address_of_extent(&threads), address_of_extent(&group))
+            _ = Objc::send_one(encoder, selectors.barrier, MetalNames::BARRIER_BUFFERS)
+
+        # Metal's MTLSize.
+        struct Extent:
+            width: usize
+            height: usize
+            depth: usize
+
+        def address_of_extent(extent: Extent&) -> uintptr can[Unsafe.PointerCast]:
+            extent.cast[uintptr]
+
+"""
+Phase timing. Each piece of the first step's work runs in a command buffer
+of its own, kept in one slot per layer and piece, so the device reports how
+long that one piece took. The slots are read once the chunk's own buffer,
+committed after them all, has completed.
+"""
+module Profile:
+    public:
+        """
+        The timing slots of one chunk, each holding a timed piece's command
+        buffer, at `address`, which is zero where no timing is wanted or no
+        memory could be had. They are linear: `close` frees them and takes
+        them, so none is read after it is freed and none is left unfreed.
+        """
+        linear struct Slots:
+            address: uintptr
+
+        # Slots for every layer's dispatches, all empty, or none where none are wanted or none could be had.
+        def create(shape: Shape::ChunkShape, phase_seconds: uintptr) -> Slots:
+            Slots{address: calloc(slot_count(shape), size_of(uintptr)) if phase_seconds != 0 else 0}
+
+        # Whether the chunk is timed.
+        def timing(slots: Slots&) -> bool:
+            slots.address != 0
+
+        # Frees the slots and passes the chunk's `status` on.
+        def close(slots: Slots, status: i32) -> i32:
+            free(slots.address)
+            _ = move slots
+            status
+
+        # Keeps one timed piece's committed buffer in its slot.
+        def keep(slots: Slots&, slot: usize, buffer: Commands::Buffer[Committed]) -> void can[Unsafe.PointerCast]:
+            requires timing(slots)
+            store((slots.address.cast[mutable uintptr&] can Unsafe.PointerCast), slot, Commands::handed_on(move buffer))
+
+        """
+        Adds each timed piece's time to its phase, once `chunk`, the chunk's
+        buffer, committed after every timed piece, has completed. False if
+        a piece did not complete.
+        """
+        def collect(slots: Slots&, shape: Shape::ChunkShape, phase_seconds: mutable f64&, chunk: Commands::Buffer[Completed]&) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires timing(slots)
+            kept: uintptr& = slots.address.cast[uintptr&] can Unsafe.PointerCast
+            for slot in 0..<slot_count(shape) |complete: bool = true, phase_seconds| -> complete:
+                if kept[slot] != 0:
+                    complete <- complete and Objc::call(kept[slot], "status") == MetalNames::BUFFER_COMPLETED
+                    phase_seconds[phase_of(slot).usize()] <- phase_seconds[phase_of(slot).usize()] + Commands::seconds_between(kept[slot])
+
+    private:
+        # The phases a caller's times are summed by, in the order of its `phase_seconds`.
+        const enum Phase of usize:
+            Forward = 0
+            Feedback = 1
+            Learn = 2
+
+        # A layer's pieces of work in one step, each timed in a slot of its own and numbered as `Schedule::Work` numbers them: the three phases, then settling a softmax layer and learning the backward weights.
+        const SLOTS_PER_LAYER: usize = 5
+
+        # The kinds of work a slot is numbered by, named here so that a slot's number converts to its kind.
+        type Work = Schedule::Work
+
+        def slot_count(shape: Shape::ChunkShape) -> usize:
+            shape.layer_count.usize() * SLOTS_PER_LAYER
+
+        # The phase a slot's time counts toward. Settling is part of the forward pass, and learning the backward weights of learning.
+        def phase_of(slot: usize) -> Phase:
+            match (slot % SLOTS_PER_LAYER).u32().Work():
+                Work.Forward: Phase.Forward
+                Work.Settle: Phase.Forward
+                Work.Feedback: Phase.Feedback
+                _: Phase.Learn
+
+        def store(slots: mutable uintptr&, slot: usize, command_buffer: uintptr) -> void:
+            slots[slot] <- command_buffer

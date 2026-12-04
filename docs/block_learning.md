@@ -17,7 +17,9 @@ block.
 | `damping=`, `curvature_decay=`, `probe_every=` | For `"gauss_newton"`: each layer's gradient is divided by a Kronecker-factored Gauss-Newton matrix estimated from random probes of the block's reverse, one every `probe_every` blocks (4 by default), with running means that decay by `curvature_decay`, and damped by `damping` (0.01 by default), relative to the mean curvature. It needs NumPy. |
 | `trust=` | For `"gauss_newton"`: replays each block and keeps its step only where the block's loss is lower; the damping halves after a kept step, down to `damping_floor`, and quadruples after a refused one. Off by default, since the replay costs a forward pass per block. |
 | `damping_floor=`, `step_bound=` | For `"gauss_newton"`: the least damping, relative to the mean curvature (0.01 by default), and the largest root mean square of a layer's step before `eta` (0.005 by default; `None` for no bound). A few probes leave directions of little curvature poorly measured, and an unbounded step along them can throw a layer into saturation. With the bound met, `eta` times `step_bound` is how far a layer moves per block, so the two are set together for each task. |
-| `matrix_precision=` | `"half"` lets the matrix products of blocks that run as spans, on CUDA and ROCm, read their operands rounded to half precision and sum in single precision, so that the matrix library can take them on a GPU's half-precision matrix units. The forward pass's products also add back what rounding each layer's inputs left out, so the inputs reach every layer as closely as single precision keeps them; the weights, and the reverse's and the gradient's operands, are read rounded alone. See [the backends' notes](backends.md#block-learning). The tapes, the scans along time and the step stay in single precision. `"single"`, the default, keeps every product in single precision, and Metal takes `"half"` as `"single"`. `run_blocks()` takes it too. |
+| `invert_every=` | For `"gauss_newton"`: inverts the damped factors after the first probe and after every `invert_every`th probe from it, counted across calls, and the steps between reuse the inverses taken last. Every probe still updates the factors, and a change of damping, as the trust region makes, inverts them at once. Inverting a wide layer's factors can cost as much as the rest of a block, so `invert_every=2` or more makes the step cheaper at the price of steering by a curvature that is up to `invert_every - 1` probes old. As with `curvature_block`, the first Gauss-Newton call's value holds for the network from then on. 1, the default, inverts after every probe. |
+| `curvature_block=` | For `"gauss_newton"`: a positive value reads each Kronecker factor as its diagonal blocks of about that many rows alone, as Distributed Shampoo does, so the inversion takes about the factor's rows times the block's rows squared in work instead of the rows cubed, and each probe's fold and each step's products a layer's weights times the block's rows instead of times the rows. A factor of `n` rows splits into `n // curvature_block` blocks, at least one and at most 16, of `n` divided by their count rows each, the last also taking the rows left over. Weights that the blocks set apart no longer share their curvature, so the step is cheaper but reads less of it; 0, the default, keeps every factor whole. Each factor keeps its diagonal blocks alone, zeroes elsewhere, and `learner.curvature` shows it so. |
+| `matrix_precision=` | `"half"` lets the matrix products of blocks that run as spans, on CUDA, ROCm and Metal, read their operands rounded to half precision and sum in single precision, so that the matrix library can take them on a GPU's half-precision matrix units. The forward pass's products also add back what rounding each layer's inputs left out, so the inputs reach every layer as closely as single precision keeps them; the weights, and the reverse's and the gradient's operands, are read rounded alone. `"plain_half"` reads the forward's inputs rounded alone too, as PyTorch's automatic mixed precision does, which halves the forward products' work. See [the backends' notes](backends.md#block-learning). With `optimizer="gauss_newton"` on CUDA and ROCm, the products that fold a probe into a wide layer's factors and those of its step read half-precision operands too, while the factors' inversion stays in single precision. Metal has no half-precision Gauss-Newton products yet, so it takes the fold and the step in single precision whatever the setting. The tapes, the scans along time and the step's bound stay in single precision. `"single"`, the default, keeps every product in single precision. The passes of blocks that run as wavefronts or a layer at a time take no matrix products, so the precision leaves those passes as they are, while Gauss-Newton's products on CUDA and ROCm take it whatever the passes. `run_blocks()` takes it too. |
 
 ## Gauss-Newton steps
 
@@ -44,10 +46,13 @@ times the root of the neuron's inputs. A bound that suits a network
 therefore moves the neurons of a wider one further: when the layers grow
 `k` times wider, divide the bound by the root of `k`.
 
-On CUDA and ROCm the curvature and the step's products stay on the device
-while `damping_floor` is at least 0.001, and after a probe or a change of
-damping the device inverts the factors too; [the backends'
-notes](backends.md#block-learning) say how.
+On CUDA, ROCm and Metal the curvature and the step's products stay on the
+device while `damping_floor` is at least 0.001, and where `invert_every`
+or a change of damping calls for an inversion the device inverts the
+factors too; [the Gauss-Newton
+notes](gauss_newton.md) say how. Metal takes those products in single
+precision even with `matrix_precision="half"` or `"plain_half"`, since it
+has no half-precision fold or step yet.
 
 ## Many sequences in one call
 
@@ -93,13 +98,15 @@ steps, batch, outputs)`, or one network's sequences for each network, and
 returns each sequence's losses network by network. Every network learns
 as it would alone, all in the same launches.
 
-On CUDA and ROCm the GPU runs every sequence in turn: it zeroes the
-neurons' dynamics before each, scales each one's learning rate, counts
+On CUDA, ROCm and Metal the GPU runs every sequence in turn: it zeroes
+the neurons' dynamics before each, scales each one's learning rate, counts
 Adam's steps, and runs Gauss-Newton's probes, inversions and steps between
 a sequence's passes. Python's work is the same for one sequence or a
 thousand. Where the device finds a damped curvature factor that is not
-positive definite, Python inverts that factor and the device goes on from
-the step it stopped before. On Metal, and where Gauss-Newton's products
+positive definite, it inverts the factors anew with their diagonals raised
+a little, and only where that fails too does Python invert them and the
+device go on from the step it stopped before. Metal takes a half fold and
+a half step in single precision here too. Where Gauss-Newton's products
 stay on the host, each sequence is a `train_blocks()` call of its own.
 [The backends' notes](backends.md#block-learning) say how the device runs
 the sequences.

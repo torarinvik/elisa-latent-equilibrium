@@ -1,4 +1,4 @@
-# Populations
+# Train many networks together
 
 A *population* is a set of independent networks of one shape, each
 trained on its own data. `GLEPopulation` trains them together:

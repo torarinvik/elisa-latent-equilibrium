@@ -7,7 +7,8 @@ from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
 from elisa_latent_equilibrium import MultilayerGLE
 from elisa_latent_equilibrium._gpu_training import _blocks
 
-HAS_SPANS = BLOCK_DEVICE in ("cuda", "rocm")
+# Every GPU host takes a forward pass in blocks as spans where asked to.
+HAS_SPANS = BLOCK_DEVICE in ("cuda", "rocm", "metal")
 # Forty steps are enough for a scan to share a neuron's steps out among four segments.
 BATCH, WIDTHS, STEPS = 3, (2, 7, 5, 3), 40
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)

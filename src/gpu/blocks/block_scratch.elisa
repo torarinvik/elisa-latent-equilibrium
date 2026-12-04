@@ -41,5 +41,5 @@ module BlockScratch:
         def larger(left: f32, right: f32) -> f32:
             left if left > right else right
 
-        # The memory a block of threads shares, VALUES values long.
-        global mutable scratch: BlockShared[array[f32, 1024]]
+        # The memory a block of threads shares.
+        global mutable scratch: BlockShared[array[f32, VALUES]]
