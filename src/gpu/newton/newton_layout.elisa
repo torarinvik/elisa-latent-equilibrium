@@ -62,7 +62,11 @@ SHARE, which lifts them above eight times n times the unit rounding. A
 factor whose single-precision sums left eigenvalues further under zero
 than the first cover lifts them, as a factor near low rank can, is refused
 again, and each retry takes GROWTH times the cover before it, RETRIES
-times at most; the last cover lifts the eigenvalues by n times 2^-12.
+times at most; the last cover lifts the eigenvalues by n times 2^-12. A
+cover level names an attempt: zero for the factors uncovered, and k for
+the cover of retry k - 1. A network's next inversion starts at the level
+its last one needed, and a level lower where its first attempt sufficed,
+so that the cover falls back once the factors no longer need it.
 """
 const module NewtonCover:
     SHARE: f32 = 0.000000476837158203125
@@ -218,6 +222,23 @@ module NewtonLayout:
         def escalated(call: Call, retry: u32) -> Call:
             requires retry < NewtonCover::RETRIES
             Call{..call, cover: cover_of(retry)}
+
+        # The call for an attempt at cover level `level`: the factors uncovered at level zero, else raised by the cover of retry `level - 1`.
+        def at_level(call: Call, level: u32) -> Call:
+            requires level <= NewtonCover::RETRIES
+            call if level == 0 else escalated(call, level - 1)
+
+        """
+        The level a network's next inversion starts at, after one that
+        started at level `start` and whose last attempt took level `tried`,
+        `inverted` where the solver took that attempt: a level lower where
+        the first attempt sufficed, the level that sufficed where a later one
+        did, and the last level where none did.
+        """
+        def next_start(start: u32, tried: u32, inverted: bool) -> u32:
+            requires start <= tried and tried <= NewtonCover::RETRIES
+            ensure result <= NewtonCover::RETRIES
+            (start - 1 if start > 0 else 0) if inverted and tried == start else (tried if inverted else NewtonCover::RETRIES)
 
         # The cover of retry `retry`, counted from zero: NewtonCover::SHARE, NewtonCover::GROWTH times larger with each retry before it.
         def cover_of(retry: u32) -> f32:

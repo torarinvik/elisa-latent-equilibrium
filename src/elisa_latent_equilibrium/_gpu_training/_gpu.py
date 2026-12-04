@@ -434,7 +434,8 @@ class GPUTraining:
         whole factors. Where the device's solver finds a damped factor not positive definite, the device
         inverts the factors anew with every diagonal value raised by a share of itself that covers single
         precision's rounding over the factor's rows, and again with eight times the share while the solver still
-        refuses them, a few times at most. Returns whether the last inversion found them positive definite; where it
+        refuses them, a few times at most. A network's next inversion starts at the share its last one needed, and one
+        share lower where its first attempt sufficed. Returns whether the last inversion found them positive definite; where it
         did not, the inverses it left are unfit for a step. The backend numbers what an inversion
         came to as its `NewtonLayout::Inversion` does: zero for a failure, one for inverses fit for a step."""
         error = create_string_buffer(1024)

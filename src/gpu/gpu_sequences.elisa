@@ -92,31 +92,39 @@ module NewtonTurns:
 
         """
         Inverts every network's damped factors, under its own damping, as
-        `inversion` says, and reads what the inversions reported to the
-        host. Where the reports refuse a network's factors, it inverts them
-        anew with their diagonals raised by the cover `NewtonLayout::escalated`
-        names and reads the reports again, a larger cover for each retry, until
-        no network's are refused or NewtonCover::RETRIES retries are spent.
+        `inversion` says, in rounds, and reads what the inversions reported
+        to the host after each. Round zero takes every network's factors at
+        the cover level its last inversion left (`NewtonCovers`); each later
+        round takes them a level higher for each network whose reports still
+        refuse them and that has a level left. Then it keeps where each
+        network's next inversion starts.
         """
         def inverted(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion) -> i32 can[Unsafe.PointerCast]:
-            for retry in 0..<NewtonCover::RETRIES |status: i32 = attempted(trainer, turn, given, inversion, Attempt.First)| -> status:
-                status <- attempted(trainer, turn, given, inversion, Attempt.Anew(retry: retry)) if status == 0 and any_refused(trainer, turn)
+            rounds: i32 =
+                held: i32 = NewtonCovers::held(trainer, turn.sizes.networks)
+                for round in 0..<NewtonCover::RETRIES + 1 |status: i32 = held| -> status:
+                    status <- attempted(trainer, turn, given, inversion, round) if status == 0 and (round == 0 or any_refused(trainer, turn))
+            if rounds == 0:
+                remembered(trainer, turn)
+            rounds
 
-        # Which inversion of the block's factors the host takes: every network's first, then anew, with retry `retry`'s cover, each network's the reports still refuse.
-        enum Attempt:
-            First
-            Anew(retry: u32)
-
-        # Inverts the damped factors of the networks that `attempt` names, then reads every network's reports to the host.
-        def attempted(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion, attempt: Attempt) -> i32 can[Unsafe.PointerCast]:
+        # Round `round` of the block's inversions: each network's factors at its starting cover level in round zero, and `round` levels higher in a later round where its reports still refuse them and that level exists; then every network's reports, read to the host.
+        def attempted(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion, round: u32) -> i32 can[Unsafe.PointerCast]:
+            requires round <= NewtonCover::RETRIES
             inverting: i32 =
                 each: u32 = NewtonStatuses::A_LAYER * turn.chunk.layer_count
                 for network in 0..<turn.sizes.networks |status: i32 = 0| -> status:
-                    call: NewtonLayout::Call = Newton::inversion_for(trainer, turn.sizes.networks, turn.chunk.layer_count, network, given.dampings[network.usize()], inversion.correction, inversion.block)
-                    match attempt:
-                        Attempt.First: status <- Newton::invert(trainer, call) if status == 0
-                        Attempt.Anew(retry): status <- Newton::invert(trainer, NewtonLayout::escalated(call, retry)) if status == 0 and Newton::refused(trainer, network * each, each)
+                    level: u32 = NewtonCovers::start_of(trainer, network) + round
+                    if status == 0 and level <= NewtonCover::RETRIES and (round == 0 or Newton::refused(trainer, network * each, each)):
+                        status <- Newton::invert(trainer, NewtonLayout::at_level(Newton::inversion_for(trainer, turn.sizes.networks, turn.chunk.layer_count, network, given.dampings[network.usize()], inversion.correction, inversion.block), level))
+                        NewtonCovers::note_tried(trainer, network, level)
             read_reports(trainer, Newton::call_for(trainer, turn.sizes.networks, turn.chunk.layer_count)) if inverting == 0 else inverting
+
+        # Keeps where each network's next inversion starts, from the level its last attempt took and whether its reports refuse it.
+        def remembered(trainer: mutable Host::Trainer&, turn: Sequences::Turn) -> void can[Unsafe.PointerCast]:
+            each: u32 = NewtonStatuses::A_LAYER * turn.chunk.layer_count
+            for network in 0..<turn.sizes.networks:
+                NewtonCovers::remember(trainer, network, NewtonCovers::Tried{inversion: NewtonLayout::Inversion.Refused if Newton::refused(trainer, network * each, each) else NewtonLayout::Inversion.Inverted, level: NewtonCovers::tried_of(trainer, network)})
 
         # Whether the reports of the block's inversions, as the host last read them, say a network's damped factor was not positive definite.
         def any_refused(trainer: Host::Trainer&, turn: Sequences::Turn) -> bool can[Unsafe.PointerCast]:

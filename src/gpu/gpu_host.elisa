@@ -126,7 +126,8 @@ module Host:
         gathered from; for half-precision span products, the narrowed
         operands, as 16-bit values the host only places, their scales, and
         where the last reservation of them left each layer's inputs' high
-        halves; and the Gauss-Newton step's narrowed inverses.
+        halves; the Gauss-Newton step's narrowed inverses; and, in
+        page-locked host memory, each network's cover levels.
         """
         struct BlockWorkspace:
             values: mutable Buffers::Device[f32]
@@ -141,6 +142,7 @@ module Host:
             scales: mutable Buffers::Device[f32]
             input_halves: mutable BlockHost::InputHalves
             inverses: mutable NarrowedInverses
+            cover_levels: mutable Buffers::Pinned[CoverLevels]
 
         """
         The Gauss-Newton step's inverted factors of its wide layers, narrowed
@@ -152,6 +154,11 @@ module Host:
         struct NarrowedInverses:
             values: mutable Buffers::Device[u16]
             current: mutable bool
+
+        # A network's cover levels (`NewtonCovers`): the one its next inversion starts at, and the one its last attempt took.
+        struct CoverLevels:
+            start: u32
+            tried: u32
 
         # What a trainer keeps on the device and in page-locked host memory from chunk to chunk.
         struct Workspace:

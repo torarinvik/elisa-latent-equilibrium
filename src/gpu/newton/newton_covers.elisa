@@ -1,0 +1,60 @@
+"""
+Where each network's inversions start raising their damped factors'
+diagonals. The host keeps two cover levels for each network in page-locked
+memory (`Host::CoverLevels`): the level its next inversion starts at, and
+the level its last attempt took. An inversion climbs a level for each
+refusal from where the network's last one ended, so a network whose
+factors keep needing a cover does not pay for the refused attempts below
+it every time; `NewtonLayout::next_start` says where the next one starts.
+"""
+include "../gpu_host.elisa"
+include "./newton_layout.elisa"
+
+module NewtonCovers:
+    public:
+        # What a network's attempts at inverting its factors came to: the last attempt's outcome, and the cover level it took.
+        struct Tried:
+            inversion: NewtonLayout::Inversion
+            level: u32
+
+        # Makes the trainer keep the cover levels of `networks` networks, each starting uncovered where the room is new.
+        def held(trainer: mutable Host::Trainer&, networks: u32) -> i32 can[Unsafe.PointerCast]:
+            requires networks > 0
+            ensure result != 0 or trainer.workspace.blocks.cover_levels.count >= networks.usize()
+            return 0 if trainer.workspace.blocks.cover_levels.count >= networks.usize()
+            reserved: i32 = Pinned::reserve[Host::CoverLevels](&trainer.workspace.blocks.cover_levels, networks.usize())
+            if reserved == 0:
+                for network in 0..<networks:
+                    kept(levels_of(trainer), network, Host::CoverLevels{start: 0, tried: 0})
+            reserved
+
+        # The cover level network `network`'s next inversion starts at.
+        def start_of(trainer: Host::Trainer&, network: u32) -> u32 can[Unsafe.PointerCast]:
+            requires trainer.workspace.blocks.cover_levels.count > network.usize()
+            ensure result <= NewtonCover::RETRIES
+            (trainer.workspace.blocks.cover_levels.address.cast[Host::CoverLevels&] can Unsafe.PointerCast)[network].start
+
+        # Notes that network `network`'s last attempt took cover level `level`.
+        def note_tried(trainer: mutable Host::Trainer&, network: u32, level: u32) -> void can[Unsafe.PointerCast]:
+            requires trainer.workspace.blocks.cover_levels.count > network.usize() and level <= NewtonCover::RETRIES
+            kept(levels_of(trainer), network, Host::CoverLevels{start: start_of(trainer, network), tried: level})
+
+        # The level network `network`'s last attempt took.
+        def tried_of(trainer: Host::Trainer&, network: u32) -> u32 can[Unsafe.PointerCast]:
+            requires trainer.workspace.blocks.cover_levels.count > network.usize()
+            (trainer.workspace.blocks.cover_levels.address.cast[Host::CoverLevels&] can Unsafe.PointerCast)[network].tried
+
+        # Keeps where network `network`'s next inversion starts, from where this one started and what its last attempt came to; a failure leaves it as it was.
+        def remember(trainer: mutable Host::Trainer&, network: u32, tried: Tried) -> void can[Unsafe.PointerCast]:
+            requires trainer.workspace.blocks.cover_levels.count > network.usize() and start_of(trainer, network) <= tried.level
+            if tried.inversion != NewtonLayout::Inversion.Failed:
+                kept(levels_of(trainer), network, Host::CoverLevels{start: NewtonLayout::next_start(start_of(trainer, network), tried.level, tried.inversion == NewtonLayout::Inversion.Inverted), tried: tried.level})
+
+    private:
+        # The trainer's cover levels, one for each network, to write.
+        def levels_of(trainer: mutable Host::Trainer&) -> uintptr:
+            trainer.workspace.blocks.cover_levels.address
+
+        # Writes `levels` as network `network`'s cover levels into the levels at `address`.
+        def kept(address: uintptr, network: u32, levels: Host::CoverLevels) -> void can[Unsafe.PointerCast]:
+            (address.cast[mutable Host::CoverLevels&] can Unsafe.PointerCast)[network] <- levels

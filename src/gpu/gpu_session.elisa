@@ -209,19 +209,22 @@ module Session:
         diagonal blocks of about `block` rows, or whole where that is zero.
         Where the solver finds a
         damped factor not positive definite in single precision, it inverts
-        the network's factors anew, each diagonal raised by the cover
-        `NewtonLayout::escalated` names, a larger one for each retry, until the
-        solver takes them or NewtonCover::RETRIES retries are spent. Returns
-        what the last inversion came to as `NewtonLayout::Inversion` numbers
-        it, with `message` describing a failure.
+        the network's factors anew with each diagonal raised a cover level
+        higher, from the level the network's last inversion left
+        (`NewtonCovers`), until the solver takes them or the levels are
+        spent. Returns what the last inversion came to as
+        `NewtonLayout::Inversion` numbers it, with `message` describing a
+        failure.
         """
         def invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "an inversion needs the factors a probe of these networks left") if not Newton::ready(trainer, network_count, layer_count) or network >= network_count or correction <= 0.0
             call: NewtonLayout::Call = Newton::inversion_for(trainer, network_count, layer_count, network, damping, correction, block)
             return Message::fail(message, "an inversion needs the factors a probe of these networks left") if trainer.workspace.blocks.curvature.count < (call.networks * call.stride).usize()
-            current: i32 = Driver::make_current(trainer.device, trainer.context)
-            (covered_where_refused(trainer, call, message) if current == 0 else judged(message, current, false)).i32()
+            ready: i32 =
+                current: i32 = Driver::make_current(trainer.device, trainer.context)
+                NewtonCovers::held(trainer, network_count) if current == 0 else current
+            (covered_where_refused(trainer, call, message) if ready == 0 else judged(message, ready, false)).i32()
 
         """
         Runs the phases `plan` asks of every block of one chunk of each of
@@ -254,10 +257,15 @@ module Session:
             signals: uintptr
             memory: Memory
 
-        # What inverting the call's network's damped factors came to, taken anew with the diagonals raised by each retry's cover in turn while the solver refused them.
+        # What inverting the call's network's damped factors came to: from the cover level its last inversion left, taken anew a level higher while the solver refused them; where the network's next inversion starts is kept.
         def covered_where_refused(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
-            for retry in 0..<NewtonCover::RETRIES |inversion: NewtonLayout::Inversion = attempted(trainer, call, message)| -> inversion:
-                inversion <- attempted(trainer, NewtonLayout::escalated(call, retry), message) if inversion == NewtonLayout::Inversion.Refused
+            requires trainer.workspace.blocks.cover_levels.count > call.network.usize()
+            tried: NewtonCovers::Tried =
+                start: u32 = NewtonCovers::start_of(trainer, call.network)
+                for level in start..<NewtonCover::RETRIES + 1 |last: NewtonCovers::Tried = NewtonCovers::Tried{inversion: NewtonLayout::Inversion.Refused, level: start}| -> last:
+                    last <- NewtonCovers::Tried{inversion: attempted(trainer, NewtonLayout::at_level(call, level), message), level: level} if last.inversion == NewtonLayout::Inversion.Refused
+            NewtonCovers::remember(trainer, call.network, tried)
+            tried.inversion
 
         # What one inversion of the call's network's damped factors came to.
         def attempted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
@@ -476,6 +484,7 @@ module Session:
             Pinned::release[BlockLayout::Layer](&workspace.blocks.staged_table)
             Pinned::release[f32](&workspace.blocks.losses)
             Pinned::release[u32](&workspace.blocks.reports)
+            Pinned::release[Host::CoverLevels](&workspace.blocks.cover_levels)
             Buffer::release[u32](&workspace.blocks.batches)
             Buffer::release[u16](&workspace.blocks.halves)
             Buffer::release[f32](&workspace.blocks.scales)

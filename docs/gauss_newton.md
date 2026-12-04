@@ -203,8 +203,13 @@ come out of its single-precision sums with eigenvalues further under zero
 than that. So on CUDA and ROCm, where the solver refuses the factors
 again, the backend takes them anew with eight times the cover, and again,
 up to four covers in all, the last 2^-12 times the rows; in a call over
-many sequences only the networks still refused are taken anew. Metal
-takes the first cover alone. The cover each network's last inversion took
+many sequences only the networks still refused are taken anew. The host
+remembers each network's cover: its next inversion starts with the cover
+its last one ended on, so a network whose factors keep needing a cover
+does not pay for the refused attempts below it each time, and with one
+cover less where that cover sufficed at once, so that the cover falls
+back once the factors no longer need it. Metal takes the first cover
+alone. The cover each network's last inversion took
 stays in the curvature buffer, zero where none was needed. Only where
 every cover fails does the host read the network's factors, invert them
 damped in double precision, and write the inverses back, which takes

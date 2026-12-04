@@ -9,6 +9,7 @@ table of layers is the one the last block left on the device.
 """
 include "../gpu_blocks.elisa"
 include "./newton_layout.elisa"
+include "./newton_covers.elisa"
 include "./newton_lanes.elisa"
 
 module Newton:

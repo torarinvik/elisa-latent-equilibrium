@@ -245,7 +245,9 @@ class DevicePreconditioner(Preconditioner):
     covers the rounding over the factor's rows, and again with eight times
     that share while the solver still refuses them, a few times at most;
     where that fails too, the host reads the network's factors and writes
-    their inverses instead. `covers` reads which share each network's last
+    their inverses instead. A network's next inversion starts at the share
+    its last one needed, and one share lower where its first attempt
+    sufficed. `covers` reads which share each network's last
     inversion took. The curvatures' factors are the device's as of the last
     `refresh`.
     """
