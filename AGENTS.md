@@ -7,31 +7,40 @@
 - Do not commit temporary scripts or temporary documentation.
 - All documentation should strive to be as easy to understand as possible for people that are unfamiliar with the codebase and domain
 
-* Use expression based style that can be enforced by the compiler such as loop expressions and block expressions, first consider comprehensions like array comprehensions, when they aren't flexible enough use expression based loops for both while loops and for loops, if none of them makes sense a loop that returns void is fine, but you should have a good reason to do so
-* An expression based loop declares its accumulator in its header and yields it, instead of a mutable local declared before the loop and returned after it; a fixed array starts as `[]`, zero-filled ```elisa
+* Use expression based style that can be enforced by the compiler such as loop expressions and block expressions, first use comprehensions like array comprehensions(or any other collection comprehension eg. dict comprehension) or fold comprehension if it evaluates to a single value. When they aren't flexible enough use expression based loops that return a value for both while loops and for loops. If none of them makes sense because of practical reasons a loop that returns void is fine, but you should have a good reason to do so.
 
-    for each in 0..<COUNT |values: mutable f32[COUNT] = []| -> values:
+* An expression based loop declares its accumulators in its header and yields them either as a single value or tuple, instead of a mutable locals declared before the loop and returned after it; a fixed array starts as `[]`, zero-filled ```elisa
 
-    ​	values[each] <- source[each] * 2.0 ´´´elisa
+  for each in 0..<COUNT |values: mutable f32[COUNT] = []| -> values:
+
+  ​	values[each] <- source[each] * 2.0 ´´´elisa
+
 * Use modules including submodules with good public/private hygiene, do not allow code to live outside modules unless you have a good reason
 
 * Make sure functions are reasonably sized and no larger than necessary
+
 * Keep total amount of struct fields less than 20, split up and prefer composition when more is needed, ideally keep structs to 10 or less, however if performance and data layouts benefits from larger structs, sensible use of tuples  or struct composition is a good idea.
+
 * Avoid abbreviations, use explicit names eg. instead of mat_expr use matrix_expression.
+
 * Make all code as readable as possible, the code should be easy for people to understand that have no knowledge of the codebase or what the code does
+
 * Use refinement types and dafny style contracts on all code unless they obviously have no use for it.
+
 * Prefer reusable refinement types rather than anonymous refinement types unless they are only to be used once
+
 * Use # for single line comments and """ for multi line comments
+
 * * Prefer zero overhead threading of mutable datatypes instead of of mutable references ´´´elisa
-  
+
     def foo(an_array: mutable darray[u8]) ->  darray[u8]: ...
-  
+
     foobar:  mutable darray[u8] = ...
-  
+
     foobar <- foo(foobar)
-  
+
     ´´´elisa
-  
+
 * Use block assignments to encapsulate data at ALL times, unless it is absolutely unreasonable
 
 * Use the -Wnever-leak=strict compiler flag with block assignments. Instead of wrapping code in region blocks when it evaluates to void, use a wildcard assignment. Region blocks are used only when needed for ownership reasons. ```elisa
@@ -59,3 +68,9 @@
 * Never create a function in order to avoid creating a block assignment.
 
 * Whenever the Elisa standard library is lacking features, extend it
+
+* Is any Elisa language feature is half-baked, incomplete or would benefit from increased expressiveness work on the compiler to fix it.
+
+* The Elisa compiler has built in Protocols aka traits to handle basic needs, but whenever there's something lacking consider adding a new built in Protocol.
+
+* Use Elisa error unions for error handling
