@@ -11,7 +11,7 @@ include "./gpu_host.elisa"
 
 module Copies:
     public:
-        # Copies the packed model state to `destination`, which has room for exactly all of it. Returns one on success.
+        # Copies the packed model state to `destination`, which has room for exactly all of it, behind the work queued before. Returns one on success.
         def read(handle: uintptr, destination: mutable view[f32], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "the room given must hold the whole model state") if destination.len != trainer.state_count.usize()
@@ -84,11 +84,9 @@ module Copies:
                 status <- Driver::zero_async(Buffer::float_at(&trainer.workspace.state, ranges[2 * pair]), ranges[2 * pair + 1].usize() * size_of(f32), trainer.stream) if status == 0
             status
 
-        # Copies the first `count` values of the packed state to host memory `destination`.
+        # Copies the first `count` values of the packed state to host memory `destination` behind the work queued before, and waits for the copy: a copy outside the trainer's stream would not wait for that work.
         def read_state(trainer: Host::Trainer&, destination: uintptr, count: usize) -> i32:
-            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
-            status <- Driver::copy_to_host(destination, trainer.workspace.state.address, count * size_of(f32)) if status == 0
-            status
+            copied_out(trainer, destination, trainer.workspace.state.address, count)
 
 export fn elisa_gpu_read(handle: uintptr, destination: mutable view[f32], message: mutable view[u8]) -> i32 = Copies::read
 export fn elisa_gpu_zero(handle: uintptr, ranges: view[u32], message: mutable view[u8]) -> i32 = Copies::zero
