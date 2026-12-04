@@ -157,7 +157,8 @@ def train_batch(model, inputs, targets, share, arguments, settings):
     """One batch: a step at every step of the sequence, or with --blocks one Gauss-Newton step per block."""
     if arguments.blocks:
         return model.train_blocks(inputs, targets, block=arguments.blocks, eta=arguments.block_eta * share,
-                                  optimizer="gauss_newton", boundary="zero", dt=settings["dt"],
+                                  optimizer="gauss_newton", damping=arguments.damping, boundary="zero",
+                                  dt=settings["dt"],
                                   tau_m=settings["tau_m"], tau_r=settings["tau_r"])
     return model.train(inputs, targets, eta=arguments.eta * share,
                        eta_backward=arguments.eta_backward * share if arguments.learned_feedback else 0., **settings)
@@ -187,6 +188,8 @@ def parser():
                          help="learn from exact credit over blocks of this many steps, on Metal")
     options.add_argument("--block-eta", type=float, default=3.,
                          help="the rate of the Gauss-Newton steps --blocks takes")
+    options.add_argument("--damping", type=float, default=.1,
+                         help="the damping of those steps, relative to the mean curvature")
     options.add_argument("--device", default="cpu", choices=("cpu", "metal", "cuda", "rocm"))
     options.add_argument("--threads", type=int)
     options.add_argument("--seed", type=int, default=7)

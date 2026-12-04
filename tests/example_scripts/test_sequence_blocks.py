@@ -16,8 +16,10 @@ CHANCE = .1
 @unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
 class SequenceBlocksTests(unittest.TestCase):
     def test_the_example_learns_in_blocks(self):
+        """The bound was set for steps damped by 0.01: three short epochs at the default damping of 0.1 can end on
+        the bound itself."""
         arguments = sequence_classification.parser().parse_args(
-            ["--blocks", "30", "--device", BLOCK_DEVICE, "--epochs", "3", "--samples", "800"])
+            ["--blocks", "30", "--device", BLOCK_DEVICE, "--epochs", "3", "--samples", "800", "--damping", ".01"])
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertGreater(sequence_classification.main(arguments), CHANCE + .5)
 

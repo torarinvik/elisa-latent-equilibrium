@@ -209,7 +209,7 @@ class GLEPopulation(PopulationFitting):
 
     def train_blocks(self, inputs, targets, *, block, dt, tau_m, tau_r, eta, boundary="calibrated", forgetting=0.99,
                      whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
-                     nesterov=False, betas=None, epsilon=None, damping=0.01, curvature_decay=0.95, trust=False,
+                     nesterov=False, betas=None, epsilon=None, damping=0.1, curvature_decay=0.95, trust=False,
                      probe_seed=0, probe_every=4, damping_floor=0.01, step_bound=0.005, matrix_precision="single",
                      curvature_block=0, invert_every=1, first_sample=0, whole_batch=None, before_step=None):
         """Train every network on its own chunk with exact credit over blocks of `block` steps, on a GPU.
@@ -236,7 +236,7 @@ class GLEPopulation(PopulationFitting):
 
     def train_sequences(self, inputs, targets, *, dt, tau_m, tau_r, eta, whiten=0.0, whiten_cut=None, whiten_band=0.0,
                         weight_decay=0.0, optimizer="sgd", momentum=0.0, nesterov=False, betas=None, epsilon=None,
-                        damping=0.01, curvature_decay=0.95, probe_seed=0, probe_every=4, damping_floor=0.01,
+                        damping=0.1, curvature_decay=0.95, probe_seed=0, probe_every=4, damping_floor=0.01,
                         step_bound=0.005, matrix_precision="single", curvature_block=0, invert_every=1):
         """Train every network on its own independent sequences in one call, on a GPU.
 

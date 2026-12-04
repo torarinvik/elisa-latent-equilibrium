@@ -87,8 +87,8 @@ class LibraryArm:
         options = dict(matrix_precision=self.arguments.matrix_precision, **TIME)
         if self.curvature is not None:
             return self.model.train_examples(self.examples, np.stack(batches), optimizer=self.curvature,
-                                             eta=list(shares), damping=0.01, damping_floor=0.01,
-                                             step_bound=self.bound, probe_every=self.arguments.probe_every,
+                                             eta=list(shares), step_bound=self.bound,
+                                             probe_every=self.arguments.probe_every,
                                              curvature_block=self.arguments.curvature_block,
                                              invert_every=self.arguments.invert_every, **options)
         return self.model.train_examples(self.examples, np.stack(batches), optimizer="adam",
