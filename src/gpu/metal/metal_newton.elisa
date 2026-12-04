@@ -72,8 +72,7 @@ module NewtonLaunch:
         def launch(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, count: u32, call: NewtonLayout::Call) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires pipeline.width > 0
             lent: mutable NewtonLayout::Call = call
-            # Each place lies at the argument its position names; the call is handed at NewtonArguments::CALL as bytes.
-            places: Commands::Place[Commands::ARGUMENTS] = [Commands::Place{buffer: trainer.newton.curvature, offset: 0}, nowhere(), Commands::Place{buffer: trainer.schedule, offset: 0}, Commands::Place{buffer: trainer.blocks, offset: 0}, nowhere()]
+            places: Commands::Place[Commands::ARGUMENTS] = [argument(trainer, 0), argument(trainer, 1), argument(trainer, 2), argument(trainer, 3), argument(trainer, 4)]
             Commands::launch(trainer, recording, pipeline, places, Commands::Settings{address: (&lent).cast[uintptr], bytes: size_of(NewtonLayout::Call), index: NewtonArguments::CALL}, (count + pipeline.width - 1) / pipeline.width * pipeline.width)
 
         # Launches `pipeline`, whose threadgroups each take its width in threads, on `groups` threadgroups.
@@ -88,9 +87,10 @@ module NewtonLaunch:
             1
 
     private:
-        # A place no kernel argument reads.
-        def nowhere() -> Commands::Place:
-            Commands::Place{buffer: 0, offset: 0}
+        # The buffer a Gauss-Newton kernel finds at argument `index`, as NewtonArguments places them, from its start; none at the call's, which it is handed as bytes, or past the block buffer.
+        def argument(trainer: Host::Trainer&, index: u32) -> Commands::Place:
+            requires index < Commands::ARGUMENTS
+            Commands::Place{buffer: trainer.newton.curvature if index == NewtonArguments::CURVATURE else trainer.schedule if index == NewtonArguments::TABLE else trainer.blocks if index == NewtonArguments::TAPE else 0, offset: 0}
 
 module Newton:
     public:
