@@ -12,6 +12,7 @@ include "./metal_blocks.elisa"
 include "./metal_kernels.elisa"
 include "./metal_newton_inverse.elisa"
 include "./metal_kept.elisa"
+include "./metal_examples.elisa"
 
 module Session:
     public:
@@ -298,6 +299,7 @@ module Session:
 
         def close(trainer: Host::Trainer&) -> void:
             Objc::release(trainer.newton.table)
+            Objc::release(trainer.sequences.batches)
             Objc::release(trainer.newton.status)
             Objc::release(trainer.newton.solver)
             Objc::release(trainer.newton.curvature)

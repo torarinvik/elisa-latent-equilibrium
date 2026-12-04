@@ -71,7 +71,8 @@ module Kernels:
                 whiten: pipeline(device, library, "block_whiten", failure),
                 gradient: grouped_pipeline(device, library, "block_gradient", failure),
                 gather: pipeline(device, library, "block_gather", failure),
-                step: pipeline(device, library, "block_step", failure)
+                step: pipeline(device, library, "block_step", failure),
+                examples: pipeline(device, library, "block_gather_examples", failure)
             })
 
         # Whether a block's passes may run as spans: Metal Performance Shaders takes products on the device and every span kernel has a pipeline.
@@ -153,9 +154,11 @@ module Kernels:
             _ = Objc::retained(pipelines.blocks.gradient.state)
             _ = Objc::retained(pipelines.blocks.gather.state)
             _ = Objc::retained(pipelines.blocks.step.state)
+            _ = Objc::retained(pipelines.blocks.examples.state)
             pipelines
 
         def release_blocks(blocks: Host::BlockPipelines) -> void:
+            Objc::release(blocks.examples.state)
             Objc::release(blocks.step.state)
             Objc::release(blocks.gather.state)
             Objc::release(blocks.gradient.state)
@@ -227,7 +230,8 @@ module Kernels:
                 whiten: absent(),
                 gradient: absent(),
                 gather: absent(),
-                step: absent()
+                step: absent(),
+                examples: absent()
             }
 
         # The pipeline of a kernel that is not compiled.

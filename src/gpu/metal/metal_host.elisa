@@ -126,7 +126,8 @@ module Host:
         One pipeline for each phase of a block. The forward pass and the
         reverse take the pipelines `per_sample` holds, or as spans those
         `spans` holds; the Gauss-Newton step those `newton` and `inverse`
-        hold. Each state is zero until the block kernels are compiled.
+        hold. `examples` gathers a call's sequences from kept examples. Each
+        state is zero until the block kernels are compiled.
         """
         struct BlockPipelines:
             transpose: mutable Pipeline
@@ -139,6 +140,7 @@ module Host:
             gradient: mutable Pipeline
             gather: mutable Pipeline
             step: mutable Pipeline
+            examples: mutable Pipeline
 
         """
         One pipeline for each kind of work, for a slot with a single segment,
@@ -202,6 +204,10 @@ module Host:
             status: mutable uintptr
             table: mutable uintptr
 
+        # What a call over many sequences keeps besides the block buffer, zero until a trainer's first call that needs it: the number of each sample's example where the call gathers its sequences from kept examples.
+        struct SequenceBuffers:
+            batches: mutable uintptr
+
         # One model on the device: its queue, the buffers the CPU and GPU share, and the kernels' pipelines.
         struct Trainer:
             device: mutable uintptr
@@ -216,6 +222,7 @@ module Host:
             blocks: mutable uintptr
             spans: mutable SpanBuffers
             newton: mutable NewtonBuffers
+            sequences: mutable SequenceBuffers
             pipelines: mutable Pipelines
             selectors: mutable EncoderSelectors
 
