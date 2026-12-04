@@ -66,6 +66,23 @@ strongly the training gradient has pointed along each direction, so it is
 large only where that gradient has been large. With whitening or the band,
 the empirical Fisher folds the shaped gradient, the same one it divides.
 
+### Choosing a curvature
+
+Start with `"empirical_fisher"`. A block that folds its gradient costs no
+more than one that does not, and on classification its step steers at
+least as well as the Gauss-Newton step. Since both take the same
+settings, trying the other is a change of `optimizer` alone. The
+Gauss-Newton probe is still the better choice:
+
+- where the gradient grows small or noisy beside the curvature, as near
+  a close fit to squared-error targets or with few samples to a block:
+  the empirical Fisher shrinks with the gradient, and the step then leans
+  on the damping alone;
+- where directions the gradient has not yet taken matter, as when a
+  network is trained on targets unlike those it has seen: the empirical
+  Fisher is large only along directions the gradient has taken, while the
+  Gauss-Newton matrix measures how the outputs respond to every direction.
+
 `step_bound` bounds the root mean square of a layer's step per weight, and
 a step of that size moves a neuron's weighted input by about the bound
 times the root of the neuron's inputs. A bound that suits a network

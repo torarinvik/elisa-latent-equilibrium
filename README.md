@@ -367,6 +367,15 @@ carries errors through the transposed forward weights, so it is local
 neither in time nor in space. See
 [Learn from exact credit over blocks](#learn-from-exact-credit-over-blocks).
 
+EVLE's step can divide each layer's gradient by a curvature, and
+`optimizer="empirical_fisher"` is the one to start with: it folds the
+gradient each block has already taken, so it needs no probe, and on
+classification it steers at least as well as the Gauss-Newton matrix
+that `optimizer="gauss_newton"` probes for. The probe is still the better
+choice where the training gradient says little about the curvature, as
+[choosing a curvature](docs/block_learning.md#choosing-a-curvature)
+explains.
+
 ## Learn from exact credit over blocks
 
 `train_blocks()` holds the weights still for `block` steps, runs the
