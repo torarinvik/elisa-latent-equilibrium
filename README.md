@@ -1,4 +1,17 @@
-# Elisa Latent Equilibrium
+<p align="center">
+  <img src="docs/assets/logo.png" alt="The Elisa Learn logo" width="480">
+</p>
+
+# Elisa Learn
+
+**Learning beyond backpropagation.**
+
+Elisa Learn trains neural networks with learning rules other than
+backpropagation. Today it supports the latent-equilibrium family: Latent
+Equilibrium, Generalized Latent Equilibrium, Variational Latent
+Equilibrium, Phaseless Alignment Learning and Enhanced Variational Latent
+Equilibrium, as well as feedback alignment. See
+[Supported methods](#supported-methods).
 
 Train dense latent-equilibrium networks from Python on a CPU, an Apple
 Silicon GPU with Metal, an NVIDIA GPU with CUDA, or an AMD GPU with ROCm.
