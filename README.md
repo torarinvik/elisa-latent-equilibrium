@@ -260,7 +260,9 @@ can predict one sample at a time with identical rates.
 other time constants. Each argument takes one entry per layer: `None` for a
 layer that takes its constants from each call, or one constant per neuron.
 A network trained at a coarse time step, with constants tied to that step,
-can so run at a finer one.
+can so run at a finer one;
+[Block learning](docs/block_learning.md#training-at-a-coarser-time-step)
+describes how to train that way.
 
 `predict(inputs, **settings)` returns the output rates of a forward pass
 with no error signals, with shape `(steps, batch, outputs)`.

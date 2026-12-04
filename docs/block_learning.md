@@ -176,6 +176,52 @@ with `run()` on silent signals with `record_layer` set, to rounding. The
 network's state moves on over the sequence, so `reset_state()` starts the
 next one afresh.
 
+## Training at a coarser time step
+
+A block costs what its steps cost. Where a task's inputs change slowly
+against its time step, the network can learn from the same sequences at
+`factor` times that step, in a `factor`th of the steps, and still run at
+the task's own step afterwards. Three things go with the longer step:
+
+- The inputs and targets, sampled at the longer step.
+- Every time constant the task ties to its step, such as a `tau_m` or a
+  `tau_r` equal to `dt`, whether a layer keeps it or a call passes it.
+- Every longer membrane constant, matched so that one long step leaves of
+  a neuron's potential what `factor` of the task's steps leave under a
+  steady drive. Left as they are, the slower neurons forget too little in
+  a long step, and the weights fit a network that the task's step does not
+  run.
+
+```python
+def matched(tau, dt, factor):
+    """The membrane constant at `factor` times the step `dt` that stands for `tau` at `dt`."""
+    return factor * dt / (1.0 - (1.0 - dt / tau) ** factor)
+```
+
+A constant equal to `dt` comes out as the longer step itself, so the one
+function serves every membrane constant. The network is built with the
+matched constants and trained as any other; `with_time_constants()` then
+gives a copy with the trained weights and the task's constants, to run at
+the task's step:
+
+```python
+factor, dt = 3, 0.05
+coarse = factor * dt
+# `model`'s layers keep matched(tau, dt, factor) for each neuron's membrane constant.
+loss = model.train_blocks(inputs[::factor], targets[::factor], block=len(inputs) // factor,
+                          dt=coarse, tau_m=coarse, tau_r=coarse, eta=1.0, optimizer="gauss_newton")
+# `task_tau_m` and `task_tau_r` hold, for each layer, the task's constant for each neuron.
+fine = model.with_time_constants(tau_m=task_tau_m, tau_r=task_tau_r)
+fine.reset_state()
+rates = fine.run_blocks(inputs, block=len(inputs), dt=dt, tau_m=dt, tau_r=dt)
+```
+
+Score the network at the task's step, as above, and at the training's own
+step too. While the two scores agree the step is short enough for the
+task; once the score at the task's step falls behind, the step is too long
+for the inputs. A longer step can also want more damping than the task's
+step does, so set `damping` and `damping_floor` anew for it.
+
 ## Rates kept in half precision
 
 With `tape_precision="half"` a span on CUDA or ROCm keeps its tape of
