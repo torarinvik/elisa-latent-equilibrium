@@ -34,13 +34,22 @@ among them and in half precision where a half one is, which keeps the widest
 networks' runs short.
 
 Both sides get each batch from host memory, as a training loop would. Each
-width first checks that the library's gradient is PyTorch's. Then the
-library's cases are timed, and then PyTorch's, each side on a device the
-other has handed its memory back from, since PyTorch keeps the memory it
-freed for its own later use. Within a side, after warm-up, each round times
-every case in turn, so a load that comes and goes on a shared host falls on
-all of them alike; the median over rounds is reported. The peak memory
-reported is PyTorch's over its own cases.
+width first checks that the library's gradient is PyTorch's, on the first
+ten sequences of the batch at most and a network of their own that goes
+before the timing starts, so that PyTorch's single-precision pass fits at
+any batch. Then the library's cases are timed, and then PyTorch's, each
+side on a device the other has handed its memory back from, since PyTorch
+keeps the memory it freed for its own later use. Within a side, after
+warm-up, each round times every case in turn, so a load that comes and goes
+on a shared host falls on all of them alike; the median over rounds is
+reported.
+
+The memory reported for PyTorch is its peak over its own cases. A library
+case reports the device memory its network holds after the case's warm-up,
+as `device_metrics` counts it. The library's cases share one network, so
+Gauss-Newton's figure adds its curvature to what Adam's took before it.
+Where PyTorch's cases run out of device memory, that is reported instead of
+their times.
 """
 import argparse
 import gc
@@ -55,6 +64,8 @@ from elisa_latent_equilibrium import DenseGLE, MultilayerGLE
 from benchmarks.backprop_reference import ProspectiveNetwork
 
 STEP, CLASSES = 0.05, 10
+# The most sequences the check of the library's gradient against PyTorch's takes.
+AGREEMENT_BATCH = 10
 # What a library case's name adds for each matrix precision.
 PRECISION_NAMES = {"single": "", "half": " half", "plain_half": " plain half"}
 MEMBRANE_TIMES = (STEP, 0.6, 1.2)
@@ -94,6 +105,11 @@ class LibraryAdam:
         self.name = f"library {self.rule}{PRECISION_NAMES[matrix_precision]}"
 
     rule = "Adam"
+
+    def held_mebibytes(self):
+        """The device memory the network's buffers hold, or None where the backend keeps none on a device."""
+        metrics = self.model.device_metrics
+        return None if metrics is None else metrics["allocated_bytes"] / 2**20
 
     def update(self, inputs, labels, targets):
         self.model.reset_state()
@@ -163,6 +179,10 @@ class TorchAdam:
         self.scaler = torch.amp.GradScaler(device.name, enabled=half)
         self.loss = torch.compile(self.network.loss) if compiled else self.network.loss
 
+    def held_mebibytes(self):
+        """None: PyTorch's memory is its peak over all its cases."""
+        return None
+
     def update(self, inputs, labels, targets):
         frames = torch.from_numpy(inputs).to(self.device.name)
         wanted = torch.from_numpy(labels).to(self.device.name)
@@ -193,13 +213,15 @@ def gradient_agreement(model, checkpoint, inputs, labels, targets, steps, device
 
 
 def timed(cases, data, rounds):
-    """Each case's median seconds per update, and how long its warm-up took."""
-    warm_up = {}
+    """Each case's median seconds per update, how long its warm-up took, and the device memory it holds after it,
+    None where it does not tell."""
+    warm_up, memory = {}, {}
     for case in cases:
         started = perf_counter()
         for _ in range(case.group * 2):
             case.update(*data)
         warm_up[case.name] = perf_counter() - started
+        memory[case.name] = case.held_mebibytes()
     timings = {case.name: [] for case in cases}
     for _ in range(rounds):
         for case in cases:
@@ -207,16 +229,27 @@ def timed(cases, data, rounds):
             for _ in range(case.group):
                 case.update(*data)
             timings[case.name].append((perf_counter() - started) / case.group)
-    return {name: median(values) for name, values in timings.items()}, warm_up
+    return {name: median(values) for name, values in timings.items()}, warm_up, memory
+
+
+def checked_gradient(arguments, torch_device, width, batch, data):
+    """The gradient agreement on the first AGREEMENT_BATCH sequences of the batch at most, on a network of their
+    own, with the timed network's weights, that goes with its device memory when this returns."""
+    sequences = min(batch, AGREEMENT_BATCH)
+    inputs, labels, targets = data
+    model = build(width, arguments.depth, sequences, arguments.device, arguments.seed)
+    return gradient_agreement(model, model.state_dict(), np.ascontiguousarray(inputs[:, :sequences]),
+                              labels[:sequences], np.ascontiguousarray(targets[:, :sequences]), arguments.steps,
+                              torch_device.name)
 
 
 def library_side(arguments, torch_device, width, batch, data):
-    """The network's starting weights, the gradient agreement, and the library's timings and warm-ups. The network
-    and its device memory go when this returns."""
+    """The network's starting weights, the gradient agreement, and the library's timings, warm-ups and device
+    memory. The networks and their device memory go when this returns."""
+    agreement = checked_gradient(arguments, torch_device, width, batch, data)
+    torch_device.release()
     model = build(width, arguments.depth, batch, arguments.device, arguments.seed)
     checkpoint = model.state_dict()
-    agreement = gradient_agreement(model, checkpoint, *data, arguments.steps, torch_device.name)
-    torch_device.release()
     # The library's cases share one network, whose buffers the widest networks fill the device with once; how long an
     # update takes does not depend on the values of the weights it starts from.
     cases = [case for precision in arguments.precisions
@@ -235,20 +268,25 @@ def compared(half, precisions):
 
 def measure(arguments, torch_device, width, batch):
     """Median milliseconds per update of every case at one width and batch, the gradient agreement, each case's
-    warm-up, and PyTorch's peak memory, None where PyTorch keeps none."""
+    warm-up, each library case's device memory, and PyTorch's peak memory: None where PyTorch keeps none, and
+    "out of memory" where its cases did not fit, which then have no times."""
     # The networks of every width share the code of their loss, and torch.compile stops recompiling one piece of code
     # after a few shapes and falls back to running it uncompiled, so each width starts from no compiled code.
     torch._dynamo.reset()
     data = batch_of(np.random.default_rng(arguments.seed), arguments.steps, batch)
-    checkpoint, agreement, timings, warm_up = library_side(arguments, torch_device, width, batch, data)
+    checkpoint, agreement, timings, warm_up, held = library_side(arguments, torch_device, width, batch, data)
     torch_device.release()
-    cases = [TorchAdam(checkpoint, arguments.steps, torch_device, compiled, half)
-             for compiled, half in torch_device.variants if compiled or arguments.eager or not torch_device.compiles
-             if not torch_device.compiles or compared(half, arguments.precisions)]
-    torch_timings, torch_warm_up = timed(cases, data, arguments.rounds)
-    memory = torch_device.peak_mebibytes()
+    try:
+        cases = [TorchAdam(checkpoint, arguments.steps, torch_device, compiled, half)
+                 for compiled, half in torch_device.variants
+                 if compiled or arguments.eager or not torch_device.compiles
+                 if not torch_device.compiles or compared(half, arguments.precisions)]
+        torch_timings, torch_warm_up, _ = timed(cases, data, arguments.rounds)
+        memory = torch_device.peak_mebibytes()
+    except torch.OutOfMemoryError:
+        torch_timings, torch_warm_up, memory = {}, {}, "out of memory"
     timings = {name: seconds * 1000 for name, seconds in {**timings, **torch_timings}.items()}
-    return timings, agreement, {**warm_up, **torch_warm_up}, memory
+    return timings, agreement, {**warm_up, **torch_warm_up}, held, memory
 
 
 def main():
@@ -275,14 +313,15 @@ def main():
           f"{arguments.steps} steps, {arguments.rounds} rounds", flush=True)
     for batch in arguments.batches:
         for width in arguments.widths:
-            timings, (cosine, distance), warm_up, memory = measure(arguments, torch_device, width, batch)
-            peak = "not kept" if memory is None else f"{memory:.0f} MiB"
+            timings, (cosine, distance), warm_up, held, memory = measure(arguments, torch_device, width, batch)
+            peak = {None: "not kept", "out of memory": "out of memory"}.get(memory) or f"{memory:.0f} MiB"
             print(f"width {width:5d} batch {batch:4d}  gradient cosine {cosine:.7f} distance {distance:.1e}  "
                   f"PyTorch peak memory {peak}", flush=True)
-            fastest = min(value for name, value in timings.items() if name.startswith("PyTorch"))
+            fastest = min((value for name, value in timings.items() if name.startswith("PyTorch")), default=None)
             for name, value in timings.items():
-                print(f"    {name:24s} {value:9.2f} ms  {value / fastest:5.2f} x fastest PyTorch  "
-                      f"(warm-up {warm_up[name]:.1f} s)", flush=True)
+                ratio = "" if fastest is None else f"  {value / fastest:5.2f} x fastest PyTorch"
+                holds = "" if held.get(name) is None else f", holds {held[name]:.0f} MiB"
+                print(f"    {name:24s} {value:9.2f} ms{ratio}  (warm-up {warm_up[name]:.1f} s{holds})", flush=True)
 
 
 if __name__ == "__main__":

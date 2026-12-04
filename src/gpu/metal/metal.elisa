@@ -56,6 +56,11 @@ module Session:
                 close(handle.cast[Host::Trainer&] can Unsafe.PointerCast)
                 free(handle)
 
+        # The bytes of every device buffer the trainer holds now, whichever calls made them.
+        def held_bytes(handle: uintptr) -> u64 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires handle != 0
+            Chunk::held_bytes_of(handle.cast[Host::Trainer&] can Unsafe.PointerCast).u64()
+
         # Copies the packed model state to `destination`, which has room for exactly all of it. Returns one, or zero where it has not.
         def read(handle: uintptr, destination: mutable view[f32], message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: Host::Trainer& = handle.cast[Host::Trainer&] can Unsafe.PointerCast
@@ -357,6 +362,10 @@ module Chunk:
                 Schedule::discard(move table, outcome)
             Profile::close(move timed, status)
 
+        # The bytes of every buffer the trainer holds on the device.
+        def held_bytes_of(trainer: Host::Trainer&) -> usize can[Unsafe.IndirectCall]:
+            Objc::call(trainer.state, "length") + Objc::call(trainer.chunk, "length") + Objc::call(trainer.schedule, "length") + Objc::call(trainer.blocks, "length") + Objc::call(trainer.spans.scales, "length") + Objc::call(trainer.spans.halves, "length") + newton_bytes(trainer.newton) + Objc::call(trainer.sequences.losses, "length") + Objc::call(trainer.sequences.batches, "length")
+
     private:
         # Makes the chunk and schedule buffers at least as long as asked. False if the device has no room.
         def reserve(trainer: mutable Host::Trainer&, chunk_bytes: usize, schedule_bytes: usize) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -427,7 +436,7 @@ module Chunk:
                 return Message::fail(message, "Metal phase profiling failed") if not Profile::collect(timed, shape, (phase_seconds.cast[mutable f64&] can Unsafe.PointerCast), completed)
             copy_results(Objc::call(trainer.chunk, "contents"), shape, losses, trajectory)
             gpu_seconds[0] <- Commands::seconds_on_device(completed)
-            memory_bytes[0] <- (Objc::call(trainer.state, "length") + Objc::call(trainer.chunk, "length") + Objc::call(trainer.schedule, "length") + Objc::call(trainer.blocks, "length") + Objc::call(trainer.spans.scales, "length") + Objc::call(trainer.spans.halves, "length") + newton_bytes(trainer.newton)).u64()
+            memory_bytes[0] <- held_bytes_of(trainer).u64()
             1
 
         # The bytes of the buffers the Gauss-Newton step keeps.
@@ -445,6 +454,7 @@ module Chunk:
 
 export fn elisa_gpu_create(source: cstr, initial: view[f32], message: mutable view[u8]) -> uintptr = Session::create
 export fn elisa_gpu_destroy(handle: uintptr) -> void = Session::destroy
+export fn elisa_gpu_held_bytes(handle: uintptr) -> u64 = Session::held_bytes
 export fn elisa_gpu_compile(source: cstr, message: mutable view[u8]) -> uintptr = Session::compile
 export fn elisa_gpu_create_compiled(compiled: uintptr, initial: view[f32], message: mutable view[u8]) -> uintptr = Session::create_compiled
 export fn elisa_gpu_release_compiled(compiled: uintptr) -> void = Session::release_compiled

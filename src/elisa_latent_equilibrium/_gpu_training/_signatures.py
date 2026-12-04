@@ -4,7 +4,7 @@ Host memory crosses as a view, a pointer and a length, so the backend
 checks every copy against the length the view carries; the room for a
 failure's message, every entry point's last parameter, is a view too.
 """
-from ctypes import c_char_p, c_float, c_int, c_size_t, c_uint, c_void_p
+from ctypes import c_char_p, c_float, c_int, c_size_t, c_uint, c_ulonglong, c_void_p
 
 # The C parameters of an exported function's view parameter: where its values start, and how many there are.
 _VIEW = [c_void_p, c_size_t]
@@ -16,6 +16,8 @@ def _declare(native):
     native.elisa_gpu_create.restype = c_void_p
     native.elisa_gpu_destroy.argtypes = [c_void_p]
     native.elisa_gpu_destroy.restype = None
+    native.elisa_gpu_held_bytes.argtypes = [c_void_p]
+    native.elisa_gpu_held_bytes.restype = c_ulonglong
     native.elisa_gpu_read.argtypes = [c_void_p, *_VIEW, *_VIEW]
     native.elisa_gpu_zero.argtypes = [c_void_p, *_VIEW, *_VIEW]
     native.elisa_gpu_run.argtypes = [

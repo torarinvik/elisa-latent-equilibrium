@@ -126,10 +126,10 @@ class GLEPopulation(PopulationFitting):
 
     @property
     def device_metrics(self):
-        """GPU execution time and allocated device memory for the last chunk."""
+        """GPU execution time for the last chunk, and the device memory the networks' buffers hold now."""
         if self._gpu is None:
             return None
-        return {"seconds": self._gpu.seconds, "allocated_bytes": self._gpu.memory_bytes}
+        return {"seconds": self._gpu.seconds, "allocated_bytes": self._gpu.held_bytes}
 
     def reset_state(self):
         """Start a new trajectory on every network, keeping the weights and biases."""

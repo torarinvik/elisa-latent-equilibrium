@@ -176,8 +176,12 @@ class GPUTraining:
         if not self._handle:
             raise RuntimeError(f"{device}: {error.value.decode(errors='replace')}")
         self.seconds = 0.
-        self.memory_bytes = 0
         self.phase_seconds = None
+
+    @property
+    def held_bytes(self):
+        """The bytes of every device buffer the trainer holds now, whichever calls made them."""
+        return self._library.elisa_gpu_held_bytes(self._handle)
 
     def keeps_frames(self):
         """Whether `keep_frames` can hold values on this backend's device."""
@@ -265,7 +269,7 @@ class GPUTraining:
             if not status:
                 self._failed = True
                 raise RuntimeError(error.value.decode(errors="replace"))
-            self.seconds, self.memory_bytes = seconds.value, memory.value
+            self.seconds = seconds.value
             self.phase_seconds = tuple(phases) if phases is not None else None
         if not supervised:
             return None
