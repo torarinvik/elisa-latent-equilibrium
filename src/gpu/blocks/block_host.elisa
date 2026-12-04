@@ -17,6 +17,8 @@ soon as it has carried the layer's credits down, no more than two layers'
 credits are needed at once, so the layers take turns at two stretches of
 the tape of credits; that tape follows the rates, which stay where they are.
 A call that only tapes or only steps lays its credits out the same way.
+Where a span keeps its rates in half precision, its tape of rates takes
+half the room, and the other tapes follow it the same way.
 Where a block's gradient is summed in one part, its partial gradients are
 the gradient itself, which the gather then divides by the batch in place.
 """
@@ -73,10 +75,11 @@ module BlockHost:
         are recorded (none past the last), how the forward pass and the reverse
         run, how the gains forget, how credits are whitened, how a span's
         matrix products take their terms, where they keep the halves of each
-        layer's inputs, and where the chunk's samples lie in a larger batch
+        layer's inputs, where the chunk's samples lie in a larger batch
         that several calls share: the first of them, and that batch's size,
-        zero for the chunk's own. Python fills it through the C interface, so
-        every field is 32 bits wide.
+        zero for the chunk's own; and how a span's tape keeps its rates.
+        Python fills it through the C interface, so every field is 32 bits
+        wide.
         """
         struct Plan:
             length: u32
@@ -95,6 +98,7 @@ module BlockHost:
             input_halves: InputHalves
             first_sample: u32
             whole_batch: u32
+            rates: ScanGroups::Rates
 
         """
         Where the layers keep their credits over a block: each layer on a
@@ -118,7 +122,8 @@ module BlockHost:
         the layers keep their credits; and how many weights each network
         keeps transposed: every one where the blocks run a sample at a time,
         whose forward passes read the transposed copy, and none where they
-        run as spans, whose products read the weights where they lie.
+        run as spans, whose products read the weights where they lie; and
+        how a span's tape keeps its rates.
         """
         struct Sizes:
             networks: u32
@@ -131,6 +136,7 @@ module BlockHost:
             tapes: u32
             credits: Credits
             transposed: u32
+            rates: ScanGroups::Rates
 
 module BlockPhases:
     public:
@@ -163,6 +169,20 @@ module BlockPhases:
         # Where a host first tries to keep each layer's inputs' high halves for `plan`: shared where it asks for that, else each layer's own.
         def first_input_halves(plan: BlockHost::Plan) -> BlockHost::InputHalves:
             BlockHost::InputHalves.Shared if plan.input_halves == BlockHost::InputHalves.Shared else BlockHost::InputHalves.Kept
+
+        """
+        Whether a settled plan may keep its rates as it asks: in single
+        precision always, and as halves only where its blocks run as spans
+        with half-precision products and record no layer's rates, which a
+        span would copy from the tape as they lie. `layer_count` is the
+        network's number of layers.
+        """
+        def keeps_rates(plan: BlockHost::Plan, layer_count: u32) -> bool:
+            plan.rates == ScanGroups::Rates.Single or (spans(plan) and BlockHost::in_half_precision(plan.products) and plan.record_layer >= layer_count)
+
+        # Why a plan whose rates `keeps_rates` refuses was refused.
+        def half_rates_refusal() -> sview:
+            "a tape of rates in half precision needs blocks that run as spans, of at least 64 steps on CUDA or ROCm, with half-precision products and no recorded layer"
 
         """
         Whether a settled plan's spans take each layer's gradient inside the
@@ -207,7 +227,7 @@ module Wavefronts:
 module BlockBuffer:
     public:
         def sizes(layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan) -> BlockHost::Sizes:
-            BlockHost::Sizes{networks: chunk.network_count, neurons: neurons_below(layers, chunk.layer_count), parameters: parameters_below(layers, chunk.layer_count), batch: chunk.batch, steps: plan.length, tiles: tiles_below(layers, chunk.layer_count), parts: parts_for(plan, plan.length * chunk.batch, parameters_below(layers, chunk.layer_count)), tapes: tapes_needed(plan, chunk.dt), credits: credits_kept(layers, chunk, plan), transposed: 0 if BlockPhases::spans(plan) else parameters_below(layers, chunk.layer_count) - neurons_below(layers, chunk.layer_count)}
+            BlockHost::Sizes{networks: chunk.network_count, neurons: neurons_below(layers, chunk.layer_count), parameters: parameters_below(layers, chunk.layer_count), batch: chunk.batch, steps: plan.length, tiles: tiles_below(layers, chunk.layer_count), parts: parts_for(plan, plan.length * chunk.batch, parameters_below(layers, chunk.layer_count)), tapes: tapes_needed(plan, chunk.dt), credits: credits_kept(layers, chunk, plan), transposed: 0 if BlockPhases::spans(plan) else parameters_below(layers, chunk.layer_count) - neurons_below(layers, chunk.layer_count), rates: plan.rates}
 
         # How many parts the gradient of a block of `rows` rows of steps and samples is summed in: a span's own count, else the tiles' fixed one.
         def parts_for(plan: BlockHost::Plan, rows: u32, parameters: u32) -> u32:
@@ -229,6 +249,14 @@ module BlockBuffer:
         def tape_length(sizes: BlockHost::Sizes) -> u32:
             aligned(sizes.steps * sizes.batch * sizes.neurons)
 
+        # How many values one network's tape of rates holds: a tape's, or half as many, rounded up to TAPE_ALIGNMENT, where the rates are halves.
+        def rates_length(sizes: BlockHost::Sizes) -> u32:
+            tape_length(sizes) if sizes.rates == ScanGroups::Rates.Single else aligned((sizes.steps * sizes.batch * sizes.neurons + 1) / 2)
+
+        # How many rates one value of the buffer holds: two where the rates are halves.
+        def rates_in_value(sizes: BlockHost::Sizes) -> u32:
+            1 if sizes.rates == ScanGroups::Rates.Single else 2
+
         # Where the tapes start: after what every network keeps and every network's share of the call, rounded up to TAPE_ALIGNMENT.
         def tapes_start(sizes: BlockHost::Sizes) -> u32:
             aligned(sizes.networks * (kept_count(sizes) + call_count(sizes)))
@@ -245,7 +273,7 @@ module BlockBuffer:
         # How many values the whole buffer holds: the tape of rates, of credits and of smoothed credits as far as the call needs them.
         def value_count(sizes: BlockHost::Sizes) -> u32:
             requires sizes.tapes >= 1 and sizes.tapes <= 3
-            tapes_start(sizes) + sizes.networks * (tape_length(sizes) + (credits_length(sizes) if sizes.tapes >= 2 else 0) + (tape_length(sizes) if sizes.tapes == 3 else 0))
+            tapes_start(sizes) + sizes.networks * (rates_length(sizes) + (credits_length(sizes) if sizes.tapes >= 2 else 0) + (tape_length(sizes) if sizes.tapes == 3 else 0))
 
         # Where each sample's loss lies for network `network`.
         def losses(sizes: BlockHost::Sizes, network: u32) -> u32:
@@ -256,7 +284,7 @@ module BlockBuffer:
             below: u32 = neurons_below(layers, index)
             kept: u32 = network * kept_count(sizes)
             BlockLayout::Parts{
-                rates: tape(sizes, Tape.Rates, network) + sizes.steps * sizes.batch * below,
+                rates: rates_in_value(sizes) * tape(sizes, Tape.Rates, network) + sizes.steps * sizes.batch * below,
                 credits: tape(sizes, Tape.Credits, network) + credits_within(sizes, index, below),
                 smooth: tape(sizes, Tape.Smooth, network) + sizes.steps * sizes.batch * below,
                 adjoint: called(sizes, network) + sizes.batch * (2 * sizes.neurons + below),
@@ -326,9 +354,9 @@ module BlockBuffer:
         # Where tape `kind` of network `network` starts: every network's tape of rates first, then every network's tape of credits, then every network's tape of smoothed credits.
         def tape(sizes: BlockHost::Sizes, kind: Tape, network: u32) -> u32:
             match kind:
-                Tape.Rates: tapes_start(sizes) + network * tape_length(sizes)
-                Tape.Credits: tapes_start(sizes) + sizes.networks * tape_length(sizes) + network * credits_length(sizes)
-                Tape.Smooth: tapes_start(sizes) + sizes.networks * (tape_length(sizes) + credits_length(sizes)) + network * tape_length(sizes)
+                Tape.Rates: tapes_start(sizes) + network * rates_length(sizes)
+                Tape.Credits: tapes_start(sizes) + sizes.networks * rates_length(sizes) + network * credits_length(sizes)
+                Tape.Smooth: tapes_start(sizes) + sizes.networks * (rates_length(sizes) + credits_length(sizes)) + network * tape_length(sizes)
 
         # Where layer `index`, above layers of `below` neurons, keeps its credits on its network's tape of credits.
         def credits_within(sizes: BlockHost::Sizes, index: u32, below: u32) -> u32:
@@ -383,8 +411,8 @@ module BlockTable:
                 learns_gains: flag(block > 0 or plan.continues != 0),
                 forgetting: plan.forgetting,
                 whitening: plan.whitening,
-                population: BlockLayout::Population{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes), rates_tape: BlockBuffer::tapes_start(sizes), tape_stride: BlockBuffer::tape_length(sizes), network: 0, first_sample: plan.first_sample, whole_batch: plan.whole_batch if plan.whole_batch != 0 else chunk.batch},
-                span: ScanGroups::Span{layer: 0, segments: 1, leaves: ScanGroups::credits_only()},
+                population: BlockLayout::Population{networks: sizes.networks, loss_stride: BlockBuffer::call_count(sizes), rates_tape: BlockBuffer::rates_in_value(sizes) * BlockBuffer::tapes_start(sizes), tape_stride: BlockBuffer::rates_in_value(sizes) * BlockBuffer::rates_length(sizes), network: 0, first_sample: plan.first_sample, whole_batch: plan.whole_batch if plan.whole_batch != 0 else chunk.batch},
+                span: ScanGroups::Span{layer: 0, segments: 1, leaves: ScanGroups::credits_only(), rates: plan.rates},
                 split: GradientParts::Split{parts: GradientParts::used(steps_in(chunk, plan, block) * chunk.batch, part_rows(plan, sizes)), rows: part_rows(plan, sizes)} if BlockPhases::spans(plan) else GradientParts::Split{parts: GradientTiles::PARTS, rows: 0}
             }
 

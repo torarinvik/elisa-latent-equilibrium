@@ -12,7 +12,8 @@ class BlockMethods:
                      whiten=0.0, whiten_cut=None, whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0,
                      nesterov=False, betas=None, epsilon=None, damping=0.1, curvature_decay=0.95, trust=False,
                      probe_seed=0, probe_every=4, damping_floor=0.01, step_bound=0.005, matrix_precision="single",
-                     curvature_block=0, invert_every=1, first_sample=0, whole_batch=None, before_step=None):
+                     tape_precision="single", curvature_block=0, invert_every=1, first_sample=0, whole_batch=None,
+                     before_step=None):
         """Train on targets with exact credit over blocks of `block` steps, on a GPU. Returns mean squared error.
 
         The weights stay still while a block is taped. The exact reverse of
@@ -87,6 +88,16 @@ class BlockMethods:
         half-precision operands whatever the passes. Metal has no
         half-precision fold or step yet and keeps those in single precision.
 
+        tape_precision="half" keeps the rates that blocks running as spans
+        tape, which the reverse and the gradient read back, rounded to half
+        precision, in half the device memory: two bytes a rate for every
+        step, sample and neuron of a block. It needs CUDA or ROCm, blocks of
+        at least 64 steps, which run as spans, and matrix_precision "half"
+        or "plain_half", whose products read the rates as halves anyway;
+        elsewhere it raises ValueError. The scans still take each neuron in
+        single precision, and the credits stay in single precision. "single"
+        keeps every rate in single precision.
+
         before_step, a function, is called with a BlockPause after each
         block's gradient is summed on the device and before the step moves
         the parameters; with curvature steps, also after each replay of the
@@ -107,9 +118,9 @@ class BlockMethods:
                             momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon, damping=damping,
                             curvature_decay=curvature_decay, trust=trust, probe_seed=probe_seed,
                             probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
-                            matrix_precision=matrix_precision, curvature_block=curvature_block,
-                            invert_every=invert_every, first_sample=first_sample, whole_batch=whole_batch,
-                            before_step=before_step)
+                            matrix_precision=matrix_precision, tape_precision=tape_precision,
+                            curvature_block=curvature_block, invert_every=invert_every, first_sample=first_sample,
+                            whole_batch=whole_batch, before_step=before_step)
 
     def run_blocks(self, inputs, *, block, dt, tau_m, tau_r, record_layer=-1, matrix_precision="single"):
         """Advance over inputs in blocks of `block` steps, on a GPU, and return a layer's rates.
@@ -129,7 +140,8 @@ class BlockMethods:
     def train_sequences(self, inputs, targets, *, dt, tau_m, tau_r, eta, whiten=0.0, whiten_cut=None, whiten_band=0.0,
                         weight_decay=0.0, optimizer="sgd", momentum=0.0, nesterov=False, betas=None, epsilon=None,
                         damping=0.1, curvature_decay=0.95, probe_seed=0, probe_every=4, damping_floor=0.01,
-                        step_bound=0.005, matrix_precision="single", curvature_block=0, invert_every=1):
+                        step_bound=0.005, matrix_precision="single", tape_precision="single", curvature_block=0,
+                        invert_every=1):
         """Train on many independent sequences in one call, on a GPU. Returns each sequence's mean squared error.
 
         inputs and targets hold the sequences one after another, with
@@ -153,8 +165,8 @@ class BlockMethods:
                                optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
                                damping=damping, curvature_decay=curvature_decay, probe_seed=probe_seed,
                                probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
-                               matrix_precision=matrix_precision, curvature_block=curvature_block,
-                               invert_every=invert_every)
+                               matrix_precision=matrix_precision, tape_precision=tape_precision,
+                               curvature_block=curvature_block, invert_every=invert_every)
 
     def keep_examples(self, inputs, targets):
         """Examples copied to the GPU once, as DeviceExamples for train_examples().
@@ -171,8 +183,8 @@ class BlockMethods:
     def train_examples(self, examples, batches, *, dt, tau_m, tau_r, eta, whiten=0.0, whiten_cut=None,
                        whiten_band=0.0, weight_decay=0.0, optimizer="sgd", momentum=0.0, nesterov=False, betas=None,
                        epsilon=None, damping=0.1, curvature_decay=0.95, probe_seed=0, probe_every=4,
-                       damping_floor=0.01, step_bound=0.005, matrix_precision="single", curvature_block=0,
-                       invert_every=1):
+                       damping_floor=0.01, step_bound=0.005, matrix_precision="single", tape_precision="single",
+                       curvature_block=0, invert_every=1):
         """Train on sequences of kept examples in one call, as train_sequences() does. Returns each sequence's mean
         squared error.
 
@@ -189,5 +201,5 @@ class BlockMethods:
                               optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas, epsilon=epsilon,
                               damping=damping, curvature_decay=curvature_decay, probe_seed=probe_seed,
                               probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
-                              matrix_precision=matrix_precision, curvature_block=curvature_block,
-                              invert_every=invert_every)
+                              matrix_precision=matrix_precision, tape_precision=tape_precision,
+                              curvature_block=curvature_block, invert_every=invert_every)

@@ -343,30 +343,30 @@ def block_reverse_wavefront_entry(state: mutable f32&, chunk: mutable f32&, bloc
     can Global{Read, Write}:
         ReverseWavefront::run(state, chunk, BlockTape::for_network(block, Gpu::block_in_grid() / BlockTape::batch_of(block, layers)), layers, tape)
 
-# A span's scans take the blocks of threads of each network in turn.
+# A span's scans take the blocks of threads of each network in turn. A span's kernels also take the block buffer as halves, where the span may keep its rates (`TapedRates`).
 @callconv(gpu_kernel)
-def block_span_forward_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
+def block_span_forward_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, rates: mutable f16&) -> void:
     member: BlockTape::Member = BlockTape::member(Gpu::block_in_grid(), SpanScan::groups(block, SpanScan::lines(block, layers)))
     can Global{Read, Write}:
-        ForwardSpan::run(state, BlockTape::for_network(block, member.network), layers, tape, member.index)
+        ForwardSpan::run(state, BlockTape::for_network(block, member.network), layers, tape, rates, member.index)
 
 @callconv(gpu_kernel)
-def block_span_finish_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
+def block_span_finish_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, rates: mutable f16&) -> void:
     member: BlockTape::Member = BlockTape::member(Gpu::thread_in_grid(), block.steps * BlockTape::batch_of(block, layers))
     if member.network < block.population.networks:
-        SpanFinish::run(chunk, BlockTape::for_network(block, member.network), layers, tape, member.index)
+        SpanFinish::run(chunk, BlockTape::for_network(block, member.network), layers, tape, rates, member.index)
 
 @callconv(gpu_kernel)
-def block_span_loss_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
+def block_span_loss_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, rates: mutable f16&) -> void:
     member: BlockTape::Member = BlockTape::member(Gpu::block_in_grid(), SpanScan::groups(block, BlockTape::batch_of(block, layers)))
     can Global{Read, Write}:
-        SpanLoss::run(state, BlockTape::for_network(block, member.network), layers, tape, member.index)
+        SpanLoss::run(state, BlockTape::for_network(block, member.network), layers, tape, rates, member.index)
 
 @callconv(gpu_kernel)
-def block_span_reverse_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, scales: mutable f32&) -> void:
+def block_span_reverse_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, rates: mutable f16&, scales: mutable f32&) -> void:
     member: BlockTape::Member = BlockTape::member(Gpu::block_in_grid(), SpanScan::groups(block, SpanScan::lines(block, layers)))
     can Global{Read, Write}:
-        ReverseSpan::run(state, chunk, BlockTape::for_network(block, member.network), layers, tape, scales, member.index)
+        ReverseSpan::run(state, chunk, BlockTape::for_network(block, member.network), layers, tape, rates, scales, member.index)
 
 @callconv(gpu_kernel)
 def block_span_bias_entry(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void:
@@ -420,10 +420,10 @@ export fn block_forward(state: mutable f32&, chunk: mutable f32&, block: BlockLa
 export fn block_forward_wavefront(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_forward_wavefront_entry
 export fn block_reverse(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_reverse_entry
 export fn block_reverse_wavefront(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_reverse_wavefront_entry
-export fn block_span_forward(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_span_forward_entry
-export fn block_span_finish(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_span_finish_entry
-export fn block_span_loss(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_span_loss_entry
-export fn block_span_reverse(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, scales: mutable f32&) -> void = block_span_reverse_entry
+export fn block_span_forward(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, rates: mutable f16&) -> void = block_span_forward_entry
+export fn block_span_finish(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, rates: mutable f16&) -> void = block_span_finish_entry
+export fn block_span_loss(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, rates: mutable f16&) -> void = block_span_loss_entry
+export fn block_span_reverse(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, rates: mutable f16&, scales: mutable f32&) -> void = block_span_reverse_entry
 export fn block_span_bias(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_span_bias_entry
 export fn block_gather_examples(examples: f32&, targets: f32&, batches: u32&, chunk: mutable f32&, gather: ExampleGather::Gather) -> void = block_gather_examples_entry
 export fn block_calibrate(state: mutable f32&, chunk: mutable f32&, block: BlockLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&) -> void = block_calibrate_entry

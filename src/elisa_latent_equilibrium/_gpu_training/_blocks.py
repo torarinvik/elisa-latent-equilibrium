@@ -20,6 +20,10 @@ _TAPE, _REVERSE, _CALIBRATE, _WHITEN, _GRADIENT, _STEP = 1, 2, 4, 8, 16, 32
 _BOUNDARIES = {"zero": 0, "calibrated": 1}
 # How a span's matrix products take their terms, as the backend numbers the choices.
 _MATRIX_PRECISIONS = {"single": 0, "half": 1, "plain_half": 2}
+# How a span's tape keeps its rates, as the backend's `ScanGroups::Rates` numbers the choices.
+_TAPE_PRECISIONS = {"single": 0, "half": 1}
+# The fewest steps of a block that the GPU hosts run as a span, as the backend's `FastestSpan::STEPS` sets it.
+_SHORTEST_SPAN = 64
 # The optimizers that divide each layer's gradient by a Kronecker-factored curvature, numbered by where the factors
 # come from as the backend's `Sequences::Curvature` numbers it: probes, the block's reverse rerun on random output
 # errors, which estimate the Gauss-Newton matrix; or the training gradient itself, whose outer products make the
@@ -30,9 +34,11 @@ _COUNTER_RANGE = 2**32
 _NOTHING_RECORDED = 2**32 - 1
 
 
-def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt, matrix_precision, samples=(0, 0)):
-    """What every block of a call shares, checked: its length, boundary, whitening and matrix precision, and where its
-    samples start in the whole batch the probes number, with that batch's size, zero for the call's own."""
+def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt, matrix_precision, samples=(0, 0),
+              rates=_TAPE_PRECISIONS["single"]):
+    """What every block of a call shares, checked: its length, boundary, whitening and matrix precision, where its
+    samples start in the whole batch the probes number, with that batch's size, zero for the call's own, and how a
+    span's tape keeps its rates, as `_tape_precision` numbers it."""
     if type(block) is not int or block < 1:
         raise ValueError("block expects a positive number of steps")
     if boundary not in _BOUNDARIES:
@@ -48,7 +54,24 @@ def _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, dt, 
         raise ValueError("whiten and whiten_band must not be negative, and whiten_cut must be positive")
     return {"length": block, "boundary": _BOUNDARIES[boundary], "forgetting": numbers["forgetting"],
             "strength": numbers["whiten"], "cut": numbers["whiten_cut"], "band": numbers["whiten_band"],
-            "products": _MATRIX_PRECISIONS[matrix_precision], "first_sample": samples[0], "whole_batch": samples[1]}
+            "products": _MATRIX_PRECISIONS[matrix_precision], "first_sample": samples[0], "whole_batch": samples[1],
+            "rates": rates}
+
+
+def _tape_precision(tape_precision, matrix_precision, block, gpu):
+    """How a span's tape keeps its rates, as the backend numbers the choice, checked. Rates kept as halves need
+    blocks that run as spans, on CUDA or ROCm, whose products read half-precision operands."""
+    if tape_precision not in _TAPE_PRECISIONS:
+        raise ValueError(f"unknown tape_precision {tape_precision!r}; choose single or half")
+    if tape_precision == "half":
+        missing = [need for need, met in (
+            ("a CUDA or ROCm device, since Metal keeps its rates in single precision", gpu.keeps_half_rates),
+            ('matrix_precision="half" or "plain_half"', matrix_precision in ("half", "plain_half")),
+            (f"blocks of at least {_SHORTEST_SPAN} steps, which run as spans", block >= _SHORTEST_SPAN)) if not met]
+        if missing:
+            raise ValueError('tape_precision="half" keeps the rates of blocks that run as spans in half precision, '
+                             "so it needs " + "; ".join(missing))
+    return _TAPE_PRECISIONS[tape_precision]
 
 
 def _samples(first_sample, whole_batch, batch):
@@ -385,7 +408,7 @@ def train_population_blocks(population, inputs, targets, **options):
 def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta, boundary, forgetting, whiten,
            whiten_cut, whiten_band, weight_decay, optimizer, momentum, nesterov, betas, epsilon, damping,
            curvature_decay, trust, probe_seed, probe_every, damping_floor, step_bound, matrix_precision,
-           curvature_block, invert_every, first_sample, whole_batch, before_step):
+           tape_precision, curvature_block, invert_every, first_sample, whole_batch, before_step):
     """Trains a network, or every network of a population, on frames and targets packed network by network.
 
     Starting moments the owner keeps none of yet builds its GPU state anew, so nothing here holds the GPU state from
@@ -397,7 +420,8 @@ def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta,
     if before_step is not None and not callable(before_step):
         raise TypeError("before_step expects a function that takes a BlockPause")
     settings = _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, integration[0], matrix_precision,
-                         _samples(first_sample, whole_batch, batch))
+                         _samples(first_sample, whole_batch, batch),
+                         _tape_precision(tape_precision, matrix_precision, block, owner._gpu))
     learner = owner._block_learner
     if optimizer in _CURVATURES:
         newton = {"curvature": optimizer, "damping": damping, "curvature_decay": curvature_decay, "trust": trust,

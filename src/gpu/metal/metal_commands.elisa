@@ -328,6 +328,7 @@ module Commands:
             _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.chunk, 0, ArgumentSlots::CHUNK)
             _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.schedule, 0, ArgumentSlots::SCHEDULE)
             _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.blocks, 0, ArgumentSlots::BLOCKS)
+            _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.blocks, 0, ArgumentSlots::RATES)
             _ = Objc::send_three(encoder, trainer.selectors.set_buffer, trainer.spans.scales, 0, ArgumentSlots::SCALES)
             encoder
 

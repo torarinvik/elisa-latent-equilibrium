@@ -35,6 +35,11 @@ number fixed when the product is recorded multiplies at a scale of one
 instead, and `unscale` then multiplies the result by the two operands'
 inverses.
 
+An operand already kept as halves without a scale, as a span's rates may
+be (`ScanGroups::Rates.Half`), is narrowed by the kernels `largest`,
+`narrow` and `split` take `from_halves`: they read each value as a half
+and narrow it the same way, so its low halves are zero.
+
 A matrix's narrowing may pad it (`HalfLayout::Padding`), so that a product
 of padded operands has dimensions the matrix library takes fastest; such a
 product writes a padded result, which `unpad` copies into the matrix of
@@ -75,15 +80,17 @@ module HalfKernels:
     public:
         # Leaves this block of threads' largest magnitude among the operand's values, each thread taking every values a grid apart, in the narrowing's region of the scales.
         def largest(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing) -> void can[Global.Read, Global.Write]:
-            folded: f32 =
-                own: f32 =
-                    rounds: u32 = (narrowing.count + Gpu::threads_in_grid() - 1) / Gpu::threads_in_grid()
-                    for round in 0..<rounds |found: f32 = 0.0| -> found:
-                        index: u32 = Gpu::thread_in_grid() + round * Gpu::threads_in_grid()
-                        found <- larger(found, Gpu::absolute(source[index])) if index < narrowing.count else found
-                (BlockScratch::largest(own) can Global{Read, Write})
-            if Gpu::thread_in_block() == 0:
-                scales[narrowing.found + Gpu::block_in_grid()] <- folded
+            own: f32 = for round in 0..<rounds_of(narrowing) |found: f32 = 0.0| -> found:
+                index: u32 = Gpu::thread_in_grid() + round * Gpu::threads_in_grid()
+                found <- larger(found, Gpu::absolute(source[index])) if index < narrowing.count else found
+            (leave_largest(scales, narrowing, own) can Global{Read, Write})
+
+        # As `largest`, for an operand kept as halves.
+        def largest_from_halves(source: f16&, scales: mutable f32&, narrowing: HalfLayout::Narrowing) -> void can[Global.Read, Global.Write]:
+            own: f32 = for round in 0..<rounds_of(narrowing) |found: f32 = 0.0| -> found:
+                index: u32 = Gpu::thread_in_grid() + round * Gpu::threads_in_grid()
+                found <- larger(found, Gpu::absolute(source[index].f32())) if index < narrowing.count else found
+            (leave_largest(scales, narrowing, own) can Global{Read, Write})
 
         # Folds the blocks' largest magnitudes into the operand's power of two and its inverse, on one block of threads.
         def scale(scales: mutable f32&, narrowing: HalfLayout::Narrowing) -> void can[Global.Read, Global.Write]:
@@ -109,6 +116,18 @@ module HalfKernels:
         def value_at(source: f32&, narrowing: HalfLayout::Narrowing, index: u32) -> f32 can[Global.Read]:
             read: u32 = source_of(narrowing, index)
             source[read] if read < narrowing.count else 0.0
+
+        # As `loaded`, for an operand kept as halves.
+        def loaded_from_halves(source: f16&, narrowing: HalfLayout::Narrowing) -> f32[HalfLayout::LOADS] can[Global.Read]:
+            values: mutable f32[HalfLayout::LOADS] = zeroed
+            for each in 0..<HalfLayout::LOADS |values|:
+                values[each] <- (value_from_halves(source, narrowing, taken(narrowing, each)) can Global.Read)
+            values
+
+        # As `value_at`, for an operand kept as halves.
+        def value_from_halves(source: f16&, narrowing: HalfLayout::Narrowing, index: u32) -> f32 can[Global.Read]:
+            read: u32 = source_of(narrowing, index)
+            source[read].f32() if read < narrowing.count else 0.0
 
         """
         Which of the operand's values half `index` of the narrowing's halves
@@ -185,6 +204,16 @@ module HalfKernels:
             values[at] <- values[at] * (scales[unscaling.first + 1] * scales[unscaling.second + 1])
 
     private:
+        # How many rounds of the whole grid cover the narrowing's values.
+        def rounds_of(narrowing: HalfLayout::Narrowing) -> u32:
+            (narrowing.count + Gpu::threads_in_grid() - 1) / Gpu::threads_in_grid()
+
+        # Folds this block of threads' `own` largest magnitudes into one and leaves it in the narrowing's region of the scales. Every thread of the block takes part.
+        def leave_largest(scales: mutable f32&, narrowing: HalfLayout::Narrowing, own: f32) -> void can[Global.Read, Global.Write]:
+            folded: f32 = (BlockScratch::largest(own) can Global{Read, Write})
+            if Gpu::thread_in_block() == 0:
+                scales[narrowing.found + Gpu::block_in_grid()] <- folded
+
         # Which of the operand's values half `index` of its joined rows of `stride` halves holds, `narrowing.count` for one past a row's values.
         def joined_source(narrowing: HalfLayout::Narrowing, index: u32) -> u32:
             requires narrowing.stride >= narrowing.run and narrowing.run > 0
@@ -228,6 +257,32 @@ def block_half_split_entry(source: f32&, scales: mutable f32&, narrowing: HalfLa
         can Global{Read, Write}:
             HalfKernels::split(HalfKernels::value_at(source, narrowing, Gpu::thread_in_grid()), scales, narrowing, destination, joined, Gpu::thread_in_grid())
 
+# The narrowing's kernels for an operand kept as halves, as `largest`, `narrow` and `split` are for one in single precision.
+@callconv(gpu_kernel)
+def block_half_largest_from_halves_entry(source: f16&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void:
+    can Global{Read, Write}:
+        HalfKernels::largest_from_halves(source, scales, narrowing)
+
+@callconv(gpu_kernel)
+def block_half_narrow_from_halves_entry(source: f16&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void:
+    if Gpu::thread_in_grid() == 0:
+        can Global.Write:
+            HalfKernels::kept(scales, narrowing)
+    can Global{Read, Write}:
+        values: f32[HalfLayout::LOADS] = HalfKernels::loaded_from_halves(source, narrowing)
+        for each in 0..<HalfLayout::LOADS |destination|:
+            if HalfKernels::taken(narrowing, each) < HalfLayout::written(narrowing):
+                HalfKernels::narrow(values[each], scales, narrowing, destination, HalfKernels::taken(narrowing, each))
+
+@callconv(gpu_kernel)
+def block_half_split_from_halves_entry(source: f16&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, joined: mutable f16&) -> void:
+    if Gpu::thread_in_grid() == 0:
+        can Global.Write:
+            HalfKernels::kept(scales, narrowing)
+    if Gpu::thread_in_grid() < HalfLayout::written(narrowing):
+        can Global{Read, Write}:
+            HalfKernels::split(HalfKernels::value_from_halves(source, narrowing, Gpu::thread_in_grid()), scales, narrowing, destination, joined, Gpu::thread_in_grid())
+
 @callconv(gpu_kernel)
 def block_half_unpad_entry(source: f32&, unpadding: HalfLayout::Unpadding, destination: mutable f32&) -> void:
     if Gpu::thread_in_grid() < unpadding.rows * unpadding.columns:
@@ -250,6 +305,9 @@ export fn block_half_largest(source: f32&, scales: mutable f32&, narrowing: Half
 export fn block_half_scale(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void = block_half_scale_entry
 export fn block_half_narrow(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void = block_half_narrow_entry
 export fn block_half_split(source: f32&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, joined: mutable f16&) -> void = block_half_split_entry
+export fn block_half_largest_from_halves(source: f16&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void = block_half_largest_from_halves_entry
+export fn block_half_narrow_from_halves(source: f16&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&) -> void = block_half_narrow_from_halves_entry
+export fn block_half_split_from_halves(source: f16&, scales: mutable f32&, narrowing: HalfLayout::Narrowing, destination: mutable f16&, joined: mutable f16&) -> void = block_half_split_from_halves_entry
 export fn block_half_unpad(source: f32&, unpadding: HalfLayout::Unpadding, destination: mutable f32&) -> void = block_half_unpad_entry
 export fn block_half_alpha(scales: mutable f32&, pairing: HalfLayout::Pairing) -> void = block_half_alpha_entry
 export fn block_half_unscale(scales: f32&, unscaling: HalfLayout::Unscaling, values: mutable f32&) -> void = block_half_unscale_entry

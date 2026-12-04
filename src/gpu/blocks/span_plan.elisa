@@ -35,7 +35,7 @@ module SpanPlan:
         on a device with `room` for a scan's threads.
         """
         def with_segments(call: BlockLayout::Call, place: u32, lines: u32, threads: u32, room: u32, kind: ScanKind) -> BlockLayout::Call:
-            BlockLayout::Call{..call, span: ScanGroups::Span{layer: place, segments: segments_for(lines, call.steps, threads, room, kind), leaves: ScanGroups::credits_only()}}
+            BlockLayout::Call{..call, span: ScanGroups::Span{..call.span, layer: place, segments: segments_for(lines, call.steps, threads, room, kind), leaves: ScanGroups::credits_only()}}
 
         """
         How many segments a scan of kind `kind` of `lines` lines takes each

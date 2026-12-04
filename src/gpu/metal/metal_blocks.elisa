@@ -181,12 +181,14 @@ module BlockRun:
         matrix products and no pause of the command buffer; a wider one
         takes spans for long blocks. A span's products read half-precision
         operands where the plan asks for that and the device has the
-        kernels that narrow them, else single-precision ones.
+        kernels that narrow them, else single-precision ones. Its tape keeps
+        the rates in single precision: the Python layer refuses half rates
+        on Metal.
         """
         def settled(trainer: Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan) -> BlockHost::Plan:
             fits: bool = plan.passes == BlockHost::Passes.Fastest and fits_wavefronts(trainer, BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan))
             products: BlockHost::Products = plan.products if Kernels::halves_are_built(trainer.pipelines.blocks.spans.halves) else BlockHost::Products.Single
-            BlockPhases::settled(BlockHost::Plan{..plan, passes: BlockHost::Passes.Wavefronts if fits else plan.passes, products: products}, Kernels::spans_are_built(trainer.device, trainer.pipelines.blocks.spans))
+            BlockPhases::settled(BlockHost::Plan{..plan, passes: BlockHost::Passes.Wavefronts if fits else plan.passes, products: products, rates: ScanGroups::Rates.Single}, Kernels::spans_are_built(trainer.device, trainer.pipelines.blocks.spans))
 
         # Makes the chunk buffer, the table and the Gauss-Newton step's copy of it, the block buffer and a span's scales and halves at least as long as the chunk needs: the halves with each layer's inputs' high halves where the plan asks, and where it leaves that open, each layer's own where the device has room for them, else one region every layer shares. False if the device has no room.
         def reserve(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, sizes: BlockHost::Sizes) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:

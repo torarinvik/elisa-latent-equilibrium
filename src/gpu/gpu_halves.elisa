@@ -26,6 +26,11 @@ the low halves out: it narrows the inputs' high halves alone and multiplies
 them by the weights' high halves in a product half as long, as the other
 products read their operands.
 
+Where a span keeps its rates as halves (`ScanGroups::Rates.Half`), a
+layer whose inputs are the rates of the layer below narrows them from
+those halves (`Inputs.halves`) with the kernels that read halves
+(`HalfKernels` from halves); a split's low halves are then zero.
+
 Every host lays out the half buffer's regions and the scales buffer's
 slots for each layer the same way (`blocks/half_places.elisa`); this one
 packs each row of a layer's narrowed inputs, as long as the layer has
@@ -168,10 +173,11 @@ module SpanHalves:
             values: uintptr
             narrowed: bool
 
-        # A layer's inputs in single precision: where they lie, and the power of two that narrows them where it is known before they are, else zero.
+        # A layer's inputs: where they lie, the power of two that narrows them where it is known before they are, else zero, and whether they are halves rather than single precision, as a span's rates may be.
         struct Inputs:
             values: uintptr
             power: f32
+            halves: bool
 
         """
         The forward span's product for one layer: its weights, at `weights`,
@@ -404,47 +410,53 @@ module SpanHalves:
 
         # Narrows `count` single-precision values at `source` into high halves from value `destination` of the half buffer on, with the largest magnitudes a scan left as `found` says.
         def narrow(trainer: Host::Trainer&, source: uintptr, count: u32, slot: u32, destination: u32, found: HalfPlaces::Found) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: source, power: 0.0}, HalfNarrowings::Rows{count: count, run: 0, stride: 0, each: HalfLayout::LOADS, padding: HalfNarrowings::unpadded()}, slot, HalfPlaces::Operand{high: destination, joined: destination}, found)
+            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: source, power: 0.0, halves: false}, HalfNarrowings::Rows{count: count, run: 0, stride: 0, each: HalfLayout::LOADS, padding: HalfNarrowings::unpadded()}, slot, HalfPlaces::Operand{high: destination, joined: destination}, found)
 
         # Narrows the matrix of `grid`'s size at `source` into halves padded as `padding_of` says, at device address `destination`.
         def narrow_padded(trainer: Host::Trainer&, source: uintptr, grid: Grid, slot: u32, destination: uintptr) -> i32 can[Unsafe.PointerCast]:
-            narrowed_into(trainer, trainer.kernels.blocks.halves.narrow, 0.0, HalfNarrowings::Rows{count: grid.rows * grid.columns, run: 0, stride: 0, each: HalfLayout::LOADS, padding: padding_of(grid)}, slot, Addresses{source: source, high: destination, joined: destination}, HalfPlaces::nothing_found())
+            narrowed_into(trainer, Narrowers{largest: trainer.kernels.blocks.halves.largest, writes: trainer.kernels.blocks.halves.narrow}, 0.0, HalfNarrowings::Rows{count: grid.rows * grid.columns, run: 0, stride: 0, each: HalfLayout::LOADS, padding: padding_of(grid)}, slot, Addresses{source: source, high: destination, joined: destination}, HalfPlaces::nothing_found())
 
         # Narrows a layer's weights of shape `shape` into joined halves at `destination`: each output's weights' high halves, then those lowered.
         def join(trainer: Host::Trainer&, weights: uintptr, shape: HalfPlaces::Shape, slot: u32, destination: u32) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: weights, power: 0.0}, HalfNarrowings::Rows{count: shape.outputs * shape.inputs, run: shape.inputs, stride: shape.inputs, each: HalfLayout::LOADS, padding: HalfNarrowings::unpadded()}, slot, HalfPlaces::Operand{high: destination, joined: destination}, HalfPlaces::nothing_found())
+            narrowed(trainer, trainer.kernels.blocks.halves.narrow, Inputs{values: weights, power: 0.0, halves: false}, HalfNarrowings::Rows{count: shape.outputs * shape.inputs, run: shape.inputs, stride: shape.inputs, each: HalfLayout::LOADS, padding: HalfNarrowings::unpadded()}, slot, HalfPlaces::Operand{high: destination, joined: destination}, HalfPlaces::nothing_found())
 
         # Narrows a layer's inputs over `shape.rows` rows into the high halves of its place, by their power where it is known.
         def narrow_inputs(trainer: Host::Trainer&, inputs: Inputs, shape: HalfPlaces::Shape, place: HalfPlaces::Place) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.narrow, inputs, HalfNarrowings::Rows{count: shape.rows * shape.inputs, run: 0, stride: 0, each: HalfLayout::LOADS, padding: HalfNarrowings::unpadded()}, place.slot + HalfPlaces::LayerSlots::INPUTS, HalfPlaces::Operand{high: place.inputs.high, joined: place.inputs.high}, HalfPlaces::nothing_found())
+            narrowed(trainer, trainer.kernels.blocks.halves.from_halves.narrow if inputs.halves else trainer.kernels.blocks.halves.narrow, inputs, HalfNarrowings::Rows{count: shape.rows * shape.inputs, run: 0, stride: 0, each: HalfLayout::LOADS, padding: HalfNarrowings::unpadded()}, place.slot + HalfPlaces::LayerSlots::INPUTS, HalfPlaces::Operand{high: place.inputs.high, joined: place.inputs.high}, HalfPlaces::nothing_found())
 
         # Splits a layer's inputs over `shape.rows` rows into the high halves and the joined halves of `destination`, by their power where it is known.
         def split(trainer: Host::Trainer&, inputs: Inputs, shape: HalfPlaces::Shape, slot: u32, destination: HalfPlaces::Operand) -> i32 can[Unsafe.PointerCast]:
-            narrowed(trainer, trainer.kernels.blocks.halves.split, inputs, HalfNarrowings::Rows{count: shape.rows * shape.inputs, run: shape.inputs, stride: shape.inputs, each: 1, padding: HalfNarrowings::unpadded()}, slot, destination, HalfPlaces::nothing_found())
+            narrowed(trainer, trainer.kernels.blocks.halves.from_halves.split if inputs.halves else trainer.kernels.blocks.halves.split, inputs, HalfNarrowings::Rows{count: shape.rows * shape.inputs, run: shape.inputs, stride: shape.inputs, each: 1, padding: HalfNarrowings::unpadded()}, slot, destination, HalfPlaces::nothing_found())
 
         """
-        Narrows `rows.count` single-precision values into the half buffer with
-        `kernel`, by the power of two known for them, or else by the one
-        `scale` folds, into `slot`, from their blocks' largest magnitudes:
-        those a scan left where `found` holds any, else those `largest`
-        finds first.
+        Narrows `rows.count` values of `source`, single-precision values or
+        halves, into the half buffer with `kernel`, by the power of two known
+        for them, or else by the one `scale` folds, into `slot`, from their
+        blocks' largest magnitudes: those a scan left where `found` holds
+        any, else those `largest` finds first.
         """
         def narrowed(trainer: Host::Trainer&, kernel: uintptr, source: Inputs, rows: HalfNarrowings::Rows, slot: u32, destination: HalfPlaces::Operand, found: HalfPlaces::Found) -> i32 can[Unsafe.PointerCast]:
-            narrowed_into(trainer, kernel, source.power, rows, slot, Addresses{source: source.values, high: half_at(trainer, destination.high), joined: half_at(trainer, destination.joined)}, found)
+            largest: uintptr = trainer.kernels.blocks.halves.from_halves.largest if source.halves else trainer.kernels.blocks.halves.largest
+            narrowed_into(trainer, Narrowers{largest: largest, writes: kernel}, source.power, rows, slot, Addresses{source: source.values, high: half_at(trainer, destination.high), joined: half_at(trainer, destination.joined)}, found)
+
+        # The kernels of one narrowing: the one that finds its operand's blocks' largest magnitudes, and the one that writes its halves.
+        struct Narrowers:
+            largest: uintptr
+            writes: uintptr
 
         # As `narrowed`, from and to the device addresses `addresses` holds, by `power` where it is known, else zero.
-        def narrowed_into(trainer: Host::Trainer&, kernel: uintptr, power: f32, rows: HalfNarrowings::Rows, slot: u32, addresses: Addresses, found: HalfPlaces::Found) -> i32 can[Unsafe.PointerCast]:
+        def narrowed_into(trainer: Host::Trainer&, kernels: Narrowers, power: f32, rows: HalfNarrowings::Rows, slot: u32, addresses: Addresses, found: HalfPlaces::Found) -> i32 can[Unsafe.PointerCast]:
             requires rows.count > 0
             requires power >= 0.0
             requires found.blocks <= HalfLayout::Slots::LARGEST_BLOCKS
             requires rows.run == 0 or rows.padding.rows == 0
             narrowing: HalfLayout::Narrowing = HalfNarrowings::narrowing_of(rows, slot, power, found)
-            status: i32 = 0 if power > 0.0 else found_power(trainer, narrowing, addresses, found.blocks == 0)
-            narrowing_launch(trainer, kernel, HalfNarrowings::writing_groups(narrowing, rows.each), narrowing, addresses) if status == 0 else status
+            status: i32 = 0 if power > 0.0 else found_power(trainer, kernels.largest, narrowing, addresses, found.blocks == 0)
+            narrowing_launch(trainer, kernels.writes, HalfNarrowings::writing_groups(narrowing, rows.each), narrowing, addresses) if status == 0 else status
 
-        # Folds a narrowing's blocks' largest magnitudes into its power of two and keeps it and its inverse in its slot, where `search` says, finding those magnitudes first.
-        def found_power(trainer: Host::Trainer&, narrowing: HalfLayout::Narrowing, addresses: Addresses, search: bool) -> i32 can[Unsafe.PointerCast]:
-            status: i32 = narrowing_launch(trainer, trainer.kernels.blocks.halves.largest, narrowing.blocks, narrowing, addresses) if search else 0
+        # Folds a narrowing's blocks' largest magnitudes into its power of two and keeps it and its inverse in its slot, where `search` says, finding those magnitudes first with `largest`.
+        def found_power(trainer: Host::Trainer&, largest: uintptr, narrowing: HalfLayout::Narrowing, addresses: Addresses, search: bool) -> i32 can[Unsafe.PointerCast]:
+            status: i32 = narrowing_launch(trainer, largest, narrowing.blocks, narrowing, addresses) if search else 0
             narrowing_launch(trainer, trainer.kernels.blocks.halves.scale, 1, narrowing, addresses) if status == 0 else status
 
         # The device addresses a narrowing reads and writes: its operand's values, and where its high halves and its joined halves go.

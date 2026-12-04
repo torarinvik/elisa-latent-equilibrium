@@ -38,7 +38,9 @@ const module ArgumentSlots:
     SETTINGS: usize = 2
     SCHEDULE: usize = 3
     BLOCKS: usize = 4
-    SCALES: usize = 5
+    # A span's kernels take the block buffer again, as halves, where CUDA and ROCm may keep a span's rates; Metal keeps them in single precision.
+    RATES: usize = 5
+    SCALES: usize = 6
 
 module Host:
     public:

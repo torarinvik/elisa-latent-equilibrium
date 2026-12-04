@@ -193,6 +193,7 @@ class MultilayerGLE:
                      trust: bool = False, probe_seed: SupportsIndex = 0, probe_every: int = 4,
                      damping_floor: float = 0.01, step_bound: float | None = 0.005,
                      matrix_precision: Literal["single", "half", "plain_half"] = "single",
+                     tape_precision: Literal["single", "half"] = "single",
                      curvature_block: int = 0, invert_every: int = 1, first_sample: int = 0,
                      whole_batch: int | None = None,
                      before_step: Callable[[BlockPause], None] | None = None) -> float: ...
@@ -209,6 +210,7 @@ class MultilayerGLE:
                         probe_seed: SupportsIndex = 0, probe_every: int = 4, damping_floor: float = 0.01,
                         step_bound: float | None = 0.005,
                         matrix_precision: Literal["single", "half", "plain_half"] = "single",
+                        tape_precision: Literal["single", "half"] = "single",
                         curvature_block: int = 0, invert_every: int = 1) -> tuple[float, ...]: ...
     def keep_examples(self, inputs: Iterable[Iterable[Iterable[float]]] | Buffer,
                       targets: Iterable[Iterable[Iterable[float]]] | Buffer) -> DeviceExamples: ...
@@ -221,6 +223,7 @@ class MultilayerGLE:
                        probe_seed: SupportsIndex = 0, probe_every: int = 4, damping_floor: float = 0.01,
                        step_bound: float | None = 0.005,
                        matrix_precision: Literal["single", "half", "plain_half"] = "single",
+                       tape_precision: Literal["single", "half"] = "single",
                        curvature_block: int = 0, invert_every: int = 1) -> tuple[float, ...]: ...
     def state_dict(self) -> _Checkpoint: ...
     @classmethod
@@ -317,6 +320,7 @@ class GLEPopulation(PopulationFitting):
                      trust: bool = False, probe_seed: SupportsIndex = 0, probe_every: int = 4,
                      damping_floor: float = 0.01, step_bound: float | None = 0.005,
                      matrix_precision: Literal["single", "half", "plain_half"] = "single",
+                     tape_precision: Literal["single", "half"] = "single",
                      curvature_block: int = 0, invert_every: int = 1, first_sample: int = 0,
                      whole_batch: int | None = None,
                      before_step: Callable[[BlockPause], None] | None = None) -> tuple[float, ...]: ...
@@ -330,6 +334,7 @@ class GLEPopulation(PopulationFitting):
                         probe_seed: SupportsIndex = 0, probe_every: int = 4, damping_floor: float = 0.01,
                         step_bound: float | None = 0.005,
                         matrix_precision: Literal["single", "half", "plain_half"] = "single",
+                        tape_precision: Literal["single", "half"] = "single",
                         curvature_block: int = 0, invert_every: int = 1) -> tuple[tuple[float, ...], ...]: ...
     def fit(self, inputs: Iterable[Iterable[_Matrix] | Buffer] | Buffer,
             targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *, epochs: SupportsIndex, dt: float,

@@ -44,7 +44,7 @@ class BlockPlan(Structure):
                 ("seed", c_uint), ("continues", c_uint), ("feeds_back", c_uint), ("supervised", c_uint),
                 ("record_layer", c_uint), ("passes", c_uint), ("forgetting", c_float), ("strength", c_float), ("cut", c_float),
                 ("band", c_float), ("products", c_uint), ("input_halves", c_uint), ("first_sample", c_uint),
-                ("whole_batch", c_uint)]
+                ("whole_batch", c_uint), ("rates", c_uint)]
 
 
 def device_state(layer, state):
@@ -115,6 +115,8 @@ class GPUTraining:
     # The backends that run a chunk that leaves the weights still forward in blocks. CUDA and ROCm keep their one
     # launch or matrix multiplies, which their kernels were shaped for.
     _FORWARDS_IN_BLOCKS = ("metal",)
+    # The backends whose spans may keep their tape of rates in half precision.
+    _HALF_RATES = ("cuda", "rocm")
 
     def __init__(self, device, layers, states, activations, networks=1):
         self._handle = None
@@ -132,6 +134,8 @@ class GPUTraining:
         self._library, library, compiled = _backend(device)
         native = self._library
         self._forwards_in_blocks = kind in self._FORWARDS_IN_BLOCKS
+        # Whether blocks that run as spans may keep their rates as halves.
+        self.keeps_half_rates = kind in self._HALF_RATES
         # CUDA and ROCm load the block kernels into a trainer the first time it learns in blocks; Metal compiles them
         # once for every trainer.
         loads_blocks = hasattr(native, "elisa_gpu_load_blocks")

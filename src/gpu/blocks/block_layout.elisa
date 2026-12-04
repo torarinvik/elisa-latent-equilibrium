@@ -52,14 +52,29 @@ module ScanGroups:
             leaving(false, false)
 
         """
+        How a span keeps its tape of rates: `Single`, a value of single
+        precision for each rate, where the forward product leaves each
+        layer's weighted inputs for its scan to replace with its rates; or
+        `Half`, each rate rounded to half precision with no scale, two to a
+        value of the block buffer, where the forward product leaves the
+        weighted inputs on the layer's credits instead, which the reverse
+        fills only later. Half the room holds the rates; the products that
+        read them narrow them from their halves.
+        """
+        const enum Rates of u32:
+            Single = 0
+            Half = 1
+
+        """
         A span's launch: the layer it works on, `layer` places above the block's
-        first, how many segments its scan takes each neuron's steps in, and what
-        a reverse scan leaves.
+        first, how many segments its scan takes each neuron's steps in, what
+        a reverse scan leaves, and how the tape keeps the rates.
         """
         struct Span:
             layer: u32
             segments: u32
             leaves: Leaves
+            rates: Rates
 
         """
         How many blocks of `threads` threads a span's scan of `lines`
@@ -134,7 +149,9 @@ module BlockLayout:
         """
         Where a layer keeps its share of the block buffer. The tapes hold one value
         per step, sample and neuron: the rates, the credits, and the credits
-        smoothed. The adjoint is what later steps owe each membrane. The feature is
+        smoothed. Where a span keeps its rates in half precision
+        (`ScanGroups::Rates.Half`), `rates` counts halves from the buffer's
+        start, two to each of its values. The adjoint is what later steps owe each membrane. The feature is
         the error neurons' estimate of the adjoint after the block, and the earlier
         feature that of the block before. Each neuron's gain is its sum of products
         of feature and adjoint over its sum of squared features. The gradient holds
@@ -177,6 +194,10 @@ module BlockLayout:
             first_neuron: u32
             first_parameter: u32
 
+        # Where a span's forward product leaves a layer's weighted inputs for its scan: where its rates go, or on its credits where the tape keeps the rates as halves.
+        def weighted_inputs(layer: Layer, precision: ScanGroups::Rates) -> u32:
+            layer.parts.rates if precision == ScanGroups::Rates.Single else layer.parts.credits
+
         """
         How a block's credits are whitened. Each frequency of a credit is scaled by
         one plus the square of frequency times `strength` times the membrane time
@@ -193,8 +214,10 @@ module BlockLayout:
         table holds each block's layers network by network, and each network's
         losses lie `loss_stride` values after the network's before it, its tapes
         `tape_stride` after. The first network's tape of rates starts at
-        `rates_tape`. `network` is the network a call describes: the first, as the
-        host passes it, until a kernel moves the call to its own network. The
+        `rates_tape`; both count halves where the rates are kept in half
+        precision, as the layers' `rates` do. `network` is the network a
+        call describes: the first, as the host passes it, until a kernel
+        moves the call to its own network. The
         call's samples are those from `first_sample` on of a batch of
         `whole_batch`, which several calls may share, so that a probe draws the
         noise each sample would draw were the batch whole.

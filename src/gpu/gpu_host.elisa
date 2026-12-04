@@ -67,7 +67,13 @@ module KernelSets:
             invert: mutable uintptr
             mirror: mutable uintptr
 
-        # The kernels of half-precision span products: an operand's largest magnitude by blocks of threads, its power of two, its narrowing and its split, a padded result's copy, and a product's scales.
+        # The kernels that take an operand kept as halves, as a span's rates may be, where the single-precision ones of `Halves` take one in single precision: its largest magnitude by blocks of threads, its narrowing and its split.
+        struct FromHalves:
+            largest: mutable uintptr
+            narrow: mutable uintptr
+            split: mutable uintptr
+
+        # The kernels of half-precision span products: an operand's largest magnitude by blocks of threads, its power of two, its narrowing and its split, a padded result's copy, a product's scales, and the kernels for an operand kept as halves.
         struct Halves:
             largest: mutable uintptr
             scale: mutable uintptr
@@ -75,6 +81,7 @@ module KernelSets:
             split: mutable uintptr
             unpad: mutable uintptr
             alpha: mutable uintptr
+            from_halves: FromHalves
 
         """
         The kernels of block learning, one for each phase of a block, from their
@@ -423,6 +430,11 @@ module Launch:
         def start(trainer: Host::Trainer&, kernel: uintptr, blocks: u32, threads: u32, first: uintptr, second: uintptr, third: uintptr, fourth: uintptr, fifth: uintptr) -> i32 can[Unsafe.PointerCast]:
             arguments: mutable uintptr[5] = [first, second, third, fourth, fifth]
             Driver::launch(kernel, blocks, threads, trainer.stream, (&arguments[0]).cast[uintptr])
+
+        # As `start`, for a kernel of six arguments, whose host addresses `arguments` holds in order.
+        def start_six(trainer: Host::Trainer&, kernel: uintptr, blocks: u32, threads: u32, arguments: uintptr[6]) -> i32 can[Unsafe.PointerCast]:
+            lent: mutable uintptr[6] = arguments
+            Driver::launch(kernel, blocks, threads, trainer.stream, (&lent[0]).cast[uintptr])
 
         # As `start`, for a kernel whose blocks must all be resident at once.
         def start_cooperative(trainer: Host::Trainer&, kernel: uintptr, blocks: u32, threads: u32, first: uintptr, second: uintptr, third: uintptr, fourth: uintptr, fifth: uintptr, sixth: uintptr, seventh: uintptr) -> i32 can[Unsafe.PointerCast]:

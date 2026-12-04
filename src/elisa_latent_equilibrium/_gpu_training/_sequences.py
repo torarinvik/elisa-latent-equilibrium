@@ -16,7 +16,8 @@ from numbers import Real
 
 from .._arguments import _finite_fp32, _step_parameters, _weight_keep
 from ._blocks import (_CURVATURES, _STEP, _borrowed, _bounds, _check_learns_blocks, _credit_phases,
-                      _curvature_block, _inversion_interval, _layer_shapes, _plan, _probe_interval, _settings)
+                      _curvature_block, _inversion_interval, _layer_shapes, _plan, _probe_interval, _settings,
+                      _tape_precision)
 from ._curvature import DevicePreconditioner
 from .._descent import _QUIET_ADAM, _descent, _wanted_moments
 from ._native import _View, _view
@@ -79,7 +80,7 @@ class _Found(Structure):
 
 def train_sequences(model, inputs, targets, *, dt, tau_m, tau_r, eta, whiten, whiten_cut, whiten_band, weight_decay,
                     optimizer, momentum, nesterov, betas, epsilon, damping, curvature_decay, probe_seed, probe_every,
-                    damping_floor, step_bound, matrix_precision, curvature_block, invert_every):
+                    damping_floor, step_bound, matrix_precision, tape_precision, curvature_block, invert_every):
     """What `train_sequences` does for the network or population it is called on. Returns one loss per sequence,
     or for a population one per network for each sequence."""
     first, last = model._layers[0], model._layers[-1]
@@ -95,13 +96,13 @@ def train_sequences(model, inputs, targets, *, dt, tau_m, tau_r, eta, whiten, wh
                         weight_decay=weight_decay, optimizer=optimizer, momentum=momentum, nesterov=nesterov,
                         betas=betas, epsilon=epsilon, damping=damping, curvature_decay=curvature_decay,
                         probe_seed=probe_seed, probe_every=probe_every, damping_floor=damping_floor,
-                        step_bound=step_bound, matrix_precision=matrix_precision, curvature_block=curvature_block,
-                        invert_every=invert_every)
+                        step_bound=step_bound, matrix_precision=matrix_precision, tape_precision=tape_precision,
+                        curvature_block=curvature_block, invert_every=invert_every)
 
 
 def train_source(model, source, steps, *, dt, tau_m, tau_r, eta, whiten, whiten_cut, whiten_band, weight_decay,
                  optimizer, momentum, nesterov, betas, epsilon, damping, curvature_decay, probe_seed, probe_every,
-                 damping_floor, step_bound, matrix_precision, curvature_block, invert_every):
+                 damping_floor, step_bound, matrix_precision, tape_precision, curvature_block, invert_every):
     """Trains on the sequences `source` holds, of `steps` steps each, as `train_sequences` does."""
     # Nothing here holds the GPU state: starting moments builds it anew, and the old one's device memory goes first.
     first, sequences = model._layers[0], source.count
@@ -110,13 +111,15 @@ def train_source(model, source, steps, *, dt, tau_m, tau_r, eta, whiten, whiten_
                    weight_decay=weight_decay, optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas,
                    epsilon=epsilon, damping=damping, curvature_decay=curvature_decay, probe_seed=probe_seed,
                    probe_every=probe_every, damping_floor=damping_floor, step_bound=step_bound,
-                   matrix_precision=matrix_precision, curvature_block=curvature_block, invert_every=invert_every)
+                   matrix_precision=matrix_precision, tape_precision=tape_precision, curvature_block=curvature_block,
+                   invert_every=invert_every)
     if not _in_one_call(model, optimizer, options):
         return _one_by_one(model, source.packed(), (first.batch, steps), base, shares, options)
     _check_learns_blocks(model._gpu)
     _, *integration = _step_parameters(1, dt, tau_m, tau_r, base)
     time = _Time(*integration[:4], _weight_keep(integration[3], weight_decay))
-    settings = _settings(steps, "zero", 1.0, whiten, whiten_cut, whiten_band, integration[0], matrix_precision)
+    settings = _settings(steps, "zero", 1.0, whiten, whiten_cut, whiten_band, integration[0], matrix_precision,
+                         rates=_tape_precision(tape_precision, matrix_precision, steps, model._gpu))
     chunk = (source, first.batch, steps * sequences, time)
     if optimizer in _CURVATURES:
         losses = _newton(model, chunk, settings, shares, options)
