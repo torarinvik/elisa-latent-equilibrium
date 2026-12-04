@@ -141,16 +141,16 @@ apart, so such a run's factors are taken in one call.
   reads the reports once it has completed.
 
 With `curvature_block` a fold takes only each factor's diagonal blocks and
-the factor keeps zeroes outside them; on CUDA and ROCm the matrix library
-takes a product for each block, and on Metal the kernel that folds narrow
-layers, a thread per value, takes every layer. The damped copy keeps zeroes there too, so
-Gauss-Jordan elimination inverts it block by block on its own. The solver
-library takes one call for each diagonal block, reading the block where it
-lies inside its factor, with the rows of its whole factor; on CUDA the
-blocks go round the solvers in turn too. On CUDA and ROCm the step then
-takes a product for each diagonal block of an inverse, reading the
-gradient's rows or columns that block covers, instead of one product of
-the whole inverse with its zeroes.
+the factor keeps zeroes outside them: the matrix library takes a product
+for each block, writing it where the block lies within the factor, and the
+kernels that fold narrow layers write the zeroes themselves. The damped
+copy keeps zeroes there too, so Gauss-Jordan elimination inverts it block
+by block on its own. The solver library takes each diagonal block on its
+own, reading the block where it lies inside its factor, with the rows of
+its whole factor; on CUDA the blocks go round the solvers in turn too.
+The matrix library then takes the step as a product for each diagonal
+block of an inverse, reading the gradient's rows or columns that block
+covers, instead of one product of the whole inverse with its zeroes.
 
 ## When a decomposition fails
 
