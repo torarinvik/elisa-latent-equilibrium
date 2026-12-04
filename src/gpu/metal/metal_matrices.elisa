@@ -1,18 +1,14 @@
 """
-Matrix products and Cholesky inversions on Metal, which Metal Performance
-Shaders takes.
+Matrix products on Metal, which Metal Performance Shaders takes.
 
 Metal Performance Shaders reads a matrix row by row from a Metal buffer:
 its rows and columns, where it starts in the buffer, how far apart its rows
 start, and whether it holds single-precision values or halves. A product
 of halves sums in single precision into a single-precision result, which
-takes a share of the product and keeps a share of what it held. A
-symmetric matrix's Cholesky decomposition leaves a lower triangle L whose
-product with its transpose is the matrix, and reports whether the matrix
-was positive definite; a solve from L then gives the matrix's inverse
-times a right-hand side. This module describes the matrices and makes the
-objects these need; `Commands` encodes them into a command buffer between
-compute encoders, the one place that reaches the command buffer itself.
+takes a share of the product and keeps a share of what it held. This
+module describes the matrices and makes the objects a product needs;
+`Commands` encodes them into a command buffer between compute encoders,
+the one place that reaches the command buffer itself.
 """
 include "./objc_runtime.elisa"
 
@@ -82,20 +78,6 @@ module Matrices:
         def product(device: uintptr, left: Factor, right: Factor, result: Matrix, shares: Shares) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires multipliable(left, right, result)
             Objc::send_object_flags_counts_floats(Objc::call(Objc::class_named("MPSMatrixMultiplication"), "alloc"), Objc::selector("initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:"), device, (first: left.transposed, second: right.transposed), (first: result.rows.usize(), second: result.columns.usize(), third: columns_of(left).usize()), (first: shares.taken.f64(), second: shares.kept.f64()))
-
-        # Whether `matrix` is a square matrix of single-precision values, as a decomposition and a solve take.
-        def square(matrix: Matrix) -> bool:
-            fits(matrix) and matrix.rows == matrix.columns and not halves(matrix.element)
-
-        # A new Metal Performance Shaders kernel that leaves the Cholesky decomposition of a symmetric matrix of `order` rows as its lower triangle on `device`, or zero where none could be made; the caller lets go of it.
-        def decomposition(device: uintptr, order: u32) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            requires order > 0
-            Objc::send_object_flag_count(Objc::call(Objc::class_named("MPSMatrixDecompositionCholesky"), "alloc"), Objc::selector("initWithDevice:lower:order:"), device, true, order.usize())
-
-        # A new Metal Performance Shaders kernel that solves for `order` right-hand sides from the lower triangle a decomposition of a matrix of `order` rows left, on `device`, or zero where none could be made; the caller lets go of it.
-        def solution(device: uintptr, order: u32) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            requires order > 0
-            Objc::send_object_flag_counts(Objc::call(Objc::class_named("MPSMatrixSolveCholesky"), "alloc"), Objc::selector("initWithDevice:upper:order:numberOfRightHandSides:"), device, false, (first: order.usize(), second: order.usize()))
 
         # A new Metal Performance Shaders matrix that reads `matrix` from its buffer, or zero where none could be made; the caller lets go of it.
         def described(matrix: Matrix) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:

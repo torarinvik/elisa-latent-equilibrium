@@ -128,10 +128,10 @@ class BlockMethods:
         batch, outputs). Each sequence is what one reset_state() and one
         train_blocks() call with block=steps and boundary="zero" would take:
         a fresh state, the exact reverse of its steps, and one update. On
-        CUDA and ROCm the device runs every sequence in one call, so the
-        host's share of the work does not grow with the sequences; on Metal,
-        and for Gauss-Newton steps whose products the host takes, each
-        sequence is a call of its own, which ends the same way.
+        CUDA, ROCm and Metal the device runs every sequence in one call, so
+        the host's share of the work does not grow with the sequences; for
+        Gauss-Newton steps whose products the host takes, each sequence is a
+        call of its own, which ends the same way.
 
         eta is the learning rate of every sequence, or a sequence of one
         rate per sequence, such as a schedule over them. The other settings
@@ -171,8 +171,8 @@ class BlockMethods:
         shape (sequences, batch) and lists, sequence by sequence, the
         number of the example each sample of the sequence's batch is. The
         call is train_sequences() on those sequences, step for step and
-        value for value, but on CUDA and ROCm the device gathers them from
-        the kept examples, so the host sends it only the numbers. The other
+        value for value, but on CUDA, ROCm and Metal the device gathers them
+        from the kept examples, so the host sends it only the numbers. The other
         settings are those of train_sequences().
         """
         return train_examples(self, examples, batches, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta, whiten=whiten,

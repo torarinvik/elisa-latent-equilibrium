@@ -299,6 +299,12 @@ module NewtonLayout:
                 Factor.OverNeurons: matrices.outputs
                 Factor.OverInputs: matrices.inputs_with_bias
 
+        # Where the curvature buffer holds `factor` of a layer of `matrices`.
+        def factor_of(matrices: LayerMatrices, factor: Factor) -> u32:
+            match factor:
+                Factor.OverNeurons: matrices.parts.left
+                Factor.OverInputs: matrices.parts.right
+
         # Where the curvature buffer holds the damped copy, and then the inverse, of `factor` of a layer of `matrices`.
         def inverse_of(matrices: LayerMatrices, factor: Factor) -> u32:
             match factor:

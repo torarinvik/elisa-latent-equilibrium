@@ -191,21 +191,14 @@ module Host:
         """
         What the Gauss-Newton step keeps on the device, each buffer zero
         until a trainer's first move needs it: the curvature buffer, which
-        `newton/newton_layout.elisa` lays out; the solver's buffer, where
-        a wide factor's Cholesky decomposition goes, `order` rows of
-        `order` values, and after it an identity matrix of as many rows,
-        which the solve of the inverse reads; the status the last
-        decomposition reports, a 32-bit integer, with a zero after it; and
-        a copy of the table of layers the last block call left, which the
-        step reads. A chunk's schedule takes the buffer the blocks read
-        their table from, so the step keeps a table of its own that a chunk
-        leaves as it was.
+        `newton/newton_layout.elisa` lays out, in shared storage, where the
+        host inverts the wide factors too; and a copy of the table of
+        layers the last block call left, which the step reads. A chunk's
+        schedule takes the buffer the blocks read their table from, so the
+        step keeps a table of its own that a chunk leaves as it was.
         """
         struct NewtonBuffers:
             curvature: mutable uintptr
-            solver: mutable uintptr
-            order: mutable u32
-            status: mutable uintptr
             table: mutable uintptr
 
         # What a call over many sequences keeps besides the block buffer, each zero until a trainer's first call that needs it: each sequence's samples' losses, sequence by sequence and network by network within one, and the number of each sample's example where the call gathers its sequences from kept examples.

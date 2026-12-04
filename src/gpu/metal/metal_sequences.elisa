@@ -14,14 +14,16 @@ inverts the factors. Such a buffer takes the step of the block whose
 factors the buffer before it inverted, the whole turn of every later block
 up to the next block that inverts them, with the probes the schedule draws
 at those blocks, and that block's credit, its probe where the schedule
-draws one, and the inversion of every network's damped factors. The host
-waits for each buffer and reads what the inversions reported. Where a
-report refuses a network's factors, a buffer of its own inverts them anew,
-covered, and where a report still refuses them the call stops before that
-block's step and says so, as on CUDA. So the host's work grows with the
-inversions, not with the sequences. A call over kept examples first
-gathers its sequences from them on the device, in a buffer of its own, as
-`metal_examples.elisa` says.
+draws one, and the device's share of the inversion of every network's
+damped factors. The host waits for each buffer, takes the rest of each
+inversion, as `metal_newton_inverse.elisa` says, and reads what the
+inversions reported. Where a report refuses a network's factors, they are
+inverted anew, covered, in command buffers of their own, and where a
+report still refuses them the call stops before that block's step and
+says so, as on CUDA. So the host's work grows with the inversions, not
+with the sequences. A call over kept examples first gathers its sequences
+from them on the device, in a buffer of its own, as `metal_examples.elisa`
+says.
 """
 include "./metal_newton_inverse.elisa"
 include "./metal_examples.elisa"
@@ -32,11 +34,6 @@ module SequenceTurns:
         struct Inversion:
             correction: f32
             block: u32
-
-        # Which inversion of a block's factors a buffer takes: every network's first, or anew, covered, each network's that the reports refused.
-        enum Attempt:
-            First
-            Anew
 
         """
         A block's whole turn where no inversion comes before its step: from
@@ -64,17 +61,22 @@ module SequenceTurns:
             probed: Commands::Buffer[Recording] =
                 held: Commands::Buffer[Recording] = Newton::taken(trainer, credited(trainer, move recording, turn, given), shared_of(trainer, turn), Newton::Move.Hold)
                 folded(trainer, move held, turn, schedule, probe.drawn) if probe.probing else move held
-            inverted(trainer, move probed, turn, given, inversion, Attempt.First)
+            inverted(trainer, move probed, turn, given, inversion)
 
-        """
-        Encodes the inversion of every network's damped factors, each under
-        its own damping, as `attempt` says: every network's, or, anew with
-        their diagonals raised by the cover `NewtonLayout::covered` names,
-        those that the reports the last inversion left refused.
-        """
-        def inverted(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion, attempt: Attempt) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        # Encodes the device's share of the first inversion of every network's damped factors, each under its own damping.
+        def inverted(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             for network in 0..<turn.sizes.networks |encoded: Commands::Buffer[Recording] = move recording| -> move encoded:
-                encoded <- Inverses::inverted(trainer, move encoded, attempted(inversion_of(trainer, turn, given, inversion, network), attempt)) if taken_by(trainer, inversion_of(trainer, turn, given, inversion, network), attempt) else move encoded
+                encoded <- Inverses::prepared(trainer, move encoded, inversion_of(trainer, turn, given, inversion, network))
+
+        # The rest of the first inversion of every network's damped factors, once the buffer `inverted` encoded it into has completed. One where every buffer of theirs ran, else zero with `message` saying why.
+        def finished(trainer: Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            for network in 0..<turn.sizes.networks |ran: i32 = 1, message| -> ran:
+                ran <- Inverses::finished(trainer, inversion_of(trainer, turn, given, inversion, network), message) if ran != 0 else ran
+
+        # Inverts anew, covered, the factors of every network whose reports refused them, a network at a time, each in command buffers of its own. One where every buffer ran, else zero with `message` saying why.
+        def anew(trainer: Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            for network in 0..<turn.sizes.networks |ran: i32 = 1, message| -> ran:
+                ran <- network_anew(trainer, inversion_of(trainer, turn, given, inversion, network), message) if ran != 0 else ran
 
         # Whether a report of a network's inversions, as the last inversion left them, refused its damped factors.
         def any_refused(trainer: Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion) -> bool can[Unsafe.PointerCast]:
@@ -122,17 +124,10 @@ module SequenceTurns:
         def encoded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, plan: BlockHost::Plan) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             Blocks::encode_block(trainer, move recording, plan, turn.sizes, SequenceMoves::call_of(turn, plan))
 
-        # Whether `attempt` inverts the factors `call` names: a first one always, one anew where the reports refused them.
-        def taken_by(trainer: Host::Trainer&, call: NewtonLayout::Call, attempt: Attempt) -> bool can[Unsafe.PointerCast]:
-            match attempt:
-                Attempt.First: true
-                Attempt.Anew: Inverses::judged(trainer, call) == NewtonLayout::Inversion.Refused
-
-        # The call that `attempt` inverts the factors under: `call`, or covered anew.
-        def attempted(call: NewtonLayout::Call, attempt: Attempt) -> NewtonLayout::Call:
-            match attempt:
-                Attempt.First: call
-                Attempt.Anew: NewtonLayout::covered(call)
+        # Inverts anew, covered, the factors of the network `call` names where its reports refused them. One where that ran or was not needed, else zero with `message` saying why.
+        def network_anew(trainer: Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return 1 if Inverses::judged(trainer, call) != NewtonLayout::Inversion.Refused
+            0 if Inverses::anew(trainer, call, message) == NewtonLayout::Inversion.Failed else 1
 
         # How many bytes `count` single-precision values take.
         def bytes_of(count: u32) -> usize:
@@ -167,16 +162,19 @@ module SequenceSegments:
 
         """
         One command buffer's share of the call from where `progress` stands,
-        and once it has run, the reports of its inversions read, and where
-        they refuse a network's factors, those inverted anew, covered, in a
-        buffer of their own and the reports read again.
+        and once it has run, the rest of its inversions taken and their
+        reports read, and where they refuse a network's factors, those
+        inverted anew, covered, in command buffers of their own and the
+        reports read again.
         """
         def taken(trainer: Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule, progress: Progress, message: mutable view[u8]) -> Progress can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             reach: Reach = reach_of(turn, schedule, progress)
             inversion: SequenceTurns::Inversion = SequenceTurns::Inversion{correction: SequenceMoves::correction(schedule, reach.probes), block: schedule.block}
             covered: i32 = |message|
-                ran: i32 = run(trainer, turn, given, schedule, reach, inversion, message)
-                anew(trainer, turn, given, inversion, message) if ran != 0 and reach.inverts and SequenceTurns::any_refused(trainer, turn, given, inversion) else ran
+                first: i32 = |message|
+                    ran: i32 = run(trainer, turn, given, schedule, reach, inversion, message)
+                    SequenceTurns::finished(trainer, turn, given, inversion, message) if ran != 0 and reach.inverts else ran
+                SequenceTurns::anew(trainer, turn, given, inversion, message) if first != 0 and reach.inverts and SequenceTurns::any_refused(trainer, turn, given, inversion) else first
             refused: bool = covered != 0 and reach.inverts and SequenceTurns::any_refused(trainer, turn, given, inversion)
             Progress{outcome: Sequences::Outcome{blocks: reach.stepped, probes: reach.probes, refused: 1 if refused else 0}, next: reach.stop, stepping: reach.inverts, status: covered}
 
@@ -218,16 +216,6 @@ module SequenceSegments:
             status: i32 = NewtonLaunch::outcome(&completed, "Metal sequence training failed", message)
             Commands::finished(move completed, status)
 
-        # Inverts anew, covered, the factors of every network whose reports refused them, in one command buffer, and waits for it. One where it ran, else zero with `message` saying why.
-        def anew(trainer: Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: SequenceTurns::Inversion, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            completed: Commands::Buffer[Completed] =
-                committed: Commands::Buffer[Committed] =
-                    recording: Commands::Buffer[Recording] = Commands::begin(trainer)
-                    Commands::commit(SequenceTurns::inverted(trainer, move recording, turn, given, inversion, SequenceTurns::Attempt.Anew))
-                Commands::wait(move committed)
-            status: i32 = NewtonLaunch::outcome(&completed, "the Metal Gauss-Newton inversion failed", message)
-            Commands::finished(move completed, status)
-
         # Encodes the work `reach` names, each block in an autorelease pool of its own, so that what Metal and Metal Performance Shaders hand out for one block is let go of before the next.
         def encoded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule, reach: Reach, inversion: SequenceTurns::Inversion) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             turns: Commands::Buffer[Recording] =
@@ -266,14 +254,14 @@ module SequenceRun:
     private:
         """
         Makes room for the call, stages its chunk and table, and, where the
-        call takes Gauss-Newton steps, makes room for the networks' matrices
-        and the solver's, which the staged table describes. False where the
-        device has no room.
+        call takes Gauss-Newton steps, makes room for the networks'
+        matrices, which the staged table describes. False where the device
+        has no room.
         """
         def prepared(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             return false if not room_made(trainer, layers, shape, turn)
             stage(trainer, layers, shape, turn, given)
-            schedule.probe_every == 0 or newton_reserved(trainer, turn, given, schedule)
+            schedule.probe_every == 0 or NewtonLaunch::reserve(trainer, SequenceTurns::shared_of(trainer, turn))
 
         # Makes the chunk buffer, the table, the block buffer, a span's scales and halves, and the sequences' loss buffer at least as long as the call needs. False where the device has no room.
         def room_made(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, turn: Sequences::Turn) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -289,10 +277,6 @@ module SequenceRun:
             _ = memcpy(Objc::call(trainer.newton.table, "contents"), Objc::call(trainer.schedule, "contents"), Blocks::table_bytes(shape, turn.plan))
             for network in 0..<turn.sizes.networks:
                 _ = memset(Objc::call(trainer.blocks, "contents") + BlockBuffer::losses(turn.sizes, network).usize() * size_of(f32), 0, turn.sizes.batch.usize() * size_of(f32))
-
-        # Makes the curvature buffer hold every network's matrices and the solver's buffers the widest diagonal block of a factor. False where the device has no room.
-        def newton_reserved(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            NewtonLaunch::reserve(trainer, SequenceTurns::shared_of(trainer, turn)) and Inverses::reserve_solver(trainer, SequenceTurns::inversion_of(trainer, turn, given, SequenceTurns::Inversion{correction: 1.0, block: schedule.block}, 0))
 
         """
         Hands out each block's mean squared failure for each network: its

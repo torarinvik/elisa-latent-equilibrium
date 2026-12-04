@@ -151,8 +151,7 @@ outcome of one that has not completed. Phase timing commits each timed
 piece in a buffer of its own and reads the pieces' times only once the
 chunk's buffer, committed after them all, has completed.
 
-Matrix products and the Gauss-Newton step's Cholesky decompositions and
-solves, which Metal Performance Shaders takes
+Matrix products, which Metal Performance Shaders takes
 ([`src/gpu/metal/metal_matrices.elisa`](../src/gpu/metal/metal_matrices.elisa)),
 and copies between buffers are encoded into the command buffer itself, and
 Metal stops the process if anything is encoded there while a compute
@@ -449,12 +448,15 @@ the sequences' own. Without Gauss-Newton steps every block goes into one
 command buffer, and the host waits once. With them a command buffer runs
 up to each inversion: the step of the block the buffer before it inverted
 for, the whole turn of every later block, probes included, and the credit,
-probe and inversions of the next block that inverts. The host
-waits for it, reads the reports, and where one refuses a network's
-factors it inverts them anew, covered, in a buffer of its own, before it
-stops or goes on as on CUDA. A call over kept examples first gathers its
-sequences from them in a buffer of its own, with the kernel CUDA and ROCm
-launch.
+probe and the device's share of the inversions of the next block that
+inverts. The host waits for it, inverts the wide factors on its CPU and
+mirrors every inverse in a buffer of its own, as [the Gauss-Newton
+notes](gauss_newton.md#inverting-the-factors) say, and reads the reports.
+Where one refuses a network's factors it inverts them anew, covered, the
+same way, in command buffers of their own, before it stops or goes on as
+on CUDA. A call over kept
+examples first gathers its sequences from them in a buffer of its own,
+with the kernel CUDA and ROCm launch.
 
 Every buffer Python hands the call arrives with its length, as a view,
 and the host checks each against the call before it reads any of them:

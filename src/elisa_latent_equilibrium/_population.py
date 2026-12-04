@@ -188,9 +188,9 @@ class GLEPopulation(PopulationFitting):
     def to_device(self, inputs, targets):
         """Inputs and targets packed once and kept on the population's device, as two DeviceChunks for train().
 
-        They take the shapes train() accepts. On CUDA and ROCm the chunk then
-        crosses to the device once rather than with every call; elsewhere it
-        is packed once. A chunk serves any population of this one's shape on
+        They take the shapes train() accepts. On CUDA, ROCm and Metal the
+        chunk is then copied to the device once rather than with every call;
+        elsewhere it is packed once. A chunk serves any population of this one's shape on
         the same device.
         """
         if isinstance(inputs, DeviceChunk) or isinstance(targets, DeviceChunk):
