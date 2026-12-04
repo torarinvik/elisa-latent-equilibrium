@@ -11,11 +11,12 @@ the end, so the host's work does not grow with the sequences. What this
 host shares with Metal's, from what a call is handed to which moves each
 block takes, lies in `blocks/sequence_plan.elisa`.
 
-A call with Gauss-Newton steps runs their moves between a block's phases
-on the device: the block's credit, the hold of its gradient, a probe every
-`probe_every` blocks folded into the factors, the inversion of every
-network's damped factors after the probes the schedule inverts after, the
-step's products, and the block's step. The host waits after an inversion
+A call with curvature steps runs their moves between a block's phases on
+the device: the block's credit, the hold of its gradient, a fold into the
+factors every `probe_every` blocks, of a probe's gradient for the
+Gauss-Newton matrix or of the block's own for the empirical Fisher, the
+inversion of every network's damped factors after the folds the schedule
+inverts after, the step's products, and the block's step. The host waits after an inversion
 to read what it reported: where a network's damped factor proved not
 positive definite, the call stops before that block's step and says so,
 and the caller inverts that network's factors on the host and goes on from
@@ -48,11 +49,11 @@ module SequenceBlocks:
                 status <- Driver::zero_async(Buffer::float_at(&trainer.workspace.blocks.values, BlockBuffer::losses(sizes, network)), sizes.batch.usize() * size_of(f32), trainer.stream) if status == 0
 
 """
-A block's Gauss-Newton moves. A resumed first block starts at its step;
-any other takes its credit and holds its gradient, draws a probe where the
-schedule says so, and inverts every network's damped factors where the
-schedule says so after a probe, or where the inverses are stale, before its
-step.
+A block's curvature moves. A resumed first block starts at its step; any
+other takes its credit and holds its gradient, folds a gradient into the
+factors where the schedule says so, and inverts every network's damped
+factors where the schedule says so after a fold, or where the inverses are
+stale, before its step.
 """
 module NewtonTurns:
     public:
@@ -76,11 +77,11 @@ module NewtonTurns:
             status <- Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Hold) if status == 0
             status
 
-        # A probe of the block's reverse on noise from the schedule's seed and the probes drawn so far, `drawn` of them with this one, folded into every network's factors.
+        # Every network's gradient folded into its factors: for the Gauss-Newton matrix a probe's, of the block's reverse on noise from the schedule's seed and the folds taken so far, `drawn` of them with this one; for the empirical Fisher the block's own, still on the tape.
         def probed(trainer: mutable Host::Trainer&, turn: Sequences::Turn, schedule: Sequences::Schedule, drawn: u32) -> i32 can[Unsafe.PointerCast]:
             status: mutable i32 =
                 probe: BlockHost::Plan = SequenceMoves::probe_plan(turn.plan, schedule, drawn)
-                BlockLaunch::block(trainer, probe, turn.sizes, SequenceMoves::call_of(turn, probe))
+                BlockLaunch::block(trainer, probe, turn.sizes, SequenceMoves::call_of(turn, probe)) if SequenceMoves::probes_run(schedule) else 0
             status <- Newton::take(trainer, turn.sizes.networks, turn.chunk.layer_count, Newton::Move.Fold(decay: schedule.decay, products: turn.plan.products, block: schedule.block)) if status == 0
             status
 

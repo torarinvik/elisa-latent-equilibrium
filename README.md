@@ -379,10 +379,14 @@ loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=
 # Gauss-Newton steps: each layer's step bounded, the curvature probed every fourth block.
 loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=0.05, eta=1.0,
                           optimizer="gauss_newton")
+# The same step with the empirical Fisher: the curvature from the training gradient itself, no probe.
+loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=0.05, eta=1.0,
+                          optimizer="empirical_fisher")
 ```
 
 [Block learning](docs/block_learning.md) describes every setting: the
-boundary, whitening and its band, the optimizers and the Gauss-Newton step.
+boundary, whitening and its band, the optimizers, the Gauss-Newton step
+and the empirical Fisher.
 
 A chunk longer than `block` is a run of blocks, each stepping in turn;
 the last may be shorter. The gains of the calibrated boundary stay with

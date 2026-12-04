@@ -13,13 +13,13 @@ block.
 | `boundary="calibrated"` | What later steps owe a block's last step is the error neurons' estimate, scaled by a gain per neuron that the next block's exact reverse fits. `forgetting` weighs earlier blocks down. `"zero"` leaves that credit out, which is truncated backpropagation through time. |
 | `whiten=`, `whiten_cut=` | Scales each frequency of a neuron's credit as GLE's error neurons would, without shifting it in time. `whiten=1.0` with `whiten_cut` at the layer's `tau_r` gives GLE's gain. |
 | `whiten_band=` | Smooths the credit with this time constant, forwards and backwards, so the whitening does not amplify what lies above the signal. |
-| `optimizer=` | `"sgd"` with `momentum=` and `nesterov=`, `"adam"`, or `"gauss_newton"`. |
-| `damping=`, `curvature_decay=`, `probe_every=` | For `"gauss_newton"`: each layer's gradient is divided by a Kronecker-factored Gauss-Newton matrix estimated from random probes of the block's reverse, one every `probe_every` blocks (4 by default), with running means that decay by `curvature_decay`, and damped by `damping` (0.01 by default), relative to the mean curvature. It needs NumPy. |
-| `trust=` | For `"gauss_newton"`: replays each block and keeps its step only where the block's loss is lower; the damping halves after a kept step, down to `damping_floor`, and quadruples after a refused one. Off by default, since the replay costs a forward pass per block. |
-| `damping_floor=`, `step_bound=` | For `"gauss_newton"`: the least damping, relative to the mean curvature (0.01 by default), and the largest root mean square of a layer's step before `eta` (0.005 by default; `None` for no bound). A few probes leave directions of little curvature poorly measured, and an unbounded step along them can throw a layer into saturation. With the bound met, `eta` times `step_bound` is how far a layer moves per block, so the two are set together for each task. |
-| `invert_every=` | For `"gauss_newton"`: inverts the damped factors after the first probe and after every `invert_every`th probe from it, counted across calls, and the steps between reuse the inverses taken last. Every probe still updates the factors, and a change of damping, as the trust region makes, inverts them at once. Inverting a wide layer's factors can cost as much as the rest of a block, so `invert_every=2` or more makes the step cheaper at the price of steering by a curvature that is up to `invert_every - 1` probes old. As with `curvature_block`, the first Gauss-Newton call's value holds for the network from then on. 1, the default, inverts after every probe. |
-| `curvature_block=` | For `"gauss_newton"`: a positive value reads each Kronecker factor as its diagonal blocks of about that many rows alone, as Distributed Shampoo does, so the inversion takes about the factor's rows times the block's rows squared in work instead of the rows cubed, and each probe's fold and each step's products a layer's weights times the block's rows instead of times the rows. A factor of `n` rows splits into `n // curvature_block` blocks, at least one and at most 16, of `n` divided by their count rows each, the last also taking the rows left over. Weights that the blocks set apart no longer share their curvature, so the step is cheaper but reads less of it; 0, the default, keeps every factor whole. Each factor keeps its diagonal blocks alone, zeroes elsewhere, and `learner.curvature` shows it so. |
-| `matrix_precision=` | `"half"` lets the matrix products of blocks that run as spans, on CUDA, ROCm and Metal, read their operands rounded to half precision and sum in single precision, so that the matrix library can take them on a GPU's half-precision matrix units. The forward pass's products also add back what rounding each layer's inputs left out, so the inputs reach every layer as closely as single precision keeps them; the weights, and the reverse's and the gradient's operands, are read rounded alone. `"plain_half"` reads the forward's inputs rounded alone too, as PyTorch's automatic mixed precision does, which halves the forward products' work. See [the backends' notes](backends.md#block-learning). With `optimizer="gauss_newton"` on CUDA and ROCm, the products that fold a probe into a wide layer's factors and those of its step read half-precision operands too, while the factors' inversion stays in single precision. Metal has no half-precision Gauss-Newton products yet, so it takes the fold and the step in single precision whatever the setting. The tapes, the scans along time and the step's bound stay in single precision. `"single"`, the default, keeps every product in single precision. The passes of blocks that run as wavefronts or a layer at a time take no matrix products, so the precision leaves those passes as they are, while Gauss-Newton's products on CUDA and ROCm take it whatever the passes. `run_blocks()` takes it too. |
+| `optimizer=` | `"sgd"` with `momentum=` and `nesterov=`, `"adam"`, `"gauss_newton"`, or `"empirical_fisher"`. |
+| `damping=`, `curvature_decay=`, `probe_every=` | For `"gauss_newton"`: each layer's gradient is divided by a Kronecker-factored Gauss-Newton matrix estimated from random probes of the block's reverse, one every `probe_every` blocks (4 by default), with running means that decay by `curvature_decay`, and damped by `damping` (0.01 by default), relative to the mean curvature. `"empirical_fisher"` takes the same step with the empirical Fisher in place of the Gauss-Newton matrix: every `probe_every` blocks its factors take in the block's own training gradient instead of a probe's, so no probe runs. Both need NumPy. |
+| `trust=` | For `"gauss_newton"` and `"empirical_fisher"`: replays each block and keeps its step only where the block's loss is lower; the damping halves after a kept step, down to `damping_floor`, and quadruples after a refused one. Off by default, since the replay costs a forward pass per block. |
+| `damping_floor=`, `step_bound=` | For `"gauss_newton"` and `"empirical_fisher"`: the least damping, relative to the mean curvature (0.01 by default), and the largest root mean square of a layer's step before `eta` (0.005 by default; `None` for no bound). A few probes leave directions of little curvature poorly measured, and an unbounded step along them can throw a layer into saturation. With the bound met, `eta` times `step_bound` is how far a layer moves per block, so the two are set together for each task. |
+| `invert_every=` | For `"gauss_newton"` and `"empirical_fisher"`: inverts the damped factors after the first fold of a gradient into them and after every `invert_every`th fold from it, counted across calls, and the steps between reuse the inverses taken last. Every probe still updates the factors, and a change of damping, as the trust region makes, inverts them at once. Inverting a wide layer's factors can cost as much as the rest of a block, so `invert_every=2` or more makes the step cheaper at the price of steering by a curvature that is up to `invert_every - 1` probes old. As with `curvature_block`, the first Gauss-Newton call's value holds for the network from then on. 1, the default, inverts after every probe. |
+| `curvature_block=` | For `"gauss_newton"` and `"empirical_fisher"`: a positive value reads each Kronecker factor as its diagonal blocks of about that many rows alone, as Distributed Shampoo does, so the inversion takes about the factor's rows times the block's rows squared in work instead of the rows cubed, and each probe's fold and each step's products a layer's weights times the block's rows instead of times the rows. A factor of `n` rows splits into `n // curvature_block` blocks, at least one and at most 16, of `n` divided by their count rows each, the last also taking the rows left over. Weights that the blocks set apart no longer share their curvature, so the step is cheaper but reads less of it; 0, the default, keeps every factor whole. Each factor keeps its diagonal blocks alone, zeroes elsewhere, and `learner.curvature` shows it so. |
+| `matrix_precision=` | `"half"` lets the matrix products of blocks that run as spans, on CUDA, ROCm and Metal, read their operands rounded to half precision and sum in single precision, so that the matrix library can take them on a GPU's half-precision matrix units. The forward pass's products also add back what rounding each layer's inputs left out, so the inputs reach every layer as closely as single precision keeps them; the weights, and the reverse's and the gradient's operands, are read rounded alone. `"plain_half"` reads the forward's inputs rounded alone too, as PyTorch's automatic mixed precision does, which halves the forward products' work. See [the backends' notes](backends.md#block-learning). With `optimizer="gauss_newton"` or `"empirical_fisher"` on CUDA and ROCm, the products that fold a gradient into a wide layer's factors and those of its step read half-precision operands too, while the factors' inversion stays in single precision. Metal has no half-precision Gauss-Newton products yet, so it takes the fold and the step in single precision whatever the setting. The tapes, the scans along time and the step's bound stay in single precision. `"single"`, the default, keeps every product in single precision. The passes of blocks that run as wavefronts or a layer at a time take no matrix products, so the precision leaves those passes as they are, while Gauss-Newton's products on CUDA and ROCm take it whatever the passes. `run_blocks()` takes it too. |
 
 ## Gauss-Newton steps
 
@@ -40,6 +40,32 @@ loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=
 A population keeps one curvature per network: each network probes with its
 own noise, and the trust region judges each network's step alone.
 
+## The empirical Fisher
+
+`optimizer="empirical_fisher"` divides each layer's gradient by a
+different curvature: the outer products of the training gradient itself,
+which is called the empirical Fisher. A Gauss-Newton probe reruns the
+block's reverse on random output errors to learn how the outputs move
+with the weights; the empirical Fisher skips that pass and folds the
+gradient the block has just taken, so a block that folds costs no more
+than one that does not. Everything else is as for `"gauss_newton"`: the
+same factors, damping, trust region, step bound, `curvature_block` and
+`invert_every`, with `probe_every` saying how many blocks apart the folds
+come. `probe_seed` does nothing, since there is no probe to draw noise
+for.
+
+```python
+loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=0.05, eta=1.0,
+                          optimizer="empirical_fisher")
+```
+
+The two curvatures measure different things. The Gauss-Newton matrix
+measures how strongly the outputs respond to each direction the weights
+could move in, whatever the targets; the empirical Fisher measures how
+strongly the training gradient has pointed along each direction, so it is
+large only where that gradient has been large. With whitening or the band,
+the empirical Fisher folds the shaped gradient, the same one it divides.
+
 `step_bound` bounds the root mean square of a layer's step per weight, and
 a step of that size moves a neuron's weighted input by about the bound
 times the root of the neuron's inputs. A bound that suits a network
@@ -47,7 +73,7 @@ therefore moves the neurons of a wider one further: when the layers grow
 `k` times wider, divide the bound by the root of `k`.
 
 On CUDA, ROCm and Metal the curvature and the step's products stay on the
-device while `damping_floor` is at least 0.001, and where `invert_every`
+device, for either curvature, while `damping_floor` is at least 0.001, and where `invert_every`
 or a change of damping calls for an inversion the device inverts the
 factors too; [the Gauss-Newton
 notes](gauss_newton.md) say how. Metal takes those products in single
@@ -151,11 +177,13 @@ loss = model.train_blocks(inputs, targets, block=90, dt=0.05, tau_m=0.05, tau_r=
 ```
 
 A pause says what has just happened in `kind`: `"gradient"` before the
-step; with Gauss-Newton steps also `"probe"`, after a probe's gradient and
-before the curvature takes it, and `"replay"`, after the trust region
-replayed the block. `block` counts the call's blocks from zero, `steps`
-is the block's length, `batch` its batch, and `networks` how many networks
-trained in it: one for a network, every network for a `GLEPopulation`.
+step; with curvature steps also `"replay"`, after the trust region
+replayed the block; and with `"gauss_newton"` also `"probe"`, after a
+probe's gradient and before the curvature takes it. `"empirical_fisher"`
+draws no probe: it folds the gradient the `"gradient"` pause saw. `block`
+counts the call's blocks from zero, `steps` is the block's length, `batch`
+its batch, and `networks` how many networks trained in it: one for a
+network, every network for a `GLEPopulation`.
 
 | Member | What it does |
 | --- | --- |

@@ -12,9 +12,9 @@ A call takes as few command buffers as its inversions allow: one where it
 takes no Gauss-Newton step, and otherwise one up to each block that
 inverts the factors. Such a buffer takes the step of the block whose
 factors the buffer before it inverted, the whole turn of every later block
-up to the next block that inverts them, with the probes the schedule draws
-at those blocks, and that block's credit, its probe where the schedule
-draws one, and the device's share of the inversion of every network's
+up to the next block that inverts them, with the folds the schedule takes
+at those blocks, and that block's credit, its fold where the schedule
+takes one, and the device's share of the inversion of every network's
 damped factors. The host waits for each buffer, takes the rest of each
 inversion, as `metal_newton_inverse.elisa` says, and reads what the
 inversions reported. Where a report refuses a network's factors, they are
@@ -53,8 +53,8 @@ module SequenceTurns:
         """
         The turn's block up to its step where its moves invert the factors
         before it: its credit with its losses kept and its gradient held,
-        a probe folded into the factors where `probing`, the `drawn`th of
-        every call so far, and the first inversion of every network's damped
+        a gradient folded into the factors where `probing`, the `drawn`th
+        fold of every call so far, and the first inversion of every network's damped
         factors.
         """
         def inverting(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule, probe: (probing: bool, drawn: u32), inversion: Inversion) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -94,7 +94,7 @@ module SequenceTurns:
             NewtonLayout::Call{..shared, network: network, damping: given.dampings[network.usize()], correction: inversion.correction, block: inversion.block}
 
     private:
-        # The Gauss-Newton moves of a block whose credit was taken and whose step no inversion comes before: the hold of its gradient, its probe folded into the factors where the schedule draws one, and its step.
+        # The curvature moves of a block whose credit was taken and whose step no inversion comes before: the hold of its gradient, a gradient folded into the factors where the schedule takes a fold, and its step.
         def moved(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, schedule: Sequences::Schedule) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires schedule.probe_every > 0 and schedule.invert_every > 0
             probed: Commands::Buffer[Recording] =
@@ -115,10 +115,12 @@ module SequenceTurns:
                 copied: Commands::Buffer[Between] = Commands::copy(move kept, trainer.blocks, bytes_of(BlockBuffer::losses(turn.sizes, network)), trainer.sequences.losses, bytes_of((turn.block * turn.sizes.networks + network) * turn.sizes.batch), bytes_of(turn.sizes.batch))
                 kept <- Commands::zero(move copied, trainer.blocks, BlockBuffer::losses(turn.sizes, network), turn.sizes.batch)
 
-        # A probe of the block's reverse on noise from the schedule's seed and `drawn` probes, folded into every network's factors.
+        # Every network's gradient folded into its factors: for the Gauss-Newton matrix a probe's, of the block's reverse on noise from the schedule's seed and `drawn` folds; for the empirical Fisher the block's own, still on the tape.
         def folded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, schedule: Sequences::Schedule, drawn: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            probe: BlockHost::Plan = SequenceMoves::probe_plan(turn.plan, schedule, drawn)
-            Newton::taken(trainer, encoded(trainer, move recording, turn, probe), shared_of(trainer, turn), Newton::Move.Fold(decay: schedule.decay, block: schedule.block))
+            gradient: Commands::Buffer[Recording] =
+                probe: BlockHost::Plan = SequenceMoves::probe_plan(turn.plan, schedule, drawn)
+                encoded(trainer, move recording, turn, probe) if SequenceMoves::probes_run(schedule) else move recording
+            Newton::taken(trainer, move gradient, shared_of(trainer, turn), Newton::Move.Fold(decay: schedule.decay, block: schedule.block))
 
         # The phases `plan` asks of the turn's block, under what a call of its own would tell the kernels of its first block.
         def encoded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, plan: BlockHost::Plan) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:

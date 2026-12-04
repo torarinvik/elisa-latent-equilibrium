@@ -108,12 +108,30 @@ class Sequences(unittest.TestCase):
     def test_gauss_newton_with_half_precision_products_steps_as_a_call_per_sequence_does(self):
         self.check_rule(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2, matrix_precision="half")
 
+    @unittest.skipUnless(HAS_NUMPY, "curvature steps need NumPy")
+    def test_the_empirical_fisher_folds_the_blocks_own_gradient_on_schedule(self):
+        """The block's own gradient makes factors of low rank at first, whose inverses under a small damping magnify
+        the rounding by which one call's products differ from a call per sequence's; a damping of .1 keeps that
+        within the places compared, while a fold out of schedule still moves the parameters far beyond them."""
+        for probe_every, invert_every in ((1, 1), (2, 1), (1, 2)):
+            self.check_rule(eta=[1.0, .8, .6, .4, .2], optimizer="empirical_fisher", damping=.1,
+                            probe_every=probe_every, invert_every=invert_every)
+
+    @unittest.skipUnless(HAS_NUMPY, "curvature steps need NumPy")
+    def test_the_device_refuses_a_curvature_it_does_not_know(self):
+        model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
+        inputs, targets = sequences_of(30, WIDTHS[0], .7), sequences_of(30, WIDTHS[-1], -.4)
+        with mock.patch.dict(_sequences._CURVATURES, empirical_fisher=7), \
+                self.assertRaisesRegex(RuntimeError, "known curvature"):
+            model.train_sequences(inputs, targets, eta=1.0, optimizer="empirical_fisher", **INTEGRATION)
+
     def test_the_device_takes_every_sequence_in_one_call(self):
         """Every backend with block kernels takes a first-order rule's sequences, and Gauss-Newton steps whose
         curvature it keeps, in one call of its own, so none falls back to a call per sequence."""
         rules = [dict(eta=.01, optimizer="adam"), dict(eta=SCHEDULE, matrix_precision="half")]
         rules += [dict(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2),
-                  dict(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=1, invert_every=2)] \
+                  dict(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=1, invert_every=2),
+                  dict(eta=[1.0, .8, .6, .4, .2], optimizer="empirical_fisher", probe_every=1)] \
             if HAS_NUMPY else []
         for options in rules:
             with self.subTest(**options), \
@@ -154,7 +172,8 @@ class Sequences(unittest.TestCase):
     def test_each_network_of_a_population_trains_as_it_would_alone(self):
         steps = STEP_COUNTS[0]
         for options in (dict(eta=.01, optimizer="adam"),
-                        dict(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2)):
+                        dict(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2),
+                        dict(eta=[1.0, .8, .6, .4, .2], optimizer="empirical_fisher", probe_every=2)):
             with self.subTest(**options):
                 losses, weights = population_trained(steps, True, **options)
                 self.assertEqual(len(losses), SEQUENCES)

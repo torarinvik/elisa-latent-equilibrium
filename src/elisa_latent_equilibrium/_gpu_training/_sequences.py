@@ -15,9 +15,8 @@ from ctypes import Structure, addressof, byref, c_float, c_uint, c_void_p, creat
 from numbers import Real
 
 from .._arguments import _finite_fp32, _step_parameters, _weight_keep
-from ._blocks import (_STEP, _borrowed, _bounds, _check_learns_blocks, _credit_phases, _curvature_block,
-                      _inversion_interval,
-                      _layer_shapes, _plan, _probe_interval, _settings)
+from ._blocks import (_CURVATURES, _STEP, _borrowed, _bounds, _check_learns_blocks, _credit_phases,
+                      _curvature_block, _inversion_interval, _layer_shapes, _plan, _probe_interval, _settings)
 from ._curvature import DevicePreconditioner
 from .._descent import _QUIET_ADAM, _descent, _wanted_moments
 from ._native import _View, _view
@@ -62,10 +61,10 @@ class Packed:
 
 
 class _Schedule(Structure):
-    """What a call's Gauss-Newton steps follow, as the backend's `Sequences::Schedule` lays it out."""
+    """What a call's curvature steps follow, as the backend's `Sequences::Schedule` lays it out."""
     _fields_ = [("probe_every", c_uint), ("blocks_before", c_uint), ("probes_before", c_uint), ("seed", c_uint),
                 ("decay", c_float), ("bound", c_float), ("stale", c_uint), ("resumes", c_uint), ("block", c_uint),
-                ("invert_every", c_uint)]
+                ("invert_every", c_uint), ("curvature", c_uint)]
 
 
 class _Outcome(Structure):
@@ -119,7 +118,7 @@ def train_source(model, source, steps, *, dt, tau_m, tau_r, eta, whiten, whiten_
     time = _Time(*integration[:4], _weight_keep(integration[3], weight_decay))
     settings = _settings(steps, "zero", 1.0, whiten, whiten_cut, whiten_band, integration[0], matrix_precision)
     chunk = (source, first.batch, steps * sequences, time)
-    if optimizer == "gauss_newton":
+    if optimizer in _CURVATURES:
         losses = _newton(model, chunk, settings, shares, options)
     else:
         descent = _descent(optimizer, momentum, nesterov, betas, epsilon, model._adam_steps)
@@ -201,18 +200,19 @@ def _rates(eta, sequences):
 
 
 def _in_one_call(model, optimizer, options):
-    """Whether the device takes every sequence in one call: its backend has the entry, and Gauss-Newton steps keep
+    """Whether the device takes every sequence in one call: its backend has the entry, and curvature steps keep
     their matrices on the device."""
     if not model._gpu.trains_sequences:
         return False
-    if optimizer != "gauss_newton":
+    if optimizer not in _CURVATURES:
         return True
     return isinstance(model._block_learner.preconditioner(_newton_settings(model, options)), DevicePreconditioner)
 
 
 def _newton_settings(model, options):
-    """What the learner's Gauss-Newton steps are made from, as `train_blocks` gives it."""
-    return {"damping": options["damping"], "curvature_decay": options["curvature_decay"], "trust": False,
+    """What the learner's curvature steps are made from, as `train_blocks` gives it."""
+    return {"curvature": options["optimizer"], "damping": options["damping"],
+            "curvature_decay": options["curvature_decay"], "trust": False,
             "seed": options["probe_seed"], "probe_every": _probe_interval(options["probe_every"]),
             "shapes": _layer_shapes(model), "curvature_block": _curvature_block(options["curvature_block"]),
             "invert_every": _inversion_interval(options["invert_every"]),
@@ -249,7 +249,7 @@ def _sequence_at(values, sequence, sequences, networks, shape):
 
 
 def _newton(model, chunk, settings, shares, options):
-    """The sequences with Gauss-Newton steps, on the device. Where an inversion is refused even when the device
+    """The sequences with curvature steps, on the device. Where an inversion is refused even when the device
     takes it anew with the diagonals raised, the host inverts that network's factors and the device goes on from
     the step it stopped before."""
     gpu, learner = model._gpu, model._block_learner
@@ -266,7 +266,8 @@ def _newton(model, chunk, settings, shares, options):
                              decay=options["curvature_decay"], bound=options["step_bound"] or 0.0,
                              stale=int(preconditioner.stale), resumes=resumes,
                              block=preconditioner.curvatures[0].block,
-                             invert_every=preconditioner.curvatures[0].invert_every)
+                             invert_every=preconditioner.curvatures[0].invert_every,
+                             curvature=_CURVATURES[options["optimizer"]])
         dampings = array("f", (each.damping for each in preconditioner.curvatures))
         rest = (source.rest(first), batch, (sequences - first) * length, time)
         found, outcome = _device_call(gpu, rest, plan, (shares[first:], schedule, dampings), (0.0, False, _QUIET_ADAM))

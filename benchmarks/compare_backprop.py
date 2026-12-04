@@ -18,6 +18,9 @@ The cases compared, each one weight update on a batch of sequences:
   from one inversion to the next is timed and divided by their count, and
   each Kronecker factor kept whole unless --curvature-block names the rows of
   its diagonal blocks;
+- library empirical Fisher: the same step with optimizer="empirical_fisher",
+  whose factors fold the update's own gradient where Gauss-Newton's fold a
+  probe's, so its folding updates run no probe;
 - library half and plain half: each of the two with matrix_precision="half",
   and with "plain_half", whose forward products read each layer's inputs
   rounded to half precision alone, as PyTorch's autocast does;
@@ -47,7 +50,8 @@ reported.
 The memory reported for PyTorch is its peak over its own cases. A library
 case reports the device memory its network holds after the case's warm-up,
 as `device_metrics` counts it. The library's cases share one network, so
-Gauss-Newton's figure adds its curvature to what Adam's took before it.
+Gauss-Newton's figure adds its curvature to what Adam's took before it,
+and the empirical Fisher's, which shares that curvature, is Gauss-Newton's.
 Where PyTorch's cases run out of device memory, that is reported instead of
 their times.
 """
@@ -118,7 +122,7 @@ class LibraryAdam:
 
 
 class LibraryGaussNewton(LibraryAdam):
-    rule = "Gauss-Newton"
+    rule, optimizer = "Gauss-Newton", "gauss_newton"
 
     def __init__(self, model, steps, matrix_precision, curvature=(4, 0, 1)):
         super().__init__(model, steps, matrix_precision)
@@ -130,11 +134,16 @@ class LibraryGaussNewton(LibraryAdam):
 
     def update(self, inputs, labels, targets):
         self.model.reset_state()
-        self.model.train_blocks(inputs, targets, block=self.steps, boundary="zero", optimizer="gauss_newton", eta=1.0,
+        self.model.train_blocks(inputs, targets, block=self.steps, boundary="zero", optimizer=self.optimizer, eta=1.0,
                                 trust=False, damping=0.01, damping_floor=0.01, step_bound=0.001,
                                 probe_every=self.probe_every, curvature_block=self.curvature_block,
                                 invert_every=self.invert_every,
                                 matrix_precision=self.matrix_precision, **TIME)
+
+
+class LibraryEmpiricalFisher(LibraryGaussNewton):
+    """The Gauss-Newton case's step with the empirical Fisher as its curvature."""
+    rule, optimizer = "empirical Fisher", "empirical_fisher"
 
 
 class TorchDevice:
@@ -252,11 +261,11 @@ def library_side(arguments, torch_device, width, batch, data):
     checkpoint = model.state_dict()
     # The library's cases share one network, whose buffers the widest networks fill the device with once; how long an
     # update takes does not depend on the values of the weights it starts from.
+    curvature = (arguments.probe_every, arguments.curvature_block, arguments.invert_every)
     cases = [case for precision in arguments.precisions
              for case in (LibraryAdam(model, arguments.steps, precision),
-                          LibraryGaussNewton(model, arguments.steps, precision,
-                                             (arguments.probe_every, arguments.curvature_block,
-                                              arguments.invert_every)))]
+                          LibraryGaussNewton(model, arguments.steps, precision, curvature),
+                          LibraryEmpiricalFisher(model, arguments.steps, precision, curvature))]
     return checkpoint, agreement, *timed(cases, data, arguments.rounds)
 
 

@@ -2,15 +2,16 @@
 What every host's training on many independent sequences in one call
 shares: what the caller hands a call and what the call hands back, the
 checks of the caller's buffers, the table of every sequence's layers with
-its share of the learning rate, and which Gauss-Newton moves each
-sequence's block takes, under which plan.
+its share of the learning rate, and which curvature moves each sequence's
+block takes, under which plan.
 
 The sequences lie one after another in one chunk, a block each, and every
-block starts from a fresh state. A probe comes every `probe_every` blocks,
-counted from the first block of the first call. The inverses are taken
-anew after the first probe and after every `invert_every`th probe from it,
-counted over every call, and before the first block's step where they are
-stale. The CUDA and ROCm host (`gpu_sequences.elisa`) and the Metal host
+block starts from a fresh state. A fold into the factors comes every
+`probe_every` blocks, counted from the first block of the first call: of a
+probe's gradient for the Gauss-Newton matrix, of the block's own for the
+empirical Fisher. The inverses are taken anew after the first fold and
+after every `invert_every`th fold from it, counted over every call, and
+before the first block's step where they are stale. The CUDA and ROCm host (`gpu_sequences.elisa`) and the Metal host
 (`metal/metal_sequences.elisa`) each run these moves on their device.
 """
 include "./block_host.elisa"
@@ -53,21 +54,33 @@ module Sequences:
             outcome: mutable Outcome
 
         """
-        What a call's Gauss-Newton steps follow; a `probe_every` of zero
-        asks for none. A probe comes every `probe_every` blocks, counted
-        from the first block of the first call: `blocks_before` blocks come
-        before this call's first block, and earlier calls drew
-        `probes_before` probes. Each probe
-        draws its noise from `seed` plus the probes drawn so far, this one
-        included, and its factors keep `decay` of themselves. A layer's step
-        is bounded to a root mean square of `bound`, zero for none. `stale`
-        says the inverses need taking before the first block's step even
-        without a probe, and `resumes` that the first block starts at its
-        step, an earlier call having taken its credit and its inverses. Each
-        factor is kept as diagonal blocks of about `block` rows, or whole
-        where that is zero. The inverses are taken anew after a probe whose
-        count of probes drawn before it `invert_every` divides; a schedule
-        that asks for probes asks for a positive `invert_every`.
+        Where a call's curvature comes from. The Gauss-Newton matrix comes
+        from probes: each is the block's reverse rerun on random unit output
+        errors, and its gradient's outer products estimate the matrix. The
+        empirical Fisher comes from the block's own training gradient, whose
+        outer products need no pass of their own.
+        """
+        const enum Curvature of u32:
+            GaussNewton = 0
+            EmpiricalFisher = 1
+
+        """
+        What a call's curvature steps follow; a `probe_every` of zero asks
+        for none. A fold into the factors comes every `probe_every` blocks,
+        counted from the first block of the first call: `blocks_before`
+        blocks come before this call's first block, and earlier calls took
+        `probes_before` folds. Each fold takes the gradient `curvature`
+        names; a probe draws its noise from `seed` plus the folds taken so
+        far, this one included. The factors keep `decay` of themselves at
+        each fold. A layer's step is bounded to a root mean square of
+        `bound`, zero for none. `stale` says the inverses need taking before
+        the first block's step even without a fold, and `resumes` that the
+        first block starts at its step, an earlier call having taken its
+        credit and its inverses. Each factor is kept as diagonal blocks of
+        about `block` rows, or whole where that is zero. The inverses are
+        taken anew after a fold whose count of folds taken before it
+        `invert_every` divides; a schedule that asks for folds asks for a
+        positive `invert_every`.
         """
         struct Schedule:
             probe_every: u32
@@ -80,6 +93,7 @@ module Sequences:
             resumes: u32
             block: u32
             invert_every: u32
+            curvature: Curvature
 
         # What a call came to: the blocks it took to their step, the probes it drew, and whether it stopped before the step of the block after those, where a network's damped factor proved not positive definite.
         struct Outcome:
@@ -108,12 +122,12 @@ module Sequences:
             weight_keep: f32
 
 """
-Which of its Gauss-Newton moves a block takes, and the plans and the
-calls its passes run under.
+Which of its curvature moves a block takes, and the plans and the calls
+its passes run under.
 """
 module SequenceMoves:
     public:
-        # Which of its moves a block takes: none before its step where it is the resumed first block; a probe; an inversion.
+        # Which of its moves a block takes: none before its step where it is the resumed first block; a fold into the factors; an inversion.
         struct Moves:
             resumed: bool
             probing: bool
@@ -140,6 +154,12 @@ module SequenceMoves:
         # The share of their final weight that the factors' running means have reached after `probes` probes of this call.
         def correction(schedule: Sequences::Schedule, probes: u32) -> f32:
             1.0 - power(schedule.decay, schedule.probes_before + probes)
+
+        # Whether the schedule's folds take a probe's gradient, which needs a pass of its own: the Gauss-Newton matrix's do; the empirical Fisher's take the block's own gradient, still on the tape.
+        def probes_run(schedule: Sequences::Schedule) -> bool:
+            match schedule.curvature:
+                Sequences::Curvature.GaussNewton: true
+                _: false
 
         # The plan of a probe of a block's reverse on noise from the schedule's seed and the probes drawn so far, `drawn` of them with this one.
         def probe_plan(plan: BlockHost::Plan, schedule: Sequences::Schedule, drawn: u32) -> BlockHost::Plan:
@@ -202,9 +222,17 @@ module SequenceChecks:
         def misfit(given: Sequences::Given, schedule: Sequences::Schedule, loss_count: usize, chunk: Layout::ChunkPlan, length: u32, state_count: u32) -> sview:
             requires length > 0
             return "a schedule with probes must invert the factors after a positive number of them" if schedule.probe_every != 0 and schedule.invert_every == 0
+            return "a schedule with probes must name a known curvature" if schedule.probe_every != 0 and not known(schedule.curvature)
             misfit_of(given, loss_count, chunk, (chunk.steps / length).usize(), state_count)
 
     private:
+        # Whether `curvature` is one of the curvatures a schedule names.
+        def known(curvature: Sequences::Curvature) -> bool:
+            match curvature:
+                Sequences::Curvature.GaussNewton: true
+                Sequences::Curvature.EmpiricalFisher: true
+                _: false
+
         # What is wrong with the buffers of a call of `blocks` sequences; empty where nothing is.
         def misfit_of(given: Sequences::Given, loss_count: usize, chunk: Layout::ChunkPlan, blocks: usize, state_count: u32) -> sview:
             return "each sequence needs its share of the learning rate" if given.shares.len != blocks

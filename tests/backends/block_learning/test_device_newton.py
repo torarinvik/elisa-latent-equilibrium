@@ -121,9 +121,11 @@ class DeviceNewton(unittest.TestCase):
     def test_the_device_steps_as_the_host_does(self):
         """Whole blocks and blocks with a short last one; bounded steps and free ones, the free ones damped
         until the loss falls; with the trust region, whose damping changes between probes, and without; inverting
-        after every probe and after fewer."""
+        after every probe and after fewer; and the empirical Fisher, which folds the block's own gradient."""
+        fisher = dict(optimizer="empirical_fisher")
         choices = ({}, dict(step_bound=None, eta=.02, damping=1.0), dict(step_bound=.002), dict(trust=True),
-                   dict(probe_every=1), dict(probe_every=1, invert_every=2), dict(trust=True, invert_every=3))
+                   dict(probe_every=1), dict(probe_every=1, invert_every=2), dict(trust=True, invert_every=3),
+                   fisher, dict(fisher, probe_every=1, invert_every=2), dict(fisher, trust=True))
         for block in (STEPS, 17):
             for options in choices:
                 with self.subTest(block=block, **options):

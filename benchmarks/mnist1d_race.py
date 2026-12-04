@@ -14,6 +14,9 @@ The network is that of benchmarks/compare_backprop.py. The arms:
   after every probe unless --invert-every says otherwise, each Kronecker
   factor whole unless --curvature-block names the rows of its diagonal
   blocks, its step bound 0.02 * sqrt(53 / width);
+- fisher: the newton arm's step and settings with the empirical Fisher as
+  its curvature, whose factors fold the update's own gradient where the
+  newton arm's fold a probe's;
 - adam: the library's whole-sequence credit with Adam;
 - torch: backpropagation through time in PyTorch with a fused Adam step,
   compiled, in half precision where --half is given, the gradient's norm
@@ -62,10 +65,14 @@ def batches(rng, count, batch):
 
 
 class LibraryArm:
-    """The library's whole-sequence rule: Gauss-Newton steps, or Adam."""
+    """The library's whole-sequence rule: curvature steps, the Gauss-Newton matrix's or the empirical Fisher's, or
+    Adam."""
+
+    # The optimizer of each arm that steps along a curvature.
+    CURVATURES = {"newton": "gauss_newton", "fisher": "empirical_fisher"}
 
     def __init__(self, arguments, seed, train, labels):
-        self.arguments, self.newton = arguments, arguments.arm == "newton"
+        self.arguments, self.curvature = arguments, self.CURVATURES.get(arguments.arm)
         self.model = build(arguments.width, arguments.depth, arguments.batch, arguments.device, seed)
         self.bound = 0.02 * sqrt(53 / arguments.width)
         # The network scores sequences in batches of its own size, from a fresh state each time.
@@ -78,8 +85,8 @@ class LibraryArm:
     def updates(self, batches, shares):
         """One update per batch, each with its share of the learning rate, in one call."""
         options = dict(matrix_precision=self.arguments.matrix_precision, **TIME)
-        if self.newton:
-            return self.model.train_examples(self.examples, np.stack(batches), optimizer="gauss_newton",
+        if self.curvature is not None:
+            return self.model.train_examples(self.examples, np.stack(batches), optimizer=self.curvature,
                                              eta=list(shares), damping=0.01, damping_floor=0.01,
                                              step_bound=self.bound, probe_every=self.arguments.probe_every,
                                              curvature_block=self.arguments.curvature_block,
@@ -180,7 +187,7 @@ def run(arguments, seed, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", required=True, help="the MNIST-1D pickle")
-    parser.add_argument("--arm", choices=("newton", "adam", "torch"), required=True)
+    parser.add_argument("--arm", choices=("newton", "fisher", "adam", "torch"), required=True)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--width", type=int, default=53)
     parser.add_argument("--depth", type=int, default=6)

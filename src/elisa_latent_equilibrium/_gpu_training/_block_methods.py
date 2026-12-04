@@ -58,6 +58,13 @@ class BlockMethods:
         One, the default, inverts after every probe. The curvature's
         settings are those of the first Gauss-Newton call.
 
+        optimizer="empirical_fisher" takes the same step with the same
+        settings, but its curvature is the empirical Fisher: each layer's
+        factors fold the outer products of the block's own training
+        gradient, every probe_every blocks, in place of a probe's. No probe
+        runs, so its blocks skip the probe's pass and probe_seed does
+        nothing.
+
         matrix_precision="half" lets the matrix products of blocks that run
         as spans on CUDA, ROCm and Metal read their operands rounded to half
         precision and sum their terms in single precision, so that the
@@ -74,18 +81,20 @@ class BlockMethods:
         every product in single precision. The passes of blocks that run as
         wavefronts or a layer at a time take no matrix products, so the
         precision leaves those passes as they are; with
-        optimizer="gauss_newton" on CUDA and ROCm, the products that fold a
-        probe into a wide layer's factors and those of its step read
+        optimizer="gauss_newton" or "empirical_fisher" on CUDA and ROCm, the
+        products that fold a gradient into a wide layer's factors and those
+        of its step read
         half-precision operands whatever the passes. Metal has no
         half-precision fold or step yet and keeps those in single precision.
 
         before_step, a function, is called with a BlockPause after each
         block's gradient is summed on the device and before the step moves
-        the parameters; with Gauss-Newton steps, also after each probe and
-        each replay of the trust region. It may read and replace the
-        gradient, what the calibrated boundary keeps, and the block's
-        losses, so that processes that each train on part of a batch can
-        add their gradients before any of them steps.
+        the parameters; with curvature steps, also after each replay of the
+        trust region, and with the Gauss-Newton matrix after each probe.
+        The empirical Fisher folds the gradient the first pause saw. It may
+        read and replace the gradient, what the calibrated boundary keeps,
+        and the block's losses, so that processes that each train on part
+        of a batch can add their gradients before any of them steps.
 
         first_sample and whole_batch say that this batch is the samples from
         first_sample on of a larger batch of whole_batch samples, split

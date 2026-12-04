@@ -17,6 +17,8 @@ _Matrix = Iterable[float] | Sequence[Sequence[float]] | Buffer
 _Initialization = Literal["glorot", "he", "uniform"]
 _Activation = Literal["linear", "tanh", "logistic", "relu", "softmax", "leaky_relu", "elu", "softplus"]
 _Optimizer = Literal["sgd", "adam"]
+# Block learning also takes the curvature steps: the Gauss-Newton matrix, or the empirical Fisher.
+_BlockOptimizer = Literal["sgd", "adam", "gauss_newton", "empirical_fisher"]
 
 class DenseGLE:
     batch: int
@@ -185,7 +187,7 @@ class MultilayerGLE:
                      block: int, dt: float, tau_m: float, tau_r: float, eta: float,
                      boundary: Literal["zero", "calibrated"] = "calibrated", forgetting: float = 0.99,
                      whiten: float = 0.0, whiten_cut: float | None = None, whiten_band: float = 0.0,
-                     weight_decay: float = 0.0, optimizer: Literal["sgd", "adam", "gauss_newton"] = "sgd",
+                     weight_decay: float = 0.0, optimizer: _BlockOptimizer = "sgd",
                      momentum: float = 0.0, nesterov: bool = False, betas: tuple[float, float] | None = None,
                      epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
                      trust: bool = False, probe_seed: SupportsIndex = 0, probe_every: int = 4,
@@ -201,7 +203,7 @@ class MultilayerGLE:
                         targets: Iterable[Iterable[_Matrix] | Buffer] | Buffer, *,
                         dt: float, tau_m: float, tau_r: float, eta: float | Iterable[float],
                         whiten: float = 0.0, whiten_cut: float | None = None, whiten_band: float = 0.0,
-                        weight_decay: float = 0.0, optimizer: Literal["sgd", "adam", "gauss_newton"] = "sgd",
+                        weight_decay: float = 0.0, optimizer: _BlockOptimizer = "sgd",
                         momentum: float = 0.0, nesterov: bool = False, betas: tuple[float, float] | None = None,
                         epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
                         probe_seed: SupportsIndex = 0, probe_every: int = 4, damping_floor: float = 0.01,
@@ -213,7 +215,7 @@ class MultilayerGLE:
     def train_examples(self, examples: DeviceExamples, batches: Iterable[Iterable[SupportsIndex]] | Buffer, *,
                        dt: float, tau_m: float, tau_r: float, eta: float | Iterable[float],
                        whiten: float = 0.0, whiten_cut: float | None = None, whiten_band: float = 0.0,
-                       weight_decay: float = 0.0, optimizer: Literal["sgd", "adam", "gauss_newton"] = "sgd",
+                       weight_decay: float = 0.0, optimizer: _BlockOptimizer = "sgd",
                        momentum: float = 0.0, nesterov: bool = False, betas: tuple[float, float] | None = None,
                        epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
                        probe_seed: SupportsIndex = 0, probe_every: int = 4, damping_floor: float = 0.01,
@@ -306,7 +308,7 @@ class GLEPopulation(PopulationFitting):
                      block: int, dt: float, tau_m: float, tau_r: float, eta: float,
                      boundary: Literal["zero", "calibrated"] = "calibrated", forgetting: float = 0.99,
                      whiten: float = 0.0, whiten_cut: float | None = None, whiten_band: float = 0.0,
-                     weight_decay: float = 0.0, optimizer: Literal["sgd", "adam", "gauss_newton"] = "sgd",
+                     weight_decay: float = 0.0, optimizer: _BlockOptimizer = "sgd",
                      momentum: float = 0.0, nesterov: bool = False, betas: tuple[float, float] | None = None,
                      epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
                      trust: bool = False, probe_seed: SupportsIndex = 0, probe_every: int = 4,
@@ -319,7 +321,7 @@ class GLEPopulation(PopulationFitting):
                         targets: Iterable[Iterable[Iterable[_Matrix] | Buffer] | Buffer] | Buffer, *,
                         dt: float, tau_m: float, tau_r: float, eta: float | Iterable[float],
                         whiten: float = 0.0, whiten_cut: float | None = None, whiten_band: float = 0.0,
-                        weight_decay: float = 0.0, optimizer: Literal["sgd", "adam", "gauss_newton"] = "sgd",
+                        weight_decay: float = 0.0, optimizer: _BlockOptimizer = "sgd",
                         momentum: float = 0.0, nesterov: bool = False, betas: tuple[float, float] | None = None,
                         epsilon: float | None = None, damping: float = 0.01, curvature_decay: float = 0.95,
                         probe_seed: SupportsIndex = 0, probe_every: int = 4, damping_floor: float = 0.01,

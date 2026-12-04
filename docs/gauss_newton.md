@@ -3,7 +3,9 @@
 `train_blocks(optimizer="gauss_newton")` divides each layer's gradient by
 a Kronecker-factored Gauss-Newton matrix, which random probes of the
 block's reverse estimate ([Block learning](block_learning.md#gauss-newton-steps)
-describes the settings). These notes say where each GPU backend keeps that
+describes the settings). `optimizer="empirical_fisher"` takes the same
+step with the empirical Fisher, whose factors fold the block's own
+gradient instead of a probe's, as [below](#the-empirical-fisher) says. These notes say where each GPU backend keeps that
 curvature and how it takes the step; [the backends'
 notes](backends.md#block-learning) describe the block learning around it.
 
@@ -15,6 +17,18 @@ a network probes in a population as it would alone and the same way
 whatever else the buffer holds. The trust region replays every network's
 block at once and keeps or refuses each network's step by that network's
 own loss.
+
+## The empirical Fisher
+
+The empirical Fisher takes the same moves as the Gauss-Newton step but
+runs no probe. A block's moves start by holding its gradient: a kernel
+copies it from the block buffer to the curvature buffer, where the step
+reads it, and leaves the block buffer's gradient as it was. The fold then
+reads the block buffer as it would after a probe, and there it finds the
+block's own gradient. So a fold of the empirical Fisher is a fold of the
+gradient the step divides, and the probe's pass over the block is skipped.
+In a call over many sequences the schedule names the curvature, and the
+device skips that pass the same way.
 
 ## Where the curvature lives
 

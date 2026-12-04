@@ -122,6 +122,13 @@ class BlockPauses(unittest.TestCase):
         trained(lambda pause: kinds.append(pause.kind), eta=1.0, optimizer="gauss_newton", probe_every=1, trust=True)
         self.assertEqual(kinds, ["gradient", "probe", "replay"] * 3)
 
+    def test_the_empirical_fisher_pauses_after_the_gradient_and_the_replay_alone(self):
+        """It draws no probe: it folds the gradient the first pause saw."""
+        kinds = []
+        trained(lambda pause: kinds.append(pause.kind), eta=1.0, optimizer="empirical_fisher", probe_every=1,
+                trust=True)
+        self.assertEqual(kinds, ["gradient", "replay"] * 3)
+
     def test_a_pause_is_checked(self):
         with self.assertRaises(TypeError):
             trained("not a function")
