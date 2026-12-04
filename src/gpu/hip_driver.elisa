@@ -7,6 +7,7 @@ Streams, events, modules, kernels and device addresses are all
 pointer-sized values in C, so they are `uintptr` here. Every call returns
 zero on success.
 """
+include "./newton/hip_inverse.elisa"
 
 extern hipInit(flags: u32) -> i32
 extern hipGetErrorString(status: i32) -> uintptr
@@ -68,22 +69,6 @@ extern hipblasGemmStridedBatchedEx(handle: uintptr, left_operation: i32, right_o
 extern rocblas_create_handle(handle: mutable uintptr&) -> i32
 extern rocblas_destroy_handle(handle: uintptr) -> i32
 extern rocblas_set_stream(handle: uintptr, stream: uintptr) -> i32
-extern rocblas_get_stream(handle: uintptr, stream: mutable uintptr&) -> i32
-# Whether the calls below read their `scale` and `keep` from host or device memory.
-extern rocblas_set_pointer_mode(handle: uintptr, mode: i32) -> i32
-# Copies `count` single-precision device values, each `source_step` values after the one before, to places `destination_step` values apart.
-extern rocblas_scopy(handle: uintptr, count: i32, source: uintptr, source_step: i32, destination: uintptr, destination_step: i32) -> i32
-# Solves A X = scale * B for `count` triangular, column-major device matrices A of `rows` rows: matrix `m`'s B, of `columns` columns and `m * solutions_apart` values after `solutions`, is replaced by its X.
-extern rocblas_strsm_strided_batched(handle: uintptr, side: i32, triangle: i32, operation: i32, diagonal: i32, rows: i32, columns: i32, scale: uintptr, matrices: uintptr, stride: i32, apart: i64, solutions: uintptr, solutions_stride: i32, solutions_apart: i64, count: i32) -> i32
-# As hipBLAS's multiply of `count` products at once, on the solver's handle.
-extern rocblas_sgemm_strided_batched(handle: uintptr, left_operation: i32, right_operation: i32, rows: i32, columns: i32, inner: i32, scale: uintptr, left: uintptr, left_stride: i32, left_apart: i64, right: uintptr, right_stride: i32, right_apart: i64, keep: uintptr, result: uintptr, result_stride: i32, result_apart: i64, count: i32) -> i32
-# Between the two, a call of the solver only has the handle note how many bytes of device memory it would work in; `bytes` is the most any call noted.
-extern rocblas_start_device_memory_size_query(handle: uintptr) -> i32
-extern rocblas_stop_device_memory_size_query(handle: uintptr, bytes: mutable usize&) -> i32
-# Has the solver work in the caller's `bytes` bytes of device memory at `address`, where it would else allocate its own in every call.
-extern rocblas_set_workspace(handle: uintptr, address: uintptr, bytes: usize) -> i32
-# The Cholesky decompositions of `count` symmetric positive-definite, column-major device matrices of `size` rows in one triangle, matrix `m` starting `m * apart` values after `matrices`. `reports` is the device address of `count` 32-bit integers, a matrix's zero after a success.
-extern rocsolver_spotrf_strided_batched(handle: uintptr, triangle: i32, size: i32, matrices: uintptr, stride: i32, apart: i64, reports: uintptr, count: i32) -> i32
 
 module Driver:
     public:
@@ -257,47 +242,27 @@ module Driver:
         def destroy_solver(handle: uintptr) -> i32:
             rocblas_destroy_handle(handle)
 
-        """
-        Leaves in `bytes` how many bytes of device memory `invert_alike`
-        works in for the matrices `alike` describes, the first at device
-        address `first`. The solver is asked for their decompositions and
-        the decompositions' inverses while its handle only notes how much
-        device memory each would work in, so no matrix is read and no report
-        written; the room that holds those inverses comes on top.
-        """
+        # Leaves in `bytes` how many bytes of device memory `invert_alike` works in for the matrices `alike` describes, the first at device address `first`; no matrix is read and no report written.
         def inversion_work(handle: uintptr, alike: Alike, first: uintptr, bytes: mutable usize&) -> i32:
             requires alike.count > 0
-            asked: i32 =
-                started: i32 = rocblas_start_device_memory_size_query(handle)
-                asked_for_work(handle, alike, first) if started == 0 else started
-            stopped: i32 = rocblas_stop_device_memory_size_query(handle, bytes)
-            bytes[0] <- bytes[0] + triangles_room(alike)
-            asked if asked != 0 else stopped
+            HipInversion::work(handle, matrices_of(alike, first), bytes)
 
         """
         Replaces each of the symmetric positive-definite, column-major device
         matrices `alike` describes, the first at `first`, by its inverse, at
-        least in the lower triangle. Three calls take all the matrices, on
-        the solver of lane `first_lane`, counted round the lanes, and in that
-        lane's share of `work`: the solver takes their Cholesky
-        decompositions L; a solve of L W = I inverts those, in room at the
-        end of the lane's work; and a product writes each inverse, W
-        transposed times W, where its matrix lay. That takes less time than
-        the solver's own inversion of one matrix after another.
-        `decompositions` and `inversions` are the device addresses of a
-        32-bit integer for each matrix, zero after a success. Each lane's
-        share of `work` holds at least the bytes that `inversion_work`
-        leaves for the matrices.
+        least in the lower triangle, on the solver of lane `first_lane`,
+        counted round the lanes, and in that lane's share of `work`. The
+        solver decomposes matrices of fewer than 2,048 rows whole and
+        larger ones in diagonal blocks, with matrix products between them, as
+        `newton/hip_inverse.elisa` tells. `decompositions` and `inversions` are
+        the device addresses of a 32-bit value for each matrix, zero after
+        a success. Each lane's share of `work` holds at least the bytes
+        that `inversion_work` leaves for the matrices.
         """
         def invert_alike(solvers: uintptr[SOLVER_LANES], first_lane: u32, work: SolverWork, alike: Alike, first: uintptr, decompositions: uintptr, inversions: uintptr) -> i32:
             requires alike.count > 0
             lane: u32 = first_lane % SOLVER_LANES
-            share: uintptr = work.address + lane.usize() * work.each
-            solver_room: usize = work.each - triangles_room(alike)
-            decomposed: i32 =
-                lent: i32 = rocblas_set_workspace(solvers[lane], share, solver_room)
-                rocsolver_spotrf_strided_batched(solvers[lane], Triangle::LOWER, alike.size, first, alike.stride, alike.apart, decompositions, alike.count) if lent == 0 else lent
-            inverted(solvers[lane], alike, first, share + solver_room, inversions) if decomposed == 0 else decomposed
+            HipInversion::inverted(solvers[lane], matrices_of(alike, first), work.address + lane.usize() * work.each, work.each, HipInversion::Reports{decompositions: decompositions, inversions: inversions})
 
         """
         result <- scale * left * right + keep * result, on column-major device
@@ -338,89 +303,9 @@ module Driver:
             multiplied if multiplied != 0 else restored
 
     private:
-        # What the solver answers while its handle only notes the work a call takes: that the noted size grew, or that it stayed. `FAILED` is the matrix library's number for a failure of its own, given where the solver answered otherwise.
-        const module WorkQuery:
-            INCREASED: i32 = 9
-            UNCHANGED: i32 = 10
-            FAILED: i32 = 6
-
-        # Whether the solver's answer `status` says the handle noted a call's work.
-        def noted(status: i32) -> bool:
-            status == WorkQuery::INCREASED or status == WorkQuery::UNCHANGED
-
-        # Asks for the decompositions and one inversion of the matrices `alike` describes while the handle only notes their work; zero where it noted both.
-        def asked_for_work(handle: uintptr, alike: Alike, first: uintptr) -> i32:
-            decomposed: i32 = rocsolver_spotrf_strided_batched(handle, Triangle::LOWER, alike.size, first, alike.stride, alike.apart, first, alike.count)
-            0 if noted(decomposed) and noted(asked_for_solve(handle, alike, first)) else WorkQuery::FAILED
-
-        # Asks for the solve that inverts the decompositions while the handle only notes its work. The scale is named as device memory, as in the solve itself: the matrix library reads a host scale when it is called, also when it only notes the work.
-        def asked_for_solve(handle: uintptr, alike: Alike, first: uintptr) -> i32:
-            asked: i32 =
-                status: i32 = rocblas_set_pointer_mode(handle, PointerMode::DEVICE)
-                rocblas_strsm_strided_batched(handle, Triangular::LEFT, Triangle::LOWER, Operation.Keep.i32(), Triangular::NOT_UNIT, alike.size, alike.size, first, first, alike.stride, alike.apart, first, alike.size, matrix_values(alike), alike.count) if status == 0 else WorkQuery::FAILED
-            restored: i32 = rocblas_set_pointer_mode(handle, PointerMode::HOST)
-            asked if restored == 0 else WorkQuery::FAILED
-
-        # The values of one of the matrices `alike` describes.
-        def matrix_values(alike: Alike) -> i64:
-            alike.size.i64() * alike.size.i64()
-
-        # The bytes of one of the matrices `alike` describes.
-        def matrix_bytes(alike: Alike) -> usize:
-            matrix_values(alike).usize() * size_of(f32)
-
-        # The bytes at the end of a lane's work that hold the decompositions' inverses: a row of ones, a zero, then a matrix for each, an identity until the solve replaces it.
-        def triangles_room(alike: Alike) -> usize:
-            (alike.size.usize() + 1) * size_of(f32) + alike.count.usize() * matrix_bytes(alike)
-
-        # Replaces the decomposed matrices `alike` describes by their inverses, the decompositions' inverses taken in the room at `room`, on the solver's stream, and reports every inversion a success: neither the solve nor the product has a failure of its own.
-        def inverted(handle: uintptr, alike: Alike, first: uintptr, room: uintptr, inversions: uintptr) -> i32:
-            stream: mutable uintptr = 0
-            multiplied: i32 =
-                written: i32 =
-                    found: i32 = rocblas_get_stream(handle, &stream)
-                    identities_written(handle, stream, alike, room) if found == 0 else found
-                multiplied_from_room(handle, alike, first, room) if written == 0 else written
-            hipMemsetD8Async(inversions, 0, alike.count.usize() * size_of(i32), stream) if multiplied == 0 else multiplied
-
-        # Fills the room at `room`: a row of ones and a zero, then an identity matrix for each matrix, zeros with the row of ones copied onto the diagonal.
-        def identities_written(handle: uintptr, stream: uintptr, alike: Alike, room: uintptr) -> i32:
-            cleared: i32 =
-                emptied: i32 = hipMemsetD8Async(room, 0, triangles_room(alike), stream)
-                hipMemsetD32Async(room, Bits::ONE, alike.size.usize(), stream) if emptied == 0 else emptied
-            for matrix in 0..<alike.count.usize() |status: i32 = cleared| -> status:
-                status <- rocblas_scopy(handle, alike.size, room, 1, triangles_at(alike, room) + matrix * matrix_bytes(alike), alike.size + 1) if status == 0
-
-        # The device address of the first matrix in the room at `room`, after its row of ones and its zero.
-        def triangles_at(alike: Alike, room: uintptr) -> uintptr:
-            room + (alike.size.usize() + 1) * size_of(f32)
-
-        # The solve and the product, their scale of one and keep of zero read from the room, which is device memory; the solver's handle reads such numbers from host memory again afterwards.
-        def multiplied_from_room(handle: uintptr, alike: Alike, first: uintptr, room: uintptr) -> i32:
-            multiplied: i32 =
-                status: i32 = rocblas_set_pointer_mode(handle, PointerMode::DEVICE)
-                solved_and_multiplied(handle, alike, first, room) if status == 0 else status
-            restored: i32 = rocblas_set_pointer_mode(handle, PointerMode::HOST)
-            multiplied if multiplied != 0 else restored
-
-        # Solves L W = I for every decomposition L, over the identities in the room, then writes W transposed times W where each L lay.
-        def solved_and_multiplied(handle: uintptr, alike: Alike, first: uintptr, room: uintptr) -> i32:
-            zero: uintptr = room + alike.size.usize() * size_of(f32)
-            solved: i32 = rocblas_strsm_strided_batched(handle, Triangular::LEFT, Triangle::LOWER, Operation.Keep.i32(), Triangular::NOT_UNIT, alike.size, alike.size, room, first, alike.stride, alike.apart, triangles_at(alike, room), alike.size, matrix_values(alike), alike.count)
-            rocblas_sgemm_strided_batched(handle, Operation.Transpose.i32(), Operation.Keep.i32(), alike.size, alike.size, alike.size, room, triangles_at(alike, room), alike.size, matrix_values(alike), triangles_at(alike, room), alike.size, matrix_values(alike), zero, first, alike.stride, alike.apart, alike.count) if solved == 0 else solved
-
-        # The matrix library's numbers for a triangular solve with the matrix on the left of the unknown, and for a triangular matrix whose diagonal is stored.
-        const module Triangular:
-            LEFT: i32 = 141
-            NOT_UNIT: i32 = 131
-
-        # The bits of a single-precision one.
-        const module Bits:
-            ONE: i32 = 1065353216
-
-        # The solver's name for a matrix's lower triangle.
-        const module Triangle:
-            LOWER: i32 = 122
+        # The matrices `alike` describes, the first at device address `first`, as the inversion takes them.
+        def matrices_of(alike: Alike, first: uintptr) -> HipInversion::Matrices:
+            HipInversion::Matrices{first: first, size: alike.size, stride: alike.stride, apart: alike.apart, count: alike.count}
 
         # hipBLAS's numbers for a matrix of single-precision values and of half-precision ones.
         const module DataType:
@@ -432,7 +317,7 @@ module Driver:
             SINGLE: i32 = 2
             DEFAULT_ALGORITHM: i32 = 160
 
-        # hipBLAS's numbers, and the solver's matrix library's, for a multiply's scale and keep read from host memory and from device memory.
+        # hipBLAS's numbers for a multiply's scale and keep read from host memory and from device memory.
         const module PointerMode:
             HOST: i32 = 0
             DEVICE: i32 = 1

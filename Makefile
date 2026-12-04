@@ -87,7 +87,7 @@ ROCM_LINKER ?= $(firstword $(wildcard $(ROCM_PATH)/llvm/bin/ld.lld) ld.lld)
 .PHONY: rocm
 rocm: src/elisa_latent_equilibrium/_rocm.so src/elisa_latent_equilibrium/_rocm_kernels.hsaco src/elisa_latent_equilibrium/_rocm_block_kernels.hsaco
 
-build/rocm_host.o: src/gpu/rocm.elisa src/gpu/hip_driver.elisa $(GPU_HOST_SOURCES)
+build/rocm_host.o: src/gpu/rocm.elisa src/gpu/hip_driver.elisa src/gpu/newton/hip_inverse.elisa $(GPU_HOST_SOURCES)
 	mkdir -p build
 	ELISA_STAGE1_PIC=1 "$(ELISAC)" -Wnever-leak=strict -O2 -emit obj -o "$@" "$<"
 

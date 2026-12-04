@@ -527,7 +527,9 @@ kernels. The host
 through a `Driver` module: the CUDA driver API, cuBLAS and cuSOLVER
 ([`src/gpu/cuda_driver.elisa`](../src/gpu/cuda_driver.elisa)) for NVIDIA
 GPUs, HIP, hipBLAS and rocSOLVER
-([`src/gpu/hip_driver.elisa`](../src/gpu/hip_driver.elisa)) for AMD GPUs.
+([`src/gpu/hip_driver.elisa`](../src/gpu/hip_driver.elisa), with the
+inversions in [`src/gpu/newton/hip_inverse.elisa`](../src/gpu/newton/hip_inverse.elisa))
+for AMD GPUs.
 [`src/gpu/cuda.elisa`](../src/gpu/cuda.elisa) and
 [`src/gpu/rocm.elisa`](../src/gpu/rocm.elisa) each pair one driver with
 the host.

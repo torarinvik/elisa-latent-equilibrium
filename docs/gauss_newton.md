@@ -112,11 +112,25 @@ apart, so such a run's factors are taken in one call.
   trainer's stream waits for all of them before the inverses are used. A
   round of the solvers' streams has a type of its own that keeps this
   order ([`src/gpu/newton/newton_lanes.elisa`](../src/gpu/newton/newton_lanes.elisa)).
-- On ROCm three calls take a whole run: the solver decomposes every
-  factor into a triangle L, one triangular solve of L W = I inverts every
-  triangle, and one batched product writes each inverse, W transposed
-  times W, where its factor lay, which takes less time than the solver's
-  own inversion of one factor after another.
+- On ROCm every call takes a whole run
+  ([`src/gpu/newton/hip_inverse.elisa`](../src/gpu/newton/hip_inverse.elisa)). For
+  factors of fewer than 2,048 rows there are three: the solver decomposes
+  every factor into a triangle L, one triangular solve of L W = I inverts
+  every triangle, and one batched product writes each inverse, W
+  transposed times W, where its factor lay, which takes less time than
+  the solver's own inversion of one factor after another. A larger
+  factor is taken in diagonal blocks of 512 rows, the last with the rows
+  left over, because the GPU takes matrix products faster than the
+  solver's decomposition of a large matrix. The solver decomposes one
+  diagonal block; a triangular solve gives L's columns below it; a product
+  takes those columns' share off the factor to their right, which leaves
+  the next block ready. W then takes a solve for each block, over L's rows
+  from that block down, and the inverse a product for each block, over
+  W's rows from that block down, since W holds zeros above its diagonal.
+  The arithmetic is that of the whole decomposition, taken in another
+  order; narrower factors stay whole because blocks save them little
+  time. Each block's decomposition reports on its own, and the factor's
+  report is the sum of its blocks', zero only where all succeeded.
 - On Metal, Metal Performance Shaders takes each larger factor where it
   lies, one at a time ([`src/gpu/metal/metal_newton_inverse.elisa`](../src/gpu/metal/metal_newton_inverse.elisa)):
   its Cholesky decomposition into a buffer of the solver's own, then a

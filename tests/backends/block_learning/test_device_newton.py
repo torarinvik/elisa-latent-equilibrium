@@ -17,6 +17,9 @@ WIDE_WIDTHS = (2, 140, 3)
 # sizes, so one call of the solver decomposes both layers' factors, beside the calls for the first
 # layer's and the last one's.
 SOLVED_WIDTHS = (2, 260, 260, 260, 3)
+# Hidden layers whose factors, of 2,050 and 2,051 rows, the ROCm driver decomposes in four diagonal blocks, three
+# of 512 rows (BLOCK in newton/hip_inverse.elisa) and the last of the rest, instead of whole.
+SPLIT_WIDTHS = (2, 2050, 2050, 3)
 # The fewest neurons and inputs of a layer whose fold and step take half-precision products, each driver's
 # NEWTON_HALVED_FROM, and hidden layers wide enough for the layers between them to take such products. Metal has no
 # half-precision fold or step yet and takes them in single precision, so its layers of these widths do too.
@@ -36,6 +39,18 @@ COVER_SHARE = 2.0 ** -21
 # Layers whose factors are 256 and 257 rows wide, which the solver inverts, and 5 and 8, which the kernels invert:
 # sizes for which factors of ones and their raised diagonals are exact in single precision.
 COVERED_WIDTHS = (4, 256, 8)
+# How far the single-precision device's losses and parameters of a network of SPLIT_WIDTHS may lie from the host's,
+# relative to the largest of them. With a damping of one its wide factors have a condition number of a few thousand,
+# a single-precision inverse is good to that times the unit rounding, 2^-24, and the second of the two calls steps
+# from where the first left the parameters: this allows a few times what that comes to, and a misplaced block would
+# miss by far more.
+WIDE_RELATIVE = 1e-3
+# How far the factors the device keeps for such a network may lie from the host's, relative to the largest value of
+# each. A factor's value is a sum over a layer's rates or credits, and a single-precision sum of n terms may be off
+# by n times the unit rounding; the widest factor here sums over 2,051 inputs, and this allows four times that.
+WIDE_FACTORS_RELATIVE = 4 * (SPLIT_WIDTHS[1] + 1) * 2.0 ** -24
+# As COVERED_WIDTHS, with factors of 2,048 and 2,049 rows, which the ROCm driver decomposes in four diagonal blocks.
+COVERED_SPLIT_WIDTHS = (4, 2048, 8)
 # The fewest rows of a factor the device's solver inverts: NewtonInversion::SOLVED_FROM in newton_layout.elisa.
 SOLVED_FROM = 256
 # How far a covered factor's inverse may lie from double precision's, relative to its largest value: a hundredth,
@@ -167,12 +182,12 @@ class DeviceNewton(unittest.TestCase):
         self.assert_close(losses, expected_losses, 6, "losses")
         self.assert_close(weights, expected_weights, 6, "parameters")
 
-    def assert_relatively_close(self, one, other, message):
-        """Each pair of values within HALF_RELATIVE of the larger of the pair's values and the largest value."""
+    def assert_relatively_close(self, one, other, message, relative=HALF_RELATIVE):
+        """Each pair of values within `relative` of the larger of the pair's values and the largest value."""
         self.assertEqual(len(one), len(other), msg=message)
         largest = max(abs(value) for value in one + other)
         for left, right in zip(one, other):
-            self.assertLessEqual(abs(left - right), HALF_RELATIVE * max(abs(left), abs(right), largest), msg=message)
+            self.assertLessEqual(abs(left - right), relative * max(abs(left), abs(right), largest), msg=message)
 
     def test_the_device_inverts_as_the_host_does(self):
         """The device's inverses are single precision: a block of threads' for narrow factors, the solver's for wide
@@ -204,6 +219,27 @@ class DeviceNewton(unittest.TestCase):
         self.assert_close(weights, expected_weights, 4, "parameters")
         for kept, known in zip(curvature.left + curvature.right, expected.left + expected.right):
             self.assertLess(float(abs(kept - known).max()), 1e-4 * float(abs(known).max()))
+
+    def test_the_solver_inverts_factors_a_driver_decomposes_in_blocks_as_the_host_does(self):
+        """Factors of more rows than the ROCm driver has its solver decompose whole, kept whole, so that driver takes
+        them in four blocks of its own. Every inversion has to be the device's own, and the step the host's to
+        rounding: the first call steps with the inverses it took, and the second from where that step left the
+        parameters. Losses and parameters are held to WIDE_RELATIVE of the largest, and the kept factors to
+        WIDE_FACTORS_RELATIVE, since single precision's rounding grows with the width."""
+        inversions, invert = [], GPUTraining.invert_curvature
+
+        def recorded(training, *arguments):
+            inversions.append(invert(training, *arguments))
+            return inversions[-1]
+
+        with mock.patch.object(GPUTraining, "invert_curvature", recorded):
+            losses, weights, curvature = trained(True, STEPS, SPLIT_WIDTHS, calls=2, damping=1.0)
+        self.assertTrue(inversions and all(inversions), msg=f"the device's inversions returned {inversions}")
+        expected_losses, expected_weights, expected = trained(False, STEPS, SPLIT_WIDTHS, calls=2, damping=1.0)
+        self.assert_relatively_close(losses, expected_losses, "losses", WIDE_RELATIVE)
+        self.assert_relatively_close(weights, expected_weights, "parameters", WIDE_RELATIVE)
+        for kept, known in zip(curvature.left + curvature.right, expected.left + expected.right):
+            self.assertLess(float(abs(kept - known).max()), WIDE_FACTORS_RELATIVE * float(abs(known).max()))
 
     def test_the_device_inverts_diagonal_blocks_as_the_host_does(self):
         """Factors kept as diagonal blocks: narrow ones in blocks of about two rows, the kernels' to fold and invert,
@@ -267,17 +303,30 @@ class DeviceNewton(unittest.TestCase):
             return matrix
         self.assert_inverted_anew(factor_of, rows)
 
-    def assert_inverted_anew(self, factor_of, block=0):
-        """Writes the factor `factor_of` gives for each factor's size over a network's factors, inverts them on the
-        device without damping, as diagonal blocks of about `block` rows or whole for zero, and checks that the
-        device took them anew with raised diagonals itself: each inverse is that of its damped factor, raised by
-        the cover, block by block. Without damping, a factor over a layer's neurons is divided by its trace and one
-        over its inputs is taken as it is."""
+    def test_a_factor_refused_past_its_first_rows_is_inverted_anew_with_raised_diagonals(self):
+        """Wide factors whose first half of rows is positive definite and whose second half is singular, kept whole:
+        a driver that decomposes them in diagonal blocks decomposes the first without complaint, so only what the
+        solver reports of a later block refuses the network's factors."""
         import numpy
-        model = MultilayerGLE.from_widths(BATCH, COVERED_WIDTHS, seed=0, device=BLOCK_DEVICE)
-        model.train_blocks(inputs_of(widths=COVERED_WIDTHS), targets_of(widths=COVERED_WIDTHS), block=STEPS,
-                           **NEWTON, **INTEGRATION)
-        shapes = list(zip(COVERED_WIDTHS[1:], COVERED_WIDTHS[:-1]))
+
+        def factor_of(size):
+            if size < SOLVED_FROM:
+                return numpy.eye(size) / 256
+            matrix, rows = numpy.zeros((size, size)), size // 2
+            matrix[:rows, :rows], matrix[rows:, rows:] = numpy.eye(rows) / 256, 1 / 256
+            return matrix
+        self.assert_inverted_anew(factor_of, widths=COVERED_SPLIT_WIDTHS)
+
+    def assert_inverted_anew(self, factor_of, block=0, widths=COVERED_WIDTHS):
+        """Writes the factor `factor_of` gives for each factor's size over the factors of a network of `widths`,
+        inverts them on the device without damping, as diagonal blocks of about `block` rows or whole for zero, and
+        checks that the device took them anew with raised diagonals itself: each inverse is that of its damped
+        factor, raised by the cover, block by block. Without damping, a factor over a layer's neurons is divided by
+        its trace and one over its inputs is taken as it is."""
+        import numpy
+        model = MultilayerGLE.from_widths(BATCH, widths, seed=0, device=BLOCK_DEVICE)
+        model.train_blocks(inputs_of(widths=widths), targets_of(widths=widths), block=STEPS, **NEWTON, **INTEGRATION)
+        shapes = list(zip(widths[1:], widths[:-1]))
         matrices = [factor_of(size) for outputs, inputs in shapes for size in (outputs, inputs + 1)]
         factors = numpy.concatenate([matrix.ravel() for matrix in matrices]).astype(numpy.float32)
         model._gpu.write_curvature(factors, 0)
