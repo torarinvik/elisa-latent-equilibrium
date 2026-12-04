@@ -338,8 +338,8 @@ class PopulationTests(unittest.TestCase):
 
     def test_an_evaluation_on_kept_chunks_ends_as_on_their_buffers(self):
         """A chunk that leaves the weights still, as an evaluation is, runs on kept chunks too: a backend that runs
-        such a chunk forward in blocks from host frames takes kept ones step by step, to the same losses, rates and
-        errors."""
+        such a chunk forward in blocks from host frames takes kept ones step by step, to the same losses, rates,
+        errors and feedback."""
         inputs, targets = chunks(7, WIDTHS[0]), chunks(8, WIDTHS[-1])
         given = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
         kept = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
@@ -353,7 +353,7 @@ class PopulationTests(unittest.TestCase):
         for mine, theirs in zip(kept.state_dicts(), given.state_dicts()):
             for actual, expected in zip(mine["layers"], theirs["layers"]):
                 self.assertEqual(actual["weights"], expected["weights"])
-                for field in ("rates", "errors"):
+                for field in ("rates", "errors", "feedback"):
                     for x, y in zip(actual[field], expected[field]):
                         self.assertTrue(isclose(x, y, rel_tol=1e-4, abs_tol=1e-6), (field, x, y))
 
