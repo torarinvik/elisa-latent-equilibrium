@@ -7,6 +7,7 @@ Python may call from any thread. The backend's entry file includes its
 the same trainer.
 """
 include "./gpu_host.elisa"
+include "./gpu_matrices.elisa"
 include "./gpu_copies.elisa"
 include "./gpu_blocks.elisa"
 include "./newton/newton_host.elisa"

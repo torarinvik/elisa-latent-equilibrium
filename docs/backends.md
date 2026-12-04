@@ -513,8 +513,9 @@ device folds the probes into it, steps along it and inverts it.
 The CUDA and ROCm backends are written in Elisa and share their host and
 kernels. The host
 ([`src/gpu/gpu_session.elisa`](../src/gpu/gpu_session.elisa),
-[`src/gpu/gpu_copies.elisa`](../src/gpu/gpu_copies.elisa) and
-[`src/gpu/gpu_host.elisa`](../src/gpu/gpu_host.elisa)) reaches the GPU
+[`src/gpu/gpu_copies.elisa`](../src/gpu/gpu_copies.elisa),
+[`src/gpu/gpu_host.elisa`](../src/gpu/gpu_host.elisa) and, for wide layers,
+[`src/gpu/gpu_matrices.elisa`](../src/gpu/gpu_matrices.elisa)) reaches the GPU
 through a `Driver` module: the CUDA driver API, cuBLAS and cuSOLVER
 ([`src/gpu/cuda_driver.elisa`](../src/gpu/cuda_driver.elisa)) for NVIDIA
 GPUs, HIP, hipBLAS and rocSOLVER
