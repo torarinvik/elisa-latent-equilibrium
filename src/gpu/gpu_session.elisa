@@ -166,12 +166,12 @@ module Session:
         def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "the Gauss-Newton step needs the gradient of a block of these networks") if not Newton::ready(trainer, network_count, layer_count)
-            match NewtonLayout::action_of(action):
-                NewtonLayout::Action.Hold: taken(trainer, network_count, layer_count, Newton::Move.Hold, message)
-                NewtonLayout::Action.Fold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Single), message)
-                NewtonLayout::Action.HalfFold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Half), message)
-                NewtonLayout::Action.Step: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Single), message)
-                NewtonLayout::Action.HalfStep: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Half), message)
+            match action.Action():
+                Action.Hold: taken(trainer, network_count, layer_count, Newton::Move.Hold, message)
+                Action.Fold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Single), message)
+                Action.HalfFold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Half), message)
+                Action.Step: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Single), message)
+                Action.HalfStep: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Half), message)
                 _: Message::fail(message, "unknown move of the Gauss-Newton step")
 
         """
@@ -212,6 +212,9 @@ module Session:
             Message::reported(message, BlockRun::run((handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast), layers, chunk, settled, inputs, signals, losses, trajectory))
 
     private:
+        # The moves of the Gauss-Newton step, named here so that a caller's number converts to its move.
+        type Action = NewtonLayout::Action
+
         # The memory a chunk's inputs and signals are read from: the host's, or the device's, which `Session::keep` filled.
         enum Memory:
             OfHost

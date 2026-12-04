@@ -76,10 +76,6 @@ module NewtonLayout:
             Inverted = 1
             Refused = 2
 
-        # The move a caller's number names, as `Action` numbers the moves.
-        def action_of(number: u32) -> Action:
-            number.Action()
-
         """
         How a step's summed squares spread over the GPU: each layer's values
         are dealt to parts of a block of `THREADS` threads each, at most
