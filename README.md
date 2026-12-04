@@ -114,7 +114,8 @@ history = network.fit(inputs, targets, epochs=20, eta=0.01, momentum=0.9,
 
 The velocities start at zero the first time a call sets a momentum, stay
 with the network from call to call and through `fit()`'s passes, and are
-kept by `state_dict()`, `save()`, `copy()` and `with_batch()`; each layer
+kept by `state_dict()`, `save()`, `copy()`, `with_batch()` and
+`with_time_constants()`; each layer
 holds them in `velocity`, its weights' first. Weight decay still scales the
 weights directly, and backward and aligned weights learn without momentum.
 A call without momentum leaves training as it was. `nesterov=True` with a
@@ -255,6 +256,11 @@ table of the layers and their parameter counts. `with_batch(batch)` returns
 a network with the same parameters for batches of another size, starting
 from rest; each row runs on its own, so a network trained on batches of 32
 can predict one sample at a time with identical rates.
+`with_time_constants(tau_m=..., tau_r=...)` returns a copy whose layers keep
+other time constants. Each argument takes one entry per layer: `None` for a
+layer that takes its constants from each call, or one constant per neuron.
+A network trained at a coarse time step, with constants tied to that step,
+can so run at a finer one.
 
 `predict(inputs, **settings)` returns the output rates of a forward pass
 with no error signals, with shape `(steps, batch, outputs)`.
@@ -467,7 +473,7 @@ the epoch loop that a class of your own can reuse.
 | Name | What it does |
 | --- | --- |
 | `DenseGLE(batch, inputs, outputs, weights, ...)` | One layer; `DenseGLE.initialized(...)` draws its weights from a seed |
-| `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `train_blocks`, `train_sequences`, `keep_examples`, `train_examples`, `run_blocks`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `save`, `load`, `state_dict`, `summary` |
+| `MultilayerGLE(layers, device=...)` | A network: `from_widths`, `run`, `train`, `train_blocks`, `train_sequences`, `keep_examples`, `train_examples`, `run_blocks`, `fit`, `predict`, `evaluate`, `copy`, `with_batch`, `with_time_constants`, `save`, `load`, `state_dict`, `summary` |
 | `GLEPopulation(networks, device=...)` | Many networks of one shape: `from_widths`, `train`, `train_blocks`, `train_sequences`, `to_device`, `fit`, `predict`, `evaluate`, `network`, `copy`, `save`, `load`, `state_dicts`, `load_state_dicts` |
 | `DeviceExamples` | Examples `keep_examples` copied to a GPU once, which `train_examples` gathers sequences from |
 | `FitHistory` | What `fit` returns: each pass's loss, with `validation`, `scores`, `best_epoch` and `seconds` |

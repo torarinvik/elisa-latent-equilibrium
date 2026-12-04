@@ -167,6 +167,30 @@ class NetworkWorkflow:
         network._adam_steps = checkpoint.get("adam_steps", 0)
         return network
 
+    def with_time_constants(self, *, tau_m=None, tau_r=None, device=None):
+        """An independent network with this one's parameters and state, whose layers keep other time constants.
+
+        tau_m and tau_r each take one entry per layer: None, for a layer
+        that takes its time constants from each call, or the layer's own
+        constant for each neuron. Leaving either out keeps every layer's
+        own. A network trained at one time step, with constants tied to
+        that step, can so run at another.
+        """
+        from . import _borrowed
+        checkpoint = self._checkpoint(_borrowed)
+        layer_count = len(checkpoint["layers"])
+        for name, given in (("tau_m", tau_m), ("tau_r", tau_r)):
+            if given is not None:
+                try:
+                    entries = list(given)
+                except TypeError as error:
+                    raise TypeError(f"{name} expects one entry per layer") from error
+                if len(entries) != layer_count:
+                    raise ValueError(f"{name} expects one entry per layer, {layer_count}, received {len(entries)}")
+                for entry, constants in zip(checkpoint["layers"], entries):
+                    entry[name] = constants
+        return type(self).from_state_dict(checkpoint, device=self.device if device is None else device)
+
     def save(self, path):
         """Write a checkpoint to `path` as JSON, replacing the file only once it is complete."""
         target = Path(path)

@@ -204,6 +204,32 @@ class WorkflowTests(unittest.TestCase):
                          [layer["weights"] for layer in trained.state_dict()["layers"]])
         self.assertTrue(all(value == 0. for layer in wider["layers"] for value in layer["rates"]))
 
+    def test_with_time_constants_keeps_the_parameters_and_runs_with_the_constants_given(self):
+        trained = network()
+        trained.train(frames(30, WIDTHS[0]), frames(31, WIDTHS[-1]), eta=.05, **SETTINGS)
+        inputs = frames(32, WIDTHS[0])
+        expected = trained.predict(inputs, from_rest=True, **SETTINGS).tolist()
+        # Every neuron keeps the constants the calls gave, so other constants in a call change nothing.
+        own = trained.with_time_constants(tau_m=[[SETTINGS["tau_m"]] * width for width in WIDTHS[1:]],
+                                          tau_r=[[SETTINGS["tau_r"]] * width for width in WIDTHS[1:]])
+        self.assertEqual(own.device, DEVICE)
+        self.assertEqual([layer["weights"] for layer in own.state_dict()["layers"]],
+                         [layer["weights"] for layer in trained.state_dict()["layers"]])
+        self.assertIsNone(trained.layers[0].tau_m)
+        kept = own.predict(inputs, from_rest=True, dt=SETTINGS["dt"], tau_m=.9, tau_r=.7).tolist()
+        for kept_frame, expected_frame in zip(kept, expected):
+            for kept_row, expected_row in zip(kept_frame, expected_frame):
+                for kept_rate, expected_rate in zip(kept_row, expected_row):
+                    self.assertAlmostEqual(kept_rate, expected_rate, places=5)
+        # None gives each layer back to the calls' constants.
+        called = own.with_time_constants(tau_m=[None, None], tau_r=[None, None])
+        self.assertIsNone(called.layers[1].tau_r)
+        self.assertEqual(called.predict(inputs, from_rest=True, **SETTINGS).tolist(), expected)
+        with self.assertRaisesRegex(ValueError, "one entry per layer"):
+            trained.with_time_constants(tau_m=[None])
+        with self.assertRaisesRegex(TypeError, "one entry per layer"):
+            trained.with_time_constants(tau_m=.4)
+
     def test_prediction_from_rest_ignores_the_current_traces(self):
         trained = network()
         trained.train(frames(7, WIDTHS[0]), frames(8, WIDTHS[-1]), eta=0., **SETTINGS)
