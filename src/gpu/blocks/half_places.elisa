@@ -8,16 +8,19 @@ The half buffer first holds what the products share, since they run one
 after another, each with room for the largest layer: a layer's inputs'
 joined halves over a block; the high halves of its credits over a block,
 which the reverse span narrows as it carries them down and the layer's
-gradient, following the carry at once, reads too; and the high halves of
-its inputs over a block (the chunk's frames for the first layer, else the
-rates of the layer below), which the forward span narrows for its product
-or keeps from its split, and which a layer's gradient narrows anew from
-the tapes unless they are still there (`HalfNarrowings::missing`). Then it
-holds, network by network and layer by layer, what is read after the
-whole forward span: the joined halves of a layer's weights, which the
-forward span narrows and the reverse span reads again, the high halves
-alone. Every region starts on a boundary of `ALIGNMENT` values so that
-the matrix library may take its fastest paths.
+gradient, following the carry at once, reads too; and, where every
+layer's inputs share one region (`BlockHost::InputHalves`), the high
+halves of its inputs over a block (the chunk's frames for the first layer,
+else the rates of the layer below), which the forward span narrows for its
+product or keeps from its split, and which a layer's gradient narrows anew
+from the tapes unless they are still there (`HalfNarrowings::missing`).
+Then it holds, network by network and layer by layer, what is read after
+the whole forward span: where each layer keeps its own, the high halves of
+a layer's inputs over a block, which its gradient reads; and the joined
+halves of a layer's weights, which the forward span narrows and the
+reverse span reads again, the high halves alone. Every region starts on a
+boundary of `ALIGNMENT` values so that the matrix library may take its
+fastest paths.
 
 A host may make each row of a layer's narrowed inputs, and each part of a
 row of its weights' joined halves, longer than the layer has inputs, with
@@ -25,6 +28,7 @@ zeros past them (`InputRows`), so that the forward span's products sum
 over a multiple of HalfLayout::Padded::MULTIPLE terms.
 """
 include "./block_layout.elisa"
+include "./block_host.elisa"
 include "./half_layout.elisa"
 
 module HalfPlaces:
@@ -84,12 +88,13 @@ module HalfPlaces:
                 InputRows.Packed: inputs
                 InputRows.Padded: HalfLayout::padded(inputs)
 
-        # How many half values every network's narrowed operands take for blocks of `rows` rows of steps and samples, each row of inputs as long as `input_rows` says.
-        def value_count(layers: Layout::LayerLayout&, networks: u32, layer_count: u32, rows: u32, input_rows: InputRows) -> u32:
+        # How many half values every network's narrowed operands take for blocks of `rows` rows of steps and samples, each row of inputs as long as `input_rows` says, the high halves of each layer's inputs where `input_halves` says.
+        def value_count(layers: Layout::LayerLayout&, networks: u32, layer_count: u32, rows: u32, input_rows: InputRows, input_halves: BlockHost::InputHalves) -> u32:
+            requires input_halves != BlockHost::InputHalves.Fastest
             shared: Shared = for layer in 0..<layer_count |room: Shared = Shared{inputs: 0, credits: 0, high: 0}| -> room:
-                room <- with_layer(room, rows, stride_of(layers[layer].inputs, input_rows), layers[layer].outputs)
+                room <- with_layer(room, rows, stride_of(layers[layer].inputs, input_rows), layers[layer].outputs, input_halves)
             each: u32 = for layer in 0..<layer_count |total: u32 = 0| -> total:
-                total <- total + own_values(stride_of(layers[layer].inputs, input_rows), layers[layer].outputs)
+                total <- total + own_values(rows, stride_of(layers[layer].inputs, input_rows), layers[layer].outputs, input_halves)
             shared_values(shared) + networks * each
 
         # The first slot of the scales buffer after every layer's of `networks` networks of `layer_count` layers.
@@ -99,20 +104,24 @@ module HalfPlaces:
         """
         Where layer `layer` of network `network` keeps its narrowed operands,
         for blocks of `rows` rows, each row of inputs as long as `input_rows`
+        says, the high halves of each layer's inputs where `input_halves`
         says. `table` holds the entries of one network's layers in one
         block, layer by layer from entry `first`, which tell each layer's
         inputs and outputs; every network's are the same.
         """
-        def place_of(table: BlockLayout::Layer&, first: u32, layer_count: u32, network: u32, layer: u32, rows: u32, input_rows: InputRows) -> Place:
+        def place_of(table: BlockLayout::Layer&, first: u32, layer_count: u32, network: u32, layer: u32, rows: u32, input_rows: InputRows, input_halves: BlockHost::InputHalves) -> Place:
             requires layer < layer_count
+            requires input_halves != BlockHost::InputHalves.Fastest
             shared: Shared = for each in 0..<layer_count |room: Shared = Shared{inputs: 0, credits: 0, high: 0}| -> room:
-                room <- with_layer(room, rows, stride_of(table[first + each].call.layer.inputs, input_rows), table[first + each].call.layer.outputs)
+                room <- with_layer(room, rows, stride_of(table[first + each].call.layer.inputs, input_rows), table[first + each].call.layer.outputs, input_halves)
             before: u32 =
                 whole: u32 = for each in 0..<layer_count |total: u32 = 0| -> total:
-                    total <- total + own_values(stride_of(table[first + each].call.layer.inputs, input_rows), table[first + each].call.layer.outputs)
+                    total <- total + own_values(rows, stride_of(table[first + each].call.layer.inputs, input_rows), table[first + each].call.layer.outputs, input_halves)
                 for each in 0..<layer |total: u32 = shared_values(shared) + network * whole| -> total:
-                    total <- total + own_values(stride_of(table[first + each].call.layer.inputs, input_rows), table[first + each].call.layer.outputs)
-            Place{inputs: Operand{high: shared.inputs + shared.credits, joined: 0}, credits: shared.inputs, weights: before, slot: HalfLayout::Slots::FIRST_OPERAND + LayerSlots::COUNT * (network * layer_count + layer), stride: stride_of(table[first + layer].call.layer.inputs, input_rows)}
+                    total <- total + own_values(rows, stride_of(table[first + each].call.layer.inputs, input_rows), table[first + each].call.layer.outputs, input_halves)
+            stride: u32 = stride_of(table[first + layer].call.layer.inputs, input_rows)
+            high: u32 = before if input_halves == BlockHost::InputHalves.Kept else shared.inputs + shared.credits
+            Place{inputs: Operand{high: high, joined: 0}, credits: shared.inputs, weights: before + own_inputs(rows, stride, input_halves), slot: HalfLayout::Slots::FIRST_OPERAND + LayerSlots::COUNT * (network * layer_count + layer), stride: stride}
 
         """
         The power of two that narrows a layer's inputs where it is known
@@ -132,23 +141,28 @@ module HalfPlaces:
             (count + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT
 
     private:
-        # The room, aligned, that the products share: for the joined halves of a layer's inputs, for the high halves of its credits, and for the high halves of its inputs.
+        # The room, aligned, that the products share: for the joined halves of a layer's inputs, for the high halves of its credits, and for the high halves of its inputs where every layer's share one region.
         struct Shared:
             inputs: u32
             credits: u32
             high: u32
 
-        # `shared` grown to fit a layer whose rows of inputs take `stride` halves and which has `outputs` outputs, over `rows` rows.
-        def with_layer(shared: Shared, rows: u32, stride: u32, outputs: u32) -> Shared:
-            Shared{inputs: larger(shared.inputs, aligned(2 * rows * stride)), credits: larger(shared.credits, aligned(rows * outputs)), high: larger(shared.high, aligned(rows * stride))}
+        # `shared` grown to fit a layer whose rows of inputs take `stride` halves and which has `outputs` outputs, over `rows` rows, the high halves of its inputs where `input_halves` shares them.
+        def with_layer(shared: Shared, rows: u32, stride: u32, outputs: u32, input_halves: BlockHost::InputHalves) -> Shared:
+            high: u32 = aligned(rows * stride) if input_halves == BlockHost::InputHalves.Shared else 0
+            Shared{inputs: larger(shared.inputs, aligned(2 * rows * stride)), credits: larger(shared.credits, aligned(rows * outputs)), high: larger(shared.high, high)}
 
         # The half values the shared room takes.
         def shared_values(shared: Shared) -> u32:
             shared.inputs + shared.credits + shared.high
 
-        # The half values one layer whose rows of inputs take `stride` halves and which has `outputs` outputs keeps of its own: its weights' joined halves.
-        def own_values(stride: u32, outputs: u32) -> u32:
-            aligned(2 * outputs * stride)
+        # The half values one layer whose rows of inputs take `stride` halves and which has `outputs` outputs keeps of its own over `rows` rows: the high halves of its inputs where `input_halves` keeps them, and its weights' joined halves.
+        def own_values(rows: u32, stride: u32, outputs: u32, input_halves: BlockHost::InputHalves) -> u32:
+            own_inputs(rows, stride, input_halves) + aligned(2 * outputs * stride)
+
+        # The half values the high halves of a layer's inputs over `rows` rows, each `stride` halves long, take of the layer's own room: all of them where `input_halves` keeps them, else none.
+        def own_inputs(rows: u32, stride: u32, input_halves: BlockHost::InputHalves) -> u32:
+            aligned(rows * stride) if input_halves == BlockHost::InputHalves.Kept else 0
 
         # Whether an activation keeps every rate within one in magnitude.
         def bounded(activation: Layout::Activation) -> bool:

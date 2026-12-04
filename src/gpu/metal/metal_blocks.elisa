@@ -188,19 +188,25 @@ module BlockRun:
             products: BlockHost::Products = plan.products if Kernels::halves_are_built(trainer.pipelines.blocks.spans.halves) else BlockHost::Products.Single
             BlockPhases::settled(BlockHost::Plan{..plan, passes: BlockHost::Passes.Wavefronts if fits else plan.passes, products: products}, Kernels::spans_are_built(trainer.device, trainer.pipelines.blocks.spans))
 
-        # Makes the chunk buffer, the table and the Gauss-Newton step's copy of it, the block buffer and a span's scales and halves at least as long as the chunk needs. False if the device has no room.
+        # Makes the chunk buffer, the table and the Gauss-Newton step's copy of it, the block buffer and a span's scales and halves at least as long as the chunk needs: the halves with each layer's inputs' high halves where the plan asks, and where it leaves that open, each layer's own where the device has room for them, else one region every layer shares. False if the device has no room.
         def reserve(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, sizes: BlockHost::Sizes) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             trainer.chunk <- SharedBuffers::with_room(trainer.device, trainer.chunk, Shape::byte_count(shape), 0)
             trainer.schedule <- SharedBuffers::with_room(trainer.device, trainer.schedule, Blocks::table_bytes(shape, plan), 0)
             trainer.newton.table <- SharedBuffers::with_room(trainer.device, trainer.newton.table, Blocks::table_bytes(shape, plan), 0)
             # A longer block buffer keeps the tapes as well, so that a call asking for more tapes than the one before, as a reverse after a call that only tapes does, reads what that call taped.
             trainer.blocks <- SharedBuffers::with_room(trainer.device, trainer.blocks, BlockBuffer::value_count(sizes).usize() * size_of(f32), BlockBuffer::value_count(sizes).usize() * size_of(f32))
-            spans: SpanRoom = span_room(layers, shape, plan, sizes)
+            spans: SpanRoom = span_room(layers, shape, plan, sizes, BlockPhases::first_input_halves(plan))
             trainer.spans.scales <- SharedBuffers::with_room(trainer.device, trainer.spans.scales, spans.scales, 0)
             trainer.spans.halves <- SharedBuffers::with_room(trainer.device, trainer.spans.halves, spans.halves, 0)
+            halves: (bytes: usize, input_halves: BlockHost::InputHalves) =
+                # Where the device has no room to keep each layer's inputs' halves and the plan leaves the choice open, every layer shares one region of them.
+                shares: bool = Objc::call(trainer.spans.halves, "length") < spans.halves and plan.input_halves == BlockHost::InputHalves.Fastest
+                (bytes: span_room(layers, shape, plan, sizes, BlockHost::InputHalves.Shared).halves if shares else spans.halves, input_halves: BlockHost::InputHalves.Shared if shares else BlockPhases::first_input_halves(plan))
+            trainer.spans.halves <- SharedBuffers::with_room(trainer.device, trainer.spans.halves, halves.bytes, 0)
+            trainer.spans.input_halves <- halves.input_halves
             reserved: bool = Objc::call(trainer.chunk, "length") >= Shape::byte_count(shape) and Objc::call(trainer.schedule, "length") >= Blocks::table_bytes(shape, plan) and Objc::call(trainer.blocks, "length") >= BlockBuffer::value_count(sizes).usize() * size_of(f32)
             tables: bool = Objc::call(trainer.newton.table, "length") >= Blocks::table_bytes(shape, plan)
-            reserved and tables and Objc::call(trainer.spans.scales, "length") >= spans.scales and Objc::call(trainer.spans.halves, "length") >= spans.halves
+            reserved and tables and Objc::call(trainer.spans.scales, "length") >= spans.scales and Objc::call(trainer.spans.halves, "length") >= halves.bytes
 
     private:
         # Whether the forward pass and the reverse of networks of `sizes` both fit a wavefront on the trainer's device.
@@ -218,11 +224,11 @@ module BlockRun:
             scales: usize
             halves: usize
 
-        # What a chunk of `plan`'s blocks needs for its spans: none without spans, a value of scales for spans in single precision, else the scales of every layer's operands and the halves of every network's narrowed operands, each row of inputs padded.
-        def span_room(layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, sizes: BlockHost::Sizes) -> SpanRoom:
+        # What a chunk of `plan`'s blocks needs for its spans: none without spans, a value of scales for spans in single precision, else the scales of every layer's operands and the halves of every network's narrowed operands, each row of inputs padded and each layer's inputs' high halves where `input_halves` says.
+        def span_room(layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, sizes: BlockHost::Sizes, input_halves: BlockHost::InputHalves) -> SpanRoom:
             return SpanRoom{scales: 0, halves: 0} if not BlockPhases::spans(plan)
             return SpanRoom{scales: size_of(f32), halves: 0} if not BlockHost::in_half_precision(plan.products)
-            SpanRoom{scales: HalfPlaces::slots_after_layers(sizes.networks, shape.layer_count).usize() * size_of(f32), halves: HalfPlaces::value_count(layers, sizes.networks, shape.layer_count, sizes.steps * sizes.batch, HalfPlaces::InputRows.Padded).usize() * size_of(u16)}
+            SpanRoom{scales: HalfPlaces::slots_after_layers(sizes.networks, shape.layer_count).usize() * size_of(f32), halves: HalfPlaces::value_count(layers, sizes.networks, shape.layer_count, sizes.steps * sizes.batch, HalfPlaces::InputRows.Padded, input_halves).usize() * size_of(u16)}
 
         # Copies the chunk's frames and signals to the chunk buffer, writes the table of layers and the Gauss-Newton step's copy of it, and starts each network's samples' losses at zero where the blocks are taped.
         def stage(trainer: Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, inputs: uintptr, signals: uintptr) -> void can[Unsafe.PointerCast]:

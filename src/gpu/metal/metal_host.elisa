@@ -8,6 +8,7 @@ runtime: it allocates with the C allocator only.
 """
 include "../layout.elisa"
 include "../host_views.elisa"
+include "../blocks/block_host.elisa"
 include "./objc_runtime.elisa"
 
 extern MTLCreateSystemDefaultDevice() -> uintptr
@@ -175,14 +176,16 @@ module Host:
         """
         What a block's spans need besides the trainer's other buffers: the
         scales of half-precision products, where a reverse scan may leave
-        its largest credits, and the halves those products read. The scan is
-        handed the scales whatever it leaves, so they exist, a value long,
-        from a trainer's first span on; the halves exist from its first span
-        with half-precision products on.
+        its largest credits, the halves those products read, and where the
+        last reservation of the halves left each layer's inputs' high
+        halves. The scan is handed the scales whatever it leaves, so they
+        exist, a value long, from a trainer's first span on; the halves exist
+        from its first span with half-precision products on.
         """
         struct SpanBuffers:
             scales: mutable uintptr
             halves: mutable uintptr
+            input_halves: mutable BlockHost::InputHalves
 
         """
         What the Gauss-Newton step keeps on the device, each buffer zero

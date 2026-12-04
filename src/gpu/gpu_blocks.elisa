@@ -65,9 +65,16 @@ module BlockStore:
                 BlockTable::fill((workspace.staged_table.address.cast[mutable BlockLayout::Layer&] can Unsafe.PointerCast), layers, chunk, plan, squares_offset(chunk))
             Driver::copy_to_device_async(workspace.table.address, workspace.staged_table.address, entries * size_of(BlockLayout::Layer), stream) if status == 0 else status
 
-        # Makes room for the narrowed operands of a span's half-precision products, and for their scales, which start as zeroes.
-        def reserve_halves(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes) -> i32:
-            status: i32 = Buffer::reserve[u16](&trainer.workspace.blocks.halves, HalfPlaces::value_count(layers, sizes.networks, chunk.layer_count, sizes.steps * sizes.batch, HalfPlaces::InputRows.Packed).usize())
+        """
+        Makes room for the narrowed operands of a span's half-precision
+        products and for their scales, which start as zeroes. Each layer's
+        inputs' high halves go where `plan` asks; where it leaves that to the
+        host, each layer keeps its own where the device has room for them,
+        and else every layer shares one region.
+        """
+        def reserve_halves(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes, plan: BlockHost::Plan) -> i32:
+            status: mutable i32 = reserve_operands(trainer, layers, chunk, sizes, BlockPhases::first_input_halves(plan))
+            status <- reserve_operands(trainer, layers, chunk, sizes, BlockHost::InputHalves.Shared) if status != 0 and plan.input_halves == BlockHost::InputHalves.Fastest
             reserve_scales(trainer, SpanHalves::scale_count(sizes.networks, chunk.layer_count).usize()) if status == 0 else status
 
         # Makes the scales buffer hold `values` values, which start as zeroes; a new one has none of the narrowed inverses' powers, so they are no longer current.
@@ -76,6 +83,13 @@ module BlockStore:
             reserve(&trainer.workspace.blocks.scales, trainer.stream, values, 0)
 
     private:
+        # Makes room for the narrowed operands with each layer's inputs' high halves where `input_halves` says, which the workspace then remembers.
+        def reserve_operands(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, sizes: BlockHost::Sizes, input_halves: BlockHost::InputHalves) -> i32:
+            requires input_halves != BlockHost::InputHalves.Fastest
+            status: i32 = Buffer::reserve[u16](&trainer.workspace.blocks.halves, HalfPlaces::value_count(layers, sizes.networks, chunk.layer_count, sizes.steps * sizes.batch, HalfPlaces::InputRows.Packed, input_halves).usize())
+            trainer.workspace.blocks.input_halves <- input_halves if status == 0
+            status
+
         def smaller(left: usize, right: usize) -> usize:
             left if left < right else right
 
@@ -143,7 +157,7 @@ module BlockRun:
                 status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
                 # A larger buffer keeps the tapes as well, so that a call asking for more tapes than the one before, as a reverse after a call that only tapes does, reads what that call taped.
                 status <- BlockStore::reserve(&trainer.workspace.blocks.values, trainer.stream, BlockBuffer::value_count(sizes).usize(), BlockBuffer::value_count(sizes).usize()) if status == 0
-                status <- BlockStore::reserve_halves(trainer, layers, chunk, sizes) if status == 0 and BlockHost::in_half_precision(plan.products) and BlockPhases::spans(plan)
+                status <- BlockStore::reserve_halves(trainer, layers, chunk, sizes, plan) if status == 0 and BlockHost::in_half_precision(plan.products) and BlockPhases::spans(plan)
                 status <- BlockStore::stage_chunk(trainer, chunk, inputs, signals) if status == 0
                 status <- BlockStore::stage_table(&trainer.workspace.blocks, trainer.stream, layers, chunk, plan) if status == 0
                 status <- zero_losses(trainer, sizes) if status == 0 and BlockPhases::asks(plan, BlockPhases::TAPES)

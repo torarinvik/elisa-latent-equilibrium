@@ -50,15 +50,30 @@ module BlockHost:
             products != Products.Single
 
         """
+        Where a span's half-precision products keep the high halves of each
+        layer's inputs from the forward span to the layer's gradient:
+        `Kept`, each layer's in a region of its own; `Shared`, every
+        layer's in turn in one region, from which a gradient mostly narrows
+        them anew, taking less room and a little more time; or as the host
+        finds fastest, which is `Kept` where the device has room for it and
+        else `Shared`.
+        """
+        const enum InputHalves of u32:
+            Fastest = 0
+            Kept = 1
+            Shared = 2
+
+        """
         What a caller asks of a chunk's blocks: how many steps a block has, which
         phases every block runs, what the reverse starts from, whether it runs a
         probe on noise seeded with `seed`, whether the chunk's first block follows
         the block before it in time, whether the hidden layers' error neurons hear
         from the layers above, whether the signals are targets, which layer's rates
         are recorded (none past the last), how the forward pass and the reverse
-        run, how the gains forget, how credits are whitened, and how a span's
-        matrix products take their terms. Python fills it through the C
-        interface, so every field is 32 bits wide.
+        run, how the gains forget, how credits are whitened, how a span's
+        matrix products take their terms, and where they keep the halves of
+        each layer's inputs. Python fills it through the C interface, so
+        every field is 32 bits wide.
         """
         struct Plan:
             length: u32
@@ -74,6 +89,7 @@ module BlockHost:
             forgetting: f32
             whitening: BlockLayout::Whitening
             products: Products
+            input_halves: InputHalves
 
         """
         Where the layers keep their credits over a block: each layer on a
@@ -134,6 +150,10 @@ module BlockPhases:
         # Whether a settled plan's blocks run as spans.
         def spans(plan: BlockHost::Plan) -> bool:
             plan.passes == BlockHost::Passes.Spans
+
+        # Where a host first tries to keep each layer's inputs' high halves for `plan`: shared where it asks for that, else each layer's own.
+        def first_input_halves(plan: BlockHost::Plan) -> BlockHost::InputHalves:
+            BlockHost::InputHalves.Shared if plan.input_halves == BlockHost::InputHalves.Shared else BlockHost::InputHalves.Kept
 
         """
         Whether a settled plan's spans take each layer's gradient inside the

@@ -73,6 +73,11 @@ def _probe_interval(probe_every):
 # it has them, or as wavefronts where the network fits them; tests set it to compare them.
 _FASTEST_PASSES, _LAYER_PASSES, _SPAN_PASSES, _WAVEFRONT_PASSES = 0, 1, 2, 3
 _PASSES = _FASTEST_PASSES
+# Where half-precision spans keep the halves of each layer's inputs, as the backend numbers the choices: as it finds
+# fastest (each layer's own where the device has room), each layer's own, or one region every layer shares; tests set
+# it to check both.
+_FASTEST_INPUT_HALVES, _KEPT_INPUT_HALVES, _SHARED_INPUT_HALVES = 0, 1, 2
+_INPUT_HALVES = _FASTEST_INPUT_HALVES
 # Whether the Gauss-Newton step's products are taken on the device where the backend keeps its matrices there;
 # tests clear it to compare the device's products with the host's.
 _DEVICE_STEP = True
@@ -83,7 +88,7 @@ def _plan(settings, phases, continues, probing=0, seed=0):
     error neurons hear from above where the calibrated boundary reads them."""
     return BlockPlan(phases=phases, continues=int(continues), probing=probing, seed=seed % _COUNTER_RANGE,
                      feeds_back=int(settings["boundary"] == _BOUNDARIES["calibrated"]), supervised=1,
-                     record_layer=_NOTHING_RECORDED, passes=_PASSES, **settings)
+                     record_layer=_NOTHING_RECORDED, passes=_PASSES, input_halves=_INPUT_HALVES, **settings)
 
 
 def _credit_phases(settings):
@@ -272,7 +277,7 @@ def run_blocks(model, inputs, *, block, dt, tau_m, tau_r, record_layer, matrix_p
     silence = array("f", bytes(4 * steps * first.batch * last.outputs))
     # Nothing is taught: the signals are silent, no phase follows the tapes, and no weight decays.
     plan = BlockPlan(phases=_TAPE, continues=0, probing=0, seed=0, feeds_back=0, supervised=0, record_layer=recorded,
-                     passes=_PASSES, **settings)
+                     passes=_PASSES, input_halves=_INPUT_HALVES, **settings)
     gpu.run_blocks(frames, silence, first.batch, steps, (*integration, 1.0), plan, trajectory=trajectory)
     model._steps += steps
     model._block_learner.continues = False

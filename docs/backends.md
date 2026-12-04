@@ -350,17 +350,21 @@ what neither left it. Each layer keeps the joined halves of its weights
 from the forward pass on, so the reverse reads them without narrowing them
 again; no step comes between the passes of one call, so only a reverse
 without a forward pass narrows the weights itself. The inputs' joined
-halves, their high halves and the credits each take one region, with room
-for the largest layer, that every layer and network uses in turn, since
-the products run one after another and the gradient reads a layer's
-credits right after the carry narrows them. So the gradient narrows each
-layer's inputs anew from the tape of rates, by the same power of two and
-so into the same halves, except the last layer's of a lone network, whose
-inputs are still in their region when the reverse takes that layer's
-gradient first: one more pass over each layer's inputs, in place of a
-copy of every layer's inputs kept through the whole call.
-Each copy starts on a boundary of 64 values, as do the tapes, so the
-matrix library takes its fastest paths.
+halves and the credits each take one region, with room for the largest
+layer, that every layer and network uses in turn, since the products run
+one after another and the gradient reads a layer's credits right after
+the carry narrows them. Each layer also keeps the high halves of its
+inputs from the forward pass to its gradient, a copy of every layer's
+inputs over the whole block. Where the device has no room for that copy,
+the inputs' high halves take one shared region too, and the gradient
+narrows each layer's inputs anew from the tape of rates, by the same
+power of two and so into the same halves, except the last layer's of a
+lone network, whose inputs are still in their region when the reverse
+takes that layer's gradient first. That saves the copy at the cost of
+one more pass over each layer's inputs, a few percent of an update, so
+the library shares the region only where it must. Each copy starts on a
+boundary of 64 values, as do the tapes, so the matrix library takes its
+fastest paths.
 
 Spans take a few launches per layer whatever the block's length, where a
 wavefront's rounds of barriers grow with it. Shorter blocks, and blocks

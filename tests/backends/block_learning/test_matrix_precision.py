@@ -31,6 +31,8 @@ NARROW_BATCH, NARROW_WIDTHS, SHORT_STEPS = 5, (5, 7, 3), 17
 
 # Operands this small are subnormal in half precision, where only a few bits remain, unless scaled up first.
 TINY = 1e-6
+# Where the spans keep the narrowed halves of each layer's inputs: each layer's own, or one region every layer shares.
+INPUT_HALVES = {"kept": _blocks._KEPT_INPUT_HALVES, "shared": _blocks._SHARED_INPUT_HALVES}
 
 
 def inputs_of(network=0, size=1., steps=STEPS, width=WIDTHS[0], batch=BATCH):
@@ -148,31 +150,38 @@ class MatrixPrecision(unittest.TestCase):
     def test_a_deep_network_of_unequal_layers_learns_with_half_products_as_with_single_products(self):
         """Half products narrow each layer's credits as they carry them down, from the stretch of the tape the layer
         takes its turn at, and the layer's gradient reads them before the layer two below takes that stretch. Plain
-        descent's step follows the gradient's size, so it shows a gradient read from credits written over."""
-        for precision in ("half", "plain_half"):
-            with self.subTest(precision=precision):
+        descent's step follows the gradient's size, so it shows a gradient read from credits written over, or from
+        inputs narrowed for another layer where every layer's share one region."""
+        expected_losses, expected_weights = trained("single", widths=DEEP_WIDTHS, optimizer="sgd", eta=.02)
+        for (layout, input_halves), precision in [(each, precision) for each in INPUT_HALVES.items()
+                                                for precision in ("half", "plain_half")]:
+            with self.subTest(input_halves=layout, precision=precision), \
+                    mock.patch.object(_blocks, "_INPUT_HALVES", input_halves):
                 losses, weights = trained(precision, widths=DEEP_WIDTHS, optimizer="sgd", eta=.02)
-                expected_losses, expected_weights = trained("single", widths=DEEP_WIDTHS, optimizer="sgd", eta=.02)
                 self.assert_close(losses, expected_losses, "losses")
                 self.assert_close(weights, expected_weights, "parameters")
 
     def test_a_gradient_narrows_its_inputs_anew_into_the_halves_the_forward_pass_left(self):
-        """Every layer's narrowed inputs share one region, so a gradient narrows its inputs anew from the tape of
-        rates, all but the last layer's of a lone network, which are still where the forward pass left them. Narrowed
-        by the same power of two, they are the same halves: a call that tapes and reverses leaves the gradient a call
-        that only tapes and one that reverses after it leave, where the reverse narrows every layer's inputs."""
+        """A call that reverses without taping narrows every layer's inputs anew from the tape of rates, and so does
+        one that tapes where every layer's narrowed inputs share one region, all but the last layer's of a lone
+        network, which are still where the forward pass left them. Narrowed by the same power of two, they are the
+        same halves: a call that tapes and reverses leaves the gradient a call that only tapes and one that reverses
+        after it leave, whether each layer keeps its narrowed inputs or every layer's share one region."""
         credit = _blocks._REVERSE | _blocks._GRADIENT
-        for networks in (1, 2):
-            for precision in ("half", "plain_half"):
-                with self.subTest(networks=networks, precision=precision):
-                    together = taped_gradients(networks, precision, (_blocks._TAPE | credit,))
-                    separate = taped_gradients(networks, precision, (_blocks._TAPE, credit))
-                    self.assertTrue(all(any(gradient) for gradient in together))
-                    self.assertEqual([len(gradient) for gradient in separate], [len(gradient) for gradient in together])
-                    # The first few values that differ, rather than a diff of every value, which takes minutes.
-                    differing = [(network, place, apart, joint) for network, (left, right) in enumerate(zip(separate, together))
-                                 for place, (apart, joint) in enumerate(zip(left, right)) if apart != joint]
-                    self.assertEqual(differing[:4], [], f"{len(differing)} values differ")
+        cases = [(each, networks, precision) for each in INPUT_HALVES.items() for networks in (1, 2)
+                 for precision in ("half", "plain_half")]
+        for (layout, input_halves), networks, precision in cases:
+            with self.subTest(input_halves=layout, networks=networks, precision=precision), \
+                    mock.patch.object(_blocks, "_INPUT_HALVES", input_halves):
+                together = taped_gradients(networks, precision, (_blocks._TAPE | credit,))
+                separate = taped_gradients(networks, precision, (_blocks._TAPE, credit))
+                self.assertTrue(all(any(gradient) for gradient in together))
+                self.assertEqual([len(gradient) for gradient in separate], [len(gradient) for gradient in together])
+                # The first few values that differ, rather than a diff of every value, which takes minutes.
+                differing = [(network, place, apart, joint)
+                             for network, (left, right) in enumerate(zip(separate, together))
+                             for place, (apart, joint) in enumerate(zip(left, right)) if apart != joint]
+                self.assertEqual(differing[:4], [], f"{len(differing)} values differ")
 
     def test_half_products_round_their_operands(self):
         """Half and plain half precision each read rounded operands, so neither learns exactly as single precision

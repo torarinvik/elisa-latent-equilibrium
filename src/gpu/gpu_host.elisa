@@ -14,6 +14,7 @@ own.
 """
 include "./layout.elisa"
 include "./blocks/block_layout.elisa"
+include "./blocks/block_host.elisa"
 include "./host_views.elisa"
 include "./gpu_queue.elisa"
 
@@ -123,8 +124,9 @@ module Host:
         host fills, of the samples' losses, and of what the inversions
         reported; the numbers of the kept examples a call's sequences are
         gathered from; for half-precision span products, the narrowed
-        operands, as 16-bit values the host only places, and their scales;
-        and the Gauss-Newton step's narrowed inverses.
+        operands, as 16-bit values the host only places, their scales, and
+        where the last reservation of them left each layer's inputs' high
+        halves; and the Gauss-Newton step's narrowed inverses.
         """
         struct BlockWorkspace:
             values: mutable Buffers::Device[f32]
@@ -137,6 +139,7 @@ module Host:
             batches: mutable Buffers::Device[u32]
             halves: mutable Buffers::Device[u16]
             scales: mutable Buffers::Device[f32]
+            input_halves: mutable BlockHost::InputHalves
             inverses: mutable NarrowedInverses
 
         """

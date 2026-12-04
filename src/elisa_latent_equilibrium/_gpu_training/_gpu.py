@@ -42,7 +42,7 @@ class BlockPlan(Structure):
     _fields_ = [("length", c_uint), ("phases", c_uint), ("boundary", c_uint), ("probing", c_uint),
                 ("seed", c_uint), ("continues", c_uint), ("feeds_back", c_uint), ("supervised", c_uint),
                 ("record_layer", c_uint), ("passes", c_uint), ("forgetting", c_float), ("strength", c_float), ("cut", c_float),
-                ("band", c_float), ("products", c_uint)]
+                ("band", c_float), ("products", c_uint), ("input_halves", c_uint)]
 
 
 def device_state(layer, state):
