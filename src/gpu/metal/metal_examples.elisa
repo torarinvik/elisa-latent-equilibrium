@@ -52,6 +52,7 @@ module SequenceExamples:
         def launched(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, shape: Shape::ChunkShape, length: u32, kept: Sequences::Kept) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires trainer.pipelines.blocks.examples.width > 0
             gather: mutable ExampleGather::Gather = ExampleGather::Gather{steps: length, batch: shape.batch, inputs: shape.input_stride / shape.batch, outputs: shape.signal_stride / shape.batch, frame_count: shape.signal_offset, target_count: Shape::signal_count(shape), signal_offset: shape.signal_offset}
+            # Compiler gap AH: a fixed-size array cannot yet be built from a comprehension, so each position is named.
             places: Commands::Place[Commands::ARGUMENTS] = [argument(trainer, kept, 0), argument(trainer, kept, 1), argument(trainer, kept, 2), argument(trainer, kept, 3), argument(trainer, kept, 4)]
             width: u32 = trainer.pipelines.blocks.examples.width
             Commands::launch(trainer, recording, trainer.pipelines.blocks.examples, places, Commands::Settings{address: (&gather).cast[uintptr], bytes: size_of(ExampleGather::Gather), index: GatherArguments::GATHER}, (gather.frame_count + gather.target_count + width - 1) / width * width)

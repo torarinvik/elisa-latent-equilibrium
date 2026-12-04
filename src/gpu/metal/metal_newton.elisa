@@ -73,6 +73,7 @@ module NewtonLaunch:
         def launch(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, count: u32, call: NewtonLayout::Call) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires pipeline.width > 0
             lent: mutable NewtonLayout::Call = call
+            # Compiler gap AH: a fixed-size array cannot yet be built from a comprehension, so each position is named.
             places: Commands::Place[Commands::ARGUMENTS] = [argument(trainer, 0), argument(trainer, 1), argument(trainer, 2), argument(trainer, 3), argument(trainer, 4)]
             Commands::launch(trainer, recording, pipeline, places, Commands::Settings{address: (&lent).cast[uintptr], bytes: size_of(NewtonLayout::Call), index: NewtonArguments::CALL}, (count + pipeline.width - 1) / pipeline.width * pipeline.width)
 
