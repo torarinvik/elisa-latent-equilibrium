@@ -402,7 +402,7 @@ class DeviceNewton(unittest.TestCase):
             held = numpy.empty(outputs * (inputs + 1), dtype=numpy.float32)
             model._gpu.read_curvature(held, first)
             self.assertTrue(numpy.array_equal(held, matrix[0].ravel().astype(numpy.float32)), msg=f"{outputs} neurons")
-            first += 3 * (inputs + 1) * outputs + 2
+            first += 2 * (inputs + 1) * outputs + 2
 
     def test_the_curvature_shows_the_factors_the_device_keeps(self):
         for widths in (WIDTHS, WIDE_WIDTHS):

@@ -99,7 +99,7 @@ module NewtonSums:
 
 module NewtonGradient:
     public:
-        # Copies parameter `index` of network `network`'s gradient from the block buffer to its layer's matrix, the held one or the worked one as the call says.
+        # Copies parameter `index` of network `network`'s gradient from the block buffer to its layer's matrix, the held one or the product one as the call says.
         def lift(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, network: u32, index: u32) -> void:
             requires network < call.networks and index < call.parameters
             seat: NewtonSeats::Parameter = NewtonSeats::parameter(layers, call, network, index)
@@ -124,7 +124,7 @@ module NewtonGradient:
             if part < spread:
                 parts: NewtonLayout::Parts = NewtonLayout::parts_of(layers, call, group / call.layer_count, group % call.layer_count)
                 can Global.Write:
-                    BlockScratch::write(Gpu::thread_in_block(), squares(curvature, parts.worked, Share{first: part * NewtonLayout::MeasureParts::THREADS + Gpu::thread_in_block(), apart: spread * NewtonLayout::MeasureParts::THREADS}, count))
+                    BlockScratch::write(Gpu::thread_in_block(), squares(curvature, parts.held, Share{first: part * NewtonLayout::MeasureParts::THREADS + Gpu::thread_in_block(), apart: spread * NewtonLayout::MeasureParts::THREADS}, count))
                 Gpu::block_barrier()
                 if Gpu::thread_in_block() == 0:
                     curvature[parts.product + part] <- (NewtonSums::gathered(Gpu::threads_per_block()) can Global.Read)
@@ -141,7 +141,7 @@ module NewtonGradient:
         def lower(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, tape: mutable f32&, network: u32, index: u32) -> void:
             requires network < call.networks and index < call.parameters
             seat: NewtonSeats::Parameter = NewtonSeats::parameter(layers, call, network, index)
-            tape[seat.layer.parts.gradient + seat.local] <- shrink(call.bound, curvature[seat.parts.measure], values_in(seat.layer)) * curvature[seat.parts.worked + seat.seat]
+            tape[seat.layer.parts.gradient + seat.local] <- shrink(call.bound, curvature[seat.parts.measure], values_in(seat.layer)) * curvature[seat.parts.held + seat.seat]
 
     private:
         # How many values a layer's gradient has as a matrix: each neuron's weights and its bias.
@@ -173,18 +173,19 @@ module NewtonProducts:
             seat: NewtonSeats::Parameter = NewtonSeats::parameter(layers, call, network, index)
             curvature[seat.parts.product + seat.seat] <- dot(curvature, seat.parts.right_inverse + seat.seat % rows(seat.layer), rows(seat.layer), seat.parts.held + seat.seat / rows(seat.layer) * rows(seat.layer), 1, rows(seat.layer))
 
-        # The second product of a layer's step at parameter `index` of network `network`: the first product times the inverted factor over the layer's neurons, left as the worked gradient.
+        # The second product of a layer's step at parameter `index` of network `network`: the first product times the inverted factor over the layer's neurons, left over the held gradient, which the first product is done with.
         def second(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, network: u32, index: u32) -> void:
             requires network < call.networks and index < call.parameters
             seat: NewtonSeats::Parameter = NewtonSeats::parameter(layers, call, network, index)
-            curvature[seat.parts.worked + seat.seat] <- dot(curvature, seat.parts.product + seat.seat % rows(seat.layer), rows(seat.layer), seat.parts.left_inverse + seat.seat / rows(seat.layer) * seat.layer.call.layer.outputs, 1, seat.layer.call.layer.outputs)
+            curvature[seat.parts.held + seat.seat] <- dot(curvature, seat.parts.product + seat.seat % rows(seat.layer), rows(seat.layer), seat.parts.left_inverse + seat.seat / rows(seat.layer) * seat.layer.call.layer.outputs, 1, seat.layer.call.layer.outputs)
 
         """
-        Folds the worked gradient into value `index` of network `network`'s
-        factors: the factor over a layer's neurons takes the product of two
-        neurons' columns, the factor over its inputs that of two inputs'
-        rows, and each keeps the call's decay of itself. A factor kept as
-        diagonal blocks keeps zeroes outside them.
+        Folds the gradient a fold takes, which waits in its layer's product
+        matrix, into value `index` of network `network`'s factors: the
+        factor over a layer's neurons takes the product of two neurons'
+        columns, the factor over its inputs that of two inputs' rows, and
+        each keeps the call's decay of itself. A factor kept as diagonal
+        blocks keeps zeroes outside them.
         """
         def fold(curvature: mutable f32&, call: NewtonLayout::Call, layers: BlockLayout::Layer&, network: u32, index: u32) -> void:
             requires network < call.networks and index < call.factors
@@ -198,11 +199,11 @@ module NewtonProducts:
         def rows(layer: BlockLayout::Layer) -> u32:
             layer.call.layer.inputs + 1
 
-        # What the worked gradient gives one value of a layer's factors: two neurons' columns multiplied over the rows, or two inputs' rows multiplied over the neurons.
+        # What the gradient a fold takes gives one value of a layer's factors: two neurons' columns multiplied over the rows, or two inputs' rows multiplied over the neurons.
         def folded(curvature: mutable f32&, value: NewtonSeats::FactorValue) -> f32:
             match value.factor:
-                NewtonLayout::Factor.OverNeurons: dot(curvature, value.parts.worked + value.place % value.layer.call.layer.outputs * rows(value.layer), 1, value.parts.worked + value.place / value.layer.call.layer.outputs * rows(value.layer), 1, rows(value.layer))
-                NewtonLayout::Factor.OverInputs: dot(curvature, value.parts.worked + value.place % rows(value.layer), rows(value.layer), value.parts.worked + value.place / rows(value.layer), rows(value.layer), value.layer.call.layer.outputs)
+                NewtonLayout::Factor.OverNeurons: dot(curvature, value.parts.product + value.place % value.layer.call.layer.outputs * rows(value.layer), 1, value.parts.product + value.place / value.layer.call.layer.outputs * rows(value.layer), 1, rows(value.layer))
+                NewtonLayout::Factor.OverInputs: dot(curvature, value.parts.product + value.place % rows(value.layer), rows(value.layer), value.parts.product + value.place / rows(value.layer), rows(value.layer), value.layer.call.layer.outputs)
 
         # The sum of `count` products of the values `left_apart` apart from `left` on with the values `right_apart` apart from `right` on.
         def dot(curvature: mutable f32&, left: u32, left_apart: u32, right: u32, right_apart: u32, count: u32) -> f32:

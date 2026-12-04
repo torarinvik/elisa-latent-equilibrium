@@ -99,18 +99,18 @@ module SpanHalves:
             right: i32 = narrow_padded(trainer, inverses.right, Grid{rows: inputs, columns: inputs}, narrowed.slot + RIGHT_INVERSE, narrowed.address)
             narrow_padded(trainer, inverses.left, Grid{rows: outputs, columns: outputs}, narrowed.slot + LEFT_INVERSE, left_of(narrowed, inputs)) if right == 0 else right
 
-        # Where one layer's Gauss-Newton fold finds its single-precision matrices: the gradient being worked on, and the factors over its neurons and over its inputs.
+        # Where one layer's Gauss-Newton fold finds its single-precision matrices: the gradient it folds, and the factors over its neurons and over its inputs.
         struct FoldMatrices:
-            worked: uintptr
+            gradient: uintptr
             left: uintptr
             right: uintptr
 
         """
-        One layer's fold of its worked gradient into its two factors with
+        One layer's fold of a gradient into its two factors with
         half-precision operands. The gradient, of `inputs` rows, the biases'
         among them, and `outputs` columns, is narrowed by a power of two of
         its own into the first region, its power into the slot of the moves'
-        slots from `first_slot` on that is the worked gradient's. Each factor
+        slots from `first_slot` on that is the folded gradient's. Each factor
         keeps `decay` of itself and takes the rest from the gradient's
         product with itself, summed in single precision: over the inputs for
         the factor over the neurons, over the neurons for the factor over the
@@ -121,17 +121,16 @@ module SpanHalves:
             requires decay >= 0.0 and decay <= 1.0
             regions: NewtonRegions = newton_regions(larger(inputs, outputs))
             grid: Grid = Grid{rows: HalfLayout::padded(inputs), columns: HalfLayout::padded(outputs)}
-            pairing: HalfLayout::Pairing = HalfLayout::Pairing{first: first_slot + WORKED, second: first_slot + WORKED, taken: 1.0 - decay, kept: decay}
-            worked: Matrix = Matrix{address: half_at(trainer, regions.operand), stride: grid.rows}
-            status: mutable i32 = narrow_padded(trainer, matrices.worked, Grid{rows: inputs, columns: outputs}, first_slot + WORKED, half_at(trainer, regions.operand))
-            status <- folded_blocks(trainer, pairing, Gradient{matrix: worked, grid: grid, factor: NewtonLayout::Factor.OverNeurons}, block, Result{matrix: matrices.left, grid: Grid{rows: outputs, columns: outputs}, padded: half_at(trainer, regions.result)}) if status == 0
-            folded_blocks(trainer, pairing, Gradient{matrix: worked, grid: grid, factor: NewtonLayout::Factor.OverInputs}, block, Result{matrix: matrices.right, grid: Grid{rows: inputs, columns: inputs}, padded: half_at(trainer, regions.result)}) if status == 0 else status
+            pairing: HalfLayout::Pairing = HalfLayout::Pairing{first: first_slot + FOLDED, second: first_slot + FOLDED, taken: 1.0 - decay, kept: decay}
+            folded: Matrix = Matrix{address: half_at(trainer, regions.operand), stride: grid.rows}
+            status: mutable i32 = narrow_padded(trainer, matrices.gradient, Grid{rows: inputs, columns: outputs}, first_slot + FOLDED, half_at(trainer, regions.operand))
+            status <- folded_blocks(trainer, pairing, Gradient{matrix: folded, grid: grid, factor: NewtonLayout::Factor.OverNeurons}, block, Result{matrix: matrices.left, grid: Grid{rows: outputs, columns: outputs}, padded: half_at(trainer, regions.result)}) if status == 0
+            folded_blocks(trainer, pairing, Gradient{matrix: folded, grid: grid, factor: NewtonLayout::Factor.OverInputs}, block, Result{matrix: matrices.right, grid: Grid{rows: inputs, columns: inputs}, padded: half_at(trainer, regions.result)}) if status == 0 else status
 
-        # Where one layer's Gauss-Newton step finds its single-precision matrices: the held gradient, the first product, and where the step goes.
+        # Where one layer's Gauss-Newton step finds its single-precision matrices: the held gradient, which the step replaces, and the first product.
         struct StepMatrices:
             held: uintptr
             product: uintptr
-            worked: uintptr
 
         """
         One layer's Gauss-Newton step with half-precision operands: its
@@ -141,9 +140,10 @@ module SpanHalves:
         `narrow_inverses` left them at `narrowed`. The held gradient and the
         product are each narrowed, padded, by a power of two of its own into
         the moves' first region, its power into the moves' slots from
-        `first_slot` on, and each product sums in single precision. Where
-        the inverses are kept as diagonal blocks of about `block` rows, each
-        product reads those blocks alone, a product for each.
+        `first_slot` on, and each product sums in single precision, the
+        second over the held gradient. Where the inverses are kept as
+        diagonal blocks of about `block` rows, each product reads those
+        blocks alone, a product for each.
         """
         def step_products(trainer: Host::Trainer&, matrices: StepMatrices, inputs: u32, outputs: u32, first_slot: u32, narrowed: Narrowed, block: u32) -> i32 can[Unsafe.PointerCast]:
             regions: NewtonRegions = newton_regions(larger(inputs, outputs))
@@ -156,7 +156,7 @@ module SpanHalves:
                 first <- pair(trainer, replacing(narrowed.slot + RIGHT_INVERSE, first_slot + HELD)) if first == 0
                 first <- inverse_times(trainer, Factors{left: Matrix{address: narrowed.address, stride: rows}, right: Matrix{address: half_at(trainer, regions.operand), stride: rows}}, Grid{rows: rows, columns: columns}, Diagonal{rows: inputs, block: block}, product) if first == 0
                 narrow(trainer, product, rows * columns, first_slot + PRODUCT, regions.operand, HalfPlaces::nothing_found()) if first == 0 else first
-            times_inverse(trainer, replacing(first_slot + PRODUCT, narrowed.slot + LEFT_INVERSE), Factors{left: Matrix{address: half_at(trainer, regions.operand), stride: rows}, right: Matrix{address: left_of(narrowed, inputs), stride: columns}}, block, Result{matrix: matrices.worked, grid: Grid{rows: inputs, columns: outputs}, padded: half_at(trainer, regions.result)}) if status == 0 else status
+            times_inverse(trainer, replacing(first_slot + PRODUCT, narrowed.slot + LEFT_INVERSE), Factors{left: Matrix{address: half_at(trainer, regions.operand), stride: rows}, right: Matrix{address: left_of(narrowed, inputs), stride: columns}}, block, Result{matrix: matrices.held, grid: Grid{rows: inputs, columns: outputs}, padded: half_at(trainer, regions.result)}) if status == 0 else status
 
         # A layer's credits in single precision: where they lie, and what the reverse scan that taped them left of their largest magnitudes.
         struct Credits:
@@ -237,10 +237,10 @@ module SpanHalves:
             credits: Credits
 
     private:
-        # The Gauss-Newton moves' three slots: the step's held gradient's and first product's, and the fold's worked gradient's.
+        # The Gauss-Newton moves' three slots: the step's held gradient's and first product's, and the folded gradient's.
         const HELD: u32 = 0
         const PRODUCT: u32 = 2
-        const WORKED: u32 = 4
+        const FOLDED: u32 = 4
         const NEWTON_SLOTS: u32 = 6
 
         # A layer's two slots of narrowed inverses: the inverted factor over its inputs' and the one over its neurons'.

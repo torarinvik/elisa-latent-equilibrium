@@ -34,8 +34,10 @@ CUDA, ROCm and Metal lay out the curvature buffer alike and run the same
 kernels on it. Each network's share of the buffer holds every layer's two
 factors, then their damped inverses in the same order, then what a step
 works in: each layer's gradient as a matrix with the biases as one more
-input, held for the step; another being worked on; and a product. CUDA and
-ROCm queue each move of the step on the trainer's stream; the Metal host
+input, held for the step, which the step's second product replaces; and a
+product matrix, which holds the gradient a fold takes and then the step's
+first product. CUDA and ROCm queue each move of the step on the trainer's
+stream; the Metal host
 ([`src/gpu/metal/metal_newton.elisa`](../src/gpu/metal/metal_newton.elisa))
 encodes each move into one command buffer and waits for it.
 `learner.curvature` reads the factors from the device when it is asked for

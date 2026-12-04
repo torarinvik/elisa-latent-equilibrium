@@ -130,11 +130,11 @@ module Newton:
         def taken(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], shared: NewtonLayout::Call, action: Move) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             match action:
                 Move.Hold: lifted(trainer, move recording, shared)
-                Move.Fold(decay, block): folded(trainer, move recording, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Worked, decay: decay, block: block})
+                Move.Fold(decay, block): folded(trainer, move recording, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Folded, decay: decay, block: block})
                 Move.Step(bound, block): stepped(trainer, move recording, NewtonLayout::Call{..shared, bound: bound, block: block})
 
     private:
-        # Copies every network's gradient from the block buffer to its layers' matrices, the held ones or the worked ones as the call says, a thread per parameter.
+        # Copies every network's gradient from the block buffer to its layers' matrices, the held ones or the product ones as the call says, a thread per parameter.
         def lifted(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.newton.lift, call.networks * call.parameters, call)
             move recording
@@ -147,11 +147,11 @@ module Newton:
         Performance Shaders takes them a factor at a time.
         """
         def folded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            requires call.target == NewtonLayout::Target.Worked
+            requires call.target == NewtonLayout::Target.Folded
             gradients: Commands::Buffer[Recording] = lifted(trainer, move recording, call)
             narrow_fold(trainer, move gradients, call) if NewtonLayout::narrow(NewtonLaunch::table_of(trainer), call) else fold_products(trainer, move gradients, call)
 
-        # A thread per value of every network's factors folds the worked gradient into it, zeroes outside a factor's diagonal blocks where it is kept as such.
+        # A thread per value of every network's factors folds the gradient in the product matrices into it, zeroes outside a factor's diagonal blocks where it is kept as such.
         def narrow_fold(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.newton.fold, call.networks * call.factors, call)
             move recording
@@ -165,7 +165,7 @@ module Newton:
         """
         The fold of `factor` of a layer of `matrices`, a product for each of
         its diagonal blocks, written where the block lies within the
-        factor's rows: the worked gradient's part that the block covers,
+        factor's rows: the folded gradient's part that the block covers,
         read with a row for each neuron, times that part's transpose for
         the factor over the neurons, and the transpose times the part for
         the factor over the inputs. Each block keeps the call's decay of
@@ -177,7 +177,7 @@ module Newton:
             for part in 0..<NewtonLayout::block_count(rows, call.block) |folded: Commands::Buffer[Between] = move between| -> move folded:
                 folded <-
                     stretch: NewtonLayout::DiagonalBlock = NewtonLayout::diagonal_block(rows, call.block, part)
-                    covered: Matrices::Matrix = covered_part(trainer, matrices, matrices.parts.worked, factor, stretch)
+                    covered: Matrices::Matrix = covered_part(trainer, matrices, matrices.parts.product, factor, stretch)
                     across: bool = factor == NewtonLayout::Factor.OverInputs
                     Commands::multiply_into(trainer.device, move folded, Matrices::Factor{matrix: covered, transposed: across}, Matrices::Factor{matrix: covered, transposed: not across}, diagonal_part(trainer, NewtonLayout::factor_of(matrices, factor), rows, stretch), Matrices::Shares{taken: 1.0 - call.decay, kept: call.decay})
 
@@ -206,8 +206,8 @@ module Newton:
         Performance Shaders, between one pause of the buffer and its
         resumption, each matrix read with a row for each neuron: the held
         gradient times the inverted factor over the layer's inputs, then the
-        inverted factor over its neurons times that product, left as the
-        worked gradient.
+        inverted factor over its neurons times that product, left over the
+        held gradient, which the first product is done with.
         """
         def step_products(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             products: Commands::Buffer[Between] = for member in 0..<2 * call.networks * call.layer_count |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> move between:
@@ -220,7 +220,7 @@ module Newton:
         read where the block lies within the factor's rows: the held
         gradient's part that the block covers times the block, into the
         product's same part, for the factor over the inputs; the block
-        times the product's part, into the worked gradient's same part,
+        times the product's part, into the held gradient's same part,
         for the factor over the neurons.
         """
         def step_factor(trainer: Host::Trainer&, between: Commands::Buffer[Between], call: NewtonLayout::Call, matrices: NewtonLayout::LayerMatrices, factor: NewtonLayout::Factor) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -231,7 +231,7 @@ module Newton:
                     inverse: Matrices::Factor = Matrices::plain(diagonal_part(trainer, NewtonLayout::inverse_of(matrices, factor), rows, stretch))
                     match factor:
                         NewtonLayout::Factor.OverInputs: Commands::multiply(trainer.device, move multiplied, Matrices::plain(covered_part(trainer, matrices, matrices.parts.held, factor, stretch)), inverse, covered_part(trainer, matrices, matrices.parts.product, factor, stretch))
-                        NewtonLayout::Factor.OverNeurons: Commands::multiply(trainer.device, move multiplied, inverse, Matrices::plain(covered_part(trainer, matrices, matrices.parts.product, factor, stretch)), covered_part(trainer, matrices, matrices.parts.worked, factor, stretch))
+                        NewtonLayout::Factor.OverNeurons: Commands::multiply(trainer.device, move multiplied, inverse, Matrices::plain(covered_part(trainer, matrices, matrices.parts.product, factor, stretch)), covered_part(trainer, matrices, matrices.parts.held, factor, stretch))
 
         # Diagonal block `stretch` of the square matrix of `rows` rows that starts at value `first` of the curvature buffer, read where it lies within the matrix's rows.
         def diagonal_part(trainer: Host::Trainer&, first: u32, rows: u32, stretch: NewtonLayout::DiagonalBlock) -> Matrices::Matrix:

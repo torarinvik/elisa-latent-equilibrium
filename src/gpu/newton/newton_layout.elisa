@@ -7,10 +7,11 @@ buffer holds each network's matrices a network's worth apart: first every
 layer's two factors, layer by layer, so that a caller reads them in one
 piece; then every layer's two damped inverses in the same order, which a
 caller writes in one piece; then each layer's working matrices, which are
-the gradient held for the step, a gradient being worked on, a product of
-one of them with a factor, the sum of the squared step, and the trace of
-the factor over the layer's neurons; and last what the solver reports of
-the layers' inversions.
+the gradient held for the step, which the step's second product replaces;
+a matrix that holds the gradient a fold takes, then the step's first
+product; the sum of the squared step; and the trace of the factor over the
+layer's neurons; and last what the solver reports of the layers'
+inversions.
 """
 include "../blocks/block_layout.elisa"
 
@@ -101,10 +102,10 @@ module NewtonLayout:
         const module Narrow:
             WIDEST: u32 = 128
 
-        # Which of a layer's gradients a launch writes: the one held for the step, or the one a probe is folded from.
+        # Which of a layer's gradients a launch writes: the one held for the step, or the one a fold takes, which waits in the layer's product matrix.
         const enum Target of u32:
             Held = 0
-            Worked = 1
+            Folded = 1
 
         # The two factors of a layer's curvature: the one over its neurons, and the one over its inputs with the biases as one more.
         enum Factor:
@@ -114,9 +115,10 @@ module NewtonLayout:
         """
         Where one layer's matrices start in the curvature buffer: the factor over
         its neurons and that factor's inverse, the factor over its inputs and that
-        factor's inverse, the gradient held for the step, the gradient being
-        worked on, a product, the sum of the squared step, and the trace of
-        the factor over its neurons.
+        factor's inverse, the gradient held for the step, which the step's
+        second product replaces, the product matrix, which holds the gradient a
+        fold takes and then the step's first product, the sum of the squared
+        step, and the trace of the factor over its neurons.
         """
         struct Parts:
             left: u32
@@ -124,7 +126,6 @@ module NewtonLayout:
             right: u32
             right_inverse: u32
             held: u32
-            worked: u32
             product: u32
             measure: u32
             trace: u32
@@ -219,7 +220,7 @@ module NewtonLayout:
         def gradient_of(parts: Parts, target: Target) -> u32:
             match target:
                 Target.Held: parts.held
-                _: parts.worked
+                _: parts.product
 
         # How many values the two factors of the layers at table places `first` up to, not including, `last` take together.
         def factors_in(layers: BlockLayout::Layer&, first: u32, last: u32) -> u32:
@@ -235,9 +236,9 @@ module NewtonLayout:
         def factor_values(layer: BlockLayout::Layer) -> u32:
             layer.call.layer.outputs * layer.call.layer.outputs + (layer.call.layer.inputs + 1) * (layer.call.layer.inputs + 1)
 
-        # How many values a layer's working matrices take: three gradients as matrices, the sum of the squared step and the trace.
+        # How many values a layer's working matrices take: two gradients as matrices, the sum of the squared step and the trace.
         def work_values(layer: BlockLayout::Layer) -> u32:
-            3 * (layer.call.layer.inputs + 1) * layer.call.layer.outputs + 2
+            2 * (layer.call.layer.inputs + 1) * layer.call.layer.outputs + 2
 
         # How many values the factors, and the working matrices, of a network's layers before some layer take.
         struct Before:
@@ -325,4 +326,4 @@ module NewtonLayout:
 
         # The matrices of a layer of `outputs` neurons and `rows` rows of gradient, whose factors start at `factors`, its inverses `apart` after them, and its working matrices at `work`.
         def placed(factors: u32, work: u32, apart: u32, outputs: u32, rows: u32) -> Parts:
-            Parts{left: factors, left_inverse: factors + apart, right: factors + outputs * outputs, right_inverse: factors + apart + outputs * outputs, held: work, worked: work + rows * outputs, product: work + 2 * rows * outputs, measure: work + 3 * rows * outputs, trace: work + 3 * rows * outputs + 1}
+            Parts{left: factors, left_inverse: factors + apart, right: factors + outputs * outputs, right_inverse: factors + apart + outputs * outputs, held: work, product: work + rows * outputs, measure: work + 2 * rows * outputs, trace: work + 2 * rows * outputs + 1}

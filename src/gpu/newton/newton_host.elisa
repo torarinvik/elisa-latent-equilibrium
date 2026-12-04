@@ -162,7 +162,7 @@ module Newton:
         def taken(trainer: Host::Trainer&, shared: NewtonLayout::Call, action: Move) -> i32 can[Unsafe.PointerCast]:
             match action:
                 Move.Hold: lift(trainer, shared)
-                Move.Fold(decay, products, block): fold(trainer, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Worked, decay: decay, block: block}, products)
+                Move.Fold(decay, products, block): fold(trainer, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Folded, decay: decay, block: block}, products)
                 Move.Step(bound, products, block): step(trainer, NewtonLayout::Call{..shared, bound: bound, block: block}, products)
 
         """
@@ -174,7 +174,7 @@ module Newton:
         of the precision `products` names.
         """
         def fold(trainer: Host::Trainer&, call: NewtonLayout::Call, products: BlockHost::Products) -> i32 can[Unsafe.PointerCast]:
-            requires call.target == NewtonLayout::Target.Worked
+            requires call.target == NewtonLayout::Target.Folded
             lifted: i32 = lift(trainer, call)
             return launch(trainer, trainer.kernels.blocks.newton.fold, Launch::groups(call.networks * call.factors), KernelThreads::GROUP, call) if lifted == 0 and narrow(trainer, call)
             for member in 0..<call.networks * call.layer_count |status: i32 = lifted| -> status:
@@ -235,26 +235,26 @@ module Newton:
         def status_of(status: i32) -> i32:
             0 if status == 0 else Message::MATRIX_FAILURE
 
-        # The factor over a layer's neurons takes the worked gradient's product with itself over its inputs, the factor over its inputs the product over its neurons; a wide layer's take half-precision operands where `products` asks for them.
+        # The factor over a layer's neurons takes the product of the gradient in the product matrix with itself over its inputs, the factor over its inputs the product over its neurons; a wide layer's take half-precision operands where `products` asks for them.
         def fold_layer(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32, products: BlockHost::Products) -> i32 can[Unsafe.PointerCast]:
             shape: Shape = shape_of(trainer, call, network, layer)
-            return SpanHalves::fold_products(trainer, SpanHalves::FoldMatrices{worked: at(trainer, shape.parts.worked), left: at(trainer, shape.parts.left), right: at(trainer, shape.parts.right)}, shape.inputs.u32(), shape.outputs.u32(), call.decay, SpanHalves::newton_slots(call.networks, call.layer_count), call.block) if halved(shape, products)
+            return SpanHalves::fold_products(trainer, SpanHalves::FoldMatrices{gradient: at(trainer, shape.parts.product), left: at(trainer, shape.parts.left), right: at(trainer, shape.parts.right)}, shape.inputs.u32(), shape.outputs.u32(), call.decay, SpanHalves::newton_slots(call.networks, call.layer_count), call.block) if halved(shape, products)
             over_neurons: i32 = for part in 0..<NewtonLayout::block_count(shape.outputs.u32(), call.block) |status: i32 = 0| -> status:
                 status <- fold_neurons(trainer, shape, call.decay, NewtonLayout::diagonal_block(shape.outputs.u32(), call.block, part)) if status == 0
             for part in 0..<NewtonLayout::block_count(shape.inputs.u32(), call.block) |status: i32 = over_neurons| -> status:
                 status <- fold_inputs(trainer, shape, call.decay, NewtonLayout::diagonal_block(shape.inputs.u32(), call.block, part)) if status == 0
 
-        # Folds the worked gradient into the diagonal block `stretch` of a layer's factor over its neurons, which keeps `decay` of itself: the products of the block's neurons' columns.
+        # Folds the gradient in the product matrix into the diagonal block `stretch` of a layer's factor over its neurons, which keeps `decay` of itself: the products of the block's neurons' columns.
         def fold_neurons(trainer: Host::Trainer&, shape: Shape, decay: f32, stretch: NewtonLayout::DiagonalBlock) -> i32 can[Unsafe.PointerCast]:
             kept: mutable f32 = decay
             taken: mutable f32 = 1.0 - decay
-            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Transpose, Driver::Operation.Keep, stretch.rows.i32(), stretch.rows.i32(), shape.inputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked + stretch.first * shape.inputs.u32()), shape.inputs, at(trainer, shape.parts.worked + stretch.first * shape.inputs.u32()), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.left + stretch.first * (shape.outputs.u32() + 1)), shape.outputs))
+            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Transpose, Driver::Operation.Keep, stretch.rows.i32(), stretch.rows.i32(), shape.inputs, (&taken).cast[uintptr], at(trainer, shape.parts.product + stretch.first * shape.inputs.u32()), shape.inputs, at(trainer, shape.parts.product + stretch.first * shape.inputs.u32()), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.left + stretch.first * (shape.outputs.u32() + 1)), shape.outputs))
 
-        # Folds the worked gradient into the diagonal block `stretch` of a layer's factor over its inputs, which keeps `decay` of itself: the products of the block's inputs' rows.
+        # Folds the gradient in the product matrix into the diagonal block `stretch` of a layer's factor over its inputs, which keeps `decay` of itself: the products of the block's inputs' rows.
         def fold_inputs(trainer: Host::Trainer&, shape: Shape, decay: f32, stretch: NewtonLayout::DiagonalBlock) -> i32 can[Unsafe.PointerCast]:
             kept: mutable f32 = decay
             taken: mutable f32 = 1.0 - decay
-            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Transpose, stretch.rows.i32(), stretch.rows.i32(), shape.outputs, (&taken).cast[uintptr], at(trainer, shape.parts.worked + stretch.first), shape.inputs, at(trainer, shape.parts.worked + stretch.first), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.right + stretch.first * (shape.inputs.u32() + 1)), shape.inputs))
+            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Transpose, stretch.rows.i32(), stretch.rows.i32(), shape.outputs, (&taken).cast[uintptr], at(trainer, shape.parts.product + stretch.first), shape.inputs, at(trainer, shape.parts.product + stretch.first), shape.inputs, (&kept).cast[uintptr], at(trainer, shape.parts.right + stretch.first * (shape.inputs.u32() + 1)), shape.inputs))
 
         # Zero once the trainer has its solver lanes, each with room for its work, where a factor of the call's network is wide enough for the solvers.
         def prepared_solver(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> i32 can[Unsafe.PointerCast]:
@@ -392,9 +392,9 @@ module Newton:
         # As `step_layer`, each operand narrowed to half precision by a power of two of its own, the inverses as `narrowed_inverses` left them, and each product summed in single precision.
         def step_layer_halves(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
             shape: Shape = shape_of(trainer, call, network, layer)
-            SpanHalves::step_products(trainer, SpanHalves::StepMatrices{held: at(trainer, shape.parts.held), product: at(trainer, shape.parts.product), worked: at(trainer, shape.parts.worked)}, shape.inputs.u32(), shape.outputs.u32(), SpanHalves::newton_slots(call.networks, call.layer_count), narrowed_of(trainer, call, network, layer), call.block)
+            SpanHalves::step_products(trainer, SpanHalves::StepMatrices{held: at(trainer, shape.parts.held), product: at(trainer, shape.parts.product)}, shape.inputs.u32(), shape.outputs.u32(), SpanHalves::newton_slots(call.networks, call.layer_count), narrowed_of(trainer, call, network, layer), call.block)
 
-        # A layer's step: the inverted factor over its inputs times its held gradient, times the inverted factor over its neurons, left as the worked gradient; a product for each diagonal block where the call keeps the inverses as such.
+        # A layer's step: the inverted factor over its inputs times its held gradient, times the inverted factor over its neurons, left over the held gradient, which the first product is done with; a product for each diagonal block where the call keeps the inverses as such.
         def step_layer(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> i32 can[Unsafe.PointerCast]:
             shape: Shape = shape_of(trainer, call, network, layer)
             first: i32 = for part in 0..<NewtonLayout::block_count(shape.inputs.u32(), call.block) |status: i32 = 0| -> status:
@@ -412,4 +412,4 @@ module Newton:
         def times_inverse(trainer: Host::Trainer&, shape: Shape, stretch: NewtonLayout::DiagonalBlock) -> i32 can[Unsafe.PointerCast]:
             one: mutable f32 = 1.0
             zero: mutable f32 = 0.0
-            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, shape.inputs, stretch.rows.i32(), stretch.rows.i32(), (&one).cast[uintptr], at(trainer, shape.parts.product + stretch.first * shape.inputs.u32()), shape.inputs, at(trainer, shape.parts.left_inverse + stretch.first * (shape.outputs.u32() + 1)), shape.outputs, (&zero).cast[uintptr], at(trainer, shape.parts.worked + stretch.first * shape.inputs.u32()), shape.inputs))
+            status_of(Driver::multiply(trainer.matrices, Driver::Operation.Keep, Driver::Operation.Keep, shape.inputs, stretch.rows.i32(), stretch.rows.i32(), (&one).cast[uintptr], at(trainer, shape.parts.product + stretch.first * shape.inputs.u32()), shape.inputs, at(trainer, shape.parts.left_inverse + stretch.first * (shape.outputs.u32() + 1)), shape.outputs, (&zero).cast[uintptr], at(trainer, shape.parts.held + stretch.first * shape.inputs.u32()), shape.inputs))

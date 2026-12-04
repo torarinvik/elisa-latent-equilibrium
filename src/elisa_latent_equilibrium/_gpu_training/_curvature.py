@@ -251,8 +251,8 @@ class DevicePreconditioner(Preconditioner):
         super().__init__(curvatures)
         shapes = curvatures[0].shapes
         self._factors = sum(outputs * outputs + (inputs + 1) * (inputs + 1) for outputs, inputs in shapes)
-        # A layer's three working matrices, its step's summed squares and a trace, and the solver's reports.
-        self._stride = 2 * self._factors + sum(3 * (inputs + 1) * outputs + 2 + _REPORTS_A_LAYER
+        # A layer's two working matrices, its step's summed squares and a trace, and the solver's reports.
+        self._stride = 2 * self._factors + sum(2 * (inputs + 1) * outputs + 2 + _REPORTS_A_LAYER
                                                for outputs, inputs in shapes)
         # The curvatures' versions when their factors were last read from the device.
         self._read = None
