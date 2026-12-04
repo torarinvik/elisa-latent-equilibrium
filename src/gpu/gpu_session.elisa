@@ -156,22 +156,22 @@ module Session:
         """
         One move of the Gauss-Newton step for `network_count` networks of
         `layer_count` layers each, on the gradients the last block left, as
-        `Action` numbers the moves: a hold; a fold, with `amount` what each
-        factor keeps of itself; or a step, with `amount` the root mean
-        square each layer's step is bounded to where that is positive. A
-        fold's and a step's wide layers' products take single-precision
-        operands or, for a half fold and a half step, half-precision ones.
-        Returns one on success.
+        `NewtonLayout::Action` numbers the moves: a hold; a fold, with
+        `amount` what each factor keeps of itself; or a step, with `amount`
+        the root mean square each layer's step is bounded to where that is
+        positive. A fold's and a step's wide layers' products take
+        single-precision operands or, for a half fold and a half step,
+        half-precision ones. Returns one on success.
         """
         def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
             return Message::fail(message, "the Gauss-Newton step needs the gradient of a block of these networks") if not Newton::ready(trainer, network_count, layer_count)
-            match action.Action():
-                Action.Hold: taken(trainer, network_count, layer_count, Newton::Move.Hold, message)
-                Action.Fold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Single), message)
-                Action.HalfFold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Half), message)
-                Action.Step: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Single), message)
-                Action.HalfStep: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Half), message)
+            match NewtonLayout::action_of(action):
+                NewtonLayout::Action.Hold: taken(trainer, network_count, layer_count, Newton::Move.Hold, message)
+                NewtonLayout::Action.Fold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Single), message)
+                NewtonLayout::Action.HalfFold: taken(trainer, network_count, layer_count, Newton::Move.Fold(decay: amount, products: BlockHost::Products.Half), message)
+                NewtonLayout::Action.Step: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Single), message)
+                NewtonLayout::Action.HalfStep: taken(trainer, network_count, layer_count, Newton::Move.Step(bound: amount, products: BlockHost::Products.Half), message)
                 _: Message::fail(message, "unknown move of the Gauss-Newton step")
 
         """
@@ -185,7 +185,7 @@ module Session:
         damped factor not positive definite in single precision, it inverts
         the network's factors anew, each diagonal raised by the cover
         `NewtonLayout::covered` names. Returns what the last inversion came to as
-        `Inversion` numbers it, with `message` describing a failure.
+        `NewtonLayout::Inversion` numbers it, with `message` describing a failure.
         """
         def invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
@@ -223,32 +223,18 @@ module Session:
             signals: uintptr
             memory: Memory
 
-        # How a caller numbers the moves of the Gauss-Newton step.
-        const enum Action of u32:
-            Hold = 0
-            Fold = 1
-            Step = 2
-            HalfStep = 3
-            HalfFold = 4
-
-        # What an inversion on the device came to, as a caller reads it: a failure with a message; inverses fit for a step; or a damped factor the solver found not positive definite in single precision, which leaves the inverses unfit.
-        const enum Inversion of i32:
-            Failed = 0
-            Inverted = 1
-            Refused = 2
-
         # What inverting the call's network's damped factors came to, taken anew with the diagonals raised by the cover where the solver refused them.
-        def covered_where_refused(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> Inversion can[Unsafe.PointerCast]:
-            first: Inversion = attempted(trainer, call, message)
-            attempted(trainer, NewtonLayout::covered(call), message) if first == Inversion.Refused else first
+        def covered_where_refused(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
+            first: NewtonLayout::Inversion = attempted(trainer, call, message)
+            attempted(trainer, NewtonLayout::covered(call), message) if first == NewtonLayout::Inversion.Refused else first
 
         # What one inversion of the call's network's damped factors came to.
-        def attempted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> Inversion can[Unsafe.PointerCast]:
+        def attempted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
             status: i32 = Newton::invert(trainer, call)
             inverted(trainer, call, message) if status == 0 else judged(message, status, false)
 
         # What the inversion of the call's network came to, by the solver's reports, which the host reads in one piece: one that is not of success refuses the inverses.
-        def inverted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> Inversion can[Unsafe.PointerCast]:
+        def inverted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
             count: u32 = NewtonStatuses::A_LAYER * call.layer_count
             copied: i32 =
                 reserved: i32 = Pinned::reserve[u32](&trainer.workspace.blocks.reports, count.usize())
@@ -256,9 +242,9 @@ module Session:
             judged(message, copied, copied == 0 and Newton::refused(trainer, 0, count))
 
         # A failure, with `message` describing it, where reading the solver's reports gave `status`; else what the reports say: whether one was not of success.
-        def judged(message: mutable view[u8], status: i32, refused: bool) -> Inversion can[Unsafe.PointerCast]:
+        def judged(message: mutable view[u8], status: i32, refused: bool) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
             Message::describe(message, status) if status != 0
-            Inversion.Failed if status != 0 else Inversion.Refused if refused else Inversion.Inverted
+            NewtonLayout::Inversion.Failed if status != 0 else NewtonLayout::Inversion.Refused if refused else NewtonLayout::Inversion.Inverted
 
         # One where move `action` of the Gauss-Newton step was queued on the trainer's stream, else zero with `message` describing the failure.
         def taken(trainer: mutable Host::Trainer&, network_count: u32, layer_count: u32, action: Newton::Move, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast]:

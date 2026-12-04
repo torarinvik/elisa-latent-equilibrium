@@ -62,6 +62,24 @@ const module NewtonCover:
 
 module NewtonLayout:
     public:
+        # How a caller numbers the moves of the Gauss-Newton step: a half fold or a half step reads its wide layers' products' operands rounded to half precision where the backend has those moves.
+        const enum Action of u32:
+            Hold = 0
+            Fold = 1
+            Step = 2
+            HalfStep = 3
+            HalfFold = 4
+
+        # What an inversion on the device came to, as a caller reads it: a failure with a message; inverses fit for a step; or a damped factor the solver found not positive definite in single precision, which leaves the inverses unfit.
+        const enum Inversion of i32:
+            Failed = 0
+            Inverted = 1
+            Refused = 2
+
+        # The move a caller's number names, as `Action` numbers the moves.
+        def action_of(number: u32) -> Action:
+            number.Action()
+
         """
         How a step's summed squares spread over the GPU: each layer's values
         are dealt to parts of a block of `THREADS` threads each, at most

@@ -22,17 +22,11 @@ include "./metal_newton.elisa"
 
 module Inverses:
     public:
-        # What an inversion on the device came to, as a caller reads it: a failure with a message; inverses fit for a step; or a damped factor not positive definite in single precision, which leaves the inverses unfit.
-        const enum Inversion of i32:
-            Failed = 0
-            Inverted = 1
-            Refused = 2
-
         # What inverting the call's network's damped factors came to, taken anew with every diagonal raised by the cover where a report refused them.
-        def covered_where_refused(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> Inversion can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def covered_where_refused(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires call.network < call.networks and call.correction > 0.0
-            first: Inversion = attempted(trainer, call, message)
-            attempted(trainer, NewtonLayout::covered(call), message) if first == Inversion.Refused else first
+            first: NewtonLayout::Inversion = attempted(trainer, call, message)
+            attempted(trainer, NewtonLayout::covered(call), message) if first == NewtonLayout::Inversion.Refused else first
 
     private:
         # One diagonal block of a wide factor: where the factor's damped copy, and then its inverse, starts, how many rows the factor has, where the block starts among them and how many it has, and where its decomposition's report lies.
@@ -44,7 +38,7 @@ module Inverses:
             report: u32
 
         # What one inversion of the call's network's damped factors came to: a failure where the solver's buffers could not be had or the command buffer did not run, else what the reports say.
-        def attempted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> Inversion can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        def attempted(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires call.network < call.networks and call.correction > 0.0
             return failure(message, "unable to allocate the Metal Gauss-Newton solver's buffers") if not reserve_solver(trainer, call)
             completed: Commands::Buffer[Completed] =
@@ -53,20 +47,20 @@ module Inverses:
                     Commands::commit(inverted(trainer, move recording, call))
                 Commands::wait(move committed)
             ran: i32 = NewtonLaunch::outcome(&completed, "the Metal Gauss-Newton inversion failed", message)
-            Commands::finished(move completed, judged(trainer, call) if ran != 0 else Inversion.Failed)
+            Commands::finished(move completed, judged(trainer, call) if ran != 0 else NewtonLayout::Inversion.Failed)
 
         # A failure, with `message` saying `text`.
-        def failure(message: mutable view[u8], text: sview) -> Inversion:
+        def failure(message: mutable view[u8], text: sview) -> NewtonLayout::Inversion:
             _ = Message::fail(message, text)
-            Inversion.Failed
+            NewtonLayout::Inversion.Failed
 
         # Whether a report of the call's network's inversions, which the device left in the curvature buffer, is not of success.
-        def judged(trainer: Host::Trainer&, call: NewtonLayout::Call) -> Inversion can[Unsafe.PointerCast]:
+        def judged(trainer: Host::Trainer&, call: NewtonLayout::Call) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
             refused: bool =
                 reports: u32& = (Objc::call(trainer.newton.curvature, "contents") + NewtonLayout::statuses(call, call.network).usize() * size_of(f32)).cast[u32&] can Unsafe.PointerCast
                 for place in 0..<NewtonStatuses::A_LAYER * call.layer_count |found: bool = false| -> found:
                     found <- found or reports[place] != 0
-            Inversion.Refused if refused else Inversion.Inverted
+            NewtonLayout::Inversion.Refused if refused else NewtonLayout::Inversion.Inverted
 
         """
         Encodes the inversion of the call's network's damped factors: the
