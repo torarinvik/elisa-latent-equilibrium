@@ -18,7 +18,7 @@ from array import array
 # The damping's range under the trust region.
 _LEAST_DAMPING, _MOST_DAMPING = 1e-8, 1e4
 # The moves of the device's Gauss-Newton step, as the backend numbers them: a half fold and a half step take their
-# wide layers' products with half-precision operands.
+# wide layers' products with half-precision operands on CUDA and ROCm; Metal takes them as a fold and a step.
 _HOLD, _FOLD, _STEP, _HALF_STEP, _HALF_FOLD = 0, 1, 2, 3, 4
 # The fold and the step to take for each matrix precision of a span's products, as the block settings number them.
 _FOLD_OF_PRECISION = {0: _FOLD, 1: _HALF_FOLD, 2: _HALF_FOLD}

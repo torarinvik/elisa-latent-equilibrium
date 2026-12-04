@@ -71,7 +71,8 @@ class BlockMethods:
         precision leaves those passes as they are; with
         optimizer="gauss_newton" on CUDA and ROCm, the products that fold a
         probe into a wide layer's factors and those of its step read
-        half-precision operands whatever the passes.
+        half-precision operands whatever the passes. Metal has no
+        half-precision fold or step yet and keeps those in single precision.
         """
         return train_blocks(self, inputs, targets, block=block, dt=dt, tau_m=tau_m, tau_r=tau_r, eta=eta,
                             boundary=boundary, forgetting=forgetting, whiten=whiten, whiten_cut=whiten_cut,

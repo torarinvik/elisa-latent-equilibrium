@@ -77,8 +77,12 @@ of the eight halves the matrix library's fastest products need: the
 narrowings pad each matrix with zeroes to such multiples, which leaves
 every product's values as they were, and a padded product writes its
 result into a padded region of its own, from where a kernel copies it
-into the layer's matrix. Metal takes the step's products in single
-precision only, and refuses a half-precision fold or step.
+into the layer's matrix.
+
+Metal has no half-precision fold or step yet. With `"half"` or
+`"plain_half"` it takes the Gauss-Newton fold and step in single
+precision, as it does with `"single"`, while its spans still take their
+own products with half-precision operands.
 
 ## Inverting the factors
 
