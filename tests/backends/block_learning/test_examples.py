@@ -6,7 +6,7 @@ from math import sin
 import unittest
 from unittest import mock
 
-from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
+from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT, old_state_held
 from elisa_latent_equilibrium import DeviceExamples, MultilayerGLE
 from elisa_latent_equilibrium._gpu_training import _examples, _sequences
 from elisa_latent_equilibrium._gpu_training._curvature import Curvature
@@ -108,6 +108,13 @@ class KeptExamples(unittest.TestCase):
         model = network()
         losses = model.train_examples(kept, BATCHES, eta=.02, **INTEGRATION)
         self.assertEqual((list(losses), parameters(model)), trained(steps, True, True, eta=.02))
+
+    def test_adams_first_call_trains_once_the_state_from_before_its_moments_is_gone(self):
+        model = network()
+        examples = model.keep_examples(examples_of(30, WIDTHS[0], .7), examples_of(30, WIDTHS[-1], -.4))
+        held = old_state_held(model, _sequences, "_device_call", lambda: model.train_examples(
+            examples, BATCHES, eta=.01, optimizer="adam", **INTEGRATION))
+        self.assertEqual(held, [False])
 
     def test_numbers_outside_the_examples_are_refused(self):
         model = network()

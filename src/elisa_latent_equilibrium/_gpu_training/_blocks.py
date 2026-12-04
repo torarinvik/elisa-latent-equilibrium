@@ -305,13 +305,12 @@ def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta,
            whiten_cut, whiten_band, weight_decay, optimizer, momentum, nesterov, betas, epsilon, damping,
            curvature_decay, trust, probe_seed, probe_every, damping_floor, step_bound, matrix_precision,
            curvature_block):
-    """Trains a network, or every network of a population, on frames and targets packed network by network."""
-    gpu = owner._gpu
-    if gpu is None or not gpu.learns_blocks:
-        raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
-    if gpu.has_backward_weights:
-        raise ValueError("block learning carries credit through the forward weights; the layers must have no "
-                         "backward weights")
+    """Trains a network, or every network of a population, on frames and targets packed network by network.
+
+    Starting moments the owner keeps none of yet builds its GPU state anew, so nothing here holds the GPU state from
+    before: its device memory goes before the new state takes its own.
+    """
+    _check_learns_blocks(owner._gpu)
     _, *integration = _step_parameters(1, dt, tau_m, tau_r, eta)
     integration.append(_weight_keep(integration[3], weight_decay))
     settings = _settings(block, boundary, forgetting, whiten, whiten_cut, whiten_band, integration[0], matrix_precision)
@@ -328,3 +327,13 @@ def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta,
         owner._adam_steps += -(-steps // block) if descent[2]["stepping"] else 0
     owner._steps += steps
     return loss
+
+
+def _check_learns_blocks(gpu):
+    """Raises unless `gpu` is GPU state whose backend has the block kernels and whose layers take credit through
+    their forward weights."""
+    if gpu is None or not gpu.learns_blocks:
+        raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
+    if gpu.has_backward_weights:
+        raise ValueError("block learning carries credit through the forward weights; the layers must have no "
+                         "backward weights")

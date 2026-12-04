@@ -5,7 +5,7 @@ from math import sin
 import unittest
 from unittest import mock
 
-from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
+from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT, old_state_held
 from elisa_latent_equilibrium import MultilayerGLE, _sequence_buffer
 from elisa_latent_equilibrium._gpu_training import _blocks
 
@@ -249,6 +249,13 @@ class BlockLearning(unittest.TestCase):
         self.assertEqual(model._gpu._holds_blocks, not loads_apart)
         model.train_blocks(INPUTS[:4], TARGETS[:4], block=2, eta=.01, **INTEGRATION)
         self.assertTrue(model._gpu._holds_blocks)
+
+    def test_adams_first_call_trains_once_the_state_from_before_its_moments_is_gone(self):
+        model = network()
+        model.train_blocks(INPUTS, TARGETS, block=4, eta=.01, **INTEGRATION)
+        held = old_state_held(model, model._block_learner, "train", lambda: model.train_blocks(
+            INPUTS, TARGETS, block=4, eta=.01, optimizer="adam", **INTEGRATION))
+        self.assertEqual(held, [False])
 
     def test_what_block_learning_cannot_do_is_refused(self):
         model = network()

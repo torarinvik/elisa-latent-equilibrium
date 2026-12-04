@@ -15,8 +15,8 @@ from ctypes import Structure, addressof, byref, c_float, c_uint, c_void_p, creat
 from numbers import Real
 
 from .._arguments import _finite_fp32, _step_parameters, _weight_keep
-from ._blocks import (_STEP, _borrowed, _bounds, _credit_phases, _curvature_block, _layer_shapes, _plan,
-                      _probe_interval, _settings)
+from ._blocks import (_STEP, _borrowed, _bounds, _check_learns_blocks, _credit_phases, _curvature_block,
+                      _layer_shapes, _plan, _probe_interval, _settings)
 from ._curvature import DevicePreconditioner
 from .._descent import _QUIET_ADAM, _descent, _wanted_moments
 from ._native import _View, _view
@@ -81,15 +81,15 @@ def train_sequences(model, inputs, targets, *, dt, tau_m, tau_r, eta, whiten, wh
                     damping_floor, step_bound, matrix_precision, curvature_block):
     """What `train_sequences` does for the network or population it is called on. Returns one loss per sequence,
     or for a population one per network for each sequence."""
-    gpu, first, last = model._gpu, model._layers[0], model._layers[-1]
-    if gpu is None or not gpu.learns_blocks:
-        raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
-    frames, sequences, steps = _networks_sequences(inputs, gpu.networks, first.batch, first.inputs, "inputs")
-    wanted, wanted_sequences, wanted_steps = _networks_sequences(targets, gpu.networks, first.batch, last.outputs,
+    first, last = model._layers[0], model._layers[-1]
+    _check_learns_blocks(model._gpu)
+    networks = model._gpu.networks
+    frames, sequences, steps = _networks_sequences(inputs, networks, first.batch, first.inputs, "inputs")
+    wanted, wanted_sequences, wanted_steps = _networks_sequences(targets, networks, first.batch, last.outputs,
                                                                  "targets")
     if (wanted_sequences, wanted_steps) != (sequences, steps):
         raise ValueError("inputs and targets must hold the same sequences of the same steps")
-    return train_source(model, Packed(frames, wanted, gpu.networks, sequences), steps, dt=dt, tau_m=tau_m,
+    return train_source(model, Packed(frames, wanted, networks, sequences), steps, dt=dt, tau_m=tau_m,
                         tau_r=tau_r, eta=eta, whiten=whiten, whiten_cut=whiten_cut, whiten_band=whiten_band,
                         weight_decay=weight_decay, optimizer=optimizer, momentum=momentum, nesterov=nesterov,
                         betas=betas, epsilon=epsilon, damping=damping, curvature_decay=curvature_decay,
@@ -101,7 +101,8 @@ def train_source(model, source, steps, *, dt, tau_m, tau_r, eta, whiten, whiten_
                  optimizer, momentum, nesterov, betas, epsilon, damping, curvature_decay, probe_seed, probe_every,
                  damping_floor, step_bound, matrix_precision, curvature_block):
     """Trains on the sequences `source` holds, of `steps` steps each, as `train_sequences` does."""
-    gpu, first, sequences = model._gpu, model._layers[0], source.count
+    # Nothing here holds the GPU state: starting moments builds it anew, and the old one's device memory goes first.
+    first, sequences = model._layers[0], source.count
     base, shares = _rates(eta, sequences)
     options = dict(dt=dt, tau_m=tau_m, tau_r=tau_r, whiten=whiten, whiten_cut=whiten_cut, whiten_band=whiten_band,
                    weight_decay=weight_decay, optimizer=optimizer, momentum=momentum, nesterov=nesterov, betas=betas,
@@ -110,9 +111,7 @@ def train_source(model, source, steps, *, dt, tau_m, tau_r, eta, whiten, whiten_
                    matrix_precision=matrix_precision, curvature_block=curvature_block)
     if not _in_one_call(model, optimizer, options):
         return _one_by_one(model, source.packed(), (first.batch, steps), base, shares, options)
-    if gpu.has_backward_weights:
-        raise ValueError("block learning carries credit through the forward weights; the layers must have no "
-                         "backward weights")
+    _check_learns_blocks(model._gpu)
     _, *integration = _step_parameters(1, dt, tau_m, tau_r, base)
     time = _Time(*integration[:4], _weight_keep(integration[3], weight_decay))
     settings = _settings(steps, "zero", 1.0, whiten, whiten_cut, whiten_band, integration[0], matrix_precision)
@@ -121,12 +120,11 @@ def train_source(model, source, steps, *, dt, tau_m, tau_r, eta, whiten, whiten_
         losses = _newton(model, chunk, settings, shares, options)
     else:
         descent = _descent(optimizer, momentum, nesterov, betas, epsilon, model._adam_steps)
-        # Starting moments the network keeps none of yet builds its GPU state anew, so the call takes the new one.
         model._start_moments(_wanted_moments(descent[0], descent[2]))
         plan = _plan(settings, _credit_phases(settings) | _STEP, False)
-        found, _ = _device_call(model._gpu, chunk, plan, (shares, _Schedule(), array("f", [0.0]) * gpu.networks),
-                                descent)
-        losses = _per_sequence(found, gpu.networks)
+        networks = model._gpu.networks
+        found, _ = _device_call(model._gpu, chunk, plan, (shares, _Schedule(), array("f", [0.0]) * networks), descent)
+        losses = _per_sequence(found, networks)
         model._adam_steps += sequences if descent[2]["stepping"] else 0
     model._steps += steps * sequences
     model._block_learner.continues = True

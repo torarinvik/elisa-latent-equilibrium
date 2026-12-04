@@ -11,6 +11,7 @@ its own copy.
 from array import array
 from ctypes import c_uint
 
+from ._blocks import _check_learns_blocks
 from ._sequences import Packed, train_source
 
 # The buffer formats of integers, which a batch of example numbers may take.
@@ -87,9 +88,8 @@ def keep_examples(model, inputs, targets):
 
 def train_examples(model, examples, batches, **options):
     """What `MultilayerGLE.train_examples` does, for the network it is called on."""
-    gpu, first, last = model._gpu, model._layers[0], model._layers[-1]
-    if gpu is None or not gpu.learns_blocks:
-        raise RuntimeError("block learning runs on a GPU backend that has the block kernels")
+    first, last = model._layers[0], model._layers[-1]
+    _check_learns_blocks(model._gpu)
     if not isinstance(examples, DeviceExamples):
         raise TypeError("examples must be the DeviceExamples that keep_examples() returns")
     if examples.device != model.device:
