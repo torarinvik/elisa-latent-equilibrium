@@ -66,7 +66,8 @@ module Host:
         The pipelines of half-precision products' operands and results, the
         kernels of `blocks/block_halves.elisa`: finding an operand's largest
         magnitudes, folding them into its power of two, narrowing it,
-        splitting it, and multiplying a result by its operands' inverses.
+        splitting it, multiplying a result by its operands' inverses, and
+        copying a padded result into its matrix.
         Each one's `width` is HalfLayout::THREADS, which their threadgroups
         take, or zero where the device does not allow that many.
         """
@@ -76,6 +77,7 @@ module Host:
             narrow: mutable Pipeline
             split: mutable Pipeline
             unscale: mutable Pipeline
+            unpad: mutable Pipeline
 
         """
         The pipelines of a block's forward pass and its reverse with a

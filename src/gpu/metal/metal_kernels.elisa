@@ -49,7 +49,8 @@ module Kernels:
                         scale: half_pipeline(device, library, "block_half_scale", failure),
                         narrow: half_pipeline(device, library, "block_half_narrow", failure),
                         split: half_pipeline(device, library, "block_half_split", failure),
-                        unscale: half_pipeline(device, library, "block_half_unscale", failure)
+                        unscale: half_pipeline(device, library, "block_half_unscale", failure),
+                        unpad: half_pipeline(device, library, "block_half_unpad", failure)
                     }
                 },
                 newton: Host::NewtonPipelines{
@@ -83,7 +84,7 @@ module Kernels:
         # Whether a span's products may read half-precision operands: every kernel of their operands and results has a pipeline whose threadgroups take HalfLayout::THREADS threads.
         def halves_are_built(halves: Host::HalfPipelines) -> bool:
             built: bool = halves.largest.width != 0 and halves.scale.width != 0 and halves.narrow.width != 0
-            built and halves.split.width != 0 and halves.unscale.width != 0
+            built and halves.split.width != 0 and halves.unscale.width != 0 and halves.unpad.width != 0
 
         # Whether the Gauss-Newton step may take its moves and its inversions on the device: every kernel of theirs has a pipeline whose threadgroups take the threads it needs, and Metal Performance Shaders takes a wide layer's products.
         def newton_is_built(device: uintptr, blocks: Host::BlockPipelines) -> bool:
@@ -138,6 +139,7 @@ module Kernels:
             _ = Objc::retained(pipelines.blocks.spans.halves.narrow.state)
             _ = Objc::retained(pipelines.blocks.spans.halves.split.state)
             _ = Objc::retained(pipelines.blocks.spans.halves.unscale.state)
+            _ = Objc::retained(pipelines.blocks.spans.halves.unpad.state)
             _ = Objc::retained(pipelines.blocks.newton.lift.state)
             _ = Objc::retained(pipelines.blocks.newton.measure_part.state)
             _ = Objc::retained(pipelines.blocks.newton.measure.state)
@@ -175,6 +177,7 @@ module Kernels:
             Objc::release(blocks.newton.measure.state)
             Objc::release(blocks.newton.measure_part.state)
             Objc::release(blocks.newton.lift.state)
+            Objc::release(blocks.spans.halves.unpad.state)
             Objc::release(blocks.spans.halves.unscale.state)
             Objc::release(blocks.spans.halves.split.state)
             Objc::release(blocks.spans.halves.narrow.state)
@@ -223,7 +226,7 @@ module Kernels:
             Host::BlockPipelines{
                 transpose: absent(),
                 per_sample: Host::PerSamplePipelines{forward: absent(), forward_wavefront: absent(), reverse: absent(), reverse_wavefront: absent()},
-                spans: Host::SpanPipelines{forward: absent(), finish: absent(), loss: absent(), reverse: absent(), bias: absent(), halves: Host::HalfPipelines{largest: absent(), scale: absent(), narrow: absent(), split: absent(), unscale: absent()}},
+                spans: Host::SpanPipelines{forward: absent(), finish: absent(), loss: absent(), reverse: absent(), bias: absent(), halves: Host::HalfPipelines{largest: absent(), scale: absent(), narrow: absent(), split: absent(), unscale: absent(), unpad: absent()}},
                 newton: Host::NewtonPipelines{lift: absent(), measure_part: absent(), measure: absent(), lower: absent(), first: absent(), second: absent(), fold: absent()},
                 inverse: Host::InversePipelines{trace: absent(), damp: absent(), invert: absent(), mirror: absent()},
                 calibrate: absent(),

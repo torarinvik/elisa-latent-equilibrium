@@ -57,7 +57,7 @@ module HalfProducts:
                 inner: u32 = place.stride if plain else 2 * place.stride
                 between: Commands::Buffer[Between] = Commands::pause(move recording)
                 Commands::resume(trainer, Commands::multiply(trainer.device, move between, Matrices::plain(halves_of(trainer, place.inputs.high if plain else place.inputs.joined, rows, inner, inner)), Matrices::transposed(halves_of(trainer, place.weights, layer.call.layer.outputs, inner, 2 * place.stride)), Matrices::packed_single(trainer.blocks, layer.parts.rates, rows, layer.call.layer.outputs)))
-            unscaled(trainer, move multiplied, HalfLayout::Unscaling{first: place.slot + HalfPlaces::LayerSlots::WEIGHTS, second: place.slot + HalfPlaces::LayerSlots::INPUTS, count: rows * layer.call.layer.outputs, run: rows * layer.call.layer.outputs, stride: rows * layer.call.layer.outputs}, layer.parts.rates)
+            unscaled(trainer, move multiplied, scales_place(trainer), HalfLayout::Unscaling{first: place.slot + HalfPlaces::LayerSlots::WEIGHTS, second: place.slot + HalfPlaces::LayerSlots::INPUTS, count: rows * layer.call.layer.outputs, run: rows * layer.call.layer.outputs, stride: rows * layer.call.layer.outputs}, tape_place(trainer, layer.parts.rates))
 
         """
         The reverse span's product that carries the credits of the layer
@@ -74,7 +74,7 @@ module HalfProducts:
             multiplied: Commands::Buffer[Recording] =
                 between: Commands::Buffer[Between] = Commands::pause(move recording)
                 Commands::resume(trainer, Commands::multiply(trainer.device, move between, Matrices::plain(halves_of(trainer, upper_place.credits, rows, upper.call.layer.outputs, upper.call.layer.outputs)), Matrices::plain(halves_of(trainer, upper_place.weights, upper.call.layer.outputs, upper.call.layer.inputs, 2 * upper_place.stride)), Matrices::packed_single(trainer.blocks, layer.parts.credits, rows, layer.call.layer.outputs)))
-            unscaled(trainer, move multiplied, HalfLayout::Unscaling{first: upper_place.slot + HalfPlaces::LayerSlots::WEIGHTS, second: upper_place.slot + HalfPlaces::LayerSlots::CREDITS, count: rows * layer.call.layer.outputs, run: rows * layer.call.layer.outputs, stride: rows * layer.call.layer.outputs}, layer.parts.credits)
+            unscaled(trainer, move multiplied, scales_place(trainer), HalfLayout::Unscaling{first: upper_place.slot + HalfPlaces::LayerSlots::WEIGHTS, second: upper_place.slot + HalfPlaces::LayerSlots::CREDITS, count: rows * layer.call.layer.outputs, run: rows * layer.call.layer.outputs, stride: rows * layer.call.layer.outputs}, tape_place(trainer, layer.parts.credits))
 
         """
         The partial gradients of the weights of `layer`, kept at `place`,
@@ -99,13 +99,65 @@ module HalfProducts:
                     taken: u32 = split.rows if (part + 1) * split.rows <= rows else rows - part * split.rows
                     between <- Commands::multiply(trainer.device, move between, Matrices::transposed(halves_of(trainer, place.credits + part * split.rows * outputs, taken, outputs, outputs)), Matrices::plain(halves_of(trainer, place.inputs.high + part * split.rows * place.stride, taken, inputs, place.stride)), Matrices::packed_single(trainer.blocks, layer.parts.partials + part * parameters, outputs, inputs))
                 Commands::resume(trainer, move parted)
-            unscaled(trainer, move multiplied, HalfLayout::Unscaling{first: place.slot + HalfPlaces::LayerSlots::INPUTS, second: place.slot + HalfPlaces::LayerSlots::CREDITS, count: split.parts * outputs * inputs, run: outputs * inputs, stride: parameters}, layer.parts.partials)
+            unscaled(trainer, move multiplied, scales_place(trainer), HalfLayout::Unscaling{first: place.slot + HalfPlaces::LayerSlots::INPUTS, second: place.slot + HalfPlaces::LayerSlots::CREDITS, count: split.parts * outputs * inputs, run: outputs * inputs, stride: parameters}, tape_place(trainer, layer.parts.partials))
+
+        """
+        Where a narrowing keeps its operand's power of two, among scales laid
+        out as HalfLayout::Slots says from `scales` on, and where its halves
+        go.
+        """
+        struct Targets:
+            scales: Commands::Place
+            halves: Commands::Place
+
+        # A narrowing's targets among the spans' scales and from half `first` of their half buffer on.
+        def span_targets(trainer: Host::Trainer&, first: u32) -> Targets:
+            Targets{scales: scales_place(trainer), halves: half_place(trainer, first)}
+
+        """
+        Narrows the matrix of `rows` rows of `columns` single-precision
+        values each at `source`, packed row after row, into halves at
+        `targets`, by a power of two of its own kept in slot `slot` of the
+        targets' scales: padded with zeroes to HalfLayout::padded(`rows`)
+        rows of HalfLayout::padded(`columns`) halves each where those differ.
+        """
+        def narrow_padded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, source: Commands::Place, rows: u32, columns: u32, slot: u32, targets: Targets) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires rows > 0 and columns > 0
+            padding: HalfLayout::Padding =
+                whole: bool = HalfLayout::padded(rows) == rows and HalfLayout::padded(columns) == columns
+                HalfNarrowings::unpadded() if whole else HalfLayout::Padding{rows: columns, padded_rows: HalfLayout::padded(columns), padded_columns: HalfLayout::padded(rows)}
+            narrowed_into(trainer, recording, trainer.pipelines.blocks.spans.halves.narrow, source, 0.0, HalfNarrowings::Rows{count: rows * columns, run: 0, stride: 0, each: HalfLayout::LOADS, padding: padding}, slot, (scales: targets.scales, high: targets.halves, joined: targets.halves), HalfPlaces::nothing_found())
+
+        # Multiplies the result `unscaling` describes, from `values` on, by the inverses of its operands' powers, which the scales from `scales` on keep.
+        def unscaled(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], scales: Commands::Place, unscaling: HalfLayout::Unscaling, values: Commands::Place) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires unscaling.count > 0 and unscaling.run > 0 and unscaling.stride >= unscaling.run
+            lent: mutable HalfLayout::Unscaling = unscaling
+            places: Commands::Place[Commands::ARGUMENTS] = [scales, Commands::Place{buffer: 0, offset: 0}, values, Commands::Place{buffer: 0, offset: 0}, Commands::Place{buffer: 0, offset: 0}]
+            Commands::launch(trainer, &recording, trainer.pipelines.blocks.spans.halves.unscale, places, Commands::Settings{address: (&lent).cast[uintptr], bytes: size_of(HalfLayout::Unscaling), index: SettingsAt::UNSCALING}, HalfNarrowings::groups(unscaling.count) * HalfLayout::THREADS)
+            move recording
+
+        # Copies the padded single-precision result at `source` into the matrix at `destination` that `unpadding` describes, adding it to the share of itself the matrix keeps.
+        def unpadded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], source: Commands::Place, unpadding: HalfLayout::Unpadding, destination: Commands::Place) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires unpadding.rows > 0 and unpadding.columns > 0 and unpadding.rows <= unpadding.padded_rows
+            lent: mutable HalfLayout::Unpadding = unpadding
+            places: Commands::Place[Commands::ARGUMENTS] = [source, Commands::Place{buffer: 0, offset: 0}, destination, Commands::Place{buffer: 0, offset: 0}, Commands::Place{buffer: 0, offset: 0}]
+            Commands::launch(trainer, &recording, trainer.pipelines.blocks.spans.halves.unpad, places, Commands::Settings{address: (&lent).cast[uintptr], bytes: size_of(HalfLayout::Unpadding), index: SettingsAt::UNPADDING}, HalfNarrowings::groups(unpadding.rows * unpadding.columns) * HalfLayout::THREADS)
+            move recording
+
+        # Half `index` of the half buffer, where a kernel finds it.
+        def half_place(trainer: Host::Trainer&, index: u32) -> Commands::Place:
+            Commands::Place{buffer: trainer.spans.halves, offset: index.usize() * size_of(u16)}
+
+        # The spans' scales, where a kernel finds them.
+        def scales_place(trainer: Host::Trainer&) -> Commands::Place:
+            Commands::Place{buffer: trainer.spans.scales, offset: 0}
 
     private:
-        # Where each half kernel finds its settings: a narrowing's, and an unscaling's.
+        # Where each half kernel finds its settings: a narrowing's, an unscaling's, and an unpadding's.
         const module SettingsAt:
             NARROWING: u32 = 2
             UNSCALING: u32 = 1
+            UNPADDING: u32 = 1
 
         # Narrows a layer's weights into joined halves at its place, in rows of the place's stride: each output's weights' high halves, then those lowered.
         def join(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, layer: BlockLayout::Layer, place: HalfPlaces::Place) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -131,30 +183,26 @@ module HalfProducts:
         any, else those `largest` finds first.
         """
         def narrowed(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, source: Commands::Place, power: f32, rows: HalfNarrowings::Rows, slot: u32, destination: HalfPlaces::Operand, found: HalfPlaces::Found) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            narrowed_into(trainer, recording, pipeline, source, power, rows, slot, (scales: scales_place(trainer), high: half_place(trainer, destination.high), joined: half_place(trainer, destination.joined)), found)
+
+        # As `narrowed`, with the scales and the halves where `places` says.
+        def narrowed_into(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, source: Commands::Place, power: f32, rows: HalfNarrowings::Rows, slot: u32, places: (scales: Commands::Place, high: Commands::Place, joined: Commands::Place), found: HalfPlaces::Found) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires rows.count > 0 and power >= 0.0 and rows.each > 0
             requires found.blocks <= HalfLayout::Slots::LARGEST_BLOCKS
             requires rows.run == 0 or rows.padding.rows == 0
             narrowing: HalfLayout::Narrowing = HalfNarrowings::narrowing_of(rows, slot, power, found)
-            places: Commands::Place[Commands::ARGUMENTS] = [source, Commands::Place{buffer: trainer.spans.scales, offset: 0}, Commands::Place{buffer: 0, offset: 0}, half_place(trainer, destination.high), half_place(trainer, destination.joined)]
+            arguments: Commands::Place[Commands::ARGUMENTS] = [source, places.scales, Commands::Place{buffer: 0, offset: 0}, places.high, places.joined]
             if power == 0.0:
                 if found.blocks == 0:
-                    launched(trainer, recording, trainer.pipelines.blocks.spans.halves.largest, places, narrowing, narrowing.blocks)
-                launched(trainer, recording, trainer.pipelines.blocks.spans.halves.scale, places, narrowing, 1)
-            launched(trainer, recording, pipeline, places, narrowing, HalfNarrowings::writing_groups(narrowing, rows.each))
+                    launched(trainer, recording, trainer.pipelines.blocks.spans.halves.largest, arguments, narrowing, narrowing.blocks)
+                launched(trainer, recording, trainer.pipelines.blocks.spans.halves.scale, arguments, narrowing, 1)
+            launched(trainer, recording, pipeline, arguments, narrowing, HalfNarrowings::writing_groups(narrowing, rows.each))
 
         # Launches one of a narrowing's kernels on `blocks` threadgroups of HalfLayout::THREADS threads.
         def launched(trainer: Host::Trainer&, recording: Commands::Buffer[Recording]&, pipeline: Host::Pipeline, places: Commands::Place[Commands::ARGUMENTS], narrowing: HalfLayout::Narrowing, blocks: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires pipeline.width == HalfLayout::THREADS
             lent: mutable HalfLayout::Narrowing = narrowing
             Commands::launch(trainer, recording, pipeline, places, Commands::Settings{address: (&lent).cast[uintptr], bytes: size_of(HalfLayout::Narrowing), index: SettingsAt::NARROWING}, blocks * HalfLayout::THREADS)
-
-        # Multiplies the result `unscaling` describes, from value `first` of the block buffer on, by its operands' inverses.
-        def unscaled(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], unscaling: HalfLayout::Unscaling, first: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            requires unscaling.count > 0 and unscaling.run > 0 and unscaling.stride >= unscaling.run
-            lent: mutable HalfLayout::Unscaling = unscaling
-            places: Commands::Place[Commands::ARGUMENTS] = [Commands::Place{buffer: trainer.spans.scales, offset: 0}, Commands::Place{buffer: 0, offset: 0}, Commands::Place{buffer: trainer.blocks, offset: bytes_of(first)}, Commands::Place{buffer: 0, offset: 0}, Commands::Place{buffer: 0, offset: 0}]
-            Commands::launch(trainer, &recording, trainer.pipelines.blocks.spans.halves.unscale, places, Commands::Settings{address: (&lent).cast[uintptr], bytes: size_of(HalfLayout::Unscaling), index: SettingsAt::UNSCALING}, HalfNarrowings::groups(unscaling.count) * HalfLayout::THREADS)
-            move recording
 
         # A layer's inputs: the chunk's frames in the first layer, else the taped rates of the layer below.
         def inputs_of(trainer: Host::Trainer&, layer: BlockLayout::Layer, below: BlockLayout::Layer) -> Commands::Place:
@@ -169,9 +217,9 @@ module HalfProducts:
         def halves_of(trainer: Host::Trainer&, first: u32, rows: u32, columns: u32, stride: u32) -> Matrices::Matrix:
             Matrices::Matrix{buffer: trainer.spans.halves, first: first, rows: rows, columns: columns, stride: stride, element: Matrices::Element.Half}
 
-        # Half `index` of the half buffer, where a kernel finds it.
-        def half_place(trainer: Host::Trainer&, index: u32) -> Commands::Place:
-            Commands::Place{buffer: trainer.spans.halves, offset: index.usize() * size_of(u16)}
+        # Value `first` of the block buffer, where a kernel finds it.
+        def tape_place(trainer: Host::Trainer&, first: u32) -> Commands::Place:
+            Commands::Place{buffer: trainer.blocks, offset: bytes_of(first)}
 
         # How many bytes `count` single-precision values take.
         def bytes_of(count: u32) -> usize:
