@@ -269,10 +269,11 @@ class MultilayerGLE(NetworkWorkflow, BlockMethods):
 
     @property
     def device_metrics(self):
-        """GPU execution time and allocated device memory for the last chunk."""
+        """GPU execution time and phase times for the last chunk, and the device memory the network's buffers hold
+        now, block learning's and Gauss-Newton's included."""
         if self._gpu is None:
             return None
-        return {"seconds": self._gpu.seconds, "allocated_bytes": self._gpu.memory_bytes,
+        return {"seconds": self._gpu.seconds, "allocated_bytes": self._gpu.held_bytes,
                 "phase_seconds": self._gpu.phase_seconds}
 
     @property

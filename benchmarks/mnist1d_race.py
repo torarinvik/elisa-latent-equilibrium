@@ -17,7 +17,10 @@ The network is that of benchmarks/compare_backprop.py. The arms:
 - adam: the library's whole-sequence credit with Adam;
 - torch: backpropagation through time in PyTorch with a fused Adam step,
   compiled, in half precision where --half is given, the gradient's norm
-  clipped to --clip where that is positive.
+  clipped to --clip where that is positive. Its loss is the cross-entropy's
+  mean over every step and sample, as mixed precision is used in practice:
+  with the sum, half precision learns less from each update than single
+  precision does, and with the mean it learns as much.
 
 Every arm's learning rate follows one cosine over the run's updates. Both
 keep the training set on the GPU and pick each batch's sequences there.
@@ -105,7 +108,7 @@ class TorchArm:
         self.network = ProspectiveNetwork(checkpoint, dt=STEP, steps=arguments.steps, device=self.device)
         self.optimizer = torch.optim.Adam(self.network.parameters(), lr=arguments.rate, fused=True)
         self.scaler = torch.amp.GradScaler(self.device, enabled=arguments.half)
-        self.loss = torch.compile(self.network.loss)
+        self.loss = torch.compile(lambda inputs, labels: self.network.loss(inputs, labels, reduction="mean"))
         self.forward = torch.compile(self.network.forward)
         self.scoring_batch = SCORING_BATCH
 

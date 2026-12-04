@@ -374,6 +374,19 @@ class DeviceNewton(unittest.TestCase):
                 scale = float(abs(expected).max())
                 self.assertLess(float(abs(kept - expected).max()), 1e-4 * scale, msg=f"widths {widths}")
 
+    def test_the_held_memory_counts_the_block_buffers_and_the_curvature(self):
+        """After block learning, the device memory a network reports covers its block buffers; a Gauss-Newton call
+        adds its curvature buffer, which holds at least two factors of a hidden layer of 140 neurons."""
+        model = MultilayerGLE.from_widths(BATCH, WIDE_WIDTHS, seed=0, device=BLOCK_DEVICE)
+        model.train_blocks(inputs_of(), targets_of(), block=STEPS, boundary="zero", optimizer="adam", eta=.01,
+                           **INTEGRATION)
+        first_order = model.device_metrics["allocated_bytes"]
+        model.reset_state()
+        model.train_blocks(inputs_of(), targets_of(), block=STEPS, **NEWTON, **INTEGRATION)
+        newton = model.device_metrics["allocated_bytes"]
+        self.assertGreater(first_order, 0)
+        self.assertGreaterEqual(newton - first_order, 2 * 140 * 140 * 4)
+
     @unittest.skipUnless(BLOCK_DEVICE == "metal", "only Metal says whether its device runs the step's kernels")
     def test_a_device_that_cannot_run_the_step_leaves_it_to_the_host(self):
         """Where Metal cannot run the Gauss-Newton kernels its trainers keep no curvature, and the host takes the

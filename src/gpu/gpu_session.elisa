@@ -109,6 +109,11 @@ module Session:
                 close(handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast)
                 free(handle)
 
+        # The bytes of every device buffer the trainer holds now, whichever calls reserved them.
+        def held_bytes(handle: uintptr) -> u64 can[Unsafe.PointerCast]:
+            requires handle != 0
+            workspace_bytes(&(handle.cast[Host::Trainer&] can Unsafe.PointerCast).workspace).u64()
+
         """
         Trains `network_count` networks of one shape on one chunk each. Returns
         one on success, else zero with `message` describing the failure.
@@ -566,6 +571,7 @@ export fn elisa_gpu_create(kernels: uintptr, initial: view[f32], message: mutabl
 export fn elisa_gpu_create_on(ordinal: u32, kernels: uintptr, initial: view[f32], message: mutable view[u8]) -> uintptr = Session::create_on
 export fn elisa_gpu_device_count(count: mutable u32&, message: mutable view[u8]) -> i32 = Session::device_count
 export fn elisa_gpu_destroy(handle: uintptr) -> void = Session::destroy
+export fn elisa_gpu_held_bytes(handle: uintptr) -> u64 = Session::held_bytes
 export fn elisa_gpu_run(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, loss: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 = Session::run_one
 export fn elisa_gpu_run_networks(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, inputs: uintptr, signals: uintptr, batch: u32, steps: u32, record_layer: u32, supervised: u32, dt: f32, tau_m: f32, tau_r: f32, eta: f32, eta_backward: f32, weight_keep: f32, deviation: f32, alignment_rate: f32, decay: f32, seed: u32, first_step: u32, losses: mutable f32&, trajectory: uintptr, gpu_seconds: mutable f64&, memory_bytes: mutable u64&, phase_seconds: uintptr, message: mutable view[u8]) -> i32 = Session::run
 export fn elisa_gpu_keep(values: view[f32], kept: mutable Session::KeptMemory&, message: mutable view[u8]) -> i32 = Session::keep

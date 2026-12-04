@@ -103,12 +103,13 @@ class ProspectiveNetwork(torch.nn.Module):
             rates = _RATES[self.activations[place]](potentials)
         raise ValueError("a network needs at least one layer")
 
-    def loss(self, inputs, labels):
-        """The softmax cross-entropy summed over every step and sample. `labels` has shape (batch,)."""
+    def loss(self, inputs, labels, reduction="sum"):
+        """The softmax cross-entropy over every step and sample, summed or, with `reduction="mean"`, averaged.
+        `labels` has shape (batch,)."""
         potentials = self(inputs)
         steps, batch, classes = potentials.shape
         repeated = labels.expand(steps, batch).reshape(-1)
-        return functional.cross_entropy(potentials.float().reshape(-1, classes), repeated, reduction="sum")
+        return functional.cross_entropy(potentials.float().reshape(-1, classes), repeated, reduction=reduction)
 
 
 _RATES = {"linear": lambda potentials: potentials, "tanh": torch.tanh, "logistic": torch.sigmoid,
