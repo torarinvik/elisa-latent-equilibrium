@@ -12,6 +12,9 @@ from elisa_latent_equilibrium._gpu_training import _blocks
 
 # Eighty steps make a whole-sequence block long enough to run as a span.
 BATCH, WIDTHS, STEPS = 4, (3, 48, 32, 5), 80
+# Five layers of unequal widths with the same inputs and outputs, whose credits take turns at two stretches of the
+# tape of credits where the reverse takes each layer's gradient at once.
+DEEP_WIDTHS = (3, 48, 24, 40, 16, 5)
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 # A half-precision operand keeps eleven significant bits, so sums of products agree to about one part in a thousand.
 RELATIVE = 5e-3
@@ -62,10 +65,10 @@ def spanned(gpu):
         raise AssertionError(f"asked for spans, the backend took passes {gpu.settled_passes}")
 
 
-def trained(matrix_precision, size=1., **choice):
-    """A network's losses and parameters after three whole-sequence updates with products in `matrix_precision`,
-    on inputs and targets `size` times the usual."""
-    model, losses = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE), []
+def trained(matrix_precision, size=1., widths=WIDTHS, **choice):
+    """A network of `widths`' losses and parameters after three whole-sequence updates with products in
+    `matrix_precision`, on inputs and targets `size` times the usual."""
+    model, losses = MultilayerGLE.from_widths(BATCH, widths, seed=0, device=BLOCK_DEVICE), []
     for _ in range(3):
         model.reset_state()
         losses.append(model.train_blocks(inputs_of(size=size), targets_of(size=size), block=STEPS, boundary="zero",
@@ -119,6 +122,17 @@ class MatrixPrecision(unittest.TestCase):
             with self.subTest(precision=precision, **choice):
                 losses, weights = trained(precision, **choice)
                 expected_losses, expected_weights = trained("single", **choice)
+                self.assert_close(losses, expected_losses, "losses")
+                self.assert_close(weights, expected_weights, "parameters")
+
+    def test_a_deep_network_of_unequal_layers_learns_with_half_products_as_with_single_products(self):
+        """Half products narrow each layer's credits as they carry them down, from the stretch of the tape the layer
+        takes its turn at, and the layer's gradient reads them before the layer two below takes that stretch. Plain
+        descent's step follows the gradient's size, so it shows a gradient read from credits written over."""
+        for precision in ("half", "plain_half"):
+            with self.subTest(precision=precision):
+                losses, weights = trained(precision, widths=DEEP_WIDTHS, optimizer="sgd", eta=.02)
+                expected_losses, expected_weights = trained("single", widths=DEEP_WIDTHS, optimizer="sgd", eta=.02)
                 self.assert_close(losses, expected_losses, "losses")
                 self.assert_close(weights, expected_weights, "parameters")
 

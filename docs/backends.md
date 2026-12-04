@@ -482,9 +482,17 @@ tape by tape and network by network within a tape. A call allocates only
 the tapes it uses: the rates always; the credits where it reverses, whitens
 or sums a gradient, or runs as spans, whose forward pass leaves each
 step's squared failures on the output layer's credits; and the smoothed
-credits where whitening lifts the credits above them. Since the tapes come
-last in that order, what a call leaves for the next one stays where the
-next one reads it, whichever tapes either holds. A call that needs a longer buffer than the last one gets a
+credits where whitening lifts the credits above them. Where a call runs as
+spans and its reverse takes each layer's gradient as soon as it has
+carried the layer's credits down, as plain descent, Adam and Gauss-Newton's
+probes do, no more than two layers' credits are needed at once: the layers
+take turns at two stretches of the tape of credits, each as long as the
+widest layer needs, so a deep network's tape of credits takes about two of
+its layers' room rather than all of them. A span call that only tapes or
+only steps lays its credits out the same way, so that the calls of one
+update keep the buffer at one size. Since the tapes come last in that
+order and the rates come first, what a call leaves for the next one stays
+where the next one reads it, whichever tapes either holds. A call that needs a longer buffer than the last one gets a
 new buffer of zeroes, which takes over everything the last one held, its tapes too, so that a call that
 asks for more tapes than the call before, as a reverse after a call that only taped does, reads what
 that call taped.

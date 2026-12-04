@@ -17,6 +17,10 @@ SPANS_PAST_WAVEFRONTS = BLOCK_DEVICE == "metal"
 NETWORKS, BATCH, WIDTHS, STEPS = 2, 3, (2, 7, 5, 3), 40
 # A network of more neurons than a wavefront holds, with the same inputs and outputs.
 WIDE = (2, 600, 500, 3)
+# Five layers of unequal widths with the same inputs and outputs. Where a span takes each layer's gradient inside the
+# reverse, their credits take turns at two stretches of the tape of credits, so a layer that wrote its credits there
+# before the gradient of the layer two above had read that layer's would overwrite credits of another width.
+DEEP = (2, 9, 4, 7, 5, 3)
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 CHOICES = [dict(optimizer="sgd", eta=.05, momentum=.5), dict(optimizer="adam", eta=.01),
            dict(optimizer="sgd", eta=.05, whiten=1.0, whiten_cut=.2, whiten_band=.2)]
@@ -107,12 +111,12 @@ def reversed_credits(passes, block):
     return credit_tapes(population._gpu, block, passes == _blocks._SPAN_PASSES)
 
 
-def summed_gradients(passes, whiten):
+def summed_gradients(passes, whiten, widths=WIDTHS):
     """Each network's gradient over one block of PARTED_STEPS steps, after a call that tapes, reverses, whitens where
     `whiten` is set, and sums, with the passes run as `passes`. Without whitening a span takes each layer's gradient
     inside the reverse; with it, after."""
     with mock.patch.object(_blocks, "_PASSES", passes):
-        population = GLEPopulation.from_widths(NETWORKS, BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
+        population = GLEPopulation.from_widths(NETWORKS, BATCH, widths, seed=0, device=BLOCK_DEVICE)
         settings = _blocks._settings(PARTED_STEPS, "zero", 1.0, 1.0 if whiten else 0.0, .2, .2 if whiten else 0.0,
                                      INTEGRATION["dt"], "single")
         population._gpu.run_blocks(
@@ -124,10 +128,10 @@ def summed_gradients(passes, whiten):
         return [value for network in range(NETWORKS) for value in population._gpu.gradient(network)]
 
 
-def trained(passes, block, choice, **options):
+def trained(passes, block, choice, widths=WIDTHS, **options):
     """A network's losses and parameters after three calls on the same sequence with its block passes run as `passes`."""
     with mock.patch.object(_blocks, "_PASSES", passes):
-        model, losses = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE, **options), []
+        model, losses = MultilayerGLE.from_widths(BATCH, widths, seed=0, device=BLOCK_DEVICE, **options), []
         for _ in range(3):
             model.reset_state()
             losses.append(model.train_blocks(inputs_of(), targets_of(), block=block, boundary="zero", **choice,
@@ -194,6 +198,25 @@ class BlockSpans(unittest.TestCase):
                         expected_losses, expected_weights = trained(_blocks._LAYER_PASSES, block, choice, **options)
                         self.assert_close(losses, expected_losses, 6, "losses")
                         self.assert_close(weights, expected_weights, 4, "parameters")
+
+    @unittest.skipUnless(HAS_SPANS, "spans need the Metal, CUDA or ROCm host")
+    def test_a_deep_network_of_unequal_layers_spans_as_the_passes_a_layer_at_a_time(self):
+        """The gradient taken inside the reverse, where the layers' credits take turns at two stretches of the tape,
+        and after it, where each layer keeps its own; then every way to step, over blocks of four segments and of
+        two with a short last one."""
+        for whiten in (False, True):
+            with self.subTest(whiten=whiten):
+                gradients = summed_gradients(_blocks._SPAN_PASSES, whiten, DEEP)
+                self.assertTrue(any(gradients), "the call leaves a gradient")
+                self.assert_relatively_close(gradients, summed_gradients(_blocks._LAYER_PASSES, whiten, DEEP),
+                                             "gradients")
+        for block in (STEPS, 17):
+            for choice in CHOICES:
+                with self.subTest(block=block, **choice):
+                    losses, weights = trained(_blocks._SPAN_PASSES, block, choice, DEEP)
+                    expected_losses, expected_weights = trained(_blocks._LAYER_PASSES, block, choice, DEEP)
+                    self.assert_close(losses, expected_losses, 6, "losses")
+                    self.assert_close(weights, expected_weights, 4, "parameters")
 
     def assert_fastest_is(self, widths, cases):
         """Left to the backend, each block of `cases`, given as its length, the passes the backend settles on and the
