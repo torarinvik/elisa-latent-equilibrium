@@ -36,11 +36,16 @@ COVER_SHARE = 2.0 ** -21
 # Layers whose factors are 256 and 257 rows wide, which the solver inverts, and 5 and 8, which the kernels invert:
 # sizes for which factors of ones and their raised diagonals are exact in single precision.
 COVERED_WIDTHS = (4, 256, 8)
-# How far a covered factor's inverse may lie from double precision's, relative to its largest value. The cover leaves
-# a factor of ones a condition number of about 2^21, so a single-precision inversion is bound only to within that
-# times the unit rounding, 2^-24: an eighth. The CUDA and ROCm solvers keep far closer on these factors of powers
-# of two, and are held to a hundredth; Metal Performance Shaders' decomposition rounds more, within the bound.
-COVERED_RELATIVE = 2.0 ** -3 if BLOCK_DEVICE == "metal" else 1e-2
+# The fewest rows of a factor the device's solver inverts: NewtonInversion::SOLVED_FROM in newton_layout.elisa.
+SOLVED_FROM = 256
+# How far a covered factor's inverse may lie from double precision's, relative to its largest value: a hundredth,
+# which an inverse taken without the cover, or with a misplaced one, misses by far. Metal Performance Shaders'
+# decomposition of a factor of SOLVED_FROM rows or more is held only to single precision's general bound. The cover
+# raises each diagonal value of a factor of n rows by 2^-21 n of itself, so a factor of ones keeps its largest
+# eigenvalue, n times a diagonal value, while its least rises from zero to 2^-21 n times one: a condition number of
+# 2^21, whatever the rows. A single-precision inversion is bound only to within the condition number times the unit
+# rounding, 2^-24: an eighth.
+COVERED_RELATIVE, SOLVED_ON_METAL_RELATIVE = 1e-2, 2.0 ** -3
 
 
 class LibraryWithoutStep:
@@ -259,7 +264,8 @@ class DeviceNewton(unittest.TestCase):
             raised = damped + numpy.diag(numpy.diag(damped)) * COVER_SHARE * size
             expected = numpy.linalg.inv(raised)
             inverse = inverses[first:first + size * size].reshape(size, size)
-            self.assertLess(float(abs(inverse - expected).max()), COVERED_RELATIVE * float(abs(expected).max()),
+            bound = SOLVED_ON_METAL_RELATIVE if BLOCK_DEVICE == "metal" and size >= SOLVED_FROM else COVERED_RELATIVE
+            self.assertLess(float(abs(inverse - expected).max()), bound * float(abs(expected).max()),
                             msg=f"{size} rows")
             first += size * size
 
