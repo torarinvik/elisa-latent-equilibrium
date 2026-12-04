@@ -198,19 +198,19 @@ diagonal value raised by a small share of itself, the cover: 2^-21 (about
 fails where the factor, scaled to a unit diagonal, has an eigenvalue under
 a few times its rows times the precision's rounding, which happens to wide
 factors drawn from few probes; the raise lifts every eigenvalue above
-that. A factor near low rank, as the empirical Fisher's often is, can
-come out of its single-precision sums with eigenvalues further under zero
-than that. So on CUDA and ROCm, where the solver refuses the factors
-again, the backend takes them anew with eight times the cover, and again,
-up to four covers in all, the last 2^-12 times the rows; in a call over
-many sequences only the networks still refused are taken anew. The host
-remembers each network's cover: its next inversion starts with the cover
-its last one ended on, so a network whose factors keep needing a cover
-does not pay for the refused attempts below it each time, and with one
-cover less where that cover sufficed at once, so that the cover falls
-back once the factors no longer need it. Metal takes the first cover
-alone. The cover each network's last inversion took
-stays in the curvature buffer, zero where none was needed. Only where
-every cover fails does the host read the network's factors, invert them
-damped in double precision, and write the inverses back, which takes
-seconds for factors of thousands of rows.
+that. A factor near low rank, as the empirical Fisher's often is, can come
+out of its single-precision sums with eigenvalues further under zero than
+that. So where the solver refuses the factors again, the backend takes
+them anew with eight times the cover, and again, up to four covers in all,
+the last 2^-12 times the rows; in a call over many sequences only the
+networks still refused are taken anew. The host remembers each network's
+cover: its next inversion starts with the cover its last one ended on, so
+a network whose factors keep needing a cover does not pay for the refused
+attempts below it each time, and with one cover less where that cover
+sufficed at once, so that the cover falls back once the factors no longer
+need it. Metal does the same; there the host's CPU decomposes the wide
+factors, and refuses them as CUDA's and ROCm's solvers do. The cover each
+network's last inversion took stays in the curvature buffer, zero where
+none was needed. Only where every cover fails does the host read the
+network's factors, invert them damped in double precision, and write the
+inverses back, which takes seconds for factors of thousands of rows.

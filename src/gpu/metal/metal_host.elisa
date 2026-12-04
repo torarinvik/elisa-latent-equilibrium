@@ -201,12 +201,25 @@ module Host:
         schedule takes the buffer the blocks read their table from, so the
         step keeps a table of its own that a chunk leaves as it was. A step
         with half-precision operands keeps them, its inverses narrowed and
-        their powers in a buffer of its own (`metal_newton_halves.elisa`).
+        their powers in a buffer of its own (`metal_newton_halves.elisa`),
+        and each network's inversions their cover levels in another
+        (`metal_newton_covers.elisa`).
         """
         struct NewtonBuffers:
             curvature: mutable uintptr
             table: mutable uintptr
             steps: mutable StepHalves
+            covers: mutable CoverBuffer
+
+        # The buffer of every network's cover levels, in shared storage, which only the host reads and writes; zero until a trainer's first inversion needs it; and how many networks' levels it holds.
+        struct CoverBuffer:
+            buffer: mutable uintptr
+            networks: mutable u32
+
+        # A network's cover levels (`NewtonCovers`): the one its next inversion starts at, and the one its last attempt took.
+        struct CoverLevels:
+            start: u32
+            tried: u32
 
         """
         The buffer of a step's half-precision operands, zero until a move

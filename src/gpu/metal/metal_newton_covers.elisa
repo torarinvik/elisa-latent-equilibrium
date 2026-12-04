@@ -1,0 +1,63 @@
+"""
+Where each network's inversions start raising their damped factors'
+diagonals on Metal, as `newton/newton_covers.elisa` keeps it on CUDA and
+ROCm. The trainer keeps two cover levels for each network in a buffer of
+its own, which only the host reads and writes (`Host::CoverBuffer`): the
+level its next inversion starts at, and the level its last attempt took.
+An inversion climbs a level for each refusal from where the network's last
+one ended, so a network whose factors keep needing a cover does not pay
+for the refused attempts below it every time; `NewtonLayout::next_start`
+says where the next one starts. The levels are written through the
+buffer's contents, so a call over sequences, which holds the trainer as it
+is, keeps them too.
+"""
+include "./metal_host.elisa"
+include "../newton/newton_layout.elisa"
+
+module NewtonCovers:
+    public:
+        # What a network's attempts at inverting its factors came to: the last attempt's outcome, and the cover level it took.
+        struct Tried:
+            inversion: NewtonLayout::Inversion
+            level: u32
+
+        # Makes the trainer keep the cover levels of `networks` networks: the levels it kept stay, and a new network's start uncovered. False where the device has no room.
+        def held(trainer: mutable Host::Trainer&, networks: u32) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires networks > 0
+            ensure not result or trainer.newton.covers.networks >= networks
+            trainer.newton.covers.buffer <-
+                bytes: usize = networks.usize() * size_of(Host::CoverLevels)
+                SharedBuffers::with_room(trainer.device, trainer.newton.covers.buffer, bytes, Objc::call(trainer.newton.covers.buffer, "length"))
+            trainer.newton.covers.networks <- (Objc::call(trainer.newton.covers.buffer, "length") / size_of(Host::CoverLevels)).u32()
+            trainer.newton.covers.networks >= networks
+
+        # The cover level network `network`'s next inversion starts at.
+        def start_of(trainer: Host::Trainer&, network: u32) -> u32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires trainer.newton.covers.networks > network
+            levels_of(trainer)[network].start
+
+        # The level network `network`'s last attempt took.
+        def tried_of(trainer: Host::Trainer&, network: u32) -> u32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires trainer.newton.covers.networks > network
+            levels_of(trainer)[network].tried
+
+        # Notes that network `network`'s last attempt took cover level `level`.
+        def note_tried(trainer: Host::Trainer&, network: u32, level: u32) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires trainer.newton.covers.networks > network and level <= NewtonCover::RETRIES
+            kept(trainer, network, Host::CoverLevels{start: start_of(trainer, network), tried: level})
+
+        # Keeps where network `network`'s next inversion starts, from where this one started and what its last attempt came to; a failure leaves it as it was.
+        def remember(trainer: Host::Trainer&, network: u32, tried: Tried) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires trainer.newton.covers.networks > network and start_of(trainer, network) <= tried.level and tried.level <= NewtonCover::RETRIES
+            if tried.inversion != NewtonLayout::Inversion.Failed:
+                kept(trainer, network, Host::CoverLevels{start: NewtonLayout::next_start(start_of(trainer, network), tried.level, tried.inversion == NewtonLayout::Inversion.Inverted), tried: tried.level})
+
+    private:
+        # Every network's cover levels, as the host reads them.
+        def levels_of(trainer: Host::Trainer&) -> Host::CoverLevels& can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            Objc::call(trainer.newton.covers.buffer, "contents").cast[Host::CoverLevels&] can Unsafe.PointerCast
+
+        # Writes `levels` as network `network`'s cover levels.
+        def kept(trainer: Host::Trainer&, network: u32, levels: Host::CoverLevels) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires trainer.newton.covers.networks > network
+            (Objc::call(trainer.newton.covers.buffer, "contents").cast[mutable Host::CoverLevels&] can Unsafe.PointerCast)[network] <- levels

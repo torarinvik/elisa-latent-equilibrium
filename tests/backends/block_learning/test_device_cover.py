@@ -12,8 +12,6 @@ from elisa_latent_equilibrium._gpu_training import _curvature
 from elisa_latent_equilibrium._gpu_training._curvature import Curvature
 
 ON_DEVICE = BLOCK_DEVICE in ("cuda", "rocm", "metal") and importlib.util.find_spec("numpy") is not None
-ESCALATES = BLOCK_DEVICE in ("cuda", "rocm")
-ONE_COVER = "Metal retries a refused inversion with the first cover alone"
 BATCH, STEPS = 3, 8
 INTEGRATION = dict(dt=.1, tau_m=.4, tau_r=.3)
 # The block that leaves a network's matrices on the device before a test writes its factors over them: damped enough
@@ -87,13 +85,12 @@ def expected_inverses(matrices, cover):
 @unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
 @unittest.skipUnless(ON_DEVICE, "the device's Gauss-Newton inversion needs a GPU host, and NumPy")
 class DeviceCover(unittest.TestCase):
-    @unittest.skipUnless(ESCALATES, ONE_COVER)
     def test_a_factor_near_rank_one_that_the_first_cover_leaves_refused_takes_the_next(self):
         self.assert_inverted_with_the_second_cover(WIDTHS)
 
-    @unittest.skipUnless(ESCALATES, "Metal inverts factors this wide on the host's CPU, not with a device solver")
     def test_the_widest_factors_near_rank_one_are_inverted_on_the_device(self):
-        """Factors of 4,096 and 4,097 rows, which the solver decomposes, the ROCm driver in diagonal blocks."""
+        """Factors of 4,096 and 4,097 rows, which the solver decomposes, the ROCm driver in diagonal blocks, and
+        which Metal's host decomposes on its CPU."""
         self.assert_inverted_with_the_second_cover(WIDE_WIDTHS)
 
     def assert_inverted_with_the_second_cover(self, widths):
@@ -117,7 +114,6 @@ class DeviceCover(unittest.TestCase):
                             msg=f"{size} rows")
             first += size * size
 
-    @unittest.skipUnless(ESCALATES, ONE_COVER)
     def test_each_inversion_starts_at_the_cover_the_last_one_needed_and_falls_back(self):
         """Factors near rank one need the second cover. Identities over 256 written after them need none, yet the
         next inversion starts at the second cover, where the last one ended; each inversion that its first attempt
@@ -135,7 +131,6 @@ class DeviceCover(unittest.TestCase):
             found.extend(model._block_learner._preconditioner.covers(model._gpu))
         self.assertEqual(found, [FIRST_COVER * GROWTH, FIRST_COVER * GROWTH, FIRST_COVER, 0.0])
 
-    @unittest.skipUnless(ESCALATES, ONE_COVER)
     def test_factors_every_cover_leaves_refused_are_left_to_the_host(self):
         """A damping below zero leaves no damped factor positive definite, whatever the cover: the device refuses
         them with the last cover it tried."""
@@ -143,14 +138,12 @@ class DeviceCover(unittest.TestCase):
         self.assertFalse(model._gpu.invert_curvature(0, -1.0, 1.0, 0))
         self.assertEqual(model._block_learner._preconditioner.covers(model._gpu), [LAST_COVER])
 
-    @unittest.skipUnless(ESCALATES, ONE_COVER)
     def test_a_call_over_sequences_takes_anew_only_the_networks_still_refused(self):
         """The first network of a population is damped below zero, so the device refuses its factors at every cover
         and the host inverts them; the second's it takes at once, and leaves them so while it retries the first's."""
         population, _ = refused_population()
         self.assertEqual(population._block_learner._preconditioner.covers(population._gpu), [LAST_COVER, 0.0])
 
-    @unittest.skipUnless(ESCALATES, ONE_COVER)
     def test_a_call_over_sequences_starts_each_network_at_the_cover_its_last_inversion_needed(self):
         """Once its damping is positive again, the first network's inversions start at the last cover, where its
         last one ended, and each that succeeds at once starts the next a cover lower: after the two or three that a

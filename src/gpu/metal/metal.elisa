@@ -162,10 +162,12 @@ module Session:
         the factors' running means have reached; each factor is kept as
         diagonal blocks of about `block` rows, or whole where that is zero.
         Where a decomposition finds a damped factor not positive definite
-        in single precision, it inverts the network's factors anew, each
-        diagonal raised by the cover `NewtonLayout::covered` names. Returns
-        what the last inversion came to as `NewtonLayout::Inversion` numbers
-        it, with `message` describing a failure.
+        in single precision, it inverts the network's factors anew with each
+        diagonal raised a cover level higher, from the level the network's
+        last inversion left (`NewtonCovers`), until no decomposition refuses
+        them or the levels are spent. Returns what the last inversion came
+        to as `NewtonLayout::Inversion` numbers it, with `message`
+        describing a failure.
         """
         def invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
@@ -173,6 +175,7 @@ module Session:
             return Message::fail(message, "an inversion needs the factors a probe of these networks left") if not NewtonLaunch::ready(trainer, network_count, layer_count) or network >= network_count or correction <= 0.0
             shared: NewtonLayout::Call = NewtonLayout::call_for(NewtonLaunch::table_of(trainer), network_count, layer_count)
             return Message::fail(message, "an inversion needs the factors a probe of these networks left") if value_count(trainer.newton.curvature) < (shared.networks * shared.stride).usize()
+            return Message::fail(message, "unable to allocate the Metal Gauss-Newton cover levels") if not NewtonCovers::held(trainer, network_count)
             pool: uintptr = objc_autoreleasePoolPush()
             Objc::drained[i32](pool, Inverses::covered_where_refused(trainer, NewtonLayout::Call{..shared, network: network, damping: damping, correction: correction, block: block}, message).i32())
 
@@ -366,6 +369,7 @@ module Session:
             Objc::release(trainer.sequences.losses)
             Objc::release(trainer.newton.curvature)
             Objc::release(trainer.newton.steps.buffer)
+            Objc::release(trainer.newton.covers.buffer)
             Objc::release(trainer.spans.halves)
             Objc::release(trainer.spans.scales)
             Objc::release(trainer.blocks)
@@ -475,7 +479,7 @@ module Chunk:
 
         # The bytes of the buffers the Gauss-Newton step keeps.
         def newton_bytes(buffers: Host::NewtonBuffers) -> usize:
-            Objc::call(buffers.curvature, "length") + Objc::call(buffers.table, "length") + Objc::call(buffers.steps.buffer, "length")
+            Objc::call(buffers.curvature, "length") + Objc::call(buffers.table, "length") + Objc::call(buffers.steps.buffer, "length") + Objc::call(buffers.covers.buffer, "length")
 
         # Copies each network's loss and recorded rates out of the chunk buffer.
         def copy_results(staging: uintptr, shape: Shape::ChunkShape, losses: mutable f32&, trajectory: uintptr) -> void can[Unsafe.PointerCast]:

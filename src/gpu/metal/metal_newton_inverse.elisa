@@ -10,22 +10,40 @@ completed, the host inverts each diagonal block of a wider factor where it
 lies, on its CPU, as `metal_newton_lapack.elisa` says, and a command
 buffer of its own then mirrors every inverse's lower triangle above its
 diagonal. The host reads the reports from the curvature buffer once that
-has completed too.
+has completed too. Where a report refuses a network's factors, they are
+taken anew a cover level higher, from the level its last inversion left
+(`metal_newton_covers.elisa`), until no report refuses them or the levels
+are spent.
 """
 include "./metal_newton_lapack.elisa"
+include "./metal_newton_covers.elisa"
 
 module Inverses:
     public:
-        # What inverting the call's network's damped factors came to, taken anew with every diagonal raised by the cover where a report refused them.
+        # What inverting the call's network's damped factors came to: from the cover level its last inversion left, taken anew a level higher while a report refused them; where the network's next inversion starts is kept.
         def covered_where_refused(trainer: Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            requires call.network < call.networks and call.correction > 0.0
-            first: NewtonLayout::Inversion = attempted(trainer, call, message)
-            anew(trainer, call, message) if first == NewtonLayout::Inversion.Refused else first
+            requires call.network < call.networks and call.correction > 0.0 and trainer.newton.covers.networks > call.network
+            tried: NewtonCovers::Tried =
+                start: u32 = NewtonCovers::start_of(trainer, call.network)
+                for level in start..<NewtonCover::RETRIES + 1 |last: NewtonCovers::Tried = NewtonCovers::Tried{inversion: NewtonLayout::Inversion.Refused, level: start}| -> last:
+                    last <- NewtonCovers::Tried{inversion: attempted(trainer, NewtonLayout::at_level(call, level), message), level: level} if last.inversion == NewtonLayout::Inversion.Refused
+            NewtonCovers::remember(trainer, call.network, tried)
+            tried.inversion
 
-        # What inverting the call's network's damped factors anew, with every diagonal raised by the cover, came to.
-        def anew(trainer: Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+        # What one inversion of the call's network's damped factors, raised by the call's cover, came to: a failure where a command buffer did not run, else what the reports say.
+        def attempted(trainer: Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires call.network < call.networks and call.correction > 0.0
-            attempted(trainer, NewtonLayout::covered(call), message)
+            ran: i32 = |message|
+                device_ran: i32 = |message|
+                    completed: Commands::Buffer[Completed] =
+                        committed: Commands::Buffer[Committed] =
+                            recording: Commands::Buffer[Recording] = Commands::begin(trainer)
+                            Commands::commit(prepared(trainer, move recording, call))
+                        Commands::wait(move committed)
+                    status: i32 = NewtonLaunch::outcome(&completed, "the Metal Gauss-Newton inversion failed", message)
+                    Commands::finished(move completed, status)
+                finished(trainer, call, message) if device_ran != 0 else 0
+            judged(trainer, call) if ran != 0 else NewtonLayout::Inversion.Failed
 
         # Whether a report of the call's network's inversions, which the device and the host left in the curvature buffer, is not of success.
         def judged(trainer: Host::Trainer&, call: NewtonLayout::Call) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
@@ -69,19 +87,3 @@ module Inverses:
                 Commands::wait(move committed)
             ran: i32 = NewtonLaunch::outcome(&completed, "the Metal Gauss-Newton inversion failed", message)
             Commands::finished(move completed, ran)
-
-    private:
-        # What one inversion of the call's network's damped factors came to: a failure where a command buffer did not run, else what the reports say.
-        def attempted(trainer: Host::Trainer&, call: NewtonLayout::Call, message: mutable view[u8]) -> NewtonLayout::Inversion can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            requires call.network < call.networks and call.correction > 0.0
-            ran: i32 = |message|
-                device_ran: i32 = |message|
-                    completed: Commands::Buffer[Completed] =
-                        committed: Commands::Buffer[Committed] =
-                            recording: Commands::Buffer[Recording] = Commands::begin(trainer)
-                            Commands::commit(prepared(trainer, move recording, call))
-                        Commands::wait(move committed)
-                    status: i32 = NewtonLaunch::outcome(&completed, "the Metal Gauss-Newton inversion failed", message)
-                    Commands::finished(move completed, status)
-                finished(trainer, call, message) if device_ran != 0 else 0
-            judged(trainer, call) if ran != 0 else NewtonLayout::Inversion.Failed

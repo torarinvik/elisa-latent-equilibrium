@@ -456,9 +456,10 @@ probe and the device's share of the inversions of the next block that
 inverts. The host waits for it, inverts the wide factors on its CPU and
 mirrors every inverse in a buffer of its own, as [the Gauss-Newton
 notes](gauss_newton.md#inverting-the-factors) say, and reads the reports.
-Where one refuses a network's factors it inverts them anew, covered, the
-same way, in command buffers of their own, before it stops or goes on as
-on CUDA. A call over kept
+Where one refuses a network's factors it inverts them anew the same
+way, in command buffers of their own, with a larger cover each round, as
+[the Gauss-Newton notes](gauss_newton.md#when-a-decomposition-fails) say,
+before it stops or goes on as on CUDA. A call over kept
 examples first gathers its sequences from them in a buffer of its own,
 with the kernel CUDA and ROCm launch.
 
