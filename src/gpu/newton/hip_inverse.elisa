@@ -28,9 +28,13 @@ only where every block's decomposition succeeded, and that sum is what the
 matrix reports.
 
 An inversion works in device memory its caller lends: first what the
-solver's own calls work in; then a row of ones, a zero and a minus one,
-which the calls read as their scales; then the blocks' reports; then the
-scratch, a matrix for each matrix, where W is taken.
+solver's own calls work in; then a row of ones, which becomes the
+identities' diagonals; then the blocks' reports; then the scratch, a matrix
+for each matrix, where W is taken. The calls read their scales, a one, a
+zero and a minus one, from host memory as they are called, which lets the
+matrix library choose its products freely; only the sum of the reports,
+which is written to device memory, has the handle take addresses as the
+device's.
 """
 
 # Whether the calls below read their `scale` and `keep` from host or device memory.
@@ -78,8 +82,9 @@ module HipInversion:
         def work(handle: uintptr, matrices: Matrices, bytes: mutable usize&) -> i32:
             requires matrices.size > 0 and matrices.count > 0
             asked: i32 =
+                one: mutable f32 = 1.0
                 started: i32 = rocblas_start_device_memory_size_query(handle)
-                asked_from_device(handle, matrices) if started == 0 else started
+                asked_for(handle, matrices, ((&one).cast[uintptr] can Unsafe.PointerCast)) if started == 0 else started
             stopped: i32 = rocblas_stop_device_memory_size_query(handle, bytes)
             bytes[0] <- bytes[0] + room_bytes(matrices)
             asked if asked != 0 else stopped
@@ -98,12 +103,15 @@ module HipInversion:
             requires matrices.size > 0 and matrices.count > 0
             stream: mutable uintptr = 0
             taken: i32 =
+                one: mutable f32 = 1.0
+                zero: mutable f32 = 0.0
+                minus_one: mutable f32 = -1.0
                 prepared: i32 =
                     found: i32 =
                         lent: i32 = rocblas_set_workspace(handle, work, work_bytes - room_bytes(matrices))
                         rocblas_get_stream(handle, &stream) if lent == 0 else lent
-                    numbers_written(matrices, room_at(matrices, work + work_bytes, stream)) if found == 0 else found
-                taken_from_device(handle, matrices, room_at(matrices, work + work_bytes, stream), reports.decompositions) if prepared == 0 else prepared
+                    hipMemsetD32Async(room_at(matrices, work + work_bytes, stream).ones, Bits::ONE, matrices.size.usize(), stream) if found == 0 else found
+                reported(handle, matrices, room_at(matrices, work + work_bytes, stream), Scales{one: ((&one).cast[uintptr] can Unsafe.PointerCast), zero: ((&zero).cast[uintptr] can Unsafe.PointerCast), minus_one: ((&minus_one).cast[uintptr] can Unsafe.PointerCast)}, reports.decompositions) if prepared == 0 else prepared
             hipMemsetD8Async(reports.inversions, 0, matrices.count.usize() * size_of(i32), stream) if taken == 0 else taken
 
     private:
@@ -113,14 +121,18 @@ module HipInversion:
         # The fewest rows of a matrix taken in blocks: four blocks' rows. A matrix of fewer rows is decomposed whole, since in two or three blocks it saves little time, and decomposed whole it keeps the solver's own rounding.
         const BLOCKS_FROM: i32 = 2048
 
-        # The device memory an inversion works in beside the solver's own: a row of ones, whose first is the calls' scale of one; a zero; a minus one; the blocks' reports, block after block; the scratch; and the stream the room is written on.
+        # The device memory an inversion works in beside the solver's own: a row of ones, the blocks' reports, block after block, and the scratch; and the stream the room is written on.
         struct Room:
             ones: uintptr
-            zero: uintptr
-            minus_one: uintptr
             reports: uintptr
             scratch: uintptr
             stream: uintptr
+
+        # The host addresses of the calls' scales, which the matrix library reads as it is called.
+        struct Scales:
+            one: uintptr
+            zero: uintptr
+            minus_one: uintptr
 
         # A diagonal block of the matrices: the row and column it starts at, its rows, and how many rows lie under it.
         struct Part:
@@ -154,13 +166,12 @@ module HipInversion:
         # The room for `matrices`, which ends at device address `end` and is written on `stream`.
         def room_at(matrices: Matrices, end: uintptr, stream: uintptr) -> Room:
             ones: uintptr = end - room_bytes(matrices)
-            zero: uintptr = ones + matrices.size.usize() * size_of(f32)
-            reports: uintptr = zero + 2 * size_of(f32)
-            Room{ones: ones, zero: zero, minus_one: zero + size_of(f32), reports: reports, scratch: reports + reports_bytes(matrices), stream: stream}
+            reports: uintptr = ones + matrices.size.usize() * size_of(f32)
+            Room{ones: ones, reports: reports, scratch: reports + reports_bytes(matrices), stream: stream}
 
-        # The bytes of the room for `matrices`: its ones, zero and minus one, the blocks' reports, and the scratch.
+        # The bytes of the room for `matrices`: its row of ones, the blocks' reports, and the scratch.
         def room_bytes(matrices: Matrices) -> usize:
-            (matrices.size.usize() + 2) * size_of(f32) + reports_bytes(matrices) + matrices.count.usize() * scratch_values(matrices).usize() * size_of(f32)
+            matrices.size.usize() * size_of(f32) + reports_bytes(matrices) + matrices.count.usize() * scratch_values(matrices).usize() * size_of(f32)
 
         # The bytes of every block's report on every matrix.
         def reports_bytes(matrices: Matrices) -> usize:
@@ -170,53 +181,46 @@ module HipInversion:
         def report_of(matrices: Matrices, room: Room, reports: uintptr, part: i32) -> uintptr:
             reports if parts(matrices.size) == 1 else room.reports + part.usize() * matrices.count.usize() * size_of(i32)
 
-        # Writes the room's row of ones, its zero and its minus one.
-        def numbers_written(matrices: Matrices, room: Room) -> i32:
-            emptied: i32 =
-                ones: i32 = hipMemsetD32Async(room.ones, Bits::ONE, matrices.size.usize(), room.stream)
-                hipMemsetD32Async(room.zero, 0, 1, room.stream) if ones == 0 else ones
-            hipMemsetD32Async(room.minus_one, Bits::MINUS_ONE, 1, room.stream) if emptied == 0 else emptied
+        # Inverts the matrices and leaves each one's report at `reports`: its one block's own, or the sum of its blocks' absolute values.
+        def reported(handle: uintptr, matrices: Matrices, room: Room, scales: Scales, reports: uintptr) -> i32:
+            multiplied: i32 = inverted_by_blocks(handle, matrices, room, scales, reports)
+            summed(handle, matrices, room, reports) if multiplied == 0 and parts(matrices.size) > 1 else multiplied
 
-        # The inversion with the scales read from the room, which is device memory; the handle reads such numbers from host memory again afterwards.
-        def taken_from_device(handle: uintptr, matrices: Matrices, room: Room, reports: uintptr) -> i32:
+        # Leaves at `reports` the sum of each matrix's blocks' reports. The sums go to device memory, so for this call the handle takes the addresses of results as the device's, and as the host's again afterwards.
+        def summed(handle: uintptr, matrices: Matrices, room: Room, reports: uintptr) -> i32:
             taken: i32 =
                 status: i32 = rocblas_set_pointer_mode(handle, Library::DEVICE)
-                reported(handle, matrices, room, reports) if status == 0 else status
+                rocblas_sasum_strided_batched(handle, parts(matrices.size), room.reports, matrices.count, 1, matrices.count, reports) if status == 0 else status
             restored: i32 = rocblas_set_pointer_mode(handle, Library::HOST)
             taken if taken != 0 else restored
 
-        # Inverts the matrices and leaves each one's report at `reports`: its one block's own, or the sum of its blocks' absolute values.
-        def reported(handle: uintptr, matrices: Matrices, room: Room, reports: uintptr) -> i32:
-            multiplied: i32 = inverted_by_blocks(handle, matrices, room, reports)
-            rocblas_sasum_strided_batched(handle, parts(matrices.size), room.reports, matrices.count, 1, matrices.count, reports) if multiplied == 0 and parts(matrices.size) > 1 else multiplied
-
         # The inverses where the matrices lay: the decompositions L, their inverses W in the scratch, and W transposed times W.
-        def inverted_by_blocks(handle: uintptr, matrices: Matrices, room: Room, reports: uintptr) -> i32:
+        def inverted_by_blocks(handle: uintptr, matrices: Matrices, room: Room, scales: Scales, reports: uintptr) -> i32:
             solved: i32 =
-                decomposed: i32 = decomposed_by_blocks(handle, matrices, room, reports)
-                triangles_inverted(handle, matrices, room) if decomposed == 0 else decomposed
-            squared(handle, matrices, room) if solved == 0 else solved
+                decomposed: i32 = decomposed_by_blocks(handle, matrices, room, scales, reports)
+                triangles_inverted(handle, matrices, room, scales) if decomposed == 0 else decomposed
+            squared(handle, matrices, room, scales) if solved == 0 else solved
 
         # The decompositions L, block by block: the solver decomposes a diagonal block, a solve gives L's columns below it, and a product takes them off the matrix to their right.
-        def decomposed_by_blocks(handle: uintptr, matrices: Matrices, room: Room, reports: uintptr) -> i32:
+        def decomposed_by_blocks(handle: uintptr, matrices: Matrices, room: Room, scales: Scales, reports: uintptr) -> i32:
             for place in 0..<parts(matrices.size) |status: i32 = 0| -> status:
                 part: Part = part_of(matrices.size, place)
                 status <- rocsolver_spotrf_strided_batched(handle, Library::LOWER, part.rows, at(matrices, part.start, part.start), matrices.stride, matrices.apart, report_of(matrices, room, reports, place), matrices.count) if status == 0
-                status <- rocblas_strsm_strided_batched(handle, Library::RIGHT, Library::LOWER, Library::TRANSPOSE, Library::NOT_UNIT, part.under, part.rows, room.ones, at(matrices, part.start, part.start), matrices.stride, matrices.apart, at(matrices, part.start + part.rows, part.start), matrices.stride, matrices.apart, matrices.count) if status == 0 and part.under > 0
-                status <- rocblas_sgemm_strided_batched(handle, Library::KEEP, Library::TRANSPOSE, part.under, part.under, part.rows, room.minus_one, at(matrices, part.start + part.rows, part.start), matrices.stride, matrices.apart, at(matrices, part.start + part.rows, part.start), matrices.stride, matrices.apart, room.ones, at(matrices, part.start + part.rows, part.start + part.rows), matrices.stride, matrices.apart, matrices.count) if status == 0 and part.under > 0
+                status <- rocblas_strsm_strided_batched(handle, Library::RIGHT, Library::LOWER, Library::TRANSPOSE, Library::NOT_UNIT, part.under, part.rows, scales.one, at(matrices, part.start, part.start), matrices.stride, matrices.apart, at(matrices, part.start + part.rows, part.start), matrices.stride, matrices.apart, matrices.count) if status == 0 and part.under > 0
+                status <- rocblas_sgemm_strided_batched(handle, Library::KEEP, Library::TRANSPOSE, part.under, part.under, part.rows, scales.minus_one, at(matrices, part.start + part.rows, part.start), matrices.stride, matrices.apart, at(matrices, part.start + part.rows, part.start), matrices.stride, matrices.apart, scales.one, at(matrices, part.start + part.rows, part.start + part.rows), matrices.stride, matrices.apart, matrices.count) if status == 0 and part.under > 0
 
         # W, the decompositions' inverses, in the scratch: identities there, then for each diagonal block a solve of L's rows from that block down against the identity's columns of the block.
-        def triangles_inverted(handle: uintptr, matrices: Matrices, room: Room) -> i32:
+        def triangles_inverted(handle: uintptr, matrices: Matrices, room: Room, scales: Scales) -> i32:
             written: i32 = identities_written(handle, matrices, room)
             for place in 0..<parts(matrices.size) |status: i32 = written| -> status:
                 part: Part = part_of(matrices.size, place)
-                status <- rocblas_strsm_strided_batched(handle, Library::LEFT, Library::LOWER, Library::KEEP, Library::NOT_UNIT, part.rows + part.under, part.rows, room.ones, at(matrices, part.start, part.start), matrices.stride, matrices.apart, in_scratch(matrices, room, part.start, part.start), matrices.size, scratch_values(matrices), matrices.count) if status == 0
+                status <- rocblas_strsm_strided_batched(handle, Library::LEFT, Library::LOWER, Library::KEEP, Library::NOT_UNIT, part.rows + part.under, part.rows, scales.one, at(matrices, part.start, part.start), matrices.stride, matrices.apart, in_scratch(matrices, room, part.start, part.start), matrices.size, scratch_values(matrices), matrices.count) if status == 0
 
         # W transposed times W where each matrix lay: for each diagonal block, its rows of the inverse up to its own columns, summed over W's rows from the block down.
-        def squared(handle: uintptr, matrices: Matrices, room: Room) -> i32:
+        def squared(handle: uintptr, matrices: Matrices, room: Room, scales: Scales) -> i32:
             for place in 0..<parts(matrices.size) |status: i32 = 0| -> status:
                 part: Part = part_of(matrices.size, place)
-                status <- rocblas_sgemm_strided_batched(handle, Library::TRANSPOSE, Library::KEEP, part.rows, part.start + part.rows, part.rows + part.under, room.ones, in_scratch(matrices, room, part.start, part.start), matrices.size, scratch_values(matrices), in_scratch(matrices, room, part.start, 0), matrices.size, scratch_values(matrices), room.zero, at(matrices, part.start, 0), matrices.stride, matrices.apart, matrices.count) if status == 0
+                status <- rocblas_sgemm_strided_batched(handle, Library::TRANSPOSE, Library::KEEP, part.rows, part.start + part.rows, part.rows + part.under, scales.one, in_scratch(matrices, room, part.start, part.start), matrices.size, scratch_values(matrices), in_scratch(matrices, room, part.start, 0), matrices.size, scratch_values(matrices), scales.zero, at(matrices, part.start, 0), matrices.stride, matrices.apart, matrices.count) if status == 0
 
         # An identity for each matrix in the scratch: zeros, then the row of ones copied onto each diagonal.
         def identities_written(handle: uintptr, matrices: Matrices, room: Room) -> i32:
@@ -225,25 +229,26 @@ module HipInversion:
             for matrix in 0..<matrices.count.usize() |status: i32 = cleared| -> status:
                 status <- rocblas_scopy(handle, matrices.size, room.ones, 1, room.scratch + matrix * matrix_bytes, matrices.size + 1) if status == 0
 
-        # Asks for the inversion's decompositions, solves and sum while the handle only notes their work; zero where it noted them all. Their numbers are named as device memory, as in the inversion itself: the matrix library reads a host scale when it is called, also when it only notes the work.
-        def asked_from_device(handle: uintptr, matrices: Matrices) -> i32:
-            asked: bool =
-                status: i32 = rocblas_set_pointer_mode(handle, Library::DEVICE)
-                status == 0 and blocks_noted(handle, matrices) and sum_noted(handle, matrices)
-            restored: i32 = rocblas_set_pointer_mode(handle, Library::HOST)
-            0 if asked and restored == 0 else WorkQuery::FAILED
+        # Asks for the inversion's decompositions, solves and sum while the handle only notes their work; zero where it noted them all. `scale` is the host address of the solves' scale, which the matrix library reads also when it only notes the work.
+        def asked_for(handle: uintptr, matrices: Matrices, scale: uintptr) -> i32:
+            0 if blocks_noted(handle, matrices, scale) and sum_noted(handle, matrices) else WorkQuery::FAILED
 
         # Whether the handle noted the decomposition and the two solves of every diagonal block; a solve under the last block has no rows and is not asked for.
-        def blocks_noted(handle: uintptr, matrices: Matrices) -> bool:
+        def blocks_noted(handle: uintptr, matrices: Matrices, scale: uintptr) -> bool:
             for place in 0..<parts(matrices.size) |all: bool = true| -> all:
                 part: Part = part_of(matrices.size, place)
                 all <- all and noted(rocsolver_spotrf_strided_batched(handle, Library::LOWER, part.rows, matrices.first, matrices.stride, matrices.apart, matrices.first, matrices.count))
-                all <- all and (part.under == 0 or noted(rocblas_strsm_strided_batched(handle, Library::RIGHT, Library::LOWER, Library::TRANSPOSE, Library::NOT_UNIT, part.under, part.rows, matrices.first, matrices.first, matrices.stride, matrices.apart, matrices.first, matrices.stride, matrices.apart, matrices.count)))
-                all <- all and noted(rocblas_strsm_strided_batched(handle, Library::LEFT, Library::LOWER, Library::KEEP, Library::NOT_UNIT, part.rows + part.under, part.rows, matrices.first, matrices.first, matrices.stride, matrices.apart, matrices.first, matrices.size, scratch_values(matrices), matrices.count))
+                all <- all and (part.under == 0 or noted(rocblas_strsm_strided_batched(handle, Library::RIGHT, Library::LOWER, Library::TRANSPOSE, Library::NOT_UNIT, part.under, part.rows, scale, matrices.first, matrices.stride, matrices.apart, matrices.first, matrices.stride, matrices.apart, matrices.count)))
+                all <- all and noted(rocblas_strsm_strided_batched(handle, Library::LEFT, Library::LOWER, Library::KEEP, Library::NOT_UNIT, part.rows + part.under, part.rows, scale, matrices.first, matrices.stride, matrices.apart, matrices.first, matrices.size, scratch_values(matrices), matrices.count))
 
-        # Whether the handle noted the sum of the blocks' reports, which matrices of one block do not take.
+        # Whether the handle noted the sum of the blocks' reports, which matrices of one block do not take; it is asked for as `summed` calls it, with results' addresses taken as the device's.
         def sum_noted(handle: uintptr, matrices: Matrices) -> bool:
-            parts(matrices.size) == 1 or noted(rocblas_sasum_strided_batched(handle, parts(matrices.size), matrices.first, matrices.count, 1, matrices.count, matrices.first))
+            return true if parts(matrices.size) == 1
+            asked: bool =
+                status: i32 = rocblas_set_pointer_mode(handle, Library::DEVICE)
+                status == 0 and noted(rocblas_sasum_strided_batched(handle, parts(matrices.size), matrices.first, matrices.count, 1, matrices.count, matrices.first))
+            restored: i32 = rocblas_set_pointer_mode(handle, Library::HOST)
+            asked and restored == 0
 
         # Whether the answer `status` says the handle noted a call's work.
         def noted(status: i32) -> bool:
@@ -266,7 +271,6 @@ module HipInversion:
             HOST: i32 = 0
             DEVICE: i32 = 1
 
-        # The bits of a single-precision one and of a minus one.
+        # The bits of a single-precision one.
         const module Bits:
             ONE: i32 = 1065353216
-            MINUS_ONE: i32 = -1082130432
