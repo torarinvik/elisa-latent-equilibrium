@@ -24,7 +24,7 @@ from ._gpu import _View, _view
 
 class _Time(Structure):
     """A call's step and time constants, its learning rate before each sequence's share, and what an update
-    multiplies the weights by first, as the backend's `SequenceSession::Time` lays them out."""
+    multiplies the weights by first, as the backend's `Sequences::Time` lays them out."""
     _fields_ = [("dt", c_float), ("tau_m", c_float), ("tau_r", c_float), ("eta", c_float), ("weight_keep", c_float)]
 
 

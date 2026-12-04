@@ -170,8 +170,8 @@ def _pointer(values):
 
 
 class _KeptMemory(Structure):
-    """Device memory the backend filled, with the device and context it lies in, as its `Session::KeptMemory` lays
-    them out."""
+    """Device memory the backend filled, with the device and context it lies in, as the CUDA and ROCm hosts'
+    `Session::KeptMemory` and the Metal host's `Kept::KeptMemory` lay them out."""
     _fields_ = [("device", c_int), ("context", c_void_p), ("address", c_void_p)]
 
 

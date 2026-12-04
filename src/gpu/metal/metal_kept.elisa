@@ -4,8 +4,8 @@ host's. Each kept copy is a buffer of its own that the CPU and GPU
 share, on the system's default device, which every trainer runs on. It
 holds a claim of its own on that device, so it needs no trainer: it stays
 valid however long it outlives the trainers that read it, and freeing it
-reads nothing but itself. A chunk reads a kept copy where it lies, with
-no copy from the host.
+reads nothing but itself. A chunk copies its frames and targets from a
+kept copy into the chunk buffer, as it copies them from the host's memory.
 """
 include "./metal_host.elisa"
 
