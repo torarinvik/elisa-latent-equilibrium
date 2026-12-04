@@ -445,9 +445,9 @@ Before each block a copy encoder zeroes the neurons' dynamics, and after
 the block's credit another copies each network's losses to a buffer of
 the sequences' own. Without Gauss-Newton steps every block goes into one
 command buffer, and the host waits once. With them a command buffer runs
-up to the inversion after each probe: the step of the block the buffer
-before it inverted for, the whole turn of every later block, and the
-credit, probe and inversions of the next block that inverts. The host
+up to each inversion: the step of the block the buffer before it inverted
+for, the whole turn of every later block, probes included, and the credit,
+probe and inversions of the next block that inverts. The host
 waits for it, reads the reports, and where one refuses a network's
 factors it inverts them anew, covered, in a buffer of its own, before it
 stops or goes on as on CUDA. A call over kept examples first gathers its

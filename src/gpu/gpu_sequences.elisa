@@ -14,8 +14,8 @@ block takes, lies in `blocks/sequence_plan.elisa`.
 A call with Gauss-Newton steps runs their moves between a block's phases
 on the device: the block's credit, the hold of its gradient, a probe every
 `probe_every` blocks folded into the factors, the inversion of every
-network's damped factors after a probe, the step's products, and the
-block's step. The host waits after an inversion to read what it reported:
+network's damped factors after the probes the schedule inverts after, the
+step's products, and the block's step. The host waits after an inversion to read what it reported:
 where a network's damped factor proved not positive definite, the call
 stops before that block's step and says so, and the caller inverts that
 network's factors on the host and goes on from the step.
@@ -49,8 +49,9 @@ module SequenceBlocks:
 """
 A block's Gauss-Newton moves. A resumed first block starts at its step;
 any other takes its credit and holds its gradient, draws a probe where the
-schedule says so, and inverts every network's damped factors after a probe
-or where the inverses are stale, before its step.
+schedule says so, and inverts every network's damped factors where the
+schedule says so after a probe, or where the inverses are stale, before its
+step.
 """
 module NewtonTurns:
     public:
@@ -227,7 +228,7 @@ module SequenceSession:
             return Message::fail(message, "a sequence needs at least one step, and the sequences must fill the chunk") if plan[0].length == 0 or steps == 0 or steps % plan[0].length != 0
             return Message::fail(message, "block learning needs the block kernels, which were not loaded") if trainer.kernels.blocks.loaded == 0
             chunk: Layout::ChunkPlan = Plan::build(layers, layer_count, network_count, trainer.state_count, batch, steps, plan[0].record_layer, plan[0].supervised, time[0].dt, time[0].tau_m, time[0].tau_r, time[0].eta, 0.0, time[0].weight_keep, Layout::AlignmentPlan{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0})
-            misfit: sview = SequenceChecks::misfit(given[0], found[0].losses.len, chunk, plan[0].length, trainer.state_count)
+            misfit: sview = SequenceChecks::misfit(given[0], schedule[0], found[0].losses.len, chunk, plan[0].length, trainer.state_count)
             Message::fail(message, misfit) if misfit.len != 0 else Message::reported(message, SequenceRun::run(trainer, layers, chunk, BlockPhases::settled(plan[0], true), given[0], schedule[0], found))
 
 export fn elisa_gpu_train_sequences(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: Sequences::Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable view[u8]) -> i32 = SequenceSession::train

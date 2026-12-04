@@ -95,6 +95,12 @@ class Sequences(unittest.TestCase):
             self.check_rule(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=probe_every)
 
     @unittest.skipUnless(HAS_NUMPY, "Gauss-Newton steps need NumPy")
+    def test_gauss_newton_inverts_after_every_invert_every_probes(self):
+        for probe_every, invert_every in ((1, 2), (1, 3), (2, 2)):
+            self.check_rule(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=probe_every,
+                            invert_every=invert_every)
+
+    @unittest.skipUnless(HAS_NUMPY, "Gauss-Newton steps need NumPy")
     def test_gauss_newton_inverts_diagonal_blocks_on_schedule(self):
         self.check_rule(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2, curvature_block=2)
 
@@ -122,10 +128,12 @@ class Sequences(unittest.TestCase):
         def indefinite(curvature, *arguments, **keywords):
             made(curvature, *arguments, **keywords)
             curvature.damping = -1.0
-        with mock.patch.object(Curvature, "__init__", indefinite), \
-                mock.patch.object(_sequences, "_device_call", wraps=_sequences._device_call) as calls:
-            self.check_rule(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2)
-        self.assertGreater(calls.call_count, len(STEP_COUNTS))
+        for invert_every in (1, 2):
+            with mock.patch.object(Curvature, "__init__", indefinite), \
+                    mock.patch.object(_sequences, "_device_call", wraps=_sequences._device_call) as calls:
+                self.check_rule(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=1,
+                                invert_every=invert_every)
+            self.assertGreater(calls.call_count, len(STEP_COUNTS))
 
     @unittest.skipUnless(HAS_NUMPY, "the arrays are NumPy's")
     def test_a_block_of_sequences_is_read_where_it_lies(self):

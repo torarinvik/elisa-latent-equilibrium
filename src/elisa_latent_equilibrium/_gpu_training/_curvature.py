@@ -77,28 +77,40 @@ class Curvature:
 
     The damping, relative to the mean curvature, never falls below
     `damping_floor`, and a layer's step whose root mean square exceeds
-    `step_bound` is scaled down to it. `version` counts the changes of the
-    factors and the damping, so that inverted factors can be kept between them.
-    With a positive `block`, each factor keeps its diagonal blocks of about
-    that many rows alone, as `diagonal_blocks` splits it, and zeroes
-    elsewhere, and the step inverts it block by block.
+    `step_bound` is scaled down to it. With a positive `block`, each factor
+    keeps its diagonal blocks of about that many rows alone, as
+    `diagonal_blocks` splits it, and zeroes elsewhere, and the step inverts
+    it block by block. The factors are inverted anew after the first probe
+    and after every `invert_every`th probe from it, and after every change
+    of damping; the steps between keep the inverses taken last.
     """
 
-    def __init__(self, shapes, damping, decay, damping_floor=0.0, step_bound=None, block=0):
+    def __init__(self, shapes, damping, decay, damping_floor=0.0, step_bound=None, block=0, invert_every=1):
         import numpy
         self._numpy = numpy
-        self.shapes, self.block = shapes, block
+        self.shapes, self.block, self.invert_every = shapes, block, invert_every
         self.damping_floor, self.step_bound = damping_floor, step_bound
-        self.damping, self.decay, self.probes, self.version = max(damping, damping_floor), decay, 0, 0
+        self.damping, self.decay, self.probes, self._damping_changes = max(damping, damping_floor), decay, 0, 0
         self.left = [numpy.zeros((outputs, outputs)) for outputs, _ in shapes]
         self.right = [numpy.zeros((inputs + 1, inputs + 1)) for _, inputs in shapes]
         # The step of this network alone, for precondition().
         self._alone = None
 
+    @property
+    def version(self):
+        """Counts the changes of the factors and the damping, so that factors read from a device are kept between
+        them."""
+        return self.probes + self._damping_changes
+
+    @property
+    def inversions(self):
+        """Counts the changes after which the factors are inverted anew: the first probe and every invert_every-th
+        probe from it, and every change of damping. Inverted factors are kept between them."""
+        return -(-self.probes // self.invert_every) + self._damping_changes
+
     def probe(self, gradient):
         """Take one probe's gradient into the factors."""
         self.probes += 1
-        self.version += 1
         values = self._numpy.asarray(gradient, dtype=self._numpy.float64)[None]
         for layer, matrix in enumerate(_layer_matrices(self.shapes, values)):
             matrix = matrix[0]
@@ -133,20 +145,21 @@ class Curvature:
         """Take a new damping."""
         if damping != self.damping:
             self.damping = damping
-            self.version += 1
+            self._damping_changes += 1
 
 
 class Preconditioner:
     """Every network's damped Gauss-Newton step, each layer's products taken for all networks at once.
 
-    The networks share their layers' shapes and their step bound. The
-    inverted factors are kept until a probe or a change of damping changes
-    one network's curvature.
+    The networks share their layers' shapes, their step bound and how often
+    their factors are inverted. The inverted factors are kept until a
+    network's curvature counts an inversion more.
     """
 
     def __init__(self, curvatures):
         self.curvatures = curvatures
-        self._versions, self._inverses = None, None
+        # The curvatures' counts of inversions when their factors were last inverted.
+        self._inverted_at, self._inverses = None, None
         # Every network's gradient from the last block, kept for the step.
         self._held = None
 
@@ -172,9 +185,8 @@ class Preconditioner:
     def steps(self, gradients):
         """Each network's step for every parameter, in the order its gradient lists them."""
         numpy, curvature = self.curvatures[0]._numpy, self.curvatures[0]
-        versions = [each.version for each in self.curvatures]
-        if versions != self._versions:
-            self._versions, self._inverses = versions, self._inverted()
+        if self.stale:
+            self._inverted_at, self._inverses = self._inversions(), self._inverted()
         values = numpy.stack([numpy.asarray(gradient, dtype=numpy.float64) for gradient in gradients])
         pieces = []
         for (scale, left, right), matrices in zip(self._inverses, _layer_matrices(curvature.shapes, values)):
@@ -182,6 +194,15 @@ class Preconditioner:
                 step = self._bounded(scale * left @ matrices @ right, curvature.step_bound)
             pieces.extend((step[:, :, :-1].reshape(len(values), -1), step[:, :, -1]))
         return [array("f", row.tobytes()) for row in numpy.concatenate(pieces, axis=1).astype(numpy.float32)]
+
+    @property
+    def stale(self):
+        """Whether a curvature counted an inversion since its factors were last inverted."""
+        return self._inversions() != self._inverted_at
+
+    def _inversions(self):
+        """Every curvature's count of inversions."""
+        return [each.inversions for each in self.curvatures]
 
     def _inverted(self):
         """Each layer's scales, the factors' common traces, and its damped factors inverted, network by network, block
@@ -215,9 +236,9 @@ class DevicePreconditioner(Preconditioner):
     The device keeps each network's matrices a stride apart: every layer's
     two factors, then their damped inverses in the same order, then what
     the step and the device's solver work in. It folds the probes into the
-    factors itself. After a probe or a change of damping changed one
-    network's curvature the inverses are taken anew on the device, in
-    single precision: a block of threads inverts each narrow factor and
+    factors itself. Where a network's curvature counted an inversion since
+    the last, the inverses are taken anew on the device, in single
+    precision: a block of threads inverts each narrow factor and
     the device's solver each wide one. Where a damped factor proves not
     positive definite in single precision, the device inverts the network's
     factors anew with every diagonal value raised by a share of itself that
@@ -242,34 +263,25 @@ class DevicePreconditioner(Preconditioner):
     def probe(self, gpu, products=0):
         for curvature in self.curvatures:
             curvature.probes += 1
-            curvature.version += 1
         gpu.newton(_FOLD_OF_PRECISION[products], self.curvatures[0].decay, self.curvatures[0].block)
 
     def step(self, gpu, products=0):
-        versions = [each.version for each in self.curvatures]
-        if versions != self._versions:
-            self._invert(gpu)
-            self._versions = versions
+        if self.stale:
+            self.invert(gpu)
         gpu.newton(_STEP_OF_PRECISION[products], self.curvatures[0].step_bound or 0.0, self.curvatures[0].block)
-
-    @property
-    def stale(self):
-        """Whether a probe or a change of damping changed a curvature since its inverses were last taken."""
-        return [each.version for each in self.curvatures] != self._versions
 
     def drawn(self, probes, inverted):
         """Count `probes` probes that the device drew and folded on its own, and take the inverses it left after
         them as current where `inverted`."""
         for curvature in self.curvatures:
             curvature.probes += probes
-            curvature.version += probes
         if inverted:
-            self._versions = [each.version for each in self.curvatures]
+            self._inverted_at = self._inversions()
 
     def invert(self, gpu):
         """Take every network's inverses anew, on the device and, where it refuses a network's, on the host."""
         self._invert(gpu)
-        self._versions = [each.version for each in self.curvatures]
+        self._inverted_at = self._inversions()
 
     def refresh(self, gpu):
         """Take each network's factors from the device where they changed since they were last taken."""

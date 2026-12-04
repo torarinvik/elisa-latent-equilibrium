@@ -13,9 +13,11 @@ The cases compared, each one weight update on a batch of sequences:
 
 - library Adam: train_blocks over the whole sequence with Adam;
 - library Gauss-Newton: the same with optimizer="gauss_newton", a probe every
-  fourth update unless --probe-every says otherwise, so a group of that many
-  updates is timed and divided by their count, and each Kronecker factor kept
-  whole unless --curvature-block names the rows of its diagonal blocks;
+  fourth update unless --probe-every says otherwise and an inversion after
+  every probe unless --invert-every says otherwise, so a group of the updates
+  from one inversion to the next is timed and divided by their count, and
+  each Kronecker factor kept whole unless --curvature-block names the rows of
+  its diagonal blocks;
 - library half and plain half: each of the two with matrix_precision="half",
   and with "plain_half", whose forward products read each layer's inputs
   rounded to half precision alone, as PyTorch's autocast does;
@@ -102,17 +104,20 @@ class LibraryAdam:
 class LibraryGaussNewton(LibraryAdam):
     rule = "Gauss-Newton"
 
-    def __init__(self, model, steps, matrix_precision, curvature=(4, 0)):
+    def __init__(self, model, steps, matrix_precision, curvature=(4, 0, 1)):
         super().__init__(model, steps, matrix_precision)
-        # A probe and an inversion come every `probe_every` updates, so a group of that many is timed together; the
-        # factors are kept as diagonal blocks of about `curvature_block` rows, or whole where that is zero.
-        self.group, self.curvature_block = curvature
+        # A probe comes every `probe_every` updates and an inversion after every `invert_every`th probe, so a group of
+        # the updates from one inversion to the next is timed together; the factors are kept as diagonal blocks of
+        # about `curvature_block` rows, or whole where that is zero.
+        self.probe_every, self.curvature_block, self.invert_every = curvature
+        self.group = self.probe_every * self.invert_every
 
     def update(self, inputs, labels, targets):
         self.model.reset_state()
         self.model.train_blocks(inputs, targets, block=self.steps, boundary="zero", optimizer="gauss_newton", eta=1.0,
                                 trust=False, damping=0.01, damping_floor=0.01, step_bound=0.001,
-                                probe_every=self.group, curvature_block=self.curvature_block,
+                                probe_every=self.probe_every, curvature_block=self.curvature_block,
+                                invert_every=self.invert_every,
                                 matrix_precision=self.matrix_precision, **TIME)
 
 
@@ -217,7 +222,8 @@ def library_side(arguments, torch_device, width, batch, data):
     cases = [case for precision in arguments.precisions
              for case in (LibraryAdam(model, arguments.steps, precision),
                           LibraryGaussNewton(model, arguments.steps, precision,
-                                             (arguments.probe_every, arguments.curvature_block)))]
+                                             (arguments.probe_every, arguments.curvature_block,
+                                              arguments.invert_every)))]
     return checkpoint, agreement, *timed(cases, data, arguments.rounds)
 
 
@@ -257,6 +263,8 @@ def main():
                         help="Gauss-Newton's updates from one probe and inversion of the curvature to the next")
     parser.add_argument("--curvature-block", type=int, default=0,
                         help="the rows of each diagonal block Gauss-Newton keeps of a factor, or 0 for whole factors")
+    parser.add_argument("--invert-every", type=int, default=1,
+                        help="Gauss-Newton's probes from one inversion of the curvature to the next")
     parser.add_argument("--precisions", nargs="+", default=list(PRECISION_NAMES), choices=list(PRECISION_NAMES),
                         help="the library's matrix precisions to time, and PyTorch's to match")
     parser.add_argument("--eager", action="store_true", help="also time PyTorch without torch.compile")

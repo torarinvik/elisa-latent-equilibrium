@@ -99,6 +99,28 @@ class CurvatureTests(unittest.TestCase):
         fresh.damping = used.damping
         self.assertEqual(list(used.precondition(gradient(8))), list(fresh.precondition(gradient(8))))
 
+    def test_the_inverses_are_kept_between_the_probes_they_are_taken_after(self):
+        """With invert_every=2 the factors are inverted after the first probe and every second one from it, and after
+        a change of damping: between those, a step keeps the inverses taken last, so it is the step a curvature that
+        stopped probing there takes."""
+        sparse = Curvature(SHAPES, damping=.5, decay=.9, invert_every=2)
+        counts = []
+        for seed in range(5):
+            sparse.probe(gradient(seed))
+            counts.append(sparse.inversions)
+        self.assertEqual(counts, [1, 1, 2, 2, 3])
+        stepped = Curvature(SHAPES, damping=.5, decay=.9, invert_every=2)
+        for seed in range(3):
+            stepped.probe(gradient(seed))
+            stepped.precondition(gradient(7))
+        stepped.probe(gradient(3))
+        self.assertEqual(list(stepped.precondition(gradient(8))), list(probed().precondition(gradient(8))))
+        stepped.kept()
+        fresh = Curvature(SHAPES, damping=stepped.damping, decay=.9)
+        for seed in range(4):
+            fresh.probe(gradient(seed))
+        self.assertEqual(list(stepped.precondition(gradient(8))), list(fresh.precondition(gradient(8))))
+
     def test_networks_stepped_together_step_as_each_would_alone(self):
         """Each network's step from the products taken for all networks is the step its own curvature gives."""
         curvatures = [probed(step_bound=.3) for _ in range(3)]

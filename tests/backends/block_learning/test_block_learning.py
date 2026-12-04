@@ -274,6 +274,10 @@ class BlockLearning(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "probe_every"):
             model.train_blocks(INPUTS, TARGETS, block=4, eta=1.0, optimizer="gauss_newton", probe_every=0,
                                **INTEGRATION)
+        for invert_every in (0, 2.0, True):
+            with self.assertRaisesRegex(ValueError, "invert_every"):
+                model.train_blocks(INPUTS, TARGETS, block=4, eta=1.0, optimizer="gauss_newton",
+                                   invert_every=invert_every, **INTEGRATION)
         with self.assertRaisesRegex(RuntimeError, "GPU"):
             MultilayerGLE.from_widths(BATCH, WIDTHS).train_blocks(INPUTS, TARGETS, block=4, eta=.01, **INTEGRATION)
 

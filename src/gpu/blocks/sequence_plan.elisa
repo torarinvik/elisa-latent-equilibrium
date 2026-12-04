@@ -7,8 +7,9 @@ sequence's block takes, under which plan.
 
 The sequences lie one after another in one chunk, a block each, and every
 block starts from a fresh state. A probe comes every `probe_every` blocks,
-counted from the first block of the first call, and the inverses are taken
-anew after each probe, and before the first block's step where they are
+counted from the first block of the first call. The inverses are taken
+anew after the first probe and after every `invert_every`th probe from it,
+counted over every call, and before the first block's step where they are
 stale. The CUDA and ROCm host (`gpu_sequences.elisa`) and the Metal host
 (`metal/metal_sequences.elisa`) each run these moves on their device.
 """
@@ -64,7 +65,9 @@ module Sequences:
         without a probe, and `resumes` that the first block starts at its
         step, an earlier call having taken its credit and its inverses. Each
         factor is kept as diagonal blocks of about `block` rows, or whole
-        where that is zero.
+        where that is zero. The inverses are taken anew after a probe whose
+        count of probes drawn before it `invert_every` divides; a schedule
+        that asks for probes asks for a positive `invert_every`.
         """
         struct Schedule:
             probe_every: u32
@@ -76,6 +79,7 @@ module Sequences:
             stale: u32
             resumes: u32
             block: u32
+            invert_every: u32
 
         # What a call came to: the blocks it took to their step, the probes it drew, and whether it stopped before the step of the block after those, where a network's damped factor proved not positive definite.
         struct Outcome:
@@ -116,9 +120,16 @@ module SequenceMoves:
             inverting: bool
 
         def moves_of(schedule: Sequences::Schedule, block: u32) -> Moves:
-            requires schedule.probe_every > 0
+            requires schedule.probe_every > 0 and schedule.invert_every > 0
             resumed: bool = schedule.resumes != 0 and block == 0
-            Moves{resumed: resumed, probing: not resumed and (schedule.blocks_before + block) % schedule.probe_every == 0, inverting: not resumed and ((schedule.blocks_before + block) % schedule.probe_every == 0 or (schedule.stale != 0 and block == 0))}
+            probing: bool = not resumed and (schedule.blocks_before + block) % schedule.probe_every == 0
+            Moves{resumed: resumed, probing: probing, inverting: (probing and (schedule.probes_before + drawn_before(schedule, block)) % schedule.invert_every == 0) or (not resumed and schedule.stale != 0 and block == 0)}
+
+        # The probes this call draws before block `block`: one at each block but a resumed first one whose count of blocks before it, those of earlier calls included, `probe_every` divides.
+        def drawn_before(schedule: Sequences::Schedule, block: u32) -> u32:
+            requires schedule.probe_every > 0
+            skipped: u32 = 1 if schedule.resumes != 0 and block > 0 else 0
+            (multiples_below(schedule.blocks_before.u64() + block.u64(), schedule.probe_every) - multiples_below(schedule.blocks_before.u64() + skipped.u64(), schedule.probe_every)).u32()
 
         # The first block from block `first` on, of `count`, whose moves invert the factors; `count` where none does, as where the call takes no Gauss-Newton step.
         def first_inverting(schedule: Sequences::Schedule, first: u32, count: u32) -> u32:
@@ -152,6 +163,11 @@ module SequenceMoves:
         # How many seeds a probe may draw its noise from; a seed past the last wraps around to the first.
         const SEEDS: u64 = 4294967296
 
+        # How many multiples of `interval`, zero among them, lie below `count`.
+        def multiples_below(count: u64, interval: u32) -> u64:
+            requires interval > 0
+            (count + interval.u64() - 1) / interval.u64()
+
         # `factor` raised to the power `count`.
         def power(factor: f32, count: u32) -> f32:
             for taken in 0..<count |raised: f32 = 1.0| -> raised:
@@ -182,9 +198,10 @@ message rather than read past its end.
 """
 module SequenceChecks:
     public:
-        # What is wrong with the buffers of a call over `chunk`, sequences of `length` steps, with room for `loss_count` losses; empty where nothing is.
-        def misfit(given: Sequences::Given, loss_count: usize, chunk: Layout::ChunkPlan, length: u32, state_count: u32) -> sview:
+        # What is wrong with the buffers and the schedule of a call over `chunk`, sequences of `length` steps, with room for `loss_count` losses; empty where nothing is.
+        def misfit(given: Sequences::Given, schedule: Sequences::Schedule, loss_count: usize, chunk: Layout::ChunkPlan, length: u32, state_count: u32) -> sview:
             requires length > 0
+            return "a schedule with probes must invert the factors after a positive number of them" if schedule.probe_every != 0 and schedule.invert_every == 0
             misfit_of(given, loss_count, chunk, (chunk.steps / length).usize(), state_count)
 
     private:

@@ -12,9 +12,9 @@ A call takes as few command buffers as its inversions allow: one where it
 takes no Gauss-Newton step, and otherwise one up to each block that
 inverts the factors. Such a buffer takes the step of the block whose
 factors the buffer before it inverted, the whole turn of every later block
-up to the next block that inverts them, and that block's credit, its probe
-where the schedule draws one, and the inversion of every network's damped
-factors. The host waits for each buffer and reads what the inversions
+up to the next block that inverts them, with the probes the schedule draws
+at those blocks, and that block's credit, its probe where the schedule
+draws one, and the inversion of every network's damped factors. The host waits for each buffer and reads what the inversions
 reported. Where a report refuses a network's factors, a buffer of its own
 inverts them anew, covered, and where a report still refuses them the call
 stops before that block's step and says so, as on CUDA. So the host's work
@@ -40,12 +40,12 @@ module SequenceTurns:
         """
         A block's whole turn where no inversion comes before its step: from
         a fresh state, its credit with its losses kept, and then, where the
-        call takes Gauss-Newton steps, the hold of its gradient and its
+        call takes Gauss-Newton steps, its Gauss-Newton moves up to its
         step. Without them the plan's own step ends the credit's phases.
         """
         def whole(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             credit: Commands::Buffer[Recording] = credited(trainer, move recording, turn, given)
-            stepped(trainer, Newton::taken(trainer, move credit, shared_of(trainer, turn), Newton::Move.Hold), turn, schedule) if schedule.probe_every != 0 else move credit
+            moved(trainer, move credit, turn, schedule) if schedule.probe_every != 0 else move credit
 
         # The step of the turn's block, whose gradient was held: the Gauss-Newton step's products and their bound, then the block's step.
         def stepped(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, schedule: Sequences::Schedule) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -91,6 +91,14 @@ module SequenceTurns:
             NewtonLayout::Call{..shared, network: network, damping: given.dampings[network.usize()], correction: inversion.correction, block: inversion.block}
 
     private:
+        # The Gauss-Newton moves of a block whose credit was taken and whose step no inversion comes before: the hold of its gradient, its probe folded into the factors where the schedule draws one, and its step.
+        def moved(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, schedule: Sequences::Schedule) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires schedule.probe_every > 0 and schedule.invert_every > 0
+            probed: Commands::Buffer[Recording] =
+                held: Commands::Buffer[Recording] = Newton::taken(trainer, move recording, shared_of(trainer, turn), Newton::Move.Hold)
+                folded(trainer, move held, turn, schedule, schedule.probes_before + SequenceMoves::drawn_before(schedule, turn.block) + 1) if SequenceMoves::moves_of(schedule, turn.block).probing else move held
+            stepped(trainer, move probed, turn, schedule)
+
         # From a fresh state, the block's work as the turn's plan asks, with its losses kept.
         def credited(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, given: Sequences::Given) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             worked: Commands::Buffer[Recording] =
@@ -195,7 +203,9 @@ module SequenceSegments:
             first: u32 = progress.next + (1 if progress.stepping else 0)
             stop: u32 = SequenceMoves::first_inverting(schedule, first, count)
             probing: bool = stop < count and SequenceMoves::moves_of(schedule, stop).probing
-            Reach{from: progress.next, from_stepping: progress.stepping, first: first, stop: stop, inverts: stop < count, probing: probing, stepped: progress.outcome.blocks + stop - progress.next, probes: progress.outcome.probes + (1 if probing else 0)}
+            # The probes drawn once every block up to `stop`, and `stop` itself where it is one of the call's, has drawn its own.
+            drawn: u32 = 0 if schedule.probe_every == 0 else SequenceMoves::drawn_before(schedule, (stop + 1) if stop < count else count)
+            Reach{from: progress.next, from_stepping: progress.stepping, first: first, stop: stop, inverts: stop < count, probing: probing, stepped: progress.outcome.blocks + stop - progress.next, probes: drawn}
 
         # Runs the work `reach` names in one command buffer and waits for it. One where it ran, else zero with `message` saying why.
         def run(trainer: Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule, reach: Reach, inversion: SequenceTurns::Inversion, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -246,10 +256,10 @@ module SequenceRun:
             found.outcome <- taken.outcome
             read_losses(trainer, shape, turn, found) if taken.status != 0 else 0
 
-        # What is wrong with the buffers of a call over the chunk `shape` describes, as every host checks them, and with the kept examples it gathers its sequences of `length` steps from on this trainer; empty where nothing is.
-        def misfit(trainer: Host::Trainer&, given: Sequences::Given, loss_count: usize, shape: Shape::ChunkShape, length: u32) -> sview:
+        # What is wrong with the buffers and the schedule of a call over the chunk `shape` describes, as every host checks them, and with the kept examples it gathers its sequences of `length` steps from on this trainer; empty where nothing is.
+        def misfit(trainer: Host::Trainer&, given: Sequences::Given, schedule: Sequences::Schedule, loss_count: usize, shape: Shape::ChunkShape, length: u32) -> sview:
             requires length > 0
-            shared: sview = SequenceChecks::misfit(given, loss_count, Blocks::plan_of(shape), length, trainer.state_count)
+            shared: sview = SequenceChecks::misfit(given, schedule, loss_count, Blocks::plan_of(shape), length, trainer.state_count)
             shared if shared.len != 0 or given.kept.batches.len == 0 else SequenceExamples::misfit(trainer, shape, length, given.kept)
 
     private:

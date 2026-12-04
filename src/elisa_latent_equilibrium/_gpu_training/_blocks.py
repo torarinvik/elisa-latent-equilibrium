@@ -62,6 +62,13 @@ def _bounds(damping_floor, step_bound):
     return {"damping_floor": floor, "step_bound": step_bound}
 
 
+def _inversion_interval(invert_every):
+    """How many probes apart the Gauss-Newton factors are inverted, checked."""
+    if type(invert_every) is not int or not 1 <= invert_every < 2**32:
+        raise ValueError("invert_every expects a positive number of probes")
+    return invert_every
+
+
 def _probe_interval(probe_every):
     """How many blocks apart the Gauss-Newton probes lie, checked."""
     if type(probe_every) is not int or probe_every < 1:
@@ -152,7 +159,8 @@ class BlockLearner:
         if self.curvatures is None:
             gpu = self._model._gpu
             self.curvatures = [Curvature(newton["shapes"], newton["damping"], newton["curvature_decay"],
-                                         newton["damping_floor"], newton["step_bound"], newton["curvature_block"])
+                                         newton["damping_floor"], newton["step_bound"], newton["curvature_block"],
+                                         newton["invert_every"])
                                for _ in range(gpu.networks)]
             self._preconditioner = preconditioner_for(self.curvatures, gpu, _DEVICE_STEP)
         return self._preconditioner
@@ -309,7 +317,7 @@ def train_population_blocks(population, inputs, targets, **options):
 def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta, boundary, forgetting, whiten,
            whiten_cut, whiten_band, weight_decay, optimizer, momentum, nesterov, betas, epsilon, damping,
            curvature_decay, trust, probe_seed, probe_every, damping_floor, step_bound, matrix_precision,
-           curvature_block):
+           curvature_block, invert_every):
     """Trains a network, or every network of a population, on frames and targets packed network by network.
 
     Starting moments the owner keeps none of yet builds its GPU state anew, so nothing here holds the GPU state from
@@ -323,7 +331,8 @@ def _train(owner, frames, wanted, batch, steps, *, block, dt, tau_m, tau_r, eta,
     if optimizer == "gauss_newton":
         newton = {"damping": damping, "curvature_decay": curvature_decay, "trust": trust, "seed": probe_seed,
                   "probe_every": _probe_interval(probe_every), "shapes": _layer_shapes(owner),
-                  "curvature_block": _curvature_block(curvature_block), **_bounds(damping_floor, step_bound)}
+                  "curvature_block": _curvature_block(curvature_block),
+                  "invert_every": _inversion_interval(invert_every), **_bounds(damping_floor, step_bound)}
         loss = learner.train_gauss_newton(frames, wanted, batch, steps, integration, settings, newton)
     else:
         descent = _descent(optimizer, momentum, nesterov, betas, epsilon, owner._adam_steps)

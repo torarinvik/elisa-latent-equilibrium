@@ -25,7 +25,8 @@ would not be damped beyond their rounding, so the host takes the step
 instead: it reads each network's gradient out and writes its step back,
 keeps the matrices in NumPy, one pair of factors per layer and network,
 and takes every network's step for a layer in one batched product, with
-the inverted factors kept until a probe or a change of damping. A Metal
+the inverted factors kept until `invert_every` or a change of damping
+calls for an inversion. A Metal
 device that cannot run the step's kernels or Metal Performance Shaders
 leaves the step to the host the same way.
 
