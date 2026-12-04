@@ -40,10 +40,13 @@ module NewtonLaunch:
             outputs: u32
             rows: u32
 
-        # Whether the trainer can take the Gauss-Newton step for `networks` networks of `layer_count` layers each: it has the kernels the step needs, and the schedule buffer holds as many layers of the table the last block left.
+        # Whether the trainer's device runs the Gauss-Newton step: it has the block kernels and the step's own, and Metal Performance Shaders.
+        def built(trainer: Host::Trainer&) -> bool:
+            trainer.pipelines.blocks.per_sample.forward.state != 0 and Kernels::newton_is_built(trainer.device, trainer.pipelines.blocks)
+
+        # Whether the trainer can take the Gauss-Newton step for `networks` networks of `layer_count` layers each: its device runs the step, and the schedule buffer holds as many layers of the table the last block left.
         def ready(trainer: Host::Trainer&, networks: u32, layer_count: u32) -> bool:
-            built: bool = trainer.pipelines.blocks.per_sample.forward.state != 0 and Kernels::newton_is_built(trainer.device, trainer.pipelines.blocks)
-            built and trainer.blocks != 0 and networks > 0 and layer_count > 0 and Objc::call(trainer.schedule, "length") >= (networks * layer_count).usize() * size_of(BlockLayout::Layer)
+            built(trainer) and trainer.blocks != 0 and networks > 0 and layer_count > 0 and Objc::call(trainer.schedule, "length") >= (networks * layer_count).usize() * size_of(BlockLayout::Layer)
 
         # The table of layers the last block left, which the host reads where the device does.
         def table_of(trainer: Host::Trainer&) -> BlockLayout::Layer& can[Unsafe.PointerCast]:

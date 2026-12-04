@@ -43,6 +43,21 @@ COVERED_WIDTHS = (4, 256, 8)
 COVERED_RELATIVE = 2.0 ** -3 if BLOCK_DEVICE == "metal" else 1e-2
 
 
+class LibraryWithoutStep:
+    """A backend library that says its device cannot run the Gauss-Newton step, as Metal's does on a device that
+    cannot build the step's kernels; every other entry point is the library's own."""
+
+    def __init__(self, library):
+        self._library = library
+
+    def __getattr__(self, name):
+        return getattr(self._library, name)
+
+    @staticmethod
+    def elisa_gpu_keeps_curvature(handle):
+        return 0
+
+
 def inputs_of(network=0, widths=WIDTHS):
     return [[[sin(.7 * step + sample + feature + network) for feature in range(widths[0])] for sample in range(BATCH)]
             for step in range(STEPS)]
@@ -256,6 +271,22 @@ class DeviceNewton(unittest.TestCase):
             for kept, expected in zip(on_device.left + on_device.right, on_host.left + on_host.right):
                 scale = float(abs(expected).max())
                 self.assertLess(float(abs(kept - expected).max()), 1e-4 * scale, msg=f"widths {widths}")
+
+    @unittest.skipUnless(BLOCK_DEVICE == "metal", "only Metal says whether its device runs the step's kernels")
+    def test_a_device_that_cannot_run_the_step_leaves_it_to_the_host(self):
+        """Where Metal cannot run the Gauss-Newton kernels its trainers keep no curvature, and the host takes the
+        step, as it does under a damping floor too small for the device."""
+        model, losses = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE), []
+        self.assertTrue(model._gpu.keeps_curvature)
+        model._gpu._library = LibraryWithoutStep(model._gpu._library)
+        self.assertFalse(model._gpu.keeps_curvature)
+        for _ in range(3):
+            model.reset_state()
+            losses.append(model.train_blocks(inputs_of(), targets_of(), block=STEPS, **NEWTON, **INTEGRATION))
+        self.assertNotIsInstance(model._block_learner._preconditioner, _curvature.DevicePreconditioner)
+        expected_losses, expected_weights, _ = trained(False, STEPS)
+        self.assert_close(losses, expected_losses, 5, "losses")
+        self.assert_close(parameters(model.state_dict()), expected_weights, 4, "parameters")
 
     def test_a_damping_floor_too_small_for_the_device_leaves_the_products_to_the_host(self):
         results = [trained(on_device, STEPS, damping_floor=0.0, damping=.01)[:2] for on_device in (True, False)]

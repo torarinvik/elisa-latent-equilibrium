@@ -457,8 +457,12 @@ class GPUTraining:
 
     @property
     def keeps_curvature(self):
-        """Whether the backend keeps the Gauss-Newton step's matrices on the device and takes its products there."""
-        return hasattr(self._library, "elisa_gpu_newton")
+        """Whether the backend keeps the Gauss-Newton step's matrices on the device and takes its products there.
+        Metal says whether its device runs the step's kernels; CUDA and ROCm run them wherever they export them."""
+        native = self._library
+        if not hasattr(native, "elisa_gpu_newton"):
+            return False
+        return not hasattr(native, "elisa_gpu_keeps_curvature") or bool(native.elisa_gpu_keeps_curvature(self._handle))
 
     def newton(self, move, amount=0.0):
         """One move of the Gauss-Newton step on every network's gradient from the last block, as the backend

@@ -25,7 +25,9 @@ would not be damped beyond their rounding, so the host takes the step
 instead: it reads each network's gradient out and writes its step back,
 keeps the matrices in NumPy, one pair of factors per layer and network,
 and takes every network's step for a layer in one batched product, with
-the inverted factors kept until a probe or a change of damping.
+the inverted factors kept until a probe or a change of damping. A Metal
+device that cannot run the step's kernels or Metal Performance Shaders
+leaves the step to the host the same way.
 
 CUDA, ROCm and Metal lay out the curvature buffer alike and run the same
 kernels on it. Each network's share of the buffer holds every layer's two

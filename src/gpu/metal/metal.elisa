@@ -103,10 +103,18 @@ module Session:
         """
         def newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
-            return Message::fail(message, "this Metal device cannot run the Gauss-Newton step's kernels") if not Kernels::newton_is_built(trainer.device, trainer.pipelines.blocks)
+            return Message::fail(message, "this Metal device cannot run the Gauss-Newton step's kernels") if not NewtonLaunch::built(trainer)
             return Message::fail(message, "the Gauss-Newton step needs the gradient of a block of these networks") if not NewtonLaunch::ready(trainer, network_count, layer_count)
             pool: uintptr = objc_autoreleasePoolPush()
             Objc::drained[i32](pool, moved(trainer, action, network_count, layer_count, amount, message))
+
+        """
+        One where the trainer's device runs the Gauss-Newton step's moves
+        and inversions, else zero: where it cannot build their kernels, or
+        has no Metal Performance Shaders, the host takes the step instead.
+        """
+        def keeps_curvature(handle: uintptr) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            1 if NewtonLaunch::built(handle.cast[Host::Trainer&] can Unsafe.PointerCast) else 0
 
         """
         Inverts the damped factors of network `network` of `network_count`
@@ -436,6 +444,7 @@ export fn elisa_gpu_run_blocks(handle: uintptr, layers: Layout::LayerLayout&, la
 export fn elisa_gpu_read_curvature(handle: uintptr, destination: mutable view[f32], first: u32, message: mutable view[u8]) -> i32 = Session::read_curvature
 export fn elisa_gpu_write_curvature(handle: uintptr, source: view[f32], first: u32, message: mutable view[u8]) -> i32 = Session::write_curvature
 export fn elisa_gpu_newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable view[u8]) -> i32 = Session::newton
+export fn elisa_gpu_keeps_curvature(handle: uintptr) -> i32 = Session::keeps_curvature
 export fn elisa_gpu_invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 = Session::invert_curvature
 export fn elisa_gpu_keep(values: view[f32], kept: mutable Kept::KeptMemory&, message: mutable view[u8]) -> i32 = Session::keep
 export fn elisa_gpu_release_kept(kept: mutable Kept::KeptMemory&) -> void = Session::release_kept
