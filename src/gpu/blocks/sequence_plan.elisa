@@ -1,0 +1,209 @@
+"""
+What every host's training on many independent sequences in one call
+shares: what the caller hands a call and what the call hands back, the
+checks of the caller's buffers, the table of every sequence's layers with
+its share of the learning rate, and which Gauss-Newton moves each
+sequence's block takes, under which plan.
+
+The sequences lie one after another in one chunk, a block each, and every
+block starts from a fresh state. A probe comes every `probe_every` blocks,
+counted from the first block of the first call, and the inverses are taken
+anew after each probe, and before the first block's step where they are
+stale. A host runs these moves on its device, as the CUDA and ROCm host
+does in `gpu_sequences.elisa`.
+"""
+include "./block_host.elisa"
+include "../host_views.elisa"
+
+module Sequences:
+    public:
+        """
+        Examples kept on the device that a call gathers its sequences from:
+        the device addresses of their frames and targets, how many examples
+        there are, and, sequence by sequence, the number of each sample's
+        example. An example's steps are a sequence's. A call whose
+        `batches` are empty gathers nothing.
+        """
+        struct Kept:
+            inputs: uintptr
+            targets: uintptr
+            examples: u32
+            batches: view[u32]
+
+        """
+        What the host hands a call besides the layers, each with its length:
+        the chunk's frames and signals, empty where the call gathers them
+        from `kept` examples; each block's share of the learning rate; the
+        ranges of the model state a fresh state zeroes, as pairs of first
+        value and count; and each network's damping relative to its mean
+        curvature.
+        """
+        struct Given:
+            inputs: view[f32]
+            signals: view[f32]
+            shares: view[f32]
+            ranges: view[u32]
+            dampings: view[f32]
+            kept: Kept
+
+        # What a call hands back: each block's mean squared failure for each network, block by block, and what the call came to.
+        struct Found:
+            losses: mutable view[f32]
+            outcome: mutable Outcome
+
+        """
+        What a call's Gauss-Newton steps follow; a `probe_every` of zero
+        asks for none. A probe comes every `probe_every` blocks, counted
+        from the first block of the first call: `blocks_before` blocks come
+        before this call's first block, and earlier calls drew
+        `probes_before` probes. Each probe
+        draws its noise from `seed` plus the probes drawn so far, this one
+        included, and its factors keep `decay` of themselves. A layer's step
+        is bounded to a root mean square of `bound`, zero for none. `stale`
+        says the inverses need taking before the first block's step even
+        without a probe, and `resumes` that the first block starts at its
+        step, an earlier call having taken its credit and its inverses. Each
+        factor is kept as diagonal blocks of about `block` rows, or whole
+        where that is zero.
+        """
+        struct Schedule:
+            probe_every: u32
+            blocks_before: u32
+            probes_before: u32
+            seed: u32
+            decay: f32
+            bound: f32
+            stale: u32
+            resumes: u32
+            block: u32
+
+        # What a call came to: the blocks it took to their step, the probes it drew, and whether it stopped before the step of the block after those, where a network's damped factor proved not positive definite.
+        struct Outcome:
+            blocks: u32
+            probes: u32
+            refused: u32
+
+        # How far a call has come: the status of its last move, and its outcome so far.
+        struct Taken:
+            status: i32
+            outcome: Outcome
+
+        # One block's turn: the chunk, the plan of its credit, or of its whole work where it takes no Gauss-Newton step, the sizes of the block buffer, and the block's place in the chunk.
+        struct Turn:
+            chunk: Layout::ChunkPlan
+            plan: BlockHost::Plan
+            sizes: BlockHost::Sizes
+            block: u32
+
+        # A call's step and time constants, its learning rate before each block's share, and what an update multiplies the weights by first.
+        struct Time:
+            dt: f32
+            tau_m: f32
+            tau_r: f32
+            eta: f32
+            weight_keep: f32
+
+"""
+Which of its Gauss-Newton moves a block takes, and the plans and the
+calls its passes run under.
+"""
+module SequenceMoves:
+    public:
+        # Which of its moves a block takes: none before its step where it is the resumed first block; a probe; an inversion.
+        struct Moves:
+            resumed: bool
+            probing: bool
+            inverting: bool
+
+        def moves_of(schedule: Sequences::Schedule, block: u32) -> Moves:
+            requires schedule.probe_every > 0
+            resumed: bool = schedule.resumes != 0 and block == 0
+            Moves{resumed: resumed, probing: not resumed and (schedule.blocks_before + block) % schedule.probe_every == 0, inverting: not resumed and ((schedule.blocks_before + block) % schedule.probe_every == 0 or (schedule.stale != 0 and block == 0))}
+
+        # The share of their final weight that the factors' running means have reached after `probes` probes of this call.
+        def correction(schedule: Sequences::Schedule, probes: u32) -> f32:
+            1.0 - power(schedule.decay, schedule.probes_before + probes)
+
+        # The plan of a probe of a block's reverse on noise from the schedule's seed and the probes drawn so far, `drawn` of them with this one.
+        def probe_plan(plan: BlockHost::Plan, schedule: Sequences::Schedule, drawn: u32) -> BlockHost::Plan:
+            BlockHost::Plan{..plan, phases: BlockPhases::REVERSE | BlockPhases::GRADIENT, probing: 1, seed: ((schedule.seed.u64() + drawn.u64()) % SEEDS).u32()}
+
+        # The plan of a block's step.
+        def step_plan(plan: BlockHost::Plan) -> BlockHost::Plan:
+            BlockHost::Plan{..plan, phases: BlockPhases::STEP}
+
+        """
+        What the kernels are told of the turn's block under `plan`: what a
+        call of its own would tell them of its first block, so a probe draws
+        the noise that call would draw. A sequence starts from a fresh state
+        at the zero boundary, which reads no gains, so none are fitted.
+        """
+        def call_of(turn: Sequences::Turn, plan: BlockHost::Plan) -> BlockLayout::Call:
+            own: BlockLayout::Call = BlockTable::call_for(turn.chunk, plan, turn.sizes, turn.block)
+            BlockLayout::Call{..own, key: Noise::key(plan.seed, 0, turn.chunk.layer_count), learns_gains: 0}
+
+    private:
+        # How many seeds a probe may draw its noise from; a seed past the last wraps around to the first.
+        const SEEDS: u64 = 4294967296
+
+        # `factor` raised to the power `count`.
+        def power(factor: f32, count: u32) -> f32:
+            for taken in 0..<count |raised: f32 = 1.0| -> raised:
+                raised <- raised * factor
+
+module SequenceTable:
+    public:
+        """
+        Writes every block's layers to `table`, as `BlockTable::fill` does,
+        each block's learning rate and weight decay scaled by its share of
+        `shares`.
+        """
+        def fill(table: mutable BlockLayout::Layer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, squares: u32, shares: view[f32]) -> void:
+            requires shares.len >= BlockTable::count(chunk, plan).usize()
+            BlockTable::fill(table, layers, chunk, plan, squares)
+            for entry in 0..<BlockTable::entry_count(chunk, plan) |table|:
+                table[entry] <- shared(table[entry], shares[(entry / (chunk.network_count * chunk.layer_count)).usize()])
+
+    private:
+        # A layer's entry with its learning rate scaled by `share`, and its weight decay with it.
+        def shared(layer: BlockLayout::Layer, share: f32) -> BlockLayout::Layer:
+            BlockLayout::Layer{..layer, call: Layout::Dispatch{..layer.call, eta: layer.call.eta * share, weight_keep: 1.0 - (1.0 - layer.call.weight_keep) * share}}
+
+"""
+What a call's buffers must hold, checked before any of them is read: the
+host's buffers carry their lengths, so a short one is refused with a
+message rather than read past its end.
+"""
+module SequenceChecks:
+    public:
+        # What is wrong with the buffers of a call over `chunk`, sequences of `length` steps, with room for `loss_count` losses; empty where nothing is.
+        def misfit(given: Sequences::Given, loss_count: usize, chunk: Layout::ChunkPlan, length: u32, state_count: u32) -> sview:
+            requires length > 0
+            misfit_of(given, loss_count, chunk, (chunk.steps / length).usize(), state_count)
+
+    private:
+        # What is wrong with the buffers of a call of `blocks` sequences; empty where nothing is.
+        def misfit_of(given: Sequences::Given, loss_count: usize, chunk: Layout::ChunkPlan, blocks: usize, state_count: u32) -> sview:
+            return "each sequence needs its share of the learning rate" if given.shares.len != blocks
+            return "each network needs its damping" if given.dampings.len < chunk.network_count.usize()
+            return "each sequence needs room for each network's loss" if loss_count < blocks * chunk.network_count.usize()
+            return "the ranges a fresh state zeroes must come in pairs, each inside the model state" if not Views::ranges_fit(given.ranges, state_count)
+            return kept_misfit(given.kept, blocks * chunk.batch.usize(), chunk.network_count) if given.kept.batches.len != 0
+            return "the frames and signals must fill the chunk" if given.inputs.len != values_of(chunk, chunk.input_stride) or given.signals.len != values_of(chunk, chunk.signal_stride)
+            ""
+
+        # How many values every network's frames, or signals, take in the chunk, `stride` of them a step.
+        def values_of(chunk: Layout::ChunkPlan, stride: u32) -> usize:
+            chunk.network_count.usize() * chunk.steps.usize() * stride.usize()
+
+        # What is wrong with kept examples for `samples` samples of one network's sequences; empty where nothing is.
+        def kept_misfit(kept: Sequences::Kept, samples: usize, networks: u32) -> sview:
+            return "kept examples train one network" if networks != 1
+            return "each sample of each sequence needs the number of its example" if kept.batches.len != samples
+            return "every example number must name a kept example" if not numbers_fit(kept.batches, kept.examples)
+            ""
+
+        # Whether every number of `batches` is below `examples`.
+        def numbers_fit(batches: view[u32], examples: u32) -> bool:
+            for place in 0..<batches.len |fits: bool = true| -> fits:
+                fits <- fits and batches[place] < examples
