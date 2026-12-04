@@ -1,6 +1,6 @@
 """
-Values kept on the Metal device for chunks to read in place of the
-host's. Each kept copy is a buffer of its own that the CPU and GPU
+Values kept on the Metal device for chunks and examples to read in place
+of the host's. Each kept copy is a buffer of its own that the CPU and GPU
 share, on the system's default device, which every trainer runs on. It
 holds a claim of its own on that device, so it needs no trainer: it stays
 valid however long it outlives the trainers that read it, and freeing it

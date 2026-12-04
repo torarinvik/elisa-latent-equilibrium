@@ -99,7 +99,22 @@ class Sequences(unittest.TestCase):
         self.check_rule(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2, curvature_block=2)
 
     @unittest.skipUnless(HAS_NUMPY, "Gauss-Newton steps need NumPy")
-    @unittest.skipIf(BLOCK_DEVICE == "metal", "Metal takes each sequence in a call of its own")
+    def test_gauss_newton_with_half_precision_products_steps_as_a_call_per_sequence_does(self):
+        self.check_rule(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2, matrix_precision="half")
+
+    def test_the_device_takes_every_sequence_in_one_call(self):
+        """Every backend with block kernels takes a first-order rule's sequences, and Gauss-Newton steps whose
+        curvature it keeps, in one call of its own, so none falls back to a call per sequence."""
+        rules = [dict(eta=.01, optimizer="adam"), dict(eta=SCHEDULE, matrix_precision="half")]
+        rules += [dict(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2)] if HAS_NUMPY else []
+        for options in rules:
+            with self.subTest(**options), \
+                    mock.patch.object(_sequences, "_one_by_one", side_effect=AssertionError("a call per sequence")), \
+                    mock.patch.object(_sequences, "_device_call", wraps=_sequences._device_call) as calls:
+                losses, _ = trained(STEP_COUNTS[1], True, **options)
+                self.assertEqual((calls.call_count, len(losses)), (1, SEQUENCES))
+
+    @unittest.skipUnless(HAS_NUMPY, "Gauss-Newton steps need NumPy")
     def test_the_host_inverts_what_the_device_refuses_and_the_device_goes_on(self):
         # A negative damping leaves no damped factor positive definite, so the device refuses every inversion.
         made = Curvature.__init__
@@ -142,7 +157,6 @@ class Sequences(unittest.TestCase):
                 for one, other in zip(weights, fallback_weights):
                     self.assert_close(one, other, 5, "parameters of a call per sequence")
 
-    @unittest.skipIf(BLOCK_DEVICE == "metal", "Metal takes each sequence in a call of its own")
     def test_the_device_refuses_a_buffer_that_does_not_fit_the_call(self):
         model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
         inputs, targets = sequences_of(30, WIDTHS[0], .7), sequences_of(30, WIDTHS[-1], -.4)

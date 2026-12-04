@@ -1,0 +1,301 @@
+"""
+Block learning over many independent sequences in one call, on Metal, as
+`gpu_sequences.elisa` takes it on CUDA and ROCm, with what every host of
+such calls shares from `blocks/sequence_plan.elisa`. The sequences lie one
+after another in one chunk, a block each. Before each block a copy
+encoder zeroes the ranges of the model state that a fresh state zeroes;
+after its credit each network's losses are copied out of the block
+buffer, which holds one block's losses at a time, into the sequences' loss
+buffer, and zeroed in the block buffer for the next block.
+
+A call takes as few command buffers as its inversions allow: one where it
+takes no Gauss-Newton step, and otherwise one up to each block that
+inverts the factors. Such a buffer takes the step of the block whose
+factors the buffer before it inverted, the whole turn of every later block
+up to the next block that inverts them, and that block's credit, its probe
+where the schedule draws one, and the inversion of every network's damped
+factors. The host waits for each buffer and reads what the inversions
+reported. Where a report refuses a network's factors, a buffer of its own
+inverts them anew, covered, and where a report still refuses them the call
+stops before that block's step and says so, as on CUDA. So the host's work
+grows with the inversions, not with the sequences. A call over kept
+examples first gathers its sequences from them on the device, in a buffer
+of its own, as `metal_examples.elisa` says.
+"""
+include "./metal_newton_inverse.elisa"
+include "./metal_examples.elisa"
+
+module SequenceTurns:
+    public:
+        # How a block's inversions take the networks' factors: their running means at `correction` of their final weight, each factor kept as diagonal blocks of about `block` rows, or whole where that is zero.
+        struct Inversion:
+            correction: f32
+            block: u32
+
+        # Which inversion of a block's factors a buffer takes: every network's first, or anew, covered, each network's that the reports refused.
+        enum Attempt:
+            First
+            Anew
+
+        """
+        A block's whole turn where no inversion comes before its step: from
+        a fresh state, its credit with its losses kept, and then, where the
+        call takes Gauss-Newton steps, the hold of its gradient and its
+        step. Without them the plan's own step ends the credit's phases.
+        """
+        def whole(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            credit: Commands::Buffer[Recording] = credited(trainer, move recording, turn, given)
+            stepped(trainer, Newton::taken(trainer, move credit, shared_of(trainer, turn), Newton::Move.Hold), turn, schedule) if schedule.probe_every != 0 else move credit
+
+        # The step of the turn's block, whose gradient was held: the Gauss-Newton step's products and their bound, then the block's step.
+        def stepped(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, schedule: Sequences::Schedule) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            multiplied: Commands::Buffer[Recording] = Newton::taken(trainer, move recording, shared_of(trainer, turn), Newton::Move.Step(bound: schedule.bound))
+            encoded(trainer, move multiplied, turn, SequenceMoves::step_plan(turn.plan))
+
+        """
+        The turn's block up to its step where its moves invert the factors
+        before it: its credit with its losses kept and its gradient held,
+        a probe folded into the factors where `probing`, the `drawn`th of
+        every call so far, and the first inversion of every network's damped
+        factors.
+        """
+        def inverting(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule, probe: (probing: bool, drawn: u32), inversion: Inversion) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            probed: Commands::Buffer[Recording] =
+                held: Commands::Buffer[Recording] = Newton::taken(trainer, credited(trainer, move recording, turn, given), shared_of(trainer, turn), Newton::Move.Hold)
+                folded(trainer, move held, turn, schedule, probe.drawn) if probe.probing else move held
+            inverted(trainer, move probed, turn, given, inversion, Attempt.First)
+
+        """
+        Encodes the inversion of every network's damped factors, each under
+        its own damping, as `attempt` says: every network's, or, anew with
+        their diagonals raised by the cover `NewtonLayout::covered` names,
+        those that the reports the last inversion left refused.
+        """
+        def inverted(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion, attempt: Attempt) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            for network in 0..<turn.sizes.networks |encoded: Commands::Buffer[Recording] = move recording| -> encoded:
+                encoded <- Inverses::inverted(trainer, move encoded, attempted(inversion_of(trainer, turn, given, inversion, network), attempt)) if taken_by(trainer, inversion_of(trainer, turn, given, inversion, network), attempt) else move encoded
+
+        # Whether a report of a network's inversions, as the last inversion left them, refused its damped factors.
+        def any_refused(trainer: Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion) -> bool can[Unsafe.PointerCast]:
+            for network in 0..<turn.sizes.networks |found: bool = false| -> found:
+                found <- found or Inverses::judged(trainer, inversion_of(trainer, turn, given, inversion, network)) == NewtonLayout::Inversion.Refused
+
+        # What the Gauss-Newton kernels are told of every network of the turn: the call the table the turn's chunk staged describes.
+        def shared_of(trainer: Host::Trainer&, turn: Sequences::Turn) -> NewtonLayout::Call can[Unsafe.PointerCast]:
+            NewtonLayout::call_for(NewtonLaunch::table_of(trainer), turn.sizes.networks, turn.chunk.layer_count)
+
+        # What the kernels are told for the inversion of network `network`'s factors under its damping, as `inversion` takes them.
+        def inversion_of(trainer: Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: Inversion, network: u32) -> NewtonLayout::Call can[Unsafe.PointerCast]:
+            requires network < turn.sizes.networks and given.dampings.len > network.usize()
+            shared: NewtonLayout::Call = shared_of(trainer, turn)
+            NewtonLayout::Call{..shared, network: network, damping: given.dampings[network.usize()], correction: inversion.correction, block: inversion.block}
+
+    private:
+        # From a fresh state, the block's work as the turn's plan asks, with its losses kept.
+        def credited(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, given: Sequences::Given) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            worked: Commands::Buffer[Recording] =
+                fresh: Commands::Buffer[Between] = Commands::zero_runs(Commands::pause(move recording), trainer.state, given.ranges)
+                encoded(trainer, Commands::resume(trainer, move fresh), turn, turn.plan)
+            Commands::resume(trainer, kept_losses(trainer, Commands::pause(move worked), turn))
+
+        # Copies each network's samples' losses over the turn's block from the block buffer to the sequences' loss buffer, and zeroes them in the block buffer for the next block.
+        def kept_losses(trainer: Host::Trainer&, between: Commands::Buffer[Between], turn: Sequences::Turn) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            for network in 0..<turn.sizes.networks |kept: Commands::Buffer[Between] = move between| -> kept:
+                copied: Commands::Buffer[Between] = Commands::copy(move kept, trainer.blocks, bytes_of(BlockBuffer::losses(turn.sizes, network)), trainer.sequences.losses, bytes_of((turn.block * turn.sizes.networks + network) * turn.sizes.batch), bytes_of(turn.sizes.batch))
+                kept <- Commands::zero(move copied, trainer.blocks, BlockBuffer::losses(turn.sizes, network), turn.sizes.batch)
+
+        # A probe of the block's reverse on noise from the schedule's seed and `drawn` probes, folded into every network's factors.
+        def folded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, schedule: Sequences::Schedule, drawn: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            probe: BlockHost::Plan = SequenceMoves::probe_plan(turn.plan, schedule, drawn)
+            Newton::taken(trainer, encoded(trainer, move recording, turn, probe), shared_of(trainer, turn), Newton::Move.Fold(decay: schedule.decay))
+
+        # The phases `plan` asks of the turn's block, under what a call of its own would tell the kernels of its first block.
+        def encoded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, plan: BlockHost::Plan) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            Blocks::encode_block(trainer, move recording, plan, turn.sizes, SequenceMoves::call_of(turn, plan))
+
+        # Whether `attempt` inverts the factors `call` names: a first one always, one anew where the reports refused them.
+        def taken_by(trainer: Host::Trainer&, call: NewtonLayout::Call, attempt: Attempt) -> bool can[Unsafe.PointerCast]:
+            match attempt:
+                Attempt.First: true
+                Attempt.Anew: Inverses::judged(trainer, call) == NewtonLayout::Inversion.Refused
+
+        # The call that `attempt` inverts the factors under: `call`, or covered anew.
+        def attempted(call: NewtonLayout::Call, attempt: Attempt) -> NewtonLayout::Call:
+            match attempt:
+                Attempt.First: call
+                Attempt.Anew: NewtonLayout::covered(call)
+
+        # How many bytes `count` single-precision values take.
+        def bytes_of(count: u32) -> usize:
+            count.usize() * size_of(f32)
+
+"""
+The command buffers of a call. Each takes the blocks from where the call
+stands up to the next block that inverts the factors, and the host waits
+for it before it reads what the inversions reported.
+"""
+module SequenceSegments:
+    public:
+        """
+        Where a call stands between two command buffers: what it came to so
+        far; the block whose turn comes next, and whether its credit and its
+        inverses were taken, so that it starts at its step; and one while
+        every buffer ran, else zero with the message saying why.
+        """
+        struct Progress:
+            outcome: Sequences::Outcome
+            next: u32
+            stepping: bool
+            status: i32
+
+        # Where a call starts: at its first block, at that block's step where an earlier call took its credit and its inverses.
+        def start(schedule: Sequences::Schedule) -> Progress:
+            Progress{outcome: Sequences::Outcome{blocks: 0, probes: 0, refused: 0}, next: 0, stepping: schedule.resumes != 0, status: 1}
+
+        # Whether the call goes on from `progress`: every buffer ran, no inversion stood refused, and of `count` blocks some remain.
+        def going(progress: Progress, count: u32) -> bool:
+            progress.status != 0 and progress.outcome.refused == 0 and progress.next < count
+
+        """
+        One command buffer's share of the call from where `progress` stands,
+        and once it has run, the reports of its inversions read, and where
+        they refuse a network's factors, those inverted anew, covered, in a
+        buffer of their own and the reports read again.
+        """
+        def taken(trainer: Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule, progress: Progress, message: mutable view[u8]) -> Progress can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            reach: Reach = reach_of(turn, schedule, progress)
+            inversion: SequenceTurns::Inversion = SequenceTurns::Inversion{correction: SequenceMoves::correction(schedule, reach.probes), block: schedule.block}
+            covered: i32 = |message|
+                ran: i32 = run(trainer, turn, given, schedule, reach, inversion, message)
+                anew(trainer, turn, given, inversion, message) if ran != 0 and reach.inverts and SequenceTurns::any_refused(trainer, turn, given, inversion) else ran
+            refused: bool = covered != 0 and reach.inverts and SequenceTurns::any_refused(trainer, turn, given, inversion)
+            Progress{outcome: Sequences::Outcome{blocks: reach.stepped, probes: reach.probes, refused: 1 if refused else 0}, next: reach.stop, stepping: reach.inverts, status: covered}
+
+    private:
+        """
+        What one command buffer takes: the step of block `from` first where
+        `from_stepping`, then the whole turn of blocks `first` up to `stop`,
+        and the turn of block `stop` up to its step where it `inverts`, with
+        a probe where `probing`. `stepped` counts the blocks the call has
+        taken to their step once the buffer has run, and `probes` the
+        probes it has drawn.
+        """
+        struct Reach:
+            from: u32
+            from_stepping: bool
+            first: u32
+            stop: u32
+            inverts: bool
+            probing: bool
+            stepped: u32
+            probes: u32
+
+        def reach_of(turn: Sequences::Turn, schedule: Sequences::Schedule, progress: Progress) -> Reach:
+            count: u32 = BlockTable::count(turn.chunk, turn.plan)
+            first: u32 = progress.next + (1 if progress.stepping else 0)
+            stop: u32 = SequenceMoves::first_inverting(schedule, first, count)
+            probing: bool = stop < count and SequenceMoves::moves_of(schedule, stop).probing
+            Reach{from: progress.next, from_stepping: progress.stepping, first: first, stop: stop, inverts: stop < count, probing: probing, stepped: progress.outcome.blocks + stop - progress.next, probes: progress.outcome.probes + (1 if probing else 0)}
+
+        # Runs the work `reach` names in one command buffer and waits for it. One where it ran, else zero with `message` saying why.
+        def run(trainer: Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule, reach: Reach, inversion: SequenceTurns::Inversion, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            completed: Commands::Buffer[Completed] =
+                committed: Commands::Buffer[Committed] =
+                    recording: Commands::Buffer[Recording] = Commands::begin(trainer)
+                    Commands::commit(encoded(trainer, move recording, turn, given, schedule, reach, inversion))
+                Commands::wait(move committed)
+            status: i32 = NewtonLaunch::outcome(&completed, "Metal sequence training failed", message)
+            Commands::finished(move completed, status)
+
+        # Inverts anew, covered, the factors of every network whose reports refused them, in one command buffer, and waits for it. One where it ran, else zero with `message` saying why.
+        def anew(trainer: Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, inversion: SequenceTurns::Inversion, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            completed: Commands::Buffer[Completed] =
+                committed: Commands::Buffer[Committed] =
+                    recording: Commands::Buffer[Recording] = Commands::begin(trainer)
+                    Commands::commit(SequenceTurns::inverted(trainer, move recording, turn, given, inversion, SequenceTurns::Attempt.Anew))
+                Commands::wait(move committed)
+            status: i32 = NewtonLaunch::outcome(&completed, "the Metal Gauss-Newton inversion failed", message)
+            Commands::finished(move completed, status)
+
+        # Encodes the work `reach` names, each block in an autorelease pool of its own, so that what Metal and Metal Performance Shaders hand out for one block is let go of before the next.
+        def encoded(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule, reach: Reach, inversion: SequenceTurns::Inversion) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            turns: Commands::Buffer[Recording] =
+                resumed: Commands::Buffer[Recording] = Objc::drained[Commands::Buffer[Recording]](objc_autoreleasePoolPush(), SequenceTurns::stepped(trainer, move recording, Sequences::Turn{..turn, block: reach.from}, schedule)) if reach.from_stepping else move recording
+                for block in reach.first..<reach.stop |whole: Commands::Buffer[Recording] = move resumed| -> whole:
+                    whole <- Objc::drained[Commands::Buffer[Recording]](objc_autoreleasePoolPush(), SequenceTurns::whole(trainer, move whole, Sequences::Turn{..turn, block: block}, given, schedule))
+            Objc::drained[Commands::Buffer[Recording]](objc_autoreleasePoolPush(), SequenceTurns::inverting(trainer, move turns, Sequences::Turn{..turn, block: reach.stop}, given, schedule, (probing: reach.probing, drawn: schedule.probes_before + reach.probes), inversion)) if reach.inverts else move turns
+
+module SequenceRun:
+    public:
+        """
+        Runs every block of the chunk `shape` describes, a block per
+        sequence of `plan.length` steps, each from a fresh state, and hands
+        back what `found` holds. `plan` is settled for the trainer. Returns
+        one on success, else zero with `message` describing the failure.
+        """
+        def run(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, given: Sequences::Given, schedule: Sequences::Schedule, found: mutable Sequences::Found&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires plan.length > 0 and shape.steps % plan.length == 0
+            turn: Sequences::Turn = Sequences::Turn{chunk: Blocks::plan_of(shape), plan: plan, sizes: BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan), block: 0}
+            return Message::fail(message, "this Metal device cannot run the Gauss-Newton step's kernels") if schedule.probe_every != 0 and not NewtonLaunch::built(trainer)
+            return Message::fail(message, "unable to allocate the Metal sequences' workspace") if not prepared(trainer, layers, shape, turn, given, schedule)
+            return 0 if given.kept.batches.len != 0 and SequenceExamples::gathered(trainer, shape, plan.length, given.kept, message) == 0
+            taken: SequenceSegments::Progress = |message|
+                count: u32 = BlockTable::count(turn.chunk, plan)
+                while SequenceSegments::going(progress, count) |progress: SequenceSegments::Progress = SequenceSegments::start(schedule), message| -> progress:
+                    progress <- SequenceSegments::taken(trainer, turn, given, schedule, progress, message)
+            found.outcome <- taken.outcome
+            read_losses(trainer, shape, turn, found) if taken.status != 0 else 0
+
+        # What is wrong with the buffers of a call over the chunk `shape` describes, as every host checks them, and with the kept examples it gathers its sequences of `length` steps from on this trainer; empty where nothing is.
+        def misfit(trainer: Host::Trainer&, given: Sequences::Given, loss_count: usize, shape: Shape::ChunkShape, length: u32) -> sview:
+            requires length > 0
+            shared: sview = SequenceChecks::misfit(given, loss_count, Blocks::plan_of(shape), length, trainer.state_count)
+            shared if shared.len != 0 or given.kept.batches.len == 0 else SequenceExamples::misfit(trainer, shape, length, given.kept)
+
+    private:
+        """
+        Makes room for the call, stages its chunk and table, and, where the
+        call takes Gauss-Newton steps, makes room for the networks' matrices
+        and the solver's, which the staged table describes. False where the
+        device has no room.
+        """
+        def prepared(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return false if not room_made(trainer, layers, shape, turn)
+            stage(trainer, layers, shape, turn, given)
+            schedule.probe_every == 0 or newton_reserved(trainer, turn, given, schedule)
+
+        # Makes the chunk buffer, the table, the block buffer, a span's scales and halves, and the sequences' loss buffer at least as long as the call needs. False where the device has no room.
+        def room_made(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, turn: Sequences::Turn) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            losses: usize = (BlockTable::count(turn.chunk, turn.plan) * turn.sizes.networks * turn.sizes.batch).usize() * size_of(f32)
+            trainer.sequences.losses <- SharedBuffers::with_room(trainer.device, trainer.sequences.losses, losses, 0)
+            BlockRun::reserve(trainer, layers, shape, turn.plan, turn.sizes) and Objc::call(trainer.sequences.losses, "length") >= losses
+
+        # Copies the frames and signals to the chunk buffer, writes every block's layers to the table, each block's learning rate scaled by its share, and to the Gauss-Newton step's copy of it, and starts each network's samples' losses at zero.
+        def stage(trainer: Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, turn: Sequences::Turn, given: Sequences::Given) -> void can[Unsafe.PointerCast]:
+            _ = memcpy(Objc::call(trainer.chunk, "contents"), Views::address(given.inputs), given.inputs.len * size_of(f32))
+            _ = memcpy(Objc::call(trainer.chunk, "contents") + shape.signal_offset.usize() * size_of(f32), Views::address(given.signals), given.signals.len * size_of(f32))
+            SequenceTable::fill((Objc::call(trainer.schedule, "contents").cast[mutable BlockLayout::Layer&] can Unsafe.PointerCast), layers, turn.chunk, turn.plan, shape.square_offset, given.shares)
+            _ = memcpy(Objc::call(trainer.newton.table, "contents"), Objc::call(trainer.schedule, "contents"), Blocks::table_bytes(shape, turn.plan))
+            for network in 0..<turn.sizes.networks:
+                _ = memset(Objc::call(trainer.blocks, "contents") + BlockBuffer::losses(turn.sizes, network).usize() * size_of(f32), 0, turn.sizes.batch.usize() * size_of(f32))
+
+        # Makes the curvature buffer hold every network's matrices and the solver's buffers the widest diagonal block of a factor. False where the device has no room.
+        def newton_reserved(trainer: mutable Host::Trainer&, turn: Sequences::Turn, given: Sequences::Given, schedule: Sequences::Schedule) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            NewtonLaunch::reserve(trainer, SequenceTurns::shared_of(trainer, turn)) and Inverses::reserve_solver(trainer, SequenceTurns::inversion_of(trainer, turn, given, SequenceTurns::Inversion{correction: 1.0, block: schedule.block}, 0))
+
+        """
+        Hands out each block's mean squared failure for each network: its
+        samples' losses added in order, over its outputs of every step.
+        Returns one.
+        """
+        def read_losses(trainer: Host::Trainer&, shape: Shape::ChunkShape, turn: Sequences::Turn, found: mutable Sequences::Found&) -> i32 can[Unsafe.PointerCast]:
+            _ = |found|
+                values: f32& = Objc::call(trainer.sequences.losses, "contents").cast[f32&] can Unsafe.PointerCast
+                for place in 0..<BlockTable::count(turn.chunk, turn.plan) * turn.sizes.networks |found|:
+                    found.losses[place.usize()] <- summed(values, place * turn.sizes.batch, turn.sizes.batch) / (shape.signal_stride * turn.plan.length).f32()
+            1
+
+        # Adds `count` values from `values[first]` on, in order.
+        def summed(values: f32&, first: u32, count: u32) -> f32:
+            for index in 0..<count |total: f32 = 0.0| -> total:
+                total <- total + values[first + index]

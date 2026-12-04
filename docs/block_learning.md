@@ -96,16 +96,16 @@ steps, batch, outputs)`, or one network's sequences for each network, and
 returns each sequence's losses network by network. Every network learns
 as it would alone, all in the same launches.
 
-On CUDA and ROCm the GPU runs every sequence in turn: it zeroes the
-neurons' dynamics before each, scales each one's learning rate, counts
+On CUDA, ROCm and Metal the GPU runs every sequence in turn: it zeroes
+the neurons' dynamics before each, scales each one's learning rate, counts
 Adam's steps, and runs Gauss-Newton's probes, inversions and steps between
 a sequence's passes. Python's work is the same for one sequence or a
 thousand. Where the device finds a damped curvature factor that is not
 positive definite, it inverts the factors anew with their diagonals raised
 a little, and only where that fails too does Python invert them and the
-device go on from the step it stopped before. On Metal, and where Gauss-Newton's products
-stay on the host, each sequence is a `train_blocks()` call of its own, and
-Metal gathers the sequences of kept examples from the host's copy.
+device go on from the step it stopped before. Metal takes a half fold and
+a half step in single precision here too. Where Gauss-Newton's products
+stay on the host, each sequence is a `train_blocks()` call of its own.
 [The backends' notes](backends.md#block-learning) say how the device runs
 the sequences.
 

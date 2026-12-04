@@ -125,8 +125,8 @@ learns a bias or a small layer's weights, loads sixteen values before
 adding any. Each sum still adds its terms in order, so the bits match
 taking the items one at a time.
 
-What a population's `to_device()` keeps on Metal lies in a buffer of its
-own that the CPU and GPU share
+What a population's `to_device()` or a network's `keep_examples()` keeps
+on Metal lies in a buffer of its own that the CPU and GPU share
 ([`src/gpu/metal/metal_kept.elisa`](../src/gpu/metal/metal_kept.elisa)).
 Each one holds its own claim on the device, so it stays valid however long
 it outlives the trainers that read it. On Metal neither a kept chunk nor a
@@ -416,6 +416,24 @@ network's factors anew with their diagonals raised, as [the Gauss-Newton
 notes](gauss_newton.md#when-a-decomposition-fails) say, and where
 that fails too it stops before that block's step and says so, for Python
 to invert that network's factors and call again from the step.
+
+On Metal `train_sequences()` runs the same loop
+([`src/gpu/metal/metal_sequences.elisa`](../src/gpu/metal/metal_sequences.elisa)),
+and both hosts take what they share, from the buffers a call is handed to
+which Gauss-Newton moves each block takes, from
+[`src/gpu/blocks/sequence_plan.elisa`](../src/gpu/blocks/sequence_plan.elisa).
+Before each block a copy encoder zeroes the neurons' dynamics, and after
+the block's credit another copies each network's losses to a buffer of
+the sequences' own. Without Gauss-Newton steps every block goes into one
+command buffer, and the host waits once. With them a command buffer runs
+up to the inversion after each probe: the step of the block the buffer
+before it inverted for, the whole turn of every later block, and the
+credit, probe and inversions of the next block that inverts. The host
+waits for it, reads the reports, and where one refuses a network's
+factors it inverts them anew, covered, in a buffer of its own, before it
+stops or goes on as on CUDA. A call over kept examples first gathers its
+sequences from them in a buffer of its own, with the kernel CUDA and ROCm
+launch.
 
 Every buffer Python hands the call arrives with its length, as a view,
 and the host checks each against the call before it reads any of them:

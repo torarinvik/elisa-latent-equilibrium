@@ -9,8 +9,8 @@ The sequences lie one after another in one chunk, a block each, and every
 block starts from a fresh state. A probe comes every `probe_every` blocks,
 counted from the first block of the first call, and the inverses are taken
 anew after each probe, and before the first block's step where they are
-stale. A host runs these moves on its device, as the CUDA and ROCm host
-does in `gpu_sequences.elisa`.
+stale. The CUDA and ROCm host (`gpu_sequences.elisa`) and the Metal host
+(`metal/metal_sequences.elisa`) each run these moves on their device.
 """
 include "./block_host.elisa"
 include "../host_views.elisa"

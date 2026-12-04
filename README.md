@@ -379,8 +379,8 @@ which scores a network trained in blocks at the cost of its forward pass.
 examples of a dataset, in one call. Each sequence starts from a fresh
 state and is one block with the zero boundary, so it ends the way
 `reset_state()` followed by `train_blocks(..., block=steps,
-boundary="zero")` would. On CUDA and ROCm the GPU runs every sequence of
-the call, its updates included, without returning to Python in between:
+boundary="zero")` would. On a GPU backend the device runs every sequence
+of the call, its updates included, without returning to Python in between:
 
 ```python
 # inputs: (sequences, steps, batch, inputs); targets: (sequences, steps, batch, outputs)

@@ -7,8 +7,8 @@ the caller names, its neurons' dynamics, are zeroed before it, as
 block's own share, so a schedule over the sequences needs no call of its
 own, and Adam counts each block as a step, as it counts a chunk's blocks.
 Each block's losses are copied out behind it, and the host waits once, at
-the end, so the host's work does not grow with the sequences. What any
-host of such calls shares, from what a call is handed to which moves each
+the end, so the host's work does not grow with the sequences. What this
+host shares with Metal's, from what a call is handed to which moves each
 block takes, lies in `blocks/sequence_plan.elisa`.
 
 A call with Gauss-Newton steps runs their moves between a block's phases

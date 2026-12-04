@@ -132,9 +132,9 @@ class BlockMethods:
         An example is one sample's sequence. inputs and targets have shapes
         (examples, steps, inputs) and (examples, steps, outputs): every
         example's frames and targets at every step, such as a dataset's
-        training set. On CUDA and ROCm they cross to the device here and
-        never again; any network of this one's widths on the same device
-        trains on them.
+        training set. On CUDA, ROCm and Metal they are copied to the device
+        here and never again; any network of this one's widths on the same
+        device trains on them.
         """
         return keep_examples(self, inputs, targets)
 

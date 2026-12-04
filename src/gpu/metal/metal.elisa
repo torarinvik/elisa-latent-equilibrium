@@ -1,9 +1,10 @@
 """
 The Metal backend's C interface: create a trainer, run chunks and blocks
-on it, keep values on the device for chunks to read, take the
-Gauss-Newton step's moves and inversions, read its state back, and
-destroy it. Objects Metal hands out for the length of a call are
-returned to it by the autorelease pool each entry point opens.
+on it, keep values on the device for chunks to read, train it on many
+sequences in one call, take the Gauss-Newton step's moves and inversions,
+read its state back, and destroy it. Objects Metal hands out for the
+length of a call are returned to it by the autorelease pool each entry
+point opens.
 """
 include "./metal_host.elisa"
 include "./metal_schedule.elisa"
@@ -12,7 +13,7 @@ include "./metal_blocks.elisa"
 include "./metal_kernels.elisa"
 include "./metal_newton_inverse.elisa"
 include "./metal_kept.elisa"
-include "./metal_examples.elisa"
+include "./metal_sequences.elisa"
 
 module Session:
     public:
@@ -138,6 +139,22 @@ module Session:
             return Message::fail(message, "an inversion needs the factors a probe of these networks left") if value_count(trainer.newton.curvature) < (shared.networks * shared.stride).usize()
             pool: uintptr = objc_autoreleasePoolPush()
             Objc::drained[i32](pool, Inverses::covered_where_refused(trainer, NewtonLayout::Call{..shared, network: network, damping: damping, correction: correction, block: block}, message).i32())
+
+        """
+        Trains `network_count` networks of one shape on `steps / plan.length`
+        sequences each, laid one after another, as `SequenceRun::run` says,
+        with a half fold or a half step of the Gauss-Newton step taken in
+        single precision, as `newton` takes it. Every buffer `given` and
+        `found` hold is checked against the chunk first. Returns one on
+        success, else zero with `message` describing the failure.
+        """
+        def train_sequences(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: Sequences::Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "a sequence needs at least one step, and the sequences must fill the chunk") if plan[0].length == 0 or steps == 0 or steps % plan[0].length != 0
+            return Message::fail(message, "block learning needs the block kernels, which were not compiled") if trainer.pipelines.blocks.per_sample.forward.state == 0
+            shape: Shape::ChunkShape = Shape::build(layers, layer_count, network_count, trainer.state_count, batch, steps, plan[0].record_layer, plan[0].supervised, Shape::Integration{dt: time[0].dt, tau_m: time[0].tau_m, tau_r: time[0].tau_r, eta: time[0].eta, eta_backward: 0.0, weight_keep: time[0].weight_keep, alignment: Layout::AlignmentPlan{deviation: 0.0, rate: 0.0, decay: 0.0, seed: 0, first_step: 0}})
+            misfit: sview = SequenceRun::misfit(trainer, given[0], found[0].losses.len, shape, plan[0].length)
+            Message::fail(message, misfit) if misfit.len != 0 else Objc::drained[i32](objc_autoreleasePoolPush(), SequenceRun::run(trainer, layers, shape, BlockRun::settled(trainer, layers, shape, plan[0]), given[0], schedule[0], found, message))
 
         """
         Runs the phases `plan` asks of every block of one chunk of each of
@@ -300,6 +317,7 @@ module Session:
         def close(trainer: Host::Trainer&) -> void:
             Objc::release(trainer.newton.table)
             Objc::release(trainer.sequences.batches)
+            Objc::release(trainer.sequences.losses)
             Objc::release(trainer.newton.status)
             Objc::release(trainer.newton.solver)
             Objc::release(trainer.newton.curvature)
@@ -433,6 +451,7 @@ export fn elisa_gpu_read_curvature(handle: uintptr, destination: mutable view[f3
 export fn elisa_gpu_write_curvature(handle: uintptr, source: view[f32], first: u32, message: mutable view[u8]) -> i32 = Session::write_curvature
 export fn elisa_gpu_newton(handle: uintptr, action: u32, layer_count: u32, network_count: u32, amount: f32, message: mutable view[u8]) -> i32 = Session::newton
 export fn elisa_gpu_keeps_curvature(handle: uintptr) -> i32 = Session::keeps_curvature
+export fn elisa_gpu_train_sequences(handle: uintptr, layers: Layout::LayerLayout&, layer_count: u32, network_count: u32, batch: u32, steps: u32, time: Sequences::Time&, plan: BlockHost::Plan&, given: Sequences::Given&, schedule: Sequences::Schedule&, found: mutable Sequences::Found&, message: mutable view[u8]) -> i32 = Session::train_sequences
 export fn elisa_gpu_invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 = Session::invert_curvature
 export fn elisa_gpu_keep(values: view[f32], kept: mutable Kept::KeptMemory&, message: mutable view[u8]) -> i32 = Session::keep
 export fn elisa_gpu_release_kept(kept: mutable Kept::KeptMemory&) -> void = Session::release_kept

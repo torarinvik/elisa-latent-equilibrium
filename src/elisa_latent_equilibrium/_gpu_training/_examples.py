@@ -22,9 +22,9 @@ _UINT_MAX = 2**32 - 1
 class DeviceExamples:
     """Examples kept for `train_examples()`: each one sample's frames and targets at every step.
 
-    `MultilayerGLE.keep_examples()` makes them. On CUDA and ROCm they cross
-    to the device once; the host keeps a copy as well, which it gathers
-    sequences from where the device takes no part in a call. `shape` is
+    `MultilayerGLE.keep_examples()` makes them. On CUDA, ROCm and Metal they
+    are copied to the device once; the host keeps a copy as well, which it
+    gathers sequences from where the device takes no part in a call. `shape` is
     (examples, steps, inputs, outputs) and `device` the device of the
     network that kept them. Any network of the same widths on that device
     trains on them.

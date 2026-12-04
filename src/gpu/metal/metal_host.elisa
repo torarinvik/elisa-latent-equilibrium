@@ -204,8 +204,9 @@ module Host:
             status: mutable uintptr
             table: mutable uintptr
 
-        # What a call over many sequences keeps besides the block buffer, zero until a trainer's first call that needs it: the number of each sample's example where the call gathers its sequences from kept examples.
+        # What a call over many sequences keeps besides the block buffer, each zero until a trainer's first call that needs it: each sequence's samples' losses, sequence by sequence and network by network within one, and the number of each sample's example where the call gathers its sequences from kept examples.
         struct SequenceBuffers:
+            losses: mutable uintptr
             batches: mutable uintptr
 
         # One model on the device: its queue, the buffers the CPU and GPU share, and the kernels' pipelines.
