@@ -92,12 +92,12 @@ therefore moves the neurons of a wider one further: when the layers grow
 `k` times wider, divide the bound by the root of `k`.
 
 On CUDA, ROCm and Metal the curvature and the step's products stay on the
-device, for either curvature, while `damping_floor` is at least 0.001, and where `invert_every`
-or a change of damping calls for an inversion the device inverts the
-factors too; [the Gauss-Newton
-notes](gauss_newton.md) say how. Metal takes those products in single
-precision even with `matrix_precision="half"` or `"plain_half"`, since it
-has no half-precision fold or step yet.
+device, for either curvature, while `damping_floor` is at least 0.001,
+and where `invert_every` or a change of damping calls for an inversion
+the device inverts the factors too; [the Gauss-Newton
+notes](gauss_newton.md) say how, and how `matrix_precision="half"` or
+`"plain_half"` takes a wide layer's fold and step with half-precision
+operands on each of them.
 
 ## Many sequences in one call
 
