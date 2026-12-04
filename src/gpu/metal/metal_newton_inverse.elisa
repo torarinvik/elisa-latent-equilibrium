@@ -80,17 +80,17 @@ module Inverses:
         # Metal Performance Shaders' inversion of every diagonal block of every factor of the call's network with NewtonInversion::SOLVED_FROM rows or more, factor by factor, between one pause of the buffer and its resumption.
         def solved_blocks(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             factors: Commands::Buffer[Between] = for member in 0..<2 * call.layer_count |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
-                between <- solved_factor(trainer, move between, call, member / 2, factor_at(member % 2))
+                between <- solved_factor(trainer, move between, call, member / 2, NewtonLayout::factor_at(member % 2))
             Commands::resume(trainer, move factors)
 
         # The inversion of every diagonal block of `factor` of layer `layer`, where it has NewtonInversion::SOLVED_FROM rows or more; nothing where a threadgroup inverted it.
         def solved_factor(trainer: Host::Trainer&, between: Commands::Buffer[Between], call: NewtonLayout::Call, layer: u32, factor: NewtonLayout::Factor) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             requires layer < call.layer_count
-            shape: NewtonLaunch::Shape = NewtonLaunch::shape_of(trainer, call, call.network, layer)
-            rows: u32 = rows_of(shape, factor)
+            matrices: NewtonLayout::LayerMatrices = NewtonLaunch::matrices_of(trainer, call, call.network, layer)
+            rows: u32 = NewtonLayout::rows_of(matrices, factor)
             parts: u32 = NewtonLayout::block_count(rows, call.block) if rows >= NewtonInversion::SOLVED_FROM else 0
             for part in 0..<parts |blocks: Commands::Buffer[Between] = move between| -> blocks:
-                blocks <- solved_block(trainer, move blocks, call, Block{inverse: inverse_of(shape, factor), factor_rows: rows, start: NewtonLayout::block_start(rows, call.block, part), rows: NewtonLayout::block_rows(rows, call.block, part), report: NewtonLayout::decomposition_report(call, call.network, layer, factor) + part * call.layer_count})
+                blocks <- solved_block(trainer, move blocks, call, Block{inverse: NewtonLayout::inverse_of(matrices, factor), factor_rows: rows, start: NewtonLayout::block_start(rows, call.block, part), rows: NewtonLayout::block_rows(rows, call.block, part), report: NewtonLayout::decomposition_report(call, call.network, layer, factor) + part * call.layer_count})
 
         """
         Inverts one diagonal block where it lies within its factor's damped
@@ -142,26 +142,9 @@ module Inverses:
         # The most rows a diagonal block that Metal Performance Shaders inverts for the call's network has: the last block of a factor with NewtonInversion::SOLVED_FROM rows or more, which is its largest. Zero where every factor is narrow.
         def widest_block(trainer: Host::Trainer&, call: NewtonLayout::Call) -> u32 can[Unsafe.PointerCast]:
             for member in 0..<2 * call.layer_count |most: u32 = 0| -> most:
-                rows: u32 = rows_of(NewtonLaunch::shape_of(trainer, call, call.network, member / 2), factor_at(member % 2))
+                rows: u32 = NewtonLayout::rows_of(NewtonLaunch::matrices_of(trainer, call, call.network, member / 2), NewtonLayout::factor_at(member % 2))
                 last: u32 = NewtonLayout::block_rows(rows, call.block, NewtonLayout::block_count(rows, call.block) - 1)
                 most <- last if rows >= NewtonInversion::SOLVED_FROM and last > most
-
-        # A layer's factor over its neurons for an even `index`, over its inputs for an odd one.
-        def factor_at(index: u32) -> NewtonLayout::Factor:
-            requires index < 2
-            NewtonLayout::Factor.OverNeurons if index == 0 else NewtonLayout::Factor.OverInputs
-
-        # How many rows `factor` of a layer of `shape` has.
-        def rows_of(shape: NewtonLaunch::Shape, factor: NewtonLayout::Factor) -> u32:
-            match factor:
-                NewtonLayout::Factor.OverNeurons: shape.outputs
-                NewtonLayout::Factor.OverInputs: shape.rows
-
-        # Where the curvature buffer holds the damped copy, and then the inverse, of `factor` of a layer of `shape`.
-        def inverse_of(shape: NewtonLaunch::Shape, factor: NewtonLayout::Factor) -> u32:
-            match factor:
-                NewtonLayout::Factor.OverNeurons: shape.parts.left_inverse
-                NewtonLayout::Factor.OverInputs: shape.parts.right_inverse
 
         # How many bytes `count` single-precision values take.
         def bytes_of(count: u32) -> usize:

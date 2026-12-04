@@ -34,12 +34,6 @@ const module NewtonArguments:
 
 module NewtonLaunch:
     public:
-        # One layer's matrices and their sizes: its neurons, and its inputs with one more for the biases, which are the rows of its gradient as the curvature buffer keeps it.
-        struct Shape:
-            parts: NewtonLayout::Parts
-            outputs: u32
-            rows: u32
-
         # Whether the trainer's device runs the Gauss-Newton step: it has the block kernels and the step's own, and Metal Performance Shaders.
         def built(trainer: Host::Trainer&) -> bool:
             trainer.pipelines.blocks.per_sample.forward.state != 0 and Kernels::newton_is_built(trainer.device, trainer.pipelines.blocks)
@@ -52,11 +46,10 @@ module NewtonLaunch:
         def table_of(trainer: Host::Trainer&) -> BlockLayout::Layer& can[Unsafe.PointerCast]:
             Objc::call(trainer.schedule, "contents").cast[BlockLayout::Layer&] can Unsafe.PointerCast
 
-        # Where layer `layer` of network `network` keeps its matrices, and their sizes.
-        def shape_of(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> Shape can[Unsafe.PointerCast]:
+        # Where layer `layer` of network `network` keeps its matrices, and their sizes, by the table the last block left.
+        def matrices_of(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> NewtonLayout::LayerMatrices can[Unsafe.PointerCast]:
             requires network < call.networks and layer < call.layer_count
-            entry: BlockLayout::Layer = table_of(trainer)[NewtonLayout::place(call, network, layer)]
-            Shape{parts: NewtonLayout::parts_of(table_of(trainer), call, network, layer), outputs: entry.call.layer.outputs, rows: entry.call.layer.inputs + 1}
+            NewtonLayout::matrices_of(table_of(trainer), call, network, layer)
 
         # `rows` rows of `columns` values each of the curvature buffer, from value `first` on, as Metal Performance Shaders reads them.
         def matrix_at(trainer: Host::Trainer&, first: u32, rows: u32, columns: u32) -> Matrices::Matrix:
@@ -164,20 +157,20 @@ module Newton:
         # Every layer's fold of every network through Metal Performance Shaders, between one pause of the buffer and its resumption.
         def fold_products(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             products: Commands::Buffer[Between] = for member in 0..<call.networks * call.layer_count |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
-                between <- fold_layer(trainer, move between, call, NewtonLaunch::shape_of(trainer, call, member / call.layer_count, member % call.layer_count))
+                between <- fold_layer(trainer, move between, call, NewtonLaunch::matrices_of(trainer, call, member / call.layer_count, member % call.layer_count))
             Commands::resume(trainer, move products)
 
         """
-        The fold of a layer of `shape`, its worked gradient read with a row
+        The fold of a layer of `matrices`, its worked gradient read with a row
         for each neuron: the factor over its neurons takes the gradient
         times its transpose, and the factor over its inputs the transpose
         times the gradient. Each keeps the call's decay of itself.
         """
-        def fold_layer(trainer: Host::Trainer&, between: Commands::Buffer[Between], call: NewtonLayout::Call, shape: NewtonLaunch::Shape) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            worked: Matrices::Matrix = NewtonLaunch::matrix_at(trainer, shape.parts.worked, shape.outputs, shape.rows)
+        def fold_layer(trainer: Host::Trainer&, between: Commands::Buffer[Between], call: NewtonLayout::Call, matrices: NewtonLayout::LayerMatrices) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            worked: Matrices::Matrix = NewtonLaunch::matrix_at(trainer, matrices.parts.worked, matrices.outputs, matrices.inputs_with_bias)
             shares: Matrices::Shares = Matrices::Shares{taken: 1.0 - call.decay, kept: call.decay}
-            over_neurons: Commands::Buffer[Between] = Commands::multiply_into(trainer.device, move between, Matrices::plain(worked), Matrices::transposed(worked), NewtonLaunch::matrix_at(trainer, shape.parts.left, shape.outputs, shape.outputs), shares)
-            Commands::multiply_into(trainer.device, move over_neurons, Matrices::transposed(worked), Matrices::plain(worked), NewtonLaunch::matrix_at(trainer, shape.parts.right, shape.rows, shape.rows), shares)
+            over_neurons: Commands::Buffer[Between] = Commands::multiply_into(trainer.device, move between, Matrices::plain(worked), Matrices::transposed(worked), NewtonLaunch::matrix_at(trainer, matrices.parts.left, matrices.outputs, matrices.outputs), shares)
+            Commands::multiply_into(trainer.device, move over_neurons, Matrices::transposed(worked), Matrices::plain(worked), NewtonLaunch::matrix_at(trainer, matrices.parts.right, matrices.inputs_with_bias, matrices.inputs_with_bias), shares)
 
         """
         Replaces every network's gradient in the block buffer by its
@@ -202,7 +195,7 @@ module Newton:
         # Every layer's two step products of every network through Metal Performance Shaders, between one pause of the buffer and its resumption.
         def step_products(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             products: Commands::Buffer[Between] = for member in 0..<call.networks * call.layer_count |between: Commands::Buffer[Between] = Commands::pause(move recording)| -> between:
-                between <- step_layer(trainer, move between, NewtonLaunch::shape_of(trainer, call, member / call.layer_count, member % call.layer_count))
+                between <- step_layer(trainer, move between, NewtonLaunch::matrices_of(trainer, call, member / call.layer_count, member % call.layer_count))
             Commands::resume(trainer, move products)
 
         """
@@ -211,7 +204,7 @@ module Newton:
         inverted factor over its neurons times that product, left as the
         worked gradient.
         """
-        def step_layer(trainer: Host::Trainer&, between: Commands::Buffer[Between], shape: NewtonLaunch::Shape) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            product: Matrices::Matrix = NewtonLaunch::matrix_at(trainer, shape.parts.product, shape.outputs, shape.rows)
-            first: Commands::Buffer[Between] = Commands::multiply(trainer.device, move between, Matrices::plain(NewtonLaunch::matrix_at(trainer, shape.parts.held, shape.outputs, shape.rows)), Matrices::plain(NewtonLaunch::matrix_at(trainer, shape.parts.right_inverse, shape.rows, shape.rows)), product)
-            Commands::multiply(trainer.device, move first, Matrices::plain(NewtonLaunch::matrix_at(trainer, shape.parts.left_inverse, shape.outputs, shape.outputs)), Matrices::plain(product), NewtonLaunch::matrix_at(trainer, shape.parts.worked, shape.outputs, shape.rows))
+        def step_layer(trainer: Host::Trainer&, between: Commands::Buffer[Between], matrices: NewtonLayout::LayerMatrices) -> Commands::Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            product: Matrices::Matrix = NewtonLaunch::matrix_at(trainer, matrices.parts.product, matrices.outputs, matrices.inputs_with_bias)
+            first: Commands::Buffer[Between] = Commands::multiply(trainer.device, move between, Matrices::plain(NewtonLaunch::matrix_at(trainer, matrices.parts.held, matrices.outputs, matrices.inputs_with_bias)), Matrices::plain(NewtonLaunch::matrix_at(trainer, matrices.parts.right_inverse, matrices.inputs_with_bias, matrices.inputs_with_bias)), product)
+            Commands::multiply(trainer.device, move first, Matrices::plain(NewtonLaunch::matrix_at(trainer, matrices.parts.left_inverse, matrices.outputs, matrices.outputs)), Matrices::plain(product), NewtonLaunch::matrix_at(trainer, matrices.parts.worked, matrices.outputs, matrices.inputs_with_bias))

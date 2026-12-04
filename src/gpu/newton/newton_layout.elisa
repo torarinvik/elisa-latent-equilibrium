@@ -271,6 +271,34 @@ module NewtonLayout:
             requires network < call.networks
             placed(network * call.stride + before.factors, network * call.stride + 2 * call.factors + before.work, call.factors, layer.call.layer.outputs, layer.call.layer.inputs + 1)
 
+        # One layer's matrices and their sizes: where they lie, its neurons, and its inputs with one more for the biases, which are the rows of its gradient as the curvature buffer keeps it.
+        struct LayerMatrices:
+            parts: Parts
+            outputs: u32
+            inputs_with_bias: u32
+
+        # Where layer `layer` of network `network` keeps its matrices, and their sizes, from the table of layers `layers`.
+        def matrices_of(layers: BlockLayout::Layer&, call: Call, network: u32, layer: u32) -> LayerMatrices:
+            requires network < call.networks and layer < call.layer_count
+            LayerMatrices{parts: parts_of(layers, call, network, layer), outputs: layers[place(call, network, layer)].call.layer.outputs, inputs_with_bias: layers[place(call, network, layer)].call.layer.inputs + 1}
+
+        # A layer's factor over its neurons for an even `index`, over its inputs for an odd one.
+        def factor_at(index: u32) -> Factor:
+            requires index < 2
+            Factor.OverNeurons if index == 0 else Factor.OverInputs
+
+        # How many rows `factor` of a layer of `matrices` has.
+        def rows_of(matrices: LayerMatrices, factor: Factor) -> u32:
+            match factor:
+                Factor.OverNeurons: matrices.outputs
+                Factor.OverInputs: matrices.inputs_with_bias
+
+        # Where the curvature buffer holds the damped copy, and then the inverse, of `factor` of a layer of `matrices`.
+        def inverse_of(matrices: LayerMatrices, factor: Factor) -> u32:
+            match factor:
+                Factor.OverNeurons: matrices.parts.left_inverse
+                Factor.OverInputs: matrices.parts.right_inverse
+
         # Where parameter `local` of a layer of `outputs` neurons and `inputs` inputs lies in the layer's gradient as a matrix: a weight in its neuron's column at its input's row, a bias in its neuron's column at the last row.
         def seat(outputs: u32, inputs: u32, local: u32) -> u32:
             requires local < outputs * (inputs + 1)
