@@ -242,11 +242,27 @@ class DeviceNewton(unittest.TestCase):
         self.assert_inverted_anew(lambda size: numpy.full((size, size), 1 / 256) if size >= 256
                                   else numpy.eye(size) / 256)
 
-    def assert_inverted_anew(self, factor_of):
+    def test_a_refused_block_past_the_first_is_inverted_anew_with_raised_diagonals(self):
+        """Wide factors kept as two diagonal blocks, the first positive definite and the second singular, beside
+        positive definite narrow ones: only the report of a block past the first refuses the network's factors, so
+        the device must find it where the solver left it to take them anew."""
+        import numpy
+        rows = SOLVED_FROM // 2
+
+        def factor_of(size):
+            if size < SOLVED_FROM:
+                return numpy.eye(size) / 256
+            matrix = numpy.zeros((size, size))
+            matrix[:rows, :rows], matrix[rows:, rows:] = numpy.eye(rows) / 256, 1 / 256
+            return matrix
+        self.assert_inverted_anew(factor_of, rows)
+
+    def assert_inverted_anew(self, factor_of, block=0):
         """Writes the factor `factor_of` gives for each factor's size over a network's factors, inverts them on the
-        device without damping, and checks that the device took them anew with raised diagonals itself: each
-        inverse is that of its damped factor, raised by the cover. Without damping, a factor over a layer's neurons
-        is divided by its trace and one over its inputs is taken as it is."""
+        device without damping, as diagonal blocks of about `block` rows or whole for zero, and checks that the
+        device took them anew with raised diagonals itself: each inverse is that of its damped factor, raised by
+        the cover, block by block. Without damping, a factor over a layer's neurons is divided by its trace and one
+        over its inputs is taken as it is."""
         import numpy
         model = MultilayerGLE.from_widths(BATCH, COVERED_WIDTHS, seed=0, device=BLOCK_DEVICE)
         model.train_blocks(inputs_of(widths=COVERED_WIDTHS), targets_of(widths=COVERED_WIDTHS), block=STEPS,
@@ -255,14 +271,16 @@ class DeviceNewton(unittest.TestCase):
         matrices = [factor_of(size) for outputs, inputs in shapes for size in (outputs, inputs + 1)]
         factors = numpy.concatenate([matrix.ravel() for matrix in matrices]).astype(numpy.float32)
         model._gpu.write_curvature(factors, 0)
-        self.assertTrue(model._gpu.invert_curvature(0, 0.0, 1.0))
+        self.assertTrue(model._gpu.invert_curvature(0, 0.0, 1.0, block))
         inverses, first = numpy.empty_like(factors), 0
         model._gpu.read_curvature(inverses, len(factors))
         for place, matrix in enumerate(matrices):
             size = len(matrix)
             damped = matrix / numpy.trace(matrix) if place % 2 == 0 else matrix
             raised = damped + numpy.diag(numpy.diag(damped)) * COVER_SHARE * size
-            expected = numpy.linalg.inv(raised)
+            expected = numpy.zeros_like(raised)
+            for begin, end in _curvature.diagonal_blocks(size, block):
+                expected[begin:end, begin:end] = numpy.linalg.inv(raised[begin:end, begin:end])
             inverse = inverses[first:first + size * size].reshape(size, size)
             bound = SOLVED_ON_METAL_RELATIVE if BLOCK_DEVICE == "metal" and size >= SOLVED_FROM else COVERED_RELATIVE
             self.assertLess(float(abs(inverse - expected).max()), bound * float(abs(expected).max()),
@@ -299,16 +317,26 @@ class DeviceNewton(unittest.TestCase):
         self.assertEqual(results[0], results[1])
 
     def test_each_network_of_a_population_steps_as_it_would_alone(self):
-        members = [MultilayerGLE.from_widths(BATCH, WIDTHS, seed=seed) for seed in range(NETWORKS)]
+        """Narrow layers, whose products the kernels take; a wide one, whose products the matrix library takes a
+        layer and a network at a time; and layers the solver inverts, a network at a time: every move and inversion
+        must find each network's share of the curvature buffer. A damping of one keeps the solver's inversions the
+        device's own."""
+        for widths, options in ((WIDTHS, {}), (WIDE_WIDTHS, {}), (SOLVED_WIDTHS, dict(damping=1.0))):
+            with self.subTest(widths=widths):
+                self.check_population_steps_as_alone(widths, {**NEWTON, **INTEGRATION, **options})
+
+    def check_population_steps_as_alone(self, widths, options):
+        members = [MultilayerGLE.from_widths(BATCH, widths, seed=seed) for seed in range(NETWORKS)]
         population = GLEPopulation(members, device=BLOCK_DEVICE)
         alone = [MultilayerGLE.from_state_dict(member.state_dict(), device=BLOCK_DEVICE) for member in members]
         for _ in range(3):
-            together = population.train_blocks([inputs_of(n) for n in range(NETWORKS)],
-                                               [targets_of(n) for n in range(NETWORKS)], block=STEPS, **NEWTON,
-                                               **INTEGRATION)
-            separate = [model.train_blocks(inputs_of(n), targets_of(n), block=STEPS, **NEWTON, **INTEGRATION)
+            together = population.train_blocks([inputs_of(n, widths) for n in range(NETWORKS)],
+                                               [targets_of(n, widths) for n in range(NETWORKS)], block=STEPS,
+                                               **options)
+            separate = [model.train_blocks(inputs_of(n, widths), targets_of(n, widths), block=STEPS, **options)
                         for n, model in enumerate(alone)]
             self.assert_close(together, separate, 5, "losses")
+        self.assertIsInstance(population._block_learner._preconditioner, _curvature.DevicePreconditioner)
         for checkpoint, model in zip(population.state_dicts(), alone):
             self.assert_close(parameters(checkpoint), parameters(model.state_dict()), 4, "parameters")
 
