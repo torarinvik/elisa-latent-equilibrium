@@ -107,10 +107,8 @@ module HalfKernels:
 
         # The operand's values for the halves this thread writes: HalfLayout::LOADS of them, a grid apart from its own on; zero for a padding half and past the last.
         def loaded(source: f32&, narrowing: HalfLayout::Narrowing) -> f32[HalfLayout::LOADS] can[Global.Read]:
-            values: mutable f32[HalfLayout::LOADS] = zeroed
-            for each in 0..<HalfLayout::LOADS |values|:
+            for each in 0..<HalfLayout::LOADS |values: mutable f32[HalfLayout::LOADS] = []| -> values:
                 values[each] <- (value_at(source, narrowing, taken(narrowing, each)) can Global.Read)
-            values
 
         # The operand's value for half `index` of the narrowing's halves, zero for one that holds none.
         def value_at(source: f32&, narrowing: HalfLayout::Narrowing, index: u32) -> f32 can[Global.Read]:
@@ -119,10 +117,8 @@ module HalfKernels:
 
         # As `loaded`, for an operand kept as halves.
         def loaded_from_halves(source: f16&, narrowing: HalfLayout::Narrowing) -> f32[HalfLayout::LOADS] can[Global.Read]:
-            values: mutable f32[HalfLayout::LOADS] = zeroed
-            for each in 0..<HalfLayout::LOADS |values|:
+            for each in 0..<HalfLayout::LOADS |values: mutable f32[HalfLayout::LOADS] = []| -> values:
                 values[each] <- (value_from_halves(source, narrowing, taken(narrowing, each)) can Global.Read)
-            values
 
         # As `value_at`, for an operand kept as halves.
         def value_from_halves(source: f16&, narrowing: HalfLayout::Narrowing, index: u32) -> f32 can[Global.Read]:

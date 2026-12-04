@@ -69,10 +69,8 @@ module Phases:
                 free(events)
 
         def create_each(events: mutable uintptr&, count: usize) -> i32:
-            status: mutable i32 = 0
-            for index in 0..<count |status, events|:
+            for index in 0..<count |status: i32 = 0, events| -> status:
                 status <- Driver::create_event(&events[index]) if status == 0
-            status
 
         def destroy_each(events: uintptr&, count: usize) -> void:
             for index in 0..<count:

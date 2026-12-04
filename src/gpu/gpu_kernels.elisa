@@ -200,11 +200,9 @@ module Matrices:
     private:
         # Adds every `stride`-th value of `values` starting at `first`.
         def strided_sum(values: f32&, count: u32, first: u32, stride: u32) -> f64:
-            total: mutable f64 = 0.0
-            while index < count |index: u32 = first|:
+            while index < count |index: u32 = first, total: f64 = 0.0| -> total:
                 total <- total + values[index].f64()
                 index <- index + stride
-            total
 
 # Kernel entry points. Each exported name is what the host looks up in the compiled kernels.
 @callconv(gpu_kernel)

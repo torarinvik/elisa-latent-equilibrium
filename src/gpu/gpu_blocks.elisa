@@ -208,17 +208,13 @@ module BlockRun:
 
         # Starts each network's samples' losses at zero.
         def zero_losses(trainer: Host::Trainer&, sizes: BlockHost::Sizes) -> i32:
-            status: mutable i32 = 0
-            for network in 0..<sizes.networks |status|:
+            for network in 0..<sizes.networks |status: i32 = 0| -> status:
                 status <- Driver::zero_async(Buffer::float_at(&trainer.workspace.blocks.values, BlockBuffer::losses(sizes, network)), sizes.batch.usize() * size_of(f32), trainer.stream) if status == 0
-            status
 
         # Queues the copy of each network's samples' losses behind the chunk's last block, into host memory kept for them.
         def queue_losses(trainer: mutable Host::Trainer&, sizes: BlockHost::Sizes) -> i32:
-            status: mutable i32 = Pinned::reserve[f32](&trainer.workspace.blocks.losses, (sizes.networks * sizes.batch).usize())
-            for network in 0..<sizes.networks |status|:
+            for network in 0..<sizes.networks |status: i32 = Pinned::reserve[f32](&trainer.workspace.blocks.losses, (sizes.networks * sizes.batch).usize())| -> status:
                 status <- Driver::copy_to_host_async(trainer.workspace.blocks.losses.address + (network * sizes.batch).usize() * size_of(f32), Buffer::float_at(&trainer.workspace.blocks.values, BlockBuffer::losses(sizes, network)), sizes.batch.usize() * size_of(f32), trainer.stream) if status == 0
-            status
 
         """
         Once the chunk's work has arrived, hands out each network's mean

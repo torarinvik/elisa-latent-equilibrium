@@ -116,24 +116,18 @@ module RunLoads:
 
         # The values of a line at steps `first` on, `stride` apart from `start` on the tape; zero from step `last` on.
         def forward(tape: f32&, start: u32, stride: u32, first: u32, last: u32) -> f32[ScanGroups::LOADS_AHEAD]:
-            values: mutable f32[ScanGroups::LOADS_AHEAD] = zeroed
-            for ahead in 0..<ScanGroups::LOADS_AHEAD |values, tape|:
+            for ahead in 0..<ScanGroups::LOADS_AHEAD |values: mutable f32[ScanGroups::LOADS_AHEAD] = []| -> values:
                 values[ahead] <- tape[start + (first + ahead) * stride] if first + ahead < last else 0.0
-            values
 
         # The values of a line at the step before `last` and the steps before it, `stride` apart from `start` on the tape; zero past `count` of them.
         def backward(tape: f32&, start: u32, stride: u32, last: u32, count: u32) -> f32[ScanGroups::LOADS_AHEAD]:
-            values: mutable f32[ScanGroups::LOADS_AHEAD] = zeroed
-            for ahead in 0..<ScanGroups::LOADS_AHEAD |values, tape|:
+            for ahead in 0..<ScanGroups::LOADS_AHEAD |values: mutable f32[ScanGroups::LOADS_AHEAD] = []| -> values:
                 values[ahead] <- tape[start + (last - 1 - ahead) * stride] if ahead < count else 0.0
-            values
 
         # As `backward`, for a line of rates kept in `precision`.
         def backward_rates(tape: f32&, rates: f16&, precision: ScanGroups::Rates, start: u32, stride: u32, last: u32, count: u32) -> f32[ScanGroups::LOADS_AHEAD]:
-            values: mutable f32[ScanGroups::LOADS_AHEAD] = zeroed
-            for ahead in 0..<ScanGroups::LOADS_AHEAD |values, tape, rates|:
+            for ahead in 0..<ScanGroups::LOADS_AHEAD |values: mutable f32[ScanGroups::LOADS_AHEAD] = []| -> values:
                 values[ahead] <- TapedRates::read(tape, rates, precision, start + (last - 1 - ahead) * stride) if ahead < count else 0.0
-            values
 
 module SpanScan:
     public:

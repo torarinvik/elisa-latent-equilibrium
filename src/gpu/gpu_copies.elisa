@@ -95,10 +95,8 @@ module Copies:
 
         # Queues the zeroing of each run `ranges` names, in order with the chunks around them.
         def zero_ranges(trainer: Host::Trainer&, ranges: view[u32]) -> i32:
-            status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
-            for pair in 0..<ranges.len / 2 |status|:
+            for pair in 0..<ranges.len / 2 |status: i32 = Driver::make_current(trainer.device, trainer.context)| -> status:
                 status <- Driver::zero_async(Buffer::float_at(&trainer.workspace.state, ranges[2 * pair]), ranges[2 * pair + 1].usize() * size_of(f32), trainer.stream) if status == 0
-            status
 
         # Copies the first `count` values of the packed state to host memory `destination` behind the work queued before, and waits for the copy: a copy outside the trainer's stream would not wait for that work.
         def read_state(trainer: Host::Trainer&, destination: uintptr, count: usize) -> i32:

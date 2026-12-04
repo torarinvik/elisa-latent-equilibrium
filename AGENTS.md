@@ -8,6 +8,11 @@
 - All documentation should strive to be as easy to understand as possible for people that are unfamiliar with the codebase and domain
 
 * Use expression based style that can be enforced by the compiler such as loop expressions and block expressions, first consider comprehensions like array comprehensions, when they aren't flexible enough use expression based loops for both while loops and for loops, if none of them makes sense a loop that returns void is fine, but you should have a good reason to do so
+* An expression based loop declares its accumulator in its header and yields it, instead of a mutable local declared before the loop and returned after it; a fixed array starts as `[]`, zero-filled ```elisa
+
+    for each in 0..<COUNT |values: mutable f32[COUNT] = []| -> values:
+
+    ​	values[each] <- source[each] * 2.0 ´´´elisa
 * Use modules including submodules with good public/private hygiene, do not allow code to live outside modules unless you have a good reason
 
 * Make sure functions are reasonably sized and no larger than necessary
