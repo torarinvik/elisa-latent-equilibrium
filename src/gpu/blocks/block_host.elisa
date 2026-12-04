@@ -114,8 +114,11 @@ module BlockHost:
         tapes a call needs: the rates; the credits where it reverses, whitens
         or sums a gradient, or runs as spans, whose forward pass leaves each
         step's squared failures on the output layer's credits; and the
-        smoothed credits where whitening lifts the credits above them; and
-        where the layers keep their credits.
+        smoothed credits where whitening lifts the credits above them; where
+        the layers keep their credits; and how many weights each network
+        keeps transposed: every one where the blocks run a sample at a time,
+        whose forward passes read the transposed copy, and none where they
+        run as spans, whose products read the weights where they lie.
         """
         struct Sizes:
             networks: u32
@@ -127,6 +130,7 @@ module BlockHost:
             parts: u32
             tapes: u32
             credits: Credits
+            transposed: u32
 
 module BlockPhases:
     public:
@@ -203,7 +207,7 @@ module Wavefronts:
 module BlockBuffer:
     public:
         def sizes(layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan) -> BlockHost::Sizes:
-            BlockHost::Sizes{networks: chunk.network_count, neurons: neurons_below(layers, chunk.layer_count), parameters: parameters_below(layers, chunk.layer_count), batch: chunk.batch, steps: plan.length, tiles: tiles_below(layers, chunk.layer_count), parts: parts_for(plan, plan.length * chunk.batch, parameters_below(layers, chunk.layer_count)), tapes: tapes_needed(plan, chunk.dt), credits: credits_kept(layers, chunk, plan)}
+            BlockHost::Sizes{networks: chunk.network_count, neurons: neurons_below(layers, chunk.layer_count), parameters: parameters_below(layers, chunk.layer_count), batch: chunk.batch, steps: plan.length, tiles: tiles_below(layers, chunk.layer_count), parts: parts_for(plan, plan.length * chunk.batch, parameters_below(layers, chunk.layer_count)), tapes: tapes_needed(plan, chunk.dt), credits: credits_kept(layers, chunk, plan), transposed: 0 if BlockPhases::spans(plan) else parameters_below(layers, chunk.layer_count) - neurons_below(layers, chunk.layer_count)}
 
         # How many parts the gradient of a block of `rows` rows of steps and samples is summed in: a span's own count, else the tiles' fixed one.
         def parts_for(plan: BlockHost::Plan, rows: u32, parameters: u32) -> u32:
@@ -213,9 +217,9 @@ module BlockBuffer:
         def kept_count(sizes: BlockHost::Sizes) -> u32:
             sizes.parameters + 3 * sizes.neurons
 
-        # How many values of one network's share belong to one call, its tapes left out: those that depend on the batch, its weights transposed, and its partial gradients where there is more than one part of them.
+        # How many values of one network's share belong to one call, its tapes left out: those that depend on the batch, its weights transposed where the blocks run a sample at a time, and its partial gradients where there is more than one part of them.
         def call_count(sizes: BlockHost::Sizes) -> u32:
-            4 * sizes.batch * sizes.neurons + sizes.batch + weight_count(sizes) + (sizes.parts * sizes.parameters if sizes.parts > 1 else 0)
+            4 * sizes.batch * sizes.neurons + sizes.batch + sizes.transposed + (sizes.parts * sizes.parameters if sizes.parts > 1 else 0)
 
         # How many weights one network has: its parameters but the biases, one per neuron.
         def weight_count(sizes: BlockHost::Sizes) -> u32:
@@ -262,7 +266,7 @@ module BlockBuffer:
                 squares: kept + sizes.parameters + sizes.neurons + below,
                 gains: kept + sizes.parameters + 2 * sizes.neurons + below,
                 gradient: kept + parameters_below(layers, index),
-                partials: kept + parameters_below(layers, index) if sizes.parts == 1 else losses(sizes, network) + sizes.batch + weight_count(sizes) + parameters_below(layers, index),
+                partials: kept + parameters_below(layers, index) if sizes.parts == 1 else losses(sizes, network) + sizes.batch + sizes.transposed + parameters_below(layers, index),
                 sums: called(sizes, network) + sizes.batch * (3 * sizes.neurons + below),
                 transposed: losses(sizes, network) + sizes.batch + parameters_below(layers, index) - below
             }

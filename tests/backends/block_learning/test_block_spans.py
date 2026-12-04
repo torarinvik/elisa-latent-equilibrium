@@ -84,12 +84,14 @@ def aligned(count):
 
 def credit_tapes(gpu, block, spans):
     """Every network's tape of credits, read from where blocks/block_host.elisa lays it out in the block buffer: after
-    what the networks keep, what each holds for the call, with its partial gradients in a span's parts or a tile's
-    where there is more than one part (one part is the gradient itself), and every network's tape of rates."""
+    what the networks keep, what each holds for the call, with its weights transposed where the blocks run a sample
+    at a time and its partial gradients in a span's parts or a tile's where there is more than one part (one part is
+    the gradient itself), and every network's tape of rates."""
     neurons, parameters, rows = sum(WIDTHS[1:]), gpu.parameter_count, block * BATCH
     wanted, allowed = -(-rows // PART_ROWS), PART_VALUES // parameters
     parts = (1 if wanted < 2 or allowed < 2 else min(wanted, allowed)) if spans else TILE_PARTS
-    called = 4 * BATCH * neurons + BATCH + parameters - neurons + (parts * parameters if parts > 1 else 0)
+    transposed = 0 if spans else parameters - neurons
+    called = 4 * BATCH * neurons + BATCH + transposed + (parts * parameters if parts > 1 else 0)
     length = aligned(rows * neurons)
     values = array("f", [0.]) * (gpu.networks * length)
     gpu._copy(gpu._library.elisa_gpu_read_blocks, values,

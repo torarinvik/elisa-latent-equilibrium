@@ -146,7 +146,9 @@ module BlockLayout:
         for the biases' gradient. The transposed weights
         are a copy of the layer's weights made at the start of each block, input by
         input, so that the forward pass's neighbouring threads, which take
-        neighbouring neurons, read neighbouring values.
+        neighbouring neurons, read neighbouring values. Only blocks that run a
+        sample at a time make and read it; where the blocks run as spans the
+        buffer keeps no room for it, and nothing reads where it would lie.
         """
         struct Parts:
             rates: u32
