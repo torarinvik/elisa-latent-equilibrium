@@ -58,7 +58,7 @@ module NewtonLaunch:
         # Makes the curvature buffer hold every network's matrices; a new buffer starts as zeroes and takes over what the one before held. False where the device has no room.
         def reserve(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             bytes: usize = (call.networks * call.stride).usize() * size_of(f32)
-            trainer.newton.curvature <- BlockRun::with_room(trainer, trainer.newton.curvature, bytes, Objc::call(trainer.newton.curvature, "length"))
+            trainer.newton.curvature <- SharedBuffers::with_room(trainer.device, trainer.newton.curvature, bytes, Objc::call(trainer.newton.curvature, "length"))
             Objc::call(trainer.newton.curvature, "length") >= bytes
 
         """

@@ -214,6 +214,23 @@ module Host:
             pipelines: mutable Pipelines
             selectors: mutable EncoderSelectors
 
+module SharedBuffers:
+    public:
+        """
+        `buffer`, or in its place a new buffer of `bytes` bytes on `device`,
+        which the CPU and GPU share, where `buffer` is shorter and the device
+        has room. A new buffer starts as zeroes, then takes the first `kept`
+        bytes of the one it replaces.
+        """
+        def with_room(device: uintptr, buffer: uintptr, bytes: usize, kept: usize) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            return buffer if Objc::call(buffer, "length") >= bytes
+            larger: uintptr = Objc::send_two(device, Objc::selector("newBufferWithLength:options:"), bytes, MetalNames::STORAGE_SHARED)
+            return buffer if larger == 0
+            if buffer != 0 and kept > 0:
+                _ = memcpy(Objc::call(larger, "contents"), Objc::call(buffer, "contents"), kept if Objc::call(buffer, "length") >= kept else Objc::call(buffer, "length"))
+            Objc::release(buffer)
+            larger
+
 module Message:
     public:
         # Writes `text` for the caller and returns zero, the interface's failure value.

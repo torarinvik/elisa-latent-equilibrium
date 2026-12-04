@@ -122,9 +122,9 @@ module Inverses:
         def reserve_solver(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             order: u32 = widest_block(trainer, call)
             return true if order == 0
-            trainer.newton.status <- BlockRun::with_room(trainer, trainer.newton.status, 2 * size_of(u32), 0)
+            trainer.newton.status <- SharedBuffers::with_room(trainer.device, trainer.newton.status, 2 * size_of(u32), 0)
             if order > trainer.newton.order:
-                larger: uintptr = BlockRun::with_room(trainer, 0, (2 * order * order).usize() * size_of(f32), 0)
+                larger: uintptr = SharedBuffers::with_room(trainer.device, 0, (2 * order * order).usize() * size_of(f32), 0)
                 if larger != 0:
                     Objc::release(trainer.newton.solver)
                     trainer.newton.solver <- with_identity(larger, order)

@@ -332,17 +332,9 @@ module Chunk:
     private:
         # Makes the chunk and schedule buffers at least as long as asked. False if the device has no room.
         def reserve(trainer: mutable Host::Trainer&, chunk_bytes: usize, schedule_bytes: usize) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            trainer.chunk <- with_room(trainer, trainer.chunk, chunk_bytes)
-            trainer.schedule <- with_room(trainer, trainer.schedule, schedule_bytes)
+            trainer.chunk <- SharedBuffers::with_room(trainer.device, trainer.chunk, chunk_bytes, 0)
+            trainer.schedule <- SharedBuffers::with_room(trainer.device, trainer.schedule, schedule_bytes, 0)
             Objc::call(trainer.chunk, "length") >= chunk_bytes and Objc::call(trainer.schedule, "length") >= schedule_bytes
-
-        # `buffer`, or a new buffer of `bytes` in its place where it is shorter and the device has room.
-        def with_room(trainer: Host::Trainer&, buffer: uintptr, bytes: usize) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            return buffer if Objc::call(buffer, "length") >= bytes
-            larger: uintptr = Objc::send_two(trainer.device, Objc::selector("newBufferWithLength:options:"), bytes, MetalNames::STORAGE_SHARED)
-            return buffer if larger == 0
-            Objc::release(buffer)
-            larger
 
         # Copies every network's input frames and signals to the start of the chunk buffer.
         def stage(staging: uintptr, shape: Shape::ChunkShape, inputs: uintptr, signals: uintptr) -> void:
