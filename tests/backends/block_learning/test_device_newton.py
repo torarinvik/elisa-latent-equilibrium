@@ -54,13 +54,12 @@ COVERED_SPLIT_WIDTHS = (4, 2048, 8)
 # The fewest rows of a factor the device's solver inverts: NewtonInversion::SOLVED_FROM in newton_layout.elisa.
 SOLVED_FROM = 256
 # How far a covered factor's inverse may lie from double precision's, relative to its largest value: a hundredth,
-# which an inverse taken without the cover, or with a misplaced one, misses by far. Metal Performance Shaders'
-# decomposition of a factor of SOLVED_FROM rows or more is held only to single precision's general bound. The cover
-# raises each diagonal value of a factor of n rows by 2^-21 n of itself, so a factor of ones keeps its largest
-# eigenvalue, n times a diagonal value, while its least rises from zero to 2^-21 n times one: a condition number of
-# 2^21, whatever the rows. A single-precision inversion is bound only to within the condition number times the unit
-# rounding, 2^-24: an eighth.
-COVERED_RELATIVE, SOLVED_ON_METAL_RELATIVE = 1e-2, 2.0 ** -3
+# which an inverse taken without the cover, or with a misplaced one, misses by far.
+COVERED_RELATIVE = 1e-2
+# The last diagonal value of a wide diagonal factor whose others are ones: positive definite, with a condition number of
+# 2^24, the reach of single precision's significant bits, which a Cholesky decomposition of a diagonal factor still
+# takes to a few roundings.
+ILL_CONDITIONED_LEAST = 2.0 ** -24
 
 
 class LibraryWithoutStep:
@@ -341,9 +340,49 @@ class DeviceNewton(unittest.TestCase):
             for begin, end in _curvature.diagonal_blocks(size, block):
                 expected[begin:end, begin:end] = numpy.linalg.inv(raised[begin:end, begin:end])
             inverse = inverses[first:first + size * size].reshape(size, size)
-            bound = SOLVED_ON_METAL_RELATIVE if BLOCK_DEVICE == "metal" and size >= SOLVED_FROM else COVERED_RELATIVE
-            self.assertLess(float(abs(inverse - expected).max()), bound * float(abs(expected).max()),
+            self.assertLess(float(abs(inverse - expected).max()), COVERED_RELATIVE * float(abs(expected).max()),
                             msg=f"{size} rows")
+            first += size * size
+
+    @unittest.skipUnless(BLOCK_DEVICE == "metal", "only Metal inverts wide factors on the host's CPU")
+    def test_metal_inverts_an_ill_conditioned_wide_factor_without_raising_its_diagonal(self):
+        """A wide factor's least eigenvalue lies 2^-32 under its trace, yet the factor is positive definite, so the
+        host's decomposition takes it and its inverse is kept: the factors are not taken anew."""
+        self.assert_diagonal_inverses(ILL_CONDITIONED_LEAST)
+
+    @unittest.skipUnless(BLOCK_DEVICE == "metal", "only Metal inverts wide factors on the host's CPU")
+    def test_metal_inverts_each_diagonal_block_of_a_wide_factor_where_it_lies(self):
+        """Wide factors kept as two diagonal blocks: the host must read each block within its factor's rows and
+        write its inverse there, leaving the zeroes between the blocks, without raising any diagonal."""
+        self.assert_diagonal_inverses(ILL_CONDITIONED_LEAST, SOLVED_FROM // 2)
+
+    def assert_diagonal_inverses(self, least, block=0):
+        """Writes diagonal factors over a network's factors, the wide ones ones but for a last value of `least` and
+        the narrow ones identities over 256, inverts them on the device without damping, as diagonal blocks of about
+        `block` rows or whole for zero, and checks each inverse's diagonal against that of its damped factor to
+        within 2^-16 of each value, and that its other values are zero. A diagonal factor's inverse is exact to a few
+        roundings, while the cover would move each value of a wide one by 2^-13 of itself."""
+        import numpy
+        model = MultilayerGLE.from_widths(BATCH, COVERED_WIDTHS, seed=0, device=BLOCK_DEVICE)
+        model.train_blocks(inputs_of(widths=COVERED_WIDTHS), targets_of(widths=COVERED_WIDTHS), block=STEPS,
+                           **NEWTON, **INTEGRATION)
+        shapes = list(zip(COVERED_WIDTHS[1:], COVERED_WIDTHS[:-1]))
+        diagonals = [numpy.append(numpy.ones(size - 1), least) if size >= SOLVED_FROM else numpy.full(size, 1 / 256)
+                     for outputs, inputs in shapes for size in (outputs, inputs + 1)]
+        factors = numpy.concatenate([numpy.diag(diagonal).ravel() for diagonal in diagonals]).astype(numpy.float32)
+        model._gpu.write_curvature(factors, 0)
+        self.assertTrue(model._gpu.invert_curvature(0, 0.0, 1.0, block))
+        inverses, first = numpy.empty_like(factors), 0
+        model._gpu.read_curvature(inverses, len(factors))
+        for place, diagonal in enumerate(diagonals):
+            size = len(diagonal)
+            damped = diagonal / diagonal.sum() if place % 2 == 0 else diagonal
+            expected = 1 / damped
+            inverse = inverses[first:first + size * size].reshape(size, size)
+            self.assertLessEqual(float((abs(numpy.diag(inverse) - expected) / expected).max()), 2.0 ** -16,
+                                 msg=f"{size} rows")
+            self.assertEqual(int(numpy.count_nonzero(inverse - numpy.diag(numpy.diag(inverse)))), 0,
+                             msg=f"{size} rows")
             first += size * size
 
     def test_a_chunk_between_a_block_and_a_move_leaves_the_move_its_table(self):

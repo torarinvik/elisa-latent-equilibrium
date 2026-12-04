@@ -85,7 +85,7 @@ module Kernels:
             built: bool = halves.largest.width != 0 and halves.scale.width != 0 and halves.narrow.width != 0
             built and halves.split.width != 0 and halves.unscale.width != 0
 
-        # Whether the Gauss-Newton step may take its moves and its inversions on the device: every kernel of theirs has a pipeline whose threadgroups take the threads it needs, and Metal Performance Shaders takes a wide layer's products and decompositions.
+        # Whether the Gauss-Newton step may take its moves and its inversions on the device: every kernel of theirs has a pipeline whose threadgroups take the threads it needs, and Metal Performance Shaders takes a wide layer's products.
         def newton_is_built(device: uintptr, blocks: Host::BlockPipelines) -> bool:
             moves: bool = blocks.newton.lift.width != 0 and blocks.newton.measure_part.width != 0 and blocks.newton.measure.width != 0 and blocks.newton.lower.width != 0
             products: bool = blocks.newton.first.width != 0 and blocks.newton.second.width != 0 and blocks.newton.fold.width != 0

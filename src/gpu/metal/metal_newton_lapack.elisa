@@ -1,0 +1,97 @@
+"""
+The inversion of Metal's wide damped factors on the host's CPU, by the
+LAPACK of Apple's Accelerate framework, whose matrix units take a
+Cholesky decomposition far faster than Metal Performance Shaders takes it
+on the GPU. The curvature buffer lies in shared storage, which is the
+host's own memory, so each diagonal block of a factor is inverted where
+the device left its damped copy, read within its factor's rows, with no
+copy: its Cholesky decomposition (spotrf) and then its inverse from that
+(spotri), both in the block's lower triangle, which the device's mirror
+kernel then copies above the diagonal.
+
+A block's decomposition reports where NewtonLayout::decomposition_report
+says, and its inversion one run of reports later: zero where LAPACK's
+info was zero, else one, so that a block that is not positive definite
+in single precision refuses its network's factors as a device's report
+does.
+"""
+include "./metal_newton.elisa"
+
+# The Cholesky decomposition of the symmetric matrix of `rows` rows at `matrix`, `leading` values between the starts of its columns, in the triangle `triangle` names, written over that triangle; `info` is zero where the matrix was positive definite.
+@link_name("spotrf$NEWLAPACK")
+extern cholesky_decomposition(triangle: u8&, rows: i32&, matrix: uintptr, leading: i32&, info: mutable i32&) -> void
+# The inverse of the symmetric matrix whose Cholesky decomposition lies at `matrix` in the triangle `triangle` names, written over that triangle; `info` is zero where the decomposition has no zero on its diagonal.
+@link_name("spotri$NEWLAPACK")
+extern cholesky_inverse(triangle: u8&, rows: i32&, matrix: uintptr, leading: i32&, info: mutable i32&) -> void
+
+module HostInverses:
+    public:
+        """
+        Inverts in place every diagonal block of every factor of
+        NewtonInversion::SOLVED_FROM rows or more of the call's network,
+        and writes each block's two reports, which is all it leaves. The
+        device must have written the damped copies, and must not touch the
+        curvature buffer until this returns.
+        """
+        def inverted(trainer: Host::Trainer&, call: NewtonLayout::Call) -> void can[Unsafe.PointerCast]:
+            requires call.network < call.networks
+            for member in 0..<2 * call.layer_count:
+                factor_inverted(trainer, call, member / 2, NewtonLayout::factor_at(member % 2))
+
+    private:
+        # LAPACK's name for the lower triangle, the letter L.
+        const LOWER: u8 = 76
+
+        # One diagonal block of a wide factor: where its damped copy, and then its inverse, starts in the curvature buffer, how many rows it and its whole factor have, and where its decomposition's report lies, with its inversion's `apart` after that.
+        struct Block:
+            first: u32
+            rows: u32
+            factor_rows: u32
+            report: u32
+            apart: u32
+
+        # What LAPACK's two calls reported for one block: each one's info.
+        struct Outcome:
+            decomposed: i32
+            inverted: i32
+
+        # A square matrix as LAPACK takes it: the triangle it reads and writes, its rows, and how many values lie between the starts of its columns.
+        struct Square:
+            triangle: u8
+            rows: i32
+            leading: i32
+
+        # Inverts every diagonal block of `factor` of layer `layer` of the call's network where it has SOLVED_FROM rows or more.
+        def factor_inverted(trainer: Host::Trainer&, call: NewtonLayout::Call, layer: u32, factor: NewtonLayout::Factor) -> void can[Unsafe.PointerCast]:
+            requires layer < call.layer_count
+            matrices: NewtonLayout::LayerMatrices = NewtonLaunch::matrices_of(trainer, call, call.network, layer)
+            rows: u32 = NewtonLayout::rows_of(matrices, factor)
+            parts: u32 = NewtonLayout::block_count(rows, call.block) if rows >= NewtonInversion::SOLVED_FROM else 0
+            for part in 0..<parts:
+                stretch: NewtonLayout::DiagonalBlock = NewtonLayout::diagonal_block(rows, call.block, part)
+                block_inverted(trainer, Block{first: NewtonLayout::inverse_of(matrices, factor) + stretch.first * (rows + 1), rows: stretch.rows, factor_rows: rows, report: NewtonLayout::decomposition_report(call, call.network, layer, factor) + part * call.layer_count, apart: NewtonLayout::reports_apart(call)})
+
+        # Inverts `block` where it lies and writes its reports.
+        def block_inverted(trainer: Host::Trainer&, block: Block) -> void can[Unsafe.PointerCast]:
+            requires block.rows > 0 and block.rows <= block.factor_rows
+            outcome: Outcome = lapack_inverted(Objc::call(trainer.newton.curvature, "contents") + block.first.usize() * size_of(f32), Square{triangle: LOWER, rows: block.rows.i32(), leading: block.factor_rows.i32()})
+            reports: mutable u32& = Objc::call(trainer.newton.curvature, "contents").cast[mutable u32&] can Unsafe.PointerCast
+            reports[block.report] <- 0 if outcome.decomposed == 0 else 1
+            reports[block.report + block.apart] <- 0 if outcome.inverted == 0 else 1
+
+        # spotrf's info for the matrix `square` describes at `matrix`, and where that was zero spotri's, else zero; the matrix's triangle holds its inverse where both were zero.
+        def lapack_inverted(matrix: uintptr, square: Square) -> Outcome:
+            decomposed: i32 = decomposition_of(matrix, square)
+            Outcome{decomposed: decomposed, inverted: inverse_of(matrix, square) if decomposed == 0 else 0}
+
+        # spotrf's info for the matrix `square` describes at `matrix`, whose triangle it overwrites with its decomposition.
+        def decomposition_of(matrix: uintptr, square: Square) -> i32:
+            info: mutable i32 = 0
+            cholesky_decomposition(&square.triangle, &square.rows, matrix, &square.leading, &info)
+            info
+
+        # spotri's info for the decomposition `square` describes at `matrix`, whose triangle it overwrites with the inverse.
+        def inverse_of(matrix: uintptr, square: Square) -> i32:
+            info: mutable i32 = 0
+            cholesky_inverse(&square.triangle, &square.rows, matrix, &square.leading, &info)
+            info
