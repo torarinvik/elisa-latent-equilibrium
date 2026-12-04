@@ -13,7 +13,8 @@ The network is that of benchmarks/compare_backprop.py. The arms:
   every fourth update unless --probe-every says otherwise, an inversion
   after every probe unless --invert-every says otherwise, each Kronecker
   factor whole unless --curvature-block names the rows of its diagonal
-  blocks, its step bound 0.02 * sqrt(53 / width);
+  blocks, its step bound 0.02 * sqrt(53 / width) unless --step-bound says
+  otherwise;
 - fisher: the newton arm's step and settings with the empirical Fisher as
   its curvature, whose factors fold the update's own gradient where the
   newton arm's fold a probe's;
@@ -27,6 +28,13 @@ The network is that of benchmarks/compare_backprop.py. The arms:
 
 Every arm's learning rate follows one cosine over the run's updates. Both
 keep the training set on the GPU and pick each batch's sequences there.
+
+With --budgets, the race measures time to accuracy instead: each seed runs
+once for each budget, its learning rate following one cosine over that many
+seconds of training rather than over a count of updates, and it is scored
+once, when its training reaches the budget. An update's place on the cosine
+is projected from the seconds the run's updates have taken so far, so each
+arm anneals its rate within the same wall-clock time.
 The library takes `--sequences` updates in one call of `train_examples`,
 each batch a sequence of its own with its own learning rate; PyTorch takes
 one update at a time. The held-out accuracy is scored on all 1,000 held-out
@@ -36,7 +44,7 @@ apart.
 """
 import argparse
 import json
-from math import cos, pi, sqrt
+from math import ceil, cos, pi, sqrt
 import pickle
 from time import perf_counter
 
@@ -74,7 +82,7 @@ class LibraryArm:
     def __init__(self, arguments, seed, train, labels):
         self.arguments, self.curvature = arguments, self.CURVATURES.get(arguments.arm)
         self.model = build(arguments.width, arguments.depth, arguments.batch, arguments.device, seed)
-        self.bound = 0.02 * sqrt(53 / arguments.width)
+        self.bound = arguments.step_bound if arguments.step_bound is not None else 0.02 * sqrt(53 / arguments.width)
         # The network scores sequences in batches of its own size, from a fresh state each time.
         self.scoring_batch = arguments.batch
         # Every training sequence and its targets, each sample's class one-hot at every step, kept on the device.
@@ -156,32 +164,47 @@ def held_out(arm, held, labels):
                for first in range(0, scored, size)) / scored
 
 
-def run(arguments, seed, data):
-    """One seed's run: its first update's seconds, and (updates, training seconds, held-out accuracy) at each mark."""
+def planned(arguments, marks, done, training, budget):
+    """The learning-rate shares of the next call's updates, after `done` updates and `training` seconds.
+    Without a budget, one cosine spans the run's updates and a call never runs past the next scoring mark. With one,
+    the cosine spans the budget's seconds, each update placed at the seconds the timed updates have taken on
+    average, and a call holds no more updates than the budget's remaining seconds fit."""
+    if budget is None:
+        count = min(arguments.sequences, next(mark for mark in marks if mark > done) - done)
+        return [0.5 * (1.0 + cos(pi * (update - 1) / arguments.updates))
+                for update in range(done + 1, done + count + 1)]
+    # The first update is timed apart, so the seconds an update takes are known after the first timed call.
+    each = training / (done - 1) if done > 1 else 0.0
+    count = arguments.sequences if each == 0.0 else max(1, min(arguments.sequences, ceil((budget - training) / each)))
+    return [0.5 * (1.0 + cos(pi * min(1.0, (training + each * place) / budget))) for place in range(count)]
+
+
+def run(arguments, seed, data, budget=None):
+    """One seed's run: its first update's seconds, and (updates, training seconds, held-out accuracy) at each mark,
+    or once at the end of the budget's training seconds where a budget is given."""
     train, labels, held, held_labels = data
     arm = (TorchArm if arguments.arm == "torch" else LibraryArm)(arguments, seed, train, labels)
     stream = batches(np.random.default_rng(seed), len(train), arguments.batch)
     marks = sorted({round(arguments.updates * (place + 1) / arguments.evaluations)
                     for place in range(arguments.evaluations)})
+    limit = arguments.seconds if budget is None else budget
     started = perf_counter()
     arm.updates([next(stream)], [1.0])
     first, training, history, done = perf_counter() - started, 0.0, [], 1
-    while done < arguments.updates:
-        # A call never runs past the next scoring mark.
-        count = min(arguments.sequences, next(mark for mark in marks if mark > done) - done)
-        shares = [0.5 * (1.0 + cos(pi * (update - 1) / arguments.updates))
-                  for update in range(done + 1, done + count + 1)]
+    while budget is not None or done < arguments.updates:
+        shares = planned(arguments, marks, done, training, budget)
         started = perf_counter()
-        arm.updates([next(stream) for _ in range(count)], shares)
+        arm.updates([next(stream) for _ in shares], shares)
         training += perf_counter() - started
-        done += count
-        if done in marks or training > arguments.seconds:
+        done += len(shares)
+        if training >= limit or (budget is None and done in marks):
             history.append({"updates": done, "seconds": training, "held_out": held_out(arm, held, held_labels)})
-            print(f"  seed {seed} updates {done:6d} seconds {training:7.1f} held-out {history[-1]['held_out']:.3f}",
-                  flush=True)
-        if training > arguments.seconds:
+            spent = "" if budget is None else f" budget {budget:g}"
+            print(f"  seed {seed}{spent} updates {done:6d} seconds {training:7.1f} "
+                  f"held-out {history[-1]['held_out']:.3f}", flush=True)
+        if training >= limit:
             break
-    return {"seed": seed, "first_update_seconds": first, "history": history}
+    return {"seed": seed, "budget": budget, "first_update_seconds": first, "history": history}
 
 
 def main():
@@ -196,6 +219,8 @@ def main():
     parser.add_argument("--updates", type=int, default=6400)
     parser.add_argument("--sequences", type=int, default=32, help="the library's updates in one call")
     parser.add_argument("--rate", type=float, default=3e-3, help="Adam's learning rate at the start of the cosine")
+    parser.add_argument("--step-bound", type=float,
+                        help="the curvature arms' bound on a step, 0.02 * sqrt(53 / width) unless given")
     parser.add_argument("--half", action="store_true", help="PyTorch's products in half precision")
     parser.add_argument("--clip", type=float, default=0.0,
                         help="the norm PyTorch's gradient is clipped to before each step, or 0 for no clipping")
@@ -209,6 +234,9 @@ def main():
                         help="Gauss-Newton's probes from one inversion of the curvature to the next")
     parser.add_argument("--evaluations", type=int, default=4)
     parser.add_argument("--seconds", type=float, default=280.0, help="training seconds after which a seed stops")
+    parser.add_argument("--budgets", default="",
+                        help="training seconds such as 60,120,240: each seed runs once a budget, its learning "
+                             "rate's cosine spanning the budget's seconds in place of --updates")
     parser.add_argument("--seeds", default="0-0", help="a range such as 0-2")
     parser.add_argument("--output", help="a JSON file for the results")
     arguments = parser.parse_args()
@@ -218,10 +246,14 @@ def main():
               stretched(data["x_test"], arguments.steps), np.asarray(data["y_test"]))
     first, last = (int(part) for part in arguments.seeds.split("-"))
     print(vars(arguments), flush=True)
-    runs = [run(arguments, seed, sliced) for seed in range(first, last + 1)]
-    finals = [entry["history"][-1]["held_out"] for entry in runs]
-    print(f"{arguments.arm}: held-out {np.mean(finals):.3f} over {len(finals)} seeds, "
-          f"{np.mean([entry['history'][-1]['seconds'] for entry in runs]):.1f} s of training a seed", flush=True)
+    budgets = [float(budget) for budget in arguments.budgets.split(",") if budget] or [None]
+    runs = [run(arguments, seed, sliced, budget) for seed in range(first, last + 1) for budget in budgets]
+    for budget in budgets:
+        finals = [entry["history"][-1] for entry in runs if entry["budget"] == budget]
+        within = "" if budget is None else f" in {budget:g} s"
+        print(f"{arguments.arm}{within}: held-out {np.mean([final['held_out'] for final in finals]):.3f} over "
+              f"{len(finals)} seeds, {np.mean([final['seconds'] for final in finals]):.1f} s of training and "
+              f"{np.mean([final['updates'] for final in finals]):.0f} updates a seed", flush=True)
     if arguments.output:
         with open(arguments.output, "w") as file:
             json.dump({"settings": vars(arguments), "runs": runs}, file, indent=1)
