@@ -131,6 +131,7 @@ module Session:
         """
         def invert_curvature(handle: uintptr, layer_count: u32, network_count: u32, network: u32, damping: f32, correction: f32, block: u32, message: mutable view[u8]) -> i32 can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             trainer: mutable Host::Trainer& = handle.cast[mutable Host::Trainer&] can Unsafe.PointerCast
+            return Message::fail(message, "this Metal device cannot run the Gauss-Newton step's kernels") if not NewtonLaunch::built(trainer)
             return Message::fail(message, "an inversion needs the factors a probe of these networks left") if not NewtonLaunch::ready(trainer, network_count, layer_count) or network >= network_count or correction <= 0.0
             shared: NewtonLayout::Call = NewtonLayout::call_for(NewtonLaunch::table_of(trainer), network_count, layer_count)
             return Message::fail(message, "an inversion needs the factors a probe of these networks left") if value_count(trainer.newton.curvature) < (shared.networks * shared.stride).usize()
