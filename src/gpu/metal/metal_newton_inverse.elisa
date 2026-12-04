@@ -131,8 +131,9 @@ module Inverses:
                     trainer.newton.order <- order
             order <= trainer.newton.order and trainer.newton.status != 0
 
-        # `solver`, a new solver's buffer of zeroes for blocks of up to `order` rows, with ones on the diagonal of the identity matrix that follows the decomposition's room.
+        # `solver`, a new solver's buffer of zeroes for blocks of up to `order` rows, with ones on the diagonal of the identity matrix that follows the decomposition's room; it holds the decomposition's `order` rows of `order` values and the identity's as many.
         def with_identity(solver: uintptr, order: u32) -> uintptr can[Unsafe.PointerCast]:
+            requires solver != 0 and Objc::call(solver, "length") >= (2 * order * order).usize() * size_of(f32)
             _ =
                 values: mutable f32& = Objc::call(solver, "contents").cast[mutable f32&] can Unsafe.PointerCast
                 for row in 0..<order |values|:
