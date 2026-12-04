@@ -28,6 +28,48 @@ module Inverses:
             first: NewtonLayout::Inversion = attempted(trainer, call, message)
             attempted(trainer, NewtonLayout::covered(call), message) if first == NewtonLayout::Inversion.Refused else first
 
+        """
+        Makes the solver's buffer hold the decomposition of the widest
+        diagonal block Metal Performance Shaders inverts for the call's
+        network, and an identity matrix of as many rows, and the status
+        buffer the decomposition's status and a zero. False where the
+        device has no room for them.
+        """
+        def reserve_solver(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            order: u32 = widest_block(trainer, call)
+            return true if order == 0
+            trainer.newton.status <- SharedBuffers::with_room(trainer.device, trainer.newton.status, 2 * size_of(u32), 0)
+            if order > trainer.newton.order:
+                larger: uintptr = SharedBuffers::with_room(trainer.device, 0, (2 * order * order).usize() * size_of(f32), 0)
+                if larger != 0:
+                    Objc::release(trainer.newton.solver)
+                    trainer.newton.solver <- with_identity(larger, order)
+                    trainer.newton.order <- order
+            order <= trainer.newton.order and trainer.newton.status != 0
+
+        # Whether a report of the call's network's inversions, which the device left in the curvature buffer, is not of success.
+        def judged(trainer: Host::Trainer&, call: NewtonLayout::Call) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
+            refused: bool =
+                reports: u32& = (Objc::call(trainer.newton.curvature, "contents") + NewtonLayout::statuses(call, call.network).usize() * size_of(f32)).cast[u32&] can Unsafe.PointerCast
+                for place in 0..<NewtonStatuses::A_LAYER * call.layer_count |found: bool = false| -> found:
+                    found <- found or reports[place] != 0
+            NewtonLayout::Inversion.Refused if refused else NewtonLayout::Inversion.Inverted
+
+        """
+        Encodes the inversion of the call's network's damped factors: the
+        traces, a threadgroup per layer; the damped copies, a thread per
+        value; the narrow factors' inversion, a threadgroup per factor;
+        Metal Performance Shaders' inversion of the wide factors' blocks;
+        and the mirroring, a thread per value.
+        """
+        def inverted(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            NewtonLaunch::launch_groups(trainer, &recording, trainer.pipelines.blocks.inverse.trace, call.layer_count, call)
+            NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.inverse.damp, call.factors, call)
+            NewtonLaunch::launch_groups(trainer, &recording, trainer.pipelines.blocks.inverse.invert, 2 * call.layer_count, call)
+            solved: Commands::Buffer[Recording] = solved_blocks(trainer, move recording, call) if widest_block(trainer, call) > 0 else move recording
+            NewtonLaunch::launch(trainer, &solved, trainer.pipelines.blocks.inverse.mirror, call.factors, call)
+            move solved
+
     private:
         # One diagonal block of a wide factor: where the factor's damped copy, and then its inverse, starts, how many rows the factor has, where the block starts among them and how many it has, and where its decomposition's report lies.
         struct Block:
@@ -53,29 +95,6 @@ module Inverses:
         def failure(message: mutable view[u8], text: sview) -> NewtonLayout::Inversion:
             _ = Message::fail(message, text)
             NewtonLayout::Inversion.Failed
-
-        # Whether a report of the call's network's inversions, which the device left in the curvature buffer, is not of success.
-        def judged(trainer: Host::Trainer&, call: NewtonLayout::Call) -> NewtonLayout::Inversion can[Unsafe.PointerCast]:
-            refused: bool =
-                reports: u32& = (Objc::call(trainer.newton.curvature, "contents") + NewtonLayout::statuses(call, call.network).usize() * size_of(f32)).cast[u32&] can Unsafe.PointerCast
-                for place in 0..<NewtonStatuses::A_LAYER * call.layer_count |found: bool = false| -> found:
-                    found <- found or reports[place] != 0
-            NewtonLayout::Inversion.Refused if refused else NewtonLayout::Inversion.Inverted
-
-        """
-        Encodes the inversion of the call's network's damped factors: the
-        traces, a threadgroup per layer; the damped copies, a thread per
-        value; the narrow factors' inversion, a threadgroup per factor;
-        Metal Performance Shaders' inversion of the wide factors' blocks;
-        and the mirroring, a thread per value.
-        """
-        def inverted(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            NewtonLaunch::launch_groups(trainer, &recording, trainer.pipelines.blocks.inverse.trace, call.layer_count, call)
-            NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.inverse.damp, call.factors, call)
-            NewtonLaunch::launch_groups(trainer, &recording, trainer.pipelines.blocks.inverse.invert, 2 * call.layer_count, call)
-            solved: Commands::Buffer[Recording] = solved_blocks(trainer, move recording, call) if widest_block(trainer, call) > 0 else move recording
-            NewtonLaunch::launch(trainer, &solved, trainer.pipelines.blocks.inverse.mirror, call.factors, call)
-            move solved
 
         # Metal Performance Shaders' inversion of every diagonal block of every factor of the call's network with NewtonInversion::SOLVED_FROM rows or more, factor by factor, between one pause of the buffer and its resumption.
         def solved_blocks(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -111,25 +130,6 @@ module Inverses:
                     Commands::copy(move factored, trainer.newton.status, 0, trainer.newton.curvature, bytes_of(block.report), size_of(u32))
                 Commands::copy(move status_copied, trainer.newton.status, size_of(u32), trainer.newton.curvature, bytes_of(block.report + NewtonLayout::reports_apart(call)), size_of(u32))
             Commands::solve(trainer.device, move reported, decomposed, identity, in_place)
-
-        """
-        Makes the solver's buffer hold the decomposition of the widest
-        diagonal block Metal Performance Shaders inverts for the call's
-        network, and an identity matrix of as many rows, and the status
-        buffer the decomposition's status and a zero. False where the
-        device has no room for them.
-        """
-        def reserve_solver(trainer: mutable Host::Trainer&, call: NewtonLayout::Call) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            order: u32 = widest_block(trainer, call)
-            return true if order == 0
-            trainer.newton.status <- SharedBuffers::with_room(trainer.device, trainer.newton.status, 2 * size_of(u32), 0)
-            if order > trainer.newton.order:
-                larger: uintptr = SharedBuffers::with_room(trainer.device, 0, (2 * order * order).usize() * size_of(f32), 0)
-                if larger != 0:
-                    Objc::release(trainer.newton.solver)
-                    trainer.newton.solver <- with_identity(larger, order)
-                    trainer.newton.order <- order
-            order <= trainer.newton.order and trainer.newton.status != 0
 
         # `solver`, a new solver's buffer of zeroes for blocks of up to `order` rows, with ones on the diagonal of the identity matrix that follows the decomposition's room; it holds the decomposition's `order` rows of `order` values and the identity's as many.
         def with_identity(solver: uintptr, order: u32) -> uintptr can[Unsafe.PointerCast]:

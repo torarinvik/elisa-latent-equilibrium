@@ -125,14 +125,14 @@ module Newton:
             status: i32 = NewtonLaunch::outcome(&completed, "the Metal Gauss-Newton step failed", message)
             Commands::finished(move completed, status)
 
-    private:
-        # The move `action` on the gradients of the networks `shared` describes.
+        # Encodes the move `action` on the gradients of the networks `shared` describes, whose matrices the curvature buffer holds.
         def taken(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], shared: NewtonLayout::Call, action: Move) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             match action:
                 Move.Hold: lifted(trainer, move recording, shared)
                 Move.Fold(decay): folded(trainer, move recording, NewtonLayout::Call{..shared, target: NewtonLayout::Target.Worked, decay: decay})
                 Move.Step(bound): stepped(trainer, move recording, NewtonLayout::Call{..shared, bound: bound})
 
+    private:
         # Copies every network's gradient from the block buffer to its layers' matrices, the held ones or the worked ones as the call says, a thread per parameter.
         def lifted(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.newton.lift, call.networks * call.parameters, call)

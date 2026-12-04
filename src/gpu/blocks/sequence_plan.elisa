@@ -120,6 +120,12 @@ module SequenceMoves:
             resumed: bool = schedule.resumes != 0 and block == 0
             Moves{resumed: resumed, probing: not resumed and (schedule.blocks_before + block) % schedule.probe_every == 0, inverting: not resumed and ((schedule.blocks_before + block) % schedule.probe_every == 0 or (schedule.stale != 0 and block == 0))}
 
+        # The first block from block `first` on, of `count`, whose moves invert the factors; `count` where none does, as where the call takes no Gauss-Newton step.
+        def first_inverting(schedule: Sequences::Schedule, first: u32, count: u32) -> u32:
+            return count if schedule.probe_every == 0
+            while found < count and not moves_of(schedule, found).inverting |found: u32 = first| -> found:
+                found <- found + 1
+
         # The share of their final weight that the factors' running means have reached after `probes` probes of this call.
         def correction(schedule: Sequences::Schedule, probes: u32) -> f32:
             1.0 - power(schedule.decay, schedule.probes_before + probes)

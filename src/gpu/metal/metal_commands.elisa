@@ -23,8 +23,8 @@ resume, with a new encoder that has the trainer's buffers bound, to
 record dispatches again. The device runs everything encoded into one
 buffer in order. The Metal command buffer is a private field, which only
 this module reaches, so nothing but the matrix work (`multiply`,
-`multiply_into`, `decompose` and `solve`) and `copy` encodes work between
-encoders, and they take only a buffer that has paused.
+`multiply_into`, `decompose` and `solve`), `copy`, `zero` and `zero_runs`
+encode work between encoders, and they take only a buffer that has paused.
 
 Where the device cannot make the command buffer, an encoder, or a matrix
 kernel, the buffer remembers the failure, records nothing more, and its
@@ -152,6 +152,22 @@ module Commands:
         """
         def copy(buffer: Buffer[Between], source: uintptr, source_offset: usize, destination: uintptr, destination_offset: usize, bytes: usize) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             refused: bool = not failed(buffer.failure) and not copied(buffer.commands, (buffer: source, offset: source_offset), (buffer: destination, offset: destination_offset), bytes)
+            failing(move buffer, Failure.NoCopy if refused else Failure.Nothing)
+
+        """
+        Zeroes `count` 32-bit values of Metal buffer `destination` from
+        value `first` on, through a copy encoder of its own. A buffer that
+        has failed zeroes nothing, and neither does a count of zero; one
+        that the device gives no copy encoder fails.
+        """
+        def zero(buffer: Buffer[Between], destination: uintptr, first: u32, count: u32) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            refused: bool = not failed(buffer.failure) and count != 0 and not run_zeroed(buffer.commands, destination, (first: first, count: count))
+            failing(move buffer, Failure.NoCopy if refused else Failure.Nothing)
+
+        # As `zero` for each run of `runs`, a run's first value and its count in turn, all through one copy encoder.
+        def zero_runs(buffer: Buffer[Between], destination: uintptr, runs: view[u32]) -> Buffer[Between] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            requires runs.len % 2 == 0
+            refused: bool = not failed(buffer.failure) and runs.len != 0 and not runs_zeroed(buffer.commands, destination, runs)
             failing(move buffer, Failure.NoCopy if refused else Failure.Nothing)
 
         """
@@ -326,6 +342,28 @@ module Commands:
                 _ = Objc::send_five(copier, Objc::selector("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), origin.buffer, origin.offset, target.buffer, target.offset, bytes)
                 _ = Objc::call(copier, "endEncoding")
             copier != 0
+
+        # Zeroes the run `run` of 32-bit values of Metal buffer `destination` in Metal command buffer `commands`, through a copy encoder of its own. False where the device gave no copy encoder.
+        def run_zeroed(commands: uintptr, destination: uintptr, run: (first: u32, count: u32)) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            filler: uintptr = Objc::call(commands, "blitCommandEncoder")
+            if filler != 0:
+                filled(filler, destination, run)
+                _ = Objc::call(filler, "endEncoding")
+            filler != 0
+
+        # As `run_zeroed` for each run of `runs`, a run's first value and its count in turn, all through one copy encoder.
+        def runs_zeroed(commands: uintptr, destination: uintptr, runs: view[u32]) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            filler: uintptr = Objc::call(commands, "blitCommandEncoder")
+            if filler != 0:
+                for run in 0..<runs.len / 2:
+                    if runs[2 * run + 1] != 0:
+                        filled(filler, destination, (first: runs[2 * run], count: runs[2 * run + 1]))
+                _ = Objc::call(filler, "endEncoding")
+            filler != 0
+
+        # Fills the run `run` of 32-bit values of Metal buffer `destination` with zero bytes through the copy encoder `filler`.
+        def filled(filler: uintptr, destination: uintptr, run: (first: u32, count: u32)) -> void can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            _ = Objc::send_four(filler, Objc::selector("fillBuffer:range:value:"), destination, run.first.usize() * size_of(u32), run.count.usize() * size_of(u32), 0)
 
         # The compute encoder `encoder`, with the trainer's buffers bound where its kernels find them.
         def bound(trainer: Host::Trainer&, encoder: uintptr) -> uintptr can[Unsafe.PointerCast, Unsafe.IndirectCall]:

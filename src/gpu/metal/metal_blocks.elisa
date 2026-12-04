@@ -58,6 +58,31 @@ module Blocks:
         def widest(pipeline: Host::Pipeline) -> u32:
             pipeline.width if pipeline.state != 0 else 0
 
+        """
+        Encodes one block's phases for every network. The forward pass,
+        after a thread per weight has copied the weights transposed, and
+        the reverse take a threadgroup per sample; the gains a thread per
+        neuron; whitening one per sample and neuron; the gradient a
+        threadgroup per part of each tile, and then a thread per parameter
+        to add the parts; the step one thread per parameter. Where the
+        settled plan says so, the forward pass, the reverse and the partial
+        gradients run as spans instead.
+        """
+        def encode_block(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
+            encoded: mutable Commands::Buffer[Recording] = forward_pass(trainer, move recording, plan, sizes, call) if BlockPhases::asks(plan, BlockPhases::TAPES) else move recording
+            if BlockPhases::asks(plan, BlockPhases::REVERSE):
+                encoded <- reverse_pass(trainer, move encoded, plan, sizes, call)
+            if BlockPhases::asks(plan, BlockPhases::CALIBRATE):
+                BlockLaunch::dispatch(trainer, &encoded, trainer.pipelines.blocks.calibrate, &call, sizes.networks * sizes.neurons)
+            if BlockPhases::asks(plan, BlockPhases::WHITEN):
+                BlockLaunch::dispatch(trainer, &encoded, trainer.pipelines.blocks.whiten, &call, sizes.networks * sizes.batch * sizes.neurons)
+            if BlockPhases::asks(plan, BlockPhases::GRADIENT):
+                encoded <- partial_gradients(trainer, move encoded, plan, sizes, call)
+                BlockLaunch::dispatch(trainer, &encoded, trainer.pipelines.blocks.gather, &call, sizes.networks * sizes.parameters)
+            if BlockPhases::asks(plan, BlockPhases::STEP):
+                BlockLaunch::dispatch(trainer, &encoded, trainer.pipelines.blocks.step, &call, sizes.networks * sizes.parameters)
+            move encoded
+
     private:
         # Encodes block `block`'s phases, then copies its recorded rates where a span left them on its tape.
         def with_block(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, sizes: BlockHost::Sizes, block: u32) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -84,31 +109,6 @@ module Blocks:
         # How many bytes `count` single-precision values take.
         def bytes_of(count: u32) -> usize:
             count.usize() * size_of(f32)
-
-        """
-        Encodes one block's phases for every network. The forward pass,
-        after a thread per weight has copied the weights transposed, and
-        the reverse take a threadgroup per sample; the gains a thread per
-        neuron; whitening one per sample and neuron; the gradient a
-        threadgroup per part of each tile, and then a thread per parameter
-        to add the parts; the step one thread per parameter. Where the
-        settled plan says so, the forward pass, the reverse and the partial
-        gradients run as spans instead.
-        """
-        def encode_block(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
-            encoded: mutable Commands::Buffer[Recording] = forward_pass(trainer, move recording, plan, sizes, call) if BlockPhases::asks(plan, BlockPhases::TAPES) else move recording
-            if BlockPhases::asks(plan, BlockPhases::REVERSE):
-                encoded <- reverse_pass(trainer, move encoded, plan, sizes, call)
-            if BlockPhases::asks(plan, BlockPhases::CALIBRATE):
-                BlockLaunch::dispatch(trainer, &encoded, trainer.pipelines.blocks.calibrate, &call, sizes.networks * sizes.neurons)
-            if BlockPhases::asks(plan, BlockPhases::WHITEN):
-                BlockLaunch::dispatch(trainer, &encoded, trainer.pipelines.blocks.whiten, &call, sizes.networks * sizes.batch * sizes.neurons)
-            if BlockPhases::asks(plan, BlockPhases::GRADIENT):
-                encoded <- partial_gradients(trainer, move encoded, plan, sizes, call)
-                BlockLaunch::dispatch(trainer, &encoded, trainer.pipelines.blocks.gather, &call, sizes.networks * sizes.parameters)
-            if BlockPhases::asks(plan, BlockPhases::STEP):
-                BlockLaunch::dispatch(trainer, &encoded, trainer.pipelines.blocks.step, &call, sizes.networks * sizes.parameters)
-            move encoded
 
         # The forward pass: as a span where the settled plan says so, else a pass with a threadgroup per sample.
         def forward_pass(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -188,17 +188,6 @@ module BlockRun:
             products: BlockHost::Products = plan.products if Kernels::halves_are_built(trainer.pipelines.blocks.spans.halves) else BlockHost::Products.Single
             BlockPhases::settled(BlockHost::Plan{..plan, passes: BlockHost::Passes.Wavefronts if fits else plan.passes, products: products}, Kernels::spans_are_built(trainer.device, trainer.pipelines.blocks.spans))
 
-    private:
-        # Whether the forward pass and the reverse of networks of `sizes` both fit a wavefront on the trainer's device.
-        def fits_wavefronts(trainer: Host::Trainer&, sizes: BlockHost::Sizes) -> bool:
-            fits_one(Wavefronts::pass_for(sizes, Blocks::widest(trainer.pipelines.blocks.per_sample.forward_wavefront))) and fits_one(Wavefronts::pass_for(sizes, Blocks::widest(trainer.pipelines.blocks.per_sample.reverse_wavefront)))
-
-        # Whether `way` is a wavefront.
-        def fits_one(way: Wavefronts::Pass) -> bool:
-            match way:
-                Wavefronts::Pass.Wavefront(_): true
-                Wavefronts::Pass.LayerAtATime: false
-
         # Makes the chunk buffer, the table and the Gauss-Newton step's copy of it, the block buffer and a span's scales and halves at least as long as the chunk needs. False if the device has no room.
         def reserve(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, sizes: BlockHost::Sizes) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             trainer.chunk <- SharedBuffers::with_room(trainer.device, trainer.chunk, Shape::byte_count(shape), 0)
@@ -212,6 +201,17 @@ module BlockRun:
             reserved: bool = Objc::call(trainer.chunk, "length") >= Shape::byte_count(shape) and Objc::call(trainer.schedule, "length") >= Blocks::table_bytes(shape, plan) and Objc::call(trainer.blocks, "length") >= BlockBuffer::value_count(sizes).usize() * size_of(f32)
             tables: bool = Objc::call(trainer.newton.table, "length") >= Blocks::table_bytes(shape, plan)
             reserved and tables and Objc::call(trainer.spans.scales, "length") >= spans.scales and Objc::call(trainer.spans.halves, "length") >= spans.halves
+
+    private:
+        # Whether the forward pass and the reverse of networks of `sizes` both fit a wavefront on the trainer's device.
+        def fits_wavefronts(trainer: Host::Trainer&, sizes: BlockHost::Sizes) -> bool:
+            fits_one(Wavefronts::pass_for(sizes, Blocks::widest(trainer.pipelines.blocks.per_sample.forward_wavefront))) and fits_one(Wavefronts::pass_for(sizes, Blocks::widest(trainer.pipelines.blocks.per_sample.reverse_wavefront)))
+
+        # Whether `way` is a wavefront.
+        def fits_one(way: Wavefronts::Pass) -> bool:
+            match way:
+                Wavefronts::Pass.Wavefront(_): true
+                Wavefronts::Pass.LayerAtATime: false
 
         # The bytes a chunk's spans need for their scales and for their halves.
         struct SpanRoom:
