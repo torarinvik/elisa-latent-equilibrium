@@ -112,7 +112,9 @@ class Sequences(unittest.TestCase):
         """Every backend with block kernels takes a first-order rule's sequences, and Gauss-Newton steps whose
         curvature it keeps, in one call of its own, so none falls back to a call per sequence."""
         rules = [dict(eta=.01, optimizer="adam"), dict(eta=SCHEDULE, matrix_precision="half")]
-        rules += [dict(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2)] if HAS_NUMPY else []
+        rules += [dict(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=2),
+                  dict(eta=[1.0, .8, .6, .4, .2], optimizer="gauss_newton", probe_every=1, invert_every=2)] \
+            if HAS_NUMPY else []
         for options in rules:
             with self.subTest(**options), \
                     mock.patch.object(_sequences, "_one_by_one", side_effect=AssertionError("a call per sequence")), \
