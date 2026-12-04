@@ -254,10 +254,13 @@ layer above's credits through its weights and a scan joining them with
 what each membrane is owed. The gradient is one batched multiply per
 layer, of each part of the block's inputs with its credits, and a launch
 that sums the biases' share; a thread per parameter adds the parts in
-order as it adds a tile's eight. Unless the credits are whitened between
-the reverse and the gradient, each layer's multiply runs inside the
-reverse, right after the multiply that carries its credits down, so the
-two read the layer's credits while they are fresh. The reverse scan then
+order as it adds a tile's eight. Where the block's rows make one part,
+as wide layers' blocks do, the multiplies write straight into the
+gradient, which that thread then divides by the batch where it lies, so
+no separate copy of the gradient's parts is kept. Unless the credits are
+whitened between the reverse and the gradient, each layer's multiply
+runs inside the reverse, right after the multiply that carries its
+credits down, so the two read the layer's credits while they are fresh. The reverse scan then
 also adds up each neuron's credits of each sample as it works them out, so
 the biases' share only adds those sums over the samples instead of reading
 every credit again.

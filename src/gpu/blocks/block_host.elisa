@@ -16,6 +16,8 @@ soon as it has carried the layer's credits down, no more than two layers'
 credits are needed at once, so the layers take turns at two stretches of
 the tape of credits; that tape follows the rates, which stay where they are.
 A call that only tapes or only steps lays its credits out the same way.
+Where a block's gradient is summed in one part, its partial gradients are
+the gradient itself, which the gather then divides by the batch in place.
 """
 include "./block_layout.elisa"
 
@@ -186,9 +188,9 @@ module BlockBuffer:
         def kept_count(sizes: BlockHost::Sizes) -> u32:
             sizes.parameters + 3 * sizes.neurons
 
-        # How many values of one network's share belong to one call, its tapes left out: those that depend on the batch, its weights transposed, and its partial gradients.
+        # How many values of one network's share belong to one call, its tapes left out: those that depend on the batch, its weights transposed, and its partial gradients where there is more than one part of them.
         def call_count(sizes: BlockHost::Sizes) -> u32:
-            4 * sizes.batch * sizes.neurons + sizes.batch + weight_count(sizes) + sizes.parts * sizes.parameters
+            4 * sizes.batch * sizes.neurons + sizes.batch + weight_count(sizes) + (sizes.parts * sizes.parameters if sizes.parts > 1 else 0)
 
         # How many weights one network has: its parameters but the biases, one per neuron.
         def weight_count(sizes: BlockHost::Sizes) -> u32:
@@ -235,7 +237,7 @@ module BlockBuffer:
                 squares: kept + sizes.parameters + sizes.neurons + below,
                 gains: kept + sizes.parameters + 2 * sizes.neurons + below,
                 gradient: kept + parameters_below(layers, index),
-                partials: losses(sizes, network) + sizes.batch + weight_count(sizes) + parameters_below(layers, index),
+                partials: kept + parameters_below(layers, index) if sizes.parts == 1 else losses(sizes, network) + sizes.batch + weight_count(sizes) + parameters_below(layers, index),
                 sums: called(sizes, network) + sizes.batch * (3 * sizes.neurons + below),
                 transposed: losses(sizes, network) + sizes.batch + parameters_below(layers, index) - below
             }

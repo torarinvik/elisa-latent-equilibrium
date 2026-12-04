@@ -140,7 +140,8 @@ module BlockLayout:
         of feature and adjoint over its sum of squared features. The gradient holds
         one value for each weight, then one for each bias. The partial gradients
         hold the same sums for each part of the block's steps and samples, one
-        network's worth after another. The sums hold each neuron's credits of
+        network's worth after another; where there is one part, they are the
+        gradient itself. The sums hold each neuron's credits of
         each sample summed over the block's steps, which a reverse scan leaves
         for the biases' gradient. The transposed weights
         are a copy of the layer's weights made at the start of each block, input by
