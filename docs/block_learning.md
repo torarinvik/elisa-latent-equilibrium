@@ -68,9 +68,10 @@ the empirical Fisher folds the shaped gradient, the same one it divides.
 
 ### Choosing a curvature
 
-Start with `"empirical_fisher"`. A block that folds its gradient costs no
-more than one that does not, and on classification its step steers at
-least as well as the Gauss-Newton step. Since both take the same
+Start with `"empirical_fisher"`. It folds the gradient the block has
+already taken, so it needs no probe pass and folds faster than
+Gauss-Newton does, and on classification its step steers at least as well
+as the Gauss-Newton step. Since both take the same
 settings, trying the other is a change of `optimizer` alone. The
 Gauss-Newton probe is still the better choice:
 
