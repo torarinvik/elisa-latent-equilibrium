@@ -269,7 +269,7 @@ module Commands:
         def failing(buffer: Buffer[Between], failure: Failure) -> Buffer[Between]:
             kept: Buffer[Between] = Buffer[Between]{commands: buffer.commands, encoder: buffer.encoder, failure: buffer.failure if failed(buffer.failure) else failure}
             _ = move buffer
-            (move kept)
+            move kept
 
         """
         A new compute encoder of Metal command buffer `commands`, with the

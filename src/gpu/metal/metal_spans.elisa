@@ -102,7 +102,7 @@ module SpanPasses:
                 scan(trainer, &layered, trainer.pipelines.blocks.spans.forward, sizes, sizes.batch * width(trainer, call, place), spanned_call(trainer, trainer.pipelines.blocks.spans.forward, sizes, call, place, SpanPlan::ScanKind.Forward))
             BlockLaunch::dispatch(trainer, &spanned, trainer.pipelines.blocks.spans.finish, &call, sizes.networks * call.steps * sizes.batch)
             scan(trainer, &spanned, trainer.pipelines.blocks.spans.loss, sizes, sizes.batch, SpanPlan::with_segments(call, call.layer_count - 1, sizes.networks * sizes.batch, trainer.pipelines.blocks.spans.loss.width, ScanRoom::THREADS, SpanPlan::ScanKind.Loss))
-            (move spanned)
+            move spanned
 
         """
         The reverse as a span, layer by layer from the output down: below
@@ -133,7 +133,7 @@ module SpanPasses:
             _ =
                 biases: BlockLayout::Call = BlockLayout::Call{..call, span: ScanGroups::Span{..call.span, leaves: ScanGroups::leaving(false, BlockPhases::gradient_in_reverse(plan))}}
                 BlockLaunch::dispatch(trainer, &summed, trainer.pipelines.blocks.spans.bias, &biases, sizes.networks * call.split.parts * sizes.neurons)
-            (move summed)
+            move summed
 
     private:
         # The products a span takes of one layer of every network between two scans.

@@ -75,7 +75,7 @@ module Inverses:
             NewtonLaunch::launch_groups(trainer, &recording, trainer.pipelines.blocks.inverse.invert, 2 * call.layer_count, call)
             solved: Commands::Buffer[Recording] = solved_blocks(trainer, move recording, call) if widest_block(trainer, call) > 0 else move recording
             NewtonLaunch::launch(trainer, &solved, trainer.pipelines.blocks.inverse.mirror, call.factors, call)
-            (move solved)
+            move solved
 
         # Metal Performance Shaders' inversion of every diagonal block of every factor of the call's network with NewtonInversion::SOLVED_FROM rows or more, factor by factor, between one pause of the buffer and its resumption.
         def solved_blocks(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:

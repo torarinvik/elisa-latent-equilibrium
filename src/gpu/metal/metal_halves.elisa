@@ -154,7 +154,7 @@ module HalfProducts:
             lent: mutable HalfLayout::Unscaling = unscaling
             places: Commands::Place[Commands::ARGUMENTS] = [Commands::Place{buffer: trainer.spans.scales, offset: 0}, Commands::Place{buffer: 0, offset: 0}, Commands::Place{buffer: trainer.blocks, offset: bytes_of(first)}, Commands::Place{buffer: 0, offset: 0}, Commands::Place{buffer: 0, offset: 0}]
             Commands::launch(trainer, &recording, trainer.pipelines.blocks.spans.halves.unscale, places, Commands::Settings{address: (&lent).cast[uintptr], bytes: size_of(HalfLayout::Unscaling), index: SettingsAt::UNSCALING}, HalfNarrowings::groups(unscaling.count) * HalfLayout::THREADS)
-            (move recording)
+            move recording
 
         # A layer's inputs: the chunk's frames in the first layer, else the taped rates of the layer below.
         def inputs_of(trainer: Host::Trainer&, layer: BlockLayout::Layer, below: BlockLayout::Layer) -> Commands::Place:

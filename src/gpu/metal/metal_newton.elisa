@@ -136,7 +136,7 @@ module Newton:
         # Copies every network's gradient from the block buffer to its layers' matrices, the held ones or the worked ones as the call says, a thread per parameter.
         def lifted(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.newton.lift, call.networks * call.parameters, call)
-            (move recording)
+            move recording
 
         """
         Folds every network's gradient, as a probe left it, into its
@@ -153,7 +153,7 @@ module Newton:
         # A thread per value of every network's factors folds the worked gradient into it.
         def narrow_fold(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.newton.fold, call.networks * call.factors, call)
-            (move recording)
+            move recording
 
         # Every layer's fold of every network through Metal Performance Shaders, between one pause of the buffer and its resumption.
         def fold_products(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
@@ -185,13 +185,13 @@ module Newton:
             NewtonLaunch::launch_groups(trainer, &multiplied, trainer.pipelines.blocks.newton.measure_part, call.networks * call.layer_count * NewtonLayout::MeasureParts::MOST, call)
             NewtonLaunch::launch(trainer, &multiplied, trainer.pipelines.blocks.newton.measure, call.networks * call.layer_count, call)
             NewtonLaunch::launch(trainer, &multiplied, trainer.pipelines.blocks.newton.lower, call.networks * call.parameters, call)
-            (move multiplied)
+            move multiplied
 
         # A thread per parameter takes each of the step's two products in turn.
         def narrow_products(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.newton.first, call.networks * call.parameters, call)
             NewtonLaunch::launch(trainer, &recording, trainer.pipelines.blocks.newton.second, call.networks * call.parameters, call)
-            (move recording)
+            move recording
 
         # Every layer's two step products of every network through Metal Performance Shaders, between one pause of the buffer and its resumption.
         def step_products(trainer: Host::Trainer&, recording: Commands::Buffer[Recording], call: NewtonLayout::Call) -> Commands::Buffer[Recording] can[Unsafe.PointerCast, Unsafe.IndirectCall]:
