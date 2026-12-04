@@ -362,9 +362,13 @@ power of two and so into the same halves, except the last layer's of a
 lone network, whose inputs are still in their region when the reverse
 takes that layer's gradient first. That saves the copy at the cost of
 one more pass over each layer's inputs, a few percent of an update, so
-the library shares the region only where it must. Each copy starts on a
-boundary of 64 values, as do the tapes, so the matrix library takes its
-fastest paths.
+the library shares the region only where it must. The half buffer keeps
+nothing from one call to the next, so on CUDA and ROCm, where a later
+reservation finds no room, as the Gauss-Newton step's first may after a
+block call kept every layer's inputs, the host frees the half buffer and
+tries again, and the next call reserves it anew with the inputs' halves
+shared. Each copy starts on a boundary of 64 values, as do the tapes, so
+the matrix library takes its fastest paths.
 
 Spans take a few launches per layer whatever the block's length, where a
 wavefront's rounds of barriers grow with it. Shorter blocks, and blocks

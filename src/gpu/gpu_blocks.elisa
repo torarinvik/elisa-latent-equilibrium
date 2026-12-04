@@ -77,6 +77,27 @@ module BlockStore:
             status <- reserve_operands(trainer, layers, chunk, sizes, BlockHost::InputHalves.Shared) if status != 0 and plan.input_halves == BlockHost::InputHalves.Fastest
             reserve_scales(trainer, SpanHalves::scale_count(sizes.networks, chunk.layer_count).usize()) if status == 0 else status
 
+        # Makes the block buffer hold `values` values, keeping its first `kept` (`reserve`); where the device has no room, the half buffer makes way first (`made_way`).
+        def reserve_values(trainer: mutable Host::Trainer&, values: usize, kept: usize) -> i32:
+            status: mutable i32 = reserve(&trainer.workspace.blocks.values, trainer.stream, values, kept)
+            status <- (reserve(&trainer.workspace.blocks.values, trainer.stream, values, kept) if made_way(trainer) else status) if status != 0
+            status
+
+        """
+        Frees the half buffer once nothing queued reads it, so that a
+        reservation the device had no room for may be tried again; whether
+        there was one to free. The half buffer keeps nothing from one call or
+        move to the next, and the next call to need it reserves it anew,
+        sharing each layer's inputs' halves where the plan leaves that open
+        and the device has no room to keep them.
+        """
+        def made_way(trainer: mutable Host::Trainer&) -> bool:
+            return false if trainer.workspace.blocks.halves.address == 0
+            drained: bool = Queue::outcome(Queue::waited(Queue::queued(trainer.stream, 0))) == 0
+            if drained:
+                Buffer::release[u16](&trainer.workspace.blocks.halves)
+            drained
+
         # Makes the scales buffer hold `values` values, which start as zeroes; a new one has none of the narrowed inverses' powers, so they are no longer current.
         def reserve_scales(trainer: mutable Host::Trainer&, values: usize) -> i32:
             trainer.workspace.blocks.inverses.current <- trainer.workspace.blocks.inverses.current and values <= trainer.workspace.blocks.scales.count
@@ -156,7 +177,7 @@ module BlockRun:
             arrived: Queue::Work[Arrived] =
                 status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
                 # A larger buffer keeps the tapes as well, so that a call asking for more tapes than the one before, as a reverse after a call that only tapes does, reads what that call taped.
-                status <- BlockStore::reserve(&trainer.workspace.blocks.values, trainer.stream, BlockBuffer::value_count(sizes).usize(), BlockBuffer::value_count(sizes).usize()) if status == 0
+                status <- BlockStore::reserve_values(trainer, BlockBuffer::value_count(sizes).usize(), BlockBuffer::value_count(sizes).usize()) if status == 0
                 status <- BlockStore::reserve_halves(trainer, layers, chunk, sizes, plan) if status == 0 and BlockHost::in_half_precision(plan.products) and BlockPhases::spans(plan)
                 status <- BlockStore::stage_chunk(trainer, chunk, inputs, signals) if status == 0
                 status <- BlockStore::stage_table(&trainer.workspace.blocks, trainer.stream, layers, chunk, plan) if status == 0

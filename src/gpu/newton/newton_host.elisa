@@ -33,12 +33,12 @@ module Newton:
         def ready(trainer: Host::Trainer&, networks: u32, layer_count: u32) -> bool:
             trainer.kernels.blocks.loaded != 0 and networks > 0 and layer_count > 0 and trainer.workspace.blocks.staged_table.count >= (networks * layer_count).usize()
 
-        # Queues `action` for `networks` networks of `layer_count` layers each on the trainer's stream, the curvature buffer, and for a move in half precision the half buffer, made to hold their matrices first, and for such a step the wide layers' inverses narrowed where they changed.
+        # Queues `action` for `networks` networks of `layer_count` layers each on the trainer's stream once it is prepared (`prepared`), the half buffer making way where the device has no room (`BlockStore::made_way`).
         def take(trainer: mutable Host::Trainer&, networks: u32, layer_count: u32, action: Move) -> i32 can[Unsafe.PointerCast]:
             requires ready(trainer, networks, layer_count)
             shared: NewtonLayout::Call = call_for(trainer, networks, layer_count)
-            status: mutable i32 = reserve(trainer, shared, action)
-            status <- narrowed_inverses(trainer, shared, action) if status == 0
+            status: mutable i32 = prepared(trainer, shared, action)
+            status <- (prepared(trainer, shared, action) if BlockStore::made_way(trainer) else status) if status != 0
             taken(trainer, shared, action) if status == 0 else status
 
         # What the kernels are told for `networks` networks of `layer_count` layers each, read from the host's copy of the table: a launch that writes the held gradients, with no bound and no decay.
@@ -65,6 +65,7 @@ module Newton:
             requires call.network < call.networks and call.correction > 0.0
             trainer.workspace.blocks.inverses.current <- false
             status: mutable i32 = prepared_solver(trainer, call)
+            status <- (prepared_solver(trainer, call) if BlockStore::made_way(trainer) else status) if status != 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.trace, call.layer_count, NewtonLayout::Trace::THREADS, call) if status == 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.damp, Launch::groups(call.factors), KernelThreads::GROUP, call) if status == 0
             status <- launch(trainer, trainer.kernels.blocks.inverse.invert, 2 * call.layer_count, NewtonInversion::THREADS, call) if status == 0
@@ -80,6 +81,11 @@ module Newton:
                 found <- found or reports[place] != 0
 
     private:
+        # Zero once the curvature buffer, and for a move in half precision the half buffer, hold the move's matrices (`reserve`), and for such a step the wide layers' inverses are narrowed where they changed.
+        def prepared(trainer: mutable Host::Trainer&, call: NewtonLayout::Call, action: Move) -> i32 can[Unsafe.PointerCast]:
+            reserved: i32 = reserve(trainer, call, action)
+            narrowed_inverses(trainer, call, action) if reserved == 0 else reserved
+
         """
         Makes the curvature buffer hold every network's matrices; a new
         buffer starts as zeroes and takes over what the one before held. For

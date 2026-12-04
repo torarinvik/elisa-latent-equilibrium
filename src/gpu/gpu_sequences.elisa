@@ -158,7 +158,7 @@ module SequenceRun:
         def prepared(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, chunk: Layout::ChunkPlan, plan: BlockHost::Plan, given: Sequences::Given) -> i32 can[Unsafe.PointerCast]:
             sizes: BlockHost::Sizes = BlockBuffer::sizes(layers, chunk, plan)
             status: mutable i32 = Driver::make_current(trainer.device, trainer.context)
-            status <- BlockStore::reserve(&trainer.workspace.blocks.values, trainer.stream, BlockBuffer::value_count(sizes).usize(), BlockBuffer::tapes_start(sizes).usize()) if status == 0
+            status <- BlockStore::reserve_values(trainer, BlockBuffer::value_count(sizes).usize(), BlockBuffer::tapes_start(sizes).usize()) if status == 0
             status <- BlockStore::reserve_halves(trainer, layers, chunk, sizes, plan) if status == 0 and BlockHost::in_half_precision(plan.products) and BlockPhases::spans(plan)
             status <- (gathered(trainer, chunk, plan, given.kept) if given.kept.batches.len != 0 else BlockStore::stage_chunk(trainer, chunk, Views::address(given.inputs), Views::address(given.signals))) if status == 0
             status <- stage_table(trainer, layers, chunk, plan, given.shares) if status == 0
