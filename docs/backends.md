@@ -125,6 +125,15 @@ learns a bias or a small layer's weights, loads sixteen values before
 adding any. Each sum still adds its terms in order, so the bits match
 taking the items one at a time.
 
+What a population's `to_device()` or a network's `keep_examples()` keeps
+on Metal lies in a buffer of its own that the CPU and GPU share
+([`src/gpu/metal/metal_kept.elisa`](../src/gpu/metal/metal_kept.elisa)).
+Each one holds its own claim on the device, so it stays valid however long
+it outlives the trainers that read it. On Metal neither a kept chunk nor a
+host's crosses to the device, so a chunk copies its frames and targets from
+a kept buffer as it copies them from the host's memory; the host refuses a
+kept buffer that holds fewer values than the chunk reads.
+
 A chunk's dispatches are recorded into one command buffer, which is then
 committed to the device and waited for before its results are read
 ([`src/gpu/metal/metal_commands.elisa`](../src/gpu/metal/metal_commands.elisa)).

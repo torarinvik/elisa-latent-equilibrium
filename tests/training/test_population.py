@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from elisa_latent_equilibrium import DenseGLE, GLEPopulation, MultilayerGLE, reduce_on_plateau
+from elisa_latent_equilibrium._gpu_training._gpu import DeviceFrames
 
 
 DEVICE = os.environ.get("ELISA_TEST_DEVICE", "cpu")
@@ -321,6 +322,8 @@ class PopulationTests(unittest.TestCase):
         given = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
         kept = GLEPopulation((network(seed) for seed in range(NETWORKS)), device=DEVICE)
         kept_inputs, kept_targets = kept.to_device(inputs, targets)
+        if DEVICE != "cpu":
+            self.assertIsInstance(kept_inputs._values, DeviceFrames)
         self.assertEqual(kept_inputs.shape, (NETWORKS, STEPS, BATCH, WIDTHS[0]))
         self.assertEqual(kept_targets.shape, (NETWORKS, STEPS, BATCH, WIDTHS[-1]))
         self.assertEqual(kept_targets.device, DEVICE)

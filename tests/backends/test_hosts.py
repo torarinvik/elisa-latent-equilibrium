@@ -73,6 +73,22 @@ class HostCopies(unittest.TestCase):
         self.gpu.reset()
         self.assertEqual(len(self.gpu.raw_state()), self.gpu._count)
 
+    def test_frames_are_kept_on_the_device(self):
+        """Every GPU host keeps values in device memory of their own, for chunks and examples to read there."""
+        self.assertTrue(self.gpu.keeps_frames())
+        kept = self.gpu.keep_frames(array("f", [1., 2., 3.]))
+        self.assertIsNotNone(kept.address)
+        self.assertEqual(len(kept), 3)
+
+    @unittest.skipUnless(BLOCK_DEVICE == "metal", "only the Metal host knows how many values a kept copy holds")
+    def test_a_kept_copy_shorter_than_its_chunk_is_refused(self):
+        batch, steps, inputs, outputs = 2, 4, 3, 2
+        frames = self.gpu.keep_frames(array("f", [0.]) * (steps * batch * inputs - 1))
+        signals = self.gpu.keep_frames(array("f", [0.]) * (steps * batch * outputs))
+        alignment = dict(deviation=0.0, rate=0.0, decay=0.0, seed=0, first_step=0)
+        with self.assertRaisesRegex(RuntimeError, "kept copy holds fewer values"):
+            self.gpu.run(frames, signals, array("f"), 2, batch, steps, True, (.1, .4, .3, .01, 0., 1.), alignment)
+
 
 @unittest.skipUnless(sys.platform == "darwin" and HOST.exists(), "needs the Metal host; build it with `make metal`")
 class MetalHostFailures(unittest.TestCase):
