@@ -343,15 +343,19 @@ else runs as with `"half"`.
 
 The forward pass splits each layer's inputs and narrows its weights, the
 reverse narrows the credits it carries down, and the gradient narrows
-only what neither left it. Each layer keeps the high halves of its inputs
-and the joined halves of its weights from the forward pass on, so the
-gradient reads the one and the reverse the other without narrowing them
+what neither left it. Each layer keeps the joined halves of its weights
+from the forward pass on, so the reverse reads them without narrowing them
 again; no step comes between the passes of one call, so only a reverse
 without a forward pass narrows the weights itself. The inputs' joined
-halves and the credits each take one region, with room for the largest
-layer, that every layer and network uses in turn, since the products run
-one after another and the gradient reads a layer's credits right after
-the carry narrows them.
+halves, their high halves and the credits each take one region, with room
+for the largest layer, that every layer and network uses in turn, since
+the products run one after another and the gradient reads a layer's
+credits right after the carry narrows them. So the gradient narrows each
+layer's inputs anew from the tape of rates, by the same power of two and
+so into the same halves, except the last layer's of a lone network, whose
+inputs are still in their region when the reverse takes that layer's
+gradient first: one more pass over each layer's inputs, in place of a
+copy of every layer's inputs kept through the whole call.
 Each copy starts on a boundary of 64 values, as do the tapes, so the
 matrix library takes its fastest paths.
 

@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 from backends.block_device import BLOCK_DEVICE, BLOCKS_BUILT, NOT_BUILT
-from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE
+from elisa_latent_equilibrium import GLEPopulation, MultilayerGLE, _sequence_buffer
 from elisa_latent_equilibrium._gpu_training import _blocks
 
 # Eighty steps make a whole-sequence block long enough to run as a span.
@@ -100,6 +100,26 @@ def stepped(checkpoint, matrix_precision, steps):
     return [loss], [after - before for after, before in zip(parameters(model.state_dict()), parameters(checkpoint))]
 
 
+def taped_gradients(networks, matrix_precision, calls):
+    """Each network's gradient after `calls`, the phases of one call after another, on the deep networks of a
+    population of `networks`, or of a lone network where that is one, with products in `matrix_precision`."""
+    settings = _blocks._settings(STEPS, "zero", .99, 0.0, None, 0.0, INTEGRATION["dt"], matrix_precision)
+    first, last = DEEP_WIDTHS[0], DEEP_WIDTHS[-1]
+    if networks == 1:
+        owner = MultilayerGLE.from_widths(BATCH, DEEP_WIDTHS, seed=0, device=BLOCK_DEVICE)
+        frames = _sequence_buffer(inputs_of(width=first), BATCH, first, "inputs")
+        wanted = _sequence_buffer(targets_of(width=last), BATCH, last, "targets")
+    else:
+        owner = GLEPopulation.from_widths(networks, BATCH, DEEP_WIDTHS, seed=0, device=BLOCK_DEVICE)
+        frames = owner._packed([inputs_of(network, width=first) for network in range(networks)], first, "inputs")
+        wanted = owner._packed([targets_of(network, width=last) for network in range(networks)], last, "targets")
+    for phases in calls:
+        owner._gpu.run_blocks(frames, wanted, BATCH, STEPS, (*INTEGRATION.values(), 0.0, 1.0),
+                              _blocks._plan(settings, phases, False))
+        spanned(owner._gpu)
+    return [list(owner._gpu.gradient(network)) for network in range(networks)]
+
+
 @unittest.skipUnless(BLOCKS_BUILT, NOT_BUILT)
 class MatrixPrecision(unittest.TestCase):
     def setUp(self):
@@ -135,6 +155,24 @@ class MatrixPrecision(unittest.TestCase):
                 expected_losses, expected_weights = trained("single", widths=DEEP_WIDTHS, optimizer="sgd", eta=.02)
                 self.assert_close(losses, expected_losses, "losses")
                 self.assert_close(weights, expected_weights, "parameters")
+
+    def test_a_gradient_narrows_its_inputs_anew_into_the_halves_the_forward_pass_left(self):
+        """Every layer's narrowed inputs share one region, so a gradient narrows its inputs anew from the tape of
+        rates, all but the last layer's of a lone network, which are still where the forward pass left them. Narrowed
+        by the same power of two, they are the same halves: a call that tapes and reverses leaves the gradient a call
+        that only tapes and one that reverses after it leave, where the reverse narrows every layer's inputs."""
+        credit = _blocks._REVERSE | _blocks._GRADIENT
+        for networks in (1, 2):
+            for precision in ("half", "plain_half"):
+                with self.subTest(networks=networks, precision=precision):
+                    together = taped_gradients(networks, precision, (_blocks._TAPE | credit,))
+                    separate = taped_gradients(networks, precision, (_blocks._TAPE, credit))
+                    self.assertTrue(all(any(gradient) for gradient in together))
+                    self.assertEqual([len(gradient) for gradient in separate], [len(gradient) for gradient in together])
+                    # The first few values that differ, rather than a diff of every value, which takes minutes.
+                    differing = [(network, place, apart, joint) for network, (left, right) in enumerate(zip(separate, together))
+                                 for place, (apart, joint) in enumerate(zip(left, right)) if apart != joint]
+                    self.assertEqual(differing[:4], [], f"{len(differing)} values differ")
 
     def test_half_products_round_their_operands(self):
         """Half and plain half precision each read rounded operands, so neither learns exactly as single precision

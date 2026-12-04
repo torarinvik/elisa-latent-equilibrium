@@ -233,11 +233,12 @@ module SpanLaunch:
         with half-precision operands. The forward span narrows each layer's
         inputs and weights, and the reverse span the credits of each layer
         it carries down from, so the reverse narrows the weights only where
-        the call has no forward pass, and a gradient narrows only what
-        neither did for this call: every input where the call has no forward
-        pass, the first layer's credits, and every layer's credits where the
-        gradient does not follow the carry at once, since the narrowed
-        credits of every layer share one region.
+        the call has no forward pass, and a gradient narrows what neither
+        left for it (`HalfNarrowings::missing`): every layer's inputs but the
+        last layer's of a lone network after a forward pass, since the
+        narrowed inputs of every layer share one region; the first layer's
+        credits; and every layer's credits where the gradient does not follow
+        the carry at once, since the narrowed credits share one region too.
         """
         def multiply_halves(trainer: Host::Trainer&, plan: BlockHost::Plan, sizes: BlockHost::Sizes, call: BlockLayout::Call, network: u32, kind: Multiply) -> i32 can[Unsafe.PointerCast]:
             entry: u32 = call.first_layer + network * call.layer_count + call.span.layer
@@ -245,7 +246,7 @@ module SpanLaunch:
             match kind:
                 Multiply.Drives: SpanMatrices::drive_halves(trainer, half_place(trainer, sizes, call, network, call.span.layer), entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), rows, plan.products)
                 Multiply.Carries: SpanMatrices::carry_halves(trainer, half_place(trainer, sizes, call, network, call.span.layer + 1), entry_of(trainer, entry), entry_of(trainer, entry + 1), rows, BlockPhases::asks(plan, BlockPhases::TAPES), scanned(trainer, plan, sizes, call, call.span.layer + 1, network))
-                Multiply.Gradients: SpanMatrices::partial_gradients_halves(trainer, half_place(trainer, sizes, call, network, call.span.layer), HalfNarrowings::Missing{inputs: not BlockPhases::asks(plan, BlockPhases::TAPES), credits: call.span.layer == 0 or not BlockPhases::gradient_in_reverse(plan)}, scanned(trainer, plan, sizes, call, 0, network) if call.span.layer == 0 and BlockPhases::gradient_in_reverse(plan) else HalfPlaces::nothing_found(), entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), call.split, call.parameters, rows)
+                Multiply.Gradients: SpanMatrices::partial_gradients_halves(trainer, half_place(trainer, sizes, call, network, call.span.layer), HalfNarrowings::missing(call.span.layer, call.layer_count, sizes.networks, BlockPhases::asks(plan, BlockPhases::TAPES), BlockPhases::gradient_in_reverse(plan)), scanned(trainer, plan, sizes, call, 0, network) if call.span.layer == 0 and BlockPhases::gradient_in_reverse(plan) else HalfPlaces::nothing_found(), entry_of(trainer, entry), entry_of(trainer, entry - 1 if call.span.layer > 0 else entry), call.split, call.parameters, rows)
 
         # Where layer `layer` of network `network` keeps its narrowed operands, for blocks as long as the chunk's full ones.
         def half_place(trainer: Host::Trainer&, sizes: BlockHost::Sizes, call: BlockLayout::Call, network: u32, layer: u32) -> HalfPlaces::Place can[Unsafe.PointerCast]:

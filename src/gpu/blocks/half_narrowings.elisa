@@ -31,6 +31,23 @@ module HalfNarrowings:
             credits: bool
 
         """
+        Which operands the gradient of layer `layer` of `layer_count` finds
+        missing, for `networks` networks, in a call that taped where `taped`
+        and whose reverse takes each layer's gradient as soon as it has
+        carried the layer's credits down where `in_reverse`. Every layer's
+        and network's narrowed inputs share one region, which the forward span
+        fills layer by layer and network by network, so a gradient finds its
+        inputs there only for the last layer of a lone network whose reverse
+        takes that layer's gradient first. Every layer's narrowed credits
+        share one region too, which the carry from a layer above fills just
+        before that layer's gradient where the gradient follows it at once:
+        so for every layer but the first.
+        """
+        def missing(layer: u32, layer_count: u32, networks: u32, taped: bool, in_reverse: bool) -> Missing:
+            requires layer < layer_count
+            Missing{inputs: not (taped and in_reverse and networks == 1 and layer + 1 == layer_count), credits: layer == 0 or not in_reverse}
+
+        """
         The settings a narrowing's kernels take to narrow `rows` with the
         power of two `power` where it is known before the values are, else
         zero, kept in `slot`. Where `found` holds the largest magnitudes a
