@@ -17,8 +17,9 @@ each input, the bias last. A product of transposes is the transpose of the
 product with its factors swapped, so the step's two products take their
 factors in the other order.
 
-The table of layers is the one the last block left in the schedule
-buffer, which the host and the device share.
+The table of layers is the step's copy of the one the last block call
+left, which the host and the device share; a chunk run leaves it as it
+was.
 """
 include "./metal_commands.elisa"
 include "./metal_kernels.elisa"
@@ -38,13 +39,13 @@ module NewtonLaunch:
         def built(trainer: Host::Trainer&) -> bool:
             trainer.pipelines.blocks.per_sample.forward.state != 0 and Kernels::newton_is_built(trainer.device, trainer.pipelines.blocks)
 
-        # Whether the trainer can take the Gauss-Newton step for `networks` networks of `layer_count` layers each: its device runs the step, and the schedule buffer holds as many layers of the table the last block left.
+        # Whether the trainer can take the Gauss-Newton step for `networks` networks of `layer_count` layers each: its device runs the step, and the step's table holds as many layers of the one the last block call left.
         def ready(trainer: Host::Trainer&, networks: u32, layer_count: u32) -> bool:
-            built(trainer) and trainer.blocks != 0 and networks > 0 and layer_count > 0 and Objc::call(trainer.schedule, "length") >= (networks * layer_count).usize() * size_of(BlockLayout::Layer)
+            built(trainer) and trainer.blocks != 0 and networks > 0 and layer_count > 0 and Objc::call(trainer.newton.table, "length") >= (networks * layer_count).usize() * size_of(BlockLayout::Layer)
 
-        # The table of layers the last block left, which the host reads where the device does.
+        # The step's copy of the table of layers the last block call left, which the host reads where the device does.
         def table_of(trainer: Host::Trainer&) -> BlockLayout::Layer& can[Unsafe.PointerCast]:
-            Objc::call(trainer.schedule, "contents").cast[BlockLayout::Layer&] can Unsafe.PointerCast
+            Objc::call(trainer.newton.table, "contents").cast[BlockLayout::Layer&] can Unsafe.PointerCast
 
         # Where layer `layer` of network `network` keeps its matrices, and their sizes, by the table the last block left.
         def matrices_of(trainer: Host::Trainer&, call: NewtonLayout::Call, network: u32, layer: u32) -> NewtonLayout::LayerMatrices can[Unsafe.PointerCast]:
@@ -90,7 +91,7 @@ module NewtonLaunch:
         # The buffer a Gauss-Newton kernel finds at argument `index`, as NewtonArguments places them, from its start; none at the call's, which it is handed as bytes, or past the block buffer.
         def argument(trainer: Host::Trainer&, index: u32) -> Commands::Place:
             requires index < Commands::ARGUMENTS
-            Commands::Place{buffer: trainer.newton.curvature if index == NewtonArguments::CURVATURE else trainer.schedule if index == NewtonArguments::TABLE else trainer.blocks if index == NewtonArguments::TAPE else 0, offset: 0}
+            Commands::Place{buffer: trainer.newton.curvature if index == NewtonArguments::CURVATURE else trainer.newton.table if index == NewtonArguments::TABLE else trainer.blocks if index == NewtonArguments::TAPE else 0, offset: 0}
 
 module Newton:
     public:

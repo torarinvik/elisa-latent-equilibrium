@@ -287,6 +287,25 @@ class DeviceNewton(unittest.TestCase):
                             msg=f"{size} rows")
             first += size * size
 
+    def test_a_chunk_between_a_block_and_a_move_leaves_the_move_its_table(self):
+        """A move reads the table of layers the last block left. A chunk run between them writes a schedule of its
+        own, which must leave the move's table as it was: a hold then copies the block's gradient into every layer's
+        held matrix, a column for each neuron with its bias last, after the network's factors and their inverses and
+        the working matrices of the layers before it."""
+        import numpy
+        model = MultilayerGLE.from_widths(BATCH, WIDTHS, seed=0, device=BLOCK_DEVICE)
+        model.train_blocks(inputs_of(), targets_of(), block=STEPS, **NEWTON, **INTEGRATION)
+        gradient = numpy.asarray(model._gpu.gradient(), dtype=numpy.float64)[None]
+        model.train(inputs_of(), targets_of(), eta=.01, **INTEGRATION)
+        model._gpu.newton(_curvature._HOLD)
+        shapes = list(zip(WIDTHS[1:], WIDTHS[:-1]))
+        first = 2 * sum(outputs * outputs + (inputs + 1) * (inputs + 1) for outputs, inputs in shapes)
+        for (outputs, inputs), matrix in zip(shapes, _curvature._layer_matrices(shapes, gradient)):
+            held = numpy.empty(outputs * (inputs + 1), dtype=numpy.float32)
+            model._gpu.read_curvature(held, first)
+            self.assertTrue(numpy.array_equal(held, matrix[0].ravel().astype(numpy.float32)), msg=f"{outputs} neurons")
+            first += 3 * (inputs + 1) * outputs + 2
+
     def test_the_curvature_shows_the_factors_the_device_keeps(self):
         for widths in (WIDTHS, WIDE_WIDTHS):
             _, _, on_device = trained(True, STEPS, widths)

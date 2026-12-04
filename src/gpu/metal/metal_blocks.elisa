@@ -199,17 +199,19 @@ module BlockRun:
                 Wavefronts::Pass.Wavefront(_): true
                 Wavefronts::Pass.LayerAtATime: false
 
-        # Makes the chunk buffer, the table, the block buffer and a span's scales and halves at least as long as the chunk needs. False if the device has no room.
+        # Makes the chunk buffer, the table and the Gauss-Newton step's copy of it, the block buffer and a span's scales and halves at least as long as the chunk needs. False if the device has no room.
         def reserve(trainer: mutable Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, sizes: BlockHost::Sizes) -> bool can[Unsafe.PointerCast, Unsafe.IndirectCall]:
             trainer.chunk <- SharedBuffers::with_room(trainer.device, trainer.chunk, Shape::byte_count(shape), 0)
             trainer.schedule <- SharedBuffers::with_room(trainer.device, trainer.schedule, Blocks::table_bytes(shape, plan), 0)
+            trainer.newton.table <- SharedBuffers::with_room(trainer.device, trainer.newton.table, Blocks::table_bytes(shape, plan), 0)
             # A longer block buffer keeps the tapes as well, so that a call asking for more tapes than the one before, as a reverse after a call that only tapes does, reads what that call taped.
             trainer.blocks <- SharedBuffers::with_room(trainer.device, trainer.blocks, BlockBuffer::value_count(sizes).usize() * size_of(f32), BlockBuffer::value_count(sizes).usize() * size_of(f32))
             spans: SpanRoom = span_room(layers, shape, plan, sizes)
             trainer.spans.scales <- SharedBuffers::with_room(trainer.device, trainer.spans.scales, spans.scales, 0)
             trainer.spans.halves <- SharedBuffers::with_room(trainer.device, trainer.spans.halves, spans.halves, 0)
             reserved: bool = Objc::call(trainer.chunk, "length") >= Shape::byte_count(shape) and Objc::call(trainer.schedule, "length") >= Blocks::table_bytes(shape, plan) and Objc::call(trainer.blocks, "length") >= BlockBuffer::value_count(sizes).usize() * size_of(f32)
-            reserved and Objc::call(trainer.spans.scales, "length") >= spans.scales and Objc::call(trainer.spans.halves, "length") >= spans.halves
+            tables: bool = Objc::call(trainer.newton.table, "length") >= Blocks::table_bytes(shape, plan)
+            reserved and tables and Objc::call(trainer.spans.scales, "length") >= spans.scales and Objc::call(trainer.spans.halves, "length") >= spans.halves
 
         # The bytes a chunk's spans need for their scales and for their halves.
         struct SpanRoom:
@@ -222,11 +224,12 @@ module BlockRun:
             return SpanRoom{scales: size_of(f32), halves: 0} if not BlockHost::in_half_precision(plan.products)
             SpanRoom{scales: HalfPlaces::slots_after_layers(sizes.networks, shape.layer_count).usize() * size_of(f32), halves: HalfPlaces::value_count(layers, sizes.networks, shape.layer_count, sizes.steps * sizes.batch, HalfPlaces::InputRows.Padded).usize() * size_of(u16)}
 
-        # Copies the chunk's frames and signals to the chunk buffer, writes the table of layers, and starts each network's samples' losses at zero where the blocks are taped.
+        # Copies the chunk's frames and signals to the chunk buffer, writes the table of layers and the Gauss-Newton step's copy of it, and starts each network's samples' losses at zero where the blocks are taped.
         def stage(trainer: Host::Trainer&, layers: Layout::LayerLayout&, shape: Shape::ChunkShape, plan: BlockHost::Plan, inputs: uintptr, signals: uintptr) -> void can[Unsafe.PointerCast]:
             _ = memcpy(Objc::call(trainer.chunk, "contents"), inputs, shape.signal_offset.usize() * size_of(f32))
             _ = memcpy(Objc::call(trainer.chunk, "contents") + shape.signal_offset.usize() * size_of(f32), signals, Shape::signal_count(shape).usize() * size_of(f32))
             BlockTable::fill((Objc::call(trainer.schedule, "contents").cast[mutable BlockLayout::Layer&] can Unsafe.PointerCast), layers, Blocks::plan_of(shape), plan, shape.square_offset)
+            _ = memcpy(Objc::call(trainer.newton.table, "contents"), Objc::call(trainer.schedule, "contents"), Blocks::table_bytes(shape, plan))
             if BlockPhases::asks(plan, BlockPhases::TAPES):
                 sizes: BlockHost::Sizes = BlockBuffer::sizes(layers, Blocks::plan_of(shape), plan)
                 for network in 0..<sizes.networks:

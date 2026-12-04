@@ -297,6 +297,7 @@ module Session:
             trainer.queue != 0 and trainer.state != 0 and Kernels::are_built(trainer.pipelines)
 
         def close(trainer: Host::Trainer&) -> void:
+            Objc::release(trainer.newton.table)
             Objc::release(trainer.newton.status)
             Objc::release(trainer.newton.solver)
             Objc::release(trainer.newton.curvature)
@@ -405,7 +406,7 @@ module Chunk:
 
         # The bytes of the buffers the Gauss-Newton step keeps.
         def newton_bytes(buffers: Host::NewtonBuffers) -> usize:
-            Objc::call(buffers.curvature, "length") + Objc::call(buffers.solver, "length") + Objc::call(buffers.status, "length")
+            Objc::call(buffers.curvature, "length") + Objc::call(buffers.solver, "length") + Objc::call(buffers.status, "length") + Objc::call(buffers.table, "length")
 
         # Copies each network's loss and recorded rates out of the chunk buffer.
         def copy_results(staging: uintptr, shape: Shape::ChunkShape, losses: mutable f32&, trajectory: uintptr) -> void can[Unsafe.PointerCast]:
